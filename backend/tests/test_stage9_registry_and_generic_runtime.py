@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from datetime import timedelta
 from io import StringIO
 import re
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 from alembic import command
@@ -1357,3 +1359,245 @@ def test_generic_source_flow_does_not_swallow_proxy_programming_errors(
                 enable_pacing=False,
             )
         )
+
+
+class _ProxyAgencyConnector(_FakeAgencyConnector):
+    def __init__(self, source: str):
+        self.source_site = source
+        self.canonical_agency_name = get_source_spec(source).canonical_agency_name
+
+    async def fetch_job_detail(self, client, card, *, browser_runner=None):
+        return self.build_agency_detail(
+            source_job_id=card["source_job_id"],
+            source_url=card["source_url"],
+            title=card["title"],
+            description="Lead infrastructure engineering in Hong Kong.",
+        )
+
+
+@pytest.fixture
+def recorded_browsers(monkeypatch):
+    from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
+
+    events = []
+
+    async def enter(runner):
+        events.append(("open", runner))
+        return runner
+
+    async def close(runner):
+        events.append(("close", runner))
+
+    monkeypatch.setattr(GenericBrowserSourceRunner, "__aenter__", enter)
+    monkeypatch.setattr(GenericBrowserSourceRunner, "close", close)
+    return events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source", "mode", "expire"),
+    [
+        ("michael_page", "rotating_request", False),
+        ("robert_walters", "sticky_session", False),
+        ("robert_walters", "sticky_session", True),
+    ],
+)
+async def test_detail_worker_replaces_unusable_proxy_before_third_fetch(
+    stage9_session_factory, recorded_browsers, source, mode, expire
+):
+    now = utc_now()
+    leases = [
+        ProxyLease(
+            proxy_url=f"http://10.99.0.{i}:8080",
+            identity=f"proxy-{i}",
+            provider_name="recording_test_pool",
+        )
+        for i in (1, 2)
+    ]
+    provider = _RecordingProxyProvider(leases)
+    runtime = SourceProxyRuntime(
+        source_site=source, mode=mode, provider=provider, clock=lambda: now
+    )
+    with stage9_session_factory() as db:
+        job = CrawlJob(
+            source_site=source, status="completed", trigger_type="manual", request_payload={}
+        )
+        db.add(job)
+        db.flush()
+        for rank in range(1, 4):
+            job_id = f"role-{rank}"
+            url = f"{get_source_spec(source).base_job_url}/{job_id}"
+            db.add(
+                CrawlJobListing(
+                    crawl_job_id=job.id,
+                    source_site=source,
+                    source_job_id=job_id,
+                    source_url=url,
+                    listing_page=1,
+                    listing_rank=rank,
+                    detail_status="pending",
+                    listing_payload={
+                        "source_job_id": job_id,
+                        "source_url": url,
+                        "title": f"Engineer {rank}",
+                    },
+                )
+            )
+        db.commit()
+    clients = []
+    mounts = []
+    runners = []
+    closed_before_third = []
+
+    class Connector(_ProxyAgencyConnector):
+        async def fetch_job_detail(self, client, card, *, browser_runner=None):
+            nonlocal now
+            clients.append(client)
+            mounts.append(_extract_httpx_mount_proxy_urls(client)["all://"])
+            runners.append(browser_runner)
+            if len(clients) < 3:
+                if not expire:
+                    raise httpx.ConnectError("proxy offline")
+                if len(clients) == 2:
+                    now += timedelta(minutes=runtime.policy.sticky_ttl_minutes)
+            else:
+                closed_before_third.append(clients[0].is_closed)
+            return await super().fetch_job_detail(client, card, browser_runner=browser_runner)
+
+    result = await generic_source_crawl_flow.fn(
+        source_site=source,
+        crawl_phase="detail",
+        session_factory=stage9_session_factory,
+        connector=Connector(source),
+        proxy_runtime=runtime,
+        sync_meilisearch=False,
+        enable_pacing=False,
+    )
+    assert result["jobs_failed"] == (0 if expire else 2)
+    assert result["jobs_created"] == (3 if expire else 1)
+    assert len(clients) == 3
+    assert clients[0] is clients[1] and clients[2] is not clients[0]
+    assert closed_before_third == [True]
+    assert clients[2].is_closed
+    assert "10.99.0.1" in mounts[0] == mounts[1]
+    assert "10.99.0.2" in mounts[2]
+    assert runtime.health_service.is_quarantined("proxy-1", now=now) is (not expire)
+    assert runtime.health_service.get_state("proxy-2").success_count == 1
+    if mode == "sticky_session":
+        first, second = runners[0], runners[2]
+        assert first is runners[1] and first is not second
+        assert first.proxy_config == {"server": leases[0].proxy_url}
+        assert second.proxy_config == {"server": leases[1].proxy_url}
+        assert recorded_browsers == [
+            ("open", first),
+            ("close", first),
+            ("open", second),
+            ("close", second),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_reused_cdp_skips_proxy_acquisition_and_reporting_in_both_phases(
+    stage9_session_factory, monkeypatch, recorded_browsers
+):
+    source = "robert_walters"
+    runtime = SourceProxyRuntime(
+        source_site=source,
+        mode="sticky_session",
+        provider=StaticProxyProvider(proxy_url="http://10.99.0.1:8080", identity="unused"),
+    )
+    acquire = AsyncMock(wraps=runtime.acquire_lease)
+    monkeypatch.setattr(runtime, "acquire_lease", acquire)
+    initial_metrics = runtime.metrics_snapshot()
+    job_id = uuid4()
+    with stage9_session_factory() as db:
+        db.add(
+            CrawlJob(
+                id=job_id,
+                source_site=source,
+                status="running",
+                trigger_type="manual",
+                request_payload={"crawl_phase": "listing"},
+            )
+        )
+        db.commit()
+
+    for phase in ("listing", "detail"):
+        result = await generic_source_crawl_flow.fn(
+            source_site=source,
+            crawl_phase=phase,
+            crawl_job_id=str(job_id),
+            session_factory=stage9_session_factory,
+            connector=_ProxyAgencyConnector(source),
+            proxy_runtime=runtime,
+            resume_context={
+                "resume_strategy": "reuse_open_browser",
+                "browser_profile_path": "/tmp/test-profiles/robert-walters-browser-profile",
+            },
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+        assert result["listings_staged" if phase == "listing" else "jobs_created"] == 1
+        acquire.assert_not_called()
+        assert runtime.metrics_snapshot() == initial_metrics
+
+    assert [event for event, _ in recorded_browsers] == ["open", "close", "open", "close"]
+    assert all(
+        runner.reuse_open_browser and runner.proxy_config is None for _, runner in recorded_browsers
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_browser_rotation_closes_both_clients_and_runners(
+    stage9_session_factory, monkeypatch, recorded_browsers
+):
+    from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
+
+    source = "robert_walters"
+    runtime = SourceProxyRuntime(
+        source_site=source,
+        mode="sticky_session",
+        provider=_RecordingProxyProvider(
+            [
+                ProxyLease(f"http://10.99.0.{i}:8080", "recording_test_pool", f"proxy-{i}")
+                for i in (1, 2)
+            ]
+        ),
+    )
+    items = [{"listing_id": str(uuid4()), "source_job_id": str(i), "payload": {}} for i in range(3)]
+    monkeypatch.setattr(
+        "app.workflows.generic_source_flows._load_detail_backlog_items", lambda *a, **kw: items
+    )
+    clients = []
+
+    def make_client():
+        client = httpx.AsyncClient()
+        clients.append(client)
+        return client
+
+    enter = GenericBrowserSourceRunner.__aenter__
+
+    async def cancel_on_replacement(runner):
+        await enter(runner)
+        if len(clients) == 2:
+            raise asyncio.CancelledError
+        return runner
+
+    monkeypatch.setattr(GenericBrowserSourceRunner, "__aenter__", cancel_on_replacement)
+    connector = _ProxyAgencyConnector(source)
+    monkeypatch.setattr(
+        connector, "fetch_job_detail", AsyncMock(side_effect=httpx.ConnectError("offline"))
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await generic_source_crawl_flow.fn(
+            source_site=source,
+            crawl_phase="detail",
+            session_factory=stage9_session_factory,
+            connector=connector,
+            proxy_runtime=runtime,
+            client_factory=make_client,
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+    assert len(clients) == 2 and all(client.is_closed for client in clients)
+    assert [event for event, _ in recorded_browsers] == ["open", "close", "open", "close"]
