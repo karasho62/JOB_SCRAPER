@@ -512,8 +512,9 @@ class CrawlJobRepository:
         return rows, total
 
     def _effective_crawl_mode_clause(self, crawl_mode: str):
-        payload_mode = func.lower(CrawlJob.request_payload["crawl_mode"].astext)
-        if crawl_mode == "headed":
+        normalized_mode = str(crawl_mode or "").strip().lower()
+        payload_mode = func.lower(CrawlJob.request_payload["crawl_mode"].as_string())
+        if normalized_mode == "headed":
             return or_(
                 and_(
                     CrawlJob.source_site == "jobsdb",

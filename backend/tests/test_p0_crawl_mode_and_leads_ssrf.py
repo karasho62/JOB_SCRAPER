@@ -1,0 +1,672 @@
+"""Regression tests for P0 fixes:
+1. CrawlJobRepository crawl_mode JSON extraction (sa.JSON .as_string() vs .astext AttributeError).
+2. Strict LinkedIn HTTPS URL allowlist & safe redirect handling in leads ingestion & discovery.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api import crawl_jobs as crawl_jobs_api
+from app.api import leads as leads_api
+from app.crawl_control.contracts import (
+    AuthoredCrawlScopeV1,
+    CTgoodjobsQueryTargetParametersV1,
+    GenericSourceQueryTargetParametersV1,
+    JobsDBQueryTargetParametersV1,
+    LinkedInQueryTargetParametersV1,
+    ListingSettingsV1,
+    QueryTargetSnapshotV1,
+    ResolvedRunScopeV1,
+    SelectedClassificationSnapshotV1,
+)
+from app.crawl_control.dispatch_plan_contracts import (
+    DispatchPlanContentV1,
+    DispatchPlanReadinessV1,
+)
+from app.crawl_control.dispatch_plan_service import DispatchPlanService
+from app.database import get_db
+from app.leads.discovery import (
+    SerperBraveSerpProvider,
+    fetch_public_post_via_live_browser,
+    is_allowed_linkedin_post_url,
+    validate_linkedin_post_url,
+)
+from app.models.crawl_dispatch_plan import CRAWL_DISPATCH_PLAN_TABLES
+from app.models.crawl_job import CrawlJob, CrawlJobEvent
+from app.models.crawl_job_execution import CrawlJobExecution
+from app.models.crawl_job_listing import CrawlJobListing
+from app.models.crawl_run import CrawlRun
+from app.models.schedule import ScheduleExecution, ScrapeSchedule
+from app.models.social_hiring import SocialHiringLead, SocialHiringPost
+from app.repositories.crawl_job_repository import CrawlJobRepository
+from app.scraper.proxy_rotation import SourceProxyRuntime
+from app.source_classifications.domain import SourceQueryTarget, payload_fingerprint
+
+
+@compiles(PostgreSQLUUID, "sqlite")
+def _compile_pg_uuid_for_sqlite(_type, _compiler, **_kwargs):
+    return "CHAR(32)"
+
+
+def _make_crawl_sqlite_session_factory():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    tables = [
+        ScrapeSchedule.__table__,
+        *CRAWL_DISPATCH_PLAN_TABLES,
+        CrawlJob.__table__,
+        CrawlJobEvent.__table__,
+        CrawlJobExecution.__table__,
+        CrawlJobListing.__table__,
+        CrawlRun.__table__,
+        ScheduleExecution.__table__,
+    ]
+    for table in tables:
+        table.create(bind=engine, checkfirst=True)
+    return engine, sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+
+def _make_leads_sqlite_session_factory():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    for table in (SocialHiringPost.__table__, SocialHiringLead.__table__):
+        table.create(bind=engine, checkfirst=True)
+    return engine, sessionmaker(bind=engine, autocommit=False, autoflush=False)
+
+
+# ---------------------------------------------------------------------------
+# P0 #1: CrawlJobRepository crawl_mode JSON extraction (SQL compile + execute)
+# ---------------------------------------------------------------------------
+
+
+def test_effective_crawl_mode_clause_compiles_for_postgresql_and_sqlite():
+    repo = CrawlJobRepository()
+    for mode in ("headed", "headless", "HEADED"):
+        clause = repo._effective_crawl_mode_clause(mode)
+        pg_sql = str(clause.compile(dialect=postgresql.dialect()))
+        sqlite_sql = str(clause.compile(dialect=sqlite.dialect()))
+        assert "->>" in pg_sql
+        assert "JSON_EXTRACT" in sqlite_sql
+
+
+def _build_source_target(source_site: str) -> SourceQueryTarget:
+    if source_site in {"jobsdb", "jobstreet_sg"}:
+        params = JobsDBQueryTargetParametersV1(native_id=6281)
+        return SourceQueryTarget(
+            adapter=f"{source_site}.classification",
+            classification_id=f"{source_site}:6281",
+            payload=params.model_dump(mode="json"),
+        )
+    if source_site == "ctgoodjobs":
+        params = CTgoodjobsQueryTargetParametersV1(
+            native_id="it",
+            url_path="/jobs/jobs-in-it",
+            crawl_mode="headed",
+        )
+        return SourceQueryTarget(
+            adapter="ctgoodjobs.category",
+            classification_id="ctgoodjobs:it",
+            payload=params.model_dump(mode="json"),
+        )
+    if source_site == "linkedin":
+        params = LinkedInQueryTargetParametersV1(function_code="it")
+        return SourceQueryTarget(
+            adapter="linkedin.job_function",
+            classification_id="linkedin:it",
+            payload=params.model_dump(mode="json"),
+        )
+    params = GenericSourceQueryTargetParametersV1(native_id="it")
+    return SourceQueryTarget(
+        adapter=f"{source_site}.catalog",
+        classification_id=f"{source_site}:it",
+        payload=params.model_dump(mode="json"),
+    )
+
+
+def _seed_crawl_job_with_plan(
+    db,
+    *,
+    job_id: UUID,
+    source_site: str,
+    request_payload: dict,
+    timestamp: datetime,
+) -> CrawlJob:
+    effective_mode = (
+        str(request_payload.get("crawl_mode") or "").strip().lower()
+        or ("headed" if source_site in {"jobsdb", "ctgoodjobs"} else "headless")
+    )
+    if source_site == "ctgoodjobs":
+        effective_mode = "headed"
+    service = DispatchPlanService(db, clock=lambda: timestamp)
+    authored_scope = AuthoredCrawlScopeV1(source_site=source_site, mode="all")
+    source_target = _build_source_target(source_site)
+    selected = SelectedClassificationSnapshotV1(
+        node_key=source_target.classification_id,
+        classification_id=source_target.classification_id,
+        native_label="IT",
+        native_path=("IT",),
+        query_semantics_hash=source_target.fingerprint,
+    )
+    resolved_scope = ResolvedRunScopeV1(
+        source_site=source_site,
+        authored_scope=authored_scope,
+        selected_classifications=(selected,),
+        classification_expansion_hash=payload_fingerprint(
+            [
+                {
+                    "node_key": selected.node_key,
+                    "classification_id": selected.classification_id,
+                    "query_semantics_hash": selected.query_semantics_hash,
+                }
+            ]
+        ),
+        query_targets=(QueryTargetSnapshotV1.from_source_target(source_target),),
+        query_target_count=1,
+    )
+    content = DispatchPlanContentV1(
+        source_site=source_site,
+        crawl_phase="listing",
+        trigger_kind="one_off",
+        authored_scope=authored_scope,
+        resolved_scope=resolved_scope,
+        listing_settings=ListingSettingsV1(
+            crawl_mode=effective_mode,
+            page_depth=1,
+            run_page_cap=10,
+        ),
+    )
+    readiness = DispatchPlanReadinessV1(
+        status="ready",
+        checked_at=timestamp,
+        capabilities={"headed_worker_ready": True},
+    )
+    preparation = service.prepare(
+        content,
+        readiness=readiness,
+        prepared_by="p0-crawl-mode-test",
+    )
+    job = CrawlJobRepository().create_crawl_job(
+        db,
+        crawl_job_id=job_id,
+        source_site=source_site,
+        trigger_type="manual",
+        status="completed",
+        request_payload=request_payload,
+        dispatch_plan_id=preparation.plan.plan_id,
+        dispatch_plan_fingerprint=preparation.plan.plan_fingerprint,
+    )
+    service.consume(
+        preparation.plan.plan_id,
+        crawl_job_id=job.id,
+        confirmation_token=preparation.confirmation_token,
+        expected_plan_fingerprint=preparation.plan.plan_fingerprint,
+    )
+    job.queued_at = job.created_at = timestamp
+    job.completed_at = job.updated_at = timestamp + timedelta(seconds=1)
+    return job
+
+
+def test_list_crawl_task_page_and_api_filter_by_crawl_mode_unmocked():
+    engine, factory = _make_crawl_sqlite_session_factory()
+    try:
+        t0 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+        ids = {
+            index: UUID(f"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaa0{index}")
+            for index in range(1, 9)
+        }
+        cases = [
+            # jobsdb defaults to headed when payload omits crawl_mode or sets null
+            (ids[1], "jobsdb", {"crawl_mode": "headed"}),
+            (ids[2], "jobsdb", {"crawl_mode": "HEADED"}),
+            (ids[3], "jobsdb", {}),
+            (ids[4], "jobsdb", {"crawl_mode": "headless"}),
+            # ctgoodjobs always runs headed even when legacy payload says headless/None
+            (ids[5], "ctgoodjobs", {"crawl_mode": "headless"}),
+            # headless-default sources (jobstreet_sg explicit headed, linkedin omitted, generic indeed_hk headless)
+            (ids[6], "jobstreet_sg", {"crawl_mode": "headed"}),
+            (ids[7], "linkedin", {}),
+            (ids[8], "indeed_hk", {"crawl_mode": "headless"}),
+        ]
+        with factory() as db:
+            for offset, (jid, src, payload) in enumerate(cases):
+                _seed_crawl_job_with_plan(
+                    db,
+                    job_id=jid,
+                    source_site=src,
+                    request_payload=payload,
+                    timestamp=t0 + timedelta(seconds=offset),
+                )
+            db.commit()
+
+            repo = CrawlJobRepository()
+            headed_rows, headed_total = repo.list_crawl_task_page(
+                db,
+                page=1,
+                page_size=20,
+                status=None,
+                source_site=None,
+                crawl_mode="headed",
+            )
+            headless_rows, headless_total = repo.list_crawl_task_page(
+                db,
+                page=1,
+                page_size=20,
+                status=None,
+                source_site=None,
+                crawl_mode="headless",
+            )
+
+        expected_headed_ids = {ids[1], ids[2], ids[3], ids[5], ids[6]}
+        expected_headless_ids = {ids[4], ids[7], ids[8]}
+        assert headed_total == 5
+        assert {row.id for row in headed_rows} == expected_headed_ids
+        assert headless_total == 3
+        assert {row.id for row in headless_rows} == expected_headless_ids
+
+        # Verify end-to-end through GET /api/crawl-jobs/tasks?crawl_mode=...
+        app = FastAPI()
+        app.include_router(crawl_jobs_api.router, prefix="/api")
+
+        def override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_db
+        client = TestClient(app)
+
+        headed_resp = client.get("/api/crawl-jobs/tasks?crawl_mode=headed")
+        assert headed_resp.status_code == 200, headed_resp.text
+        headed_data = headed_resp.json()
+        assert headed_data["total"] == 5
+        assert {item["crawl_job_id"] for item in headed_data["items"]} == {
+            str(jid) for jid in expected_headed_ids
+        }
+
+        headless_resp = client.get("/api/crawl-jobs/tasks?crawl_mode=headless")
+        assert headless_resp.status_code == 200, headless_resp.text
+        headless_data = headless_resp.json()
+        assert headless_data["total"] == 3
+        assert {item["crawl_job_id"] for item in headless_data["items"]} == {
+            str(jid) for jid in expected_headless_ids
+        }
+    finally:
+        engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# P0 #4: Strict LinkedIn post URL allowlist & SSRF/redirect defense
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "valid_url",
+    [
+        "https://www.linkedin.com/posts/jane-doe_hiring-activity-7198765432109876543-XyZ1",
+        "https://www.linkedin.com/feed/update/urn:li:activity:7198765432109876543/",
+        "https://linkedin.com/posts/hiring-python-hk",
+        "https://HK.LINKEDIN.COM./posts/hiring-hk-activity-12345",
+        "https://www.linkedin.com:443/posts/hiring-activity-12345",
+    ],
+)
+def test_validate_linkedin_post_url_accepts_valid_linkedin_https_urls(valid_url: str):
+    assert validate_linkedin_post_url(valid_url) == valid_url
+    assert is_allowed_linkedin_post_url(valid_url) is True
+
+
+@pytest.mark.parametrize(
+    "attack_url",
+    [
+        "http://127.0.0.1/posts/1",
+        "https://127.0.0.1/posts/1",
+        "https://[::1]/posts/1",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://postgres-db:5432",
+        "http://www.linkedin.com/posts/1",
+        "https://evil.com/linkedin.com",
+        "https://evil-linkedin.com/posts/1",
+        "https://linkedin.com.evil.com/posts/1",
+        "https://user@www.linkedin.com/posts/1",
+        "https://user:pass@www.linkedin.com/posts/1",
+        "https://www.linkedin.com@evil.com/posts/1",
+        "https://www.linkedin.com:8443/posts/1",
+        "https://www.linkedin.com:/posts/1",
+        "https://evil.com\\@www.linkedin.com/posts/1",
+        "https://www.linkedin.com../posts/1",
+        "https://.linkedin.com/posts/1",
+        "https://sub..linkedin.com/posts/1",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "",
+        "   ",
+    ],
+)
+def test_validate_linkedin_post_url_rejects_ssrf_and_malformed_urls(attack_url: str):
+    assert is_allowed_linkedin_post_url(attack_url) is False
+    with pytest.raises(ValueError):
+        validate_linkedin_post_url(attack_url)
+
+
+@pytest.mark.parametrize(
+    "attack_url",
+    [
+        "http://127.0.0.1/posts/1",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://postgres-db:5432",
+        "https://evil.com/linkedin.com",
+        "https://user@www.linkedin.com/posts/1",
+        "https://www.linkedin.com:8443/posts/1",
+        "http://www.linkedin.com/posts/1",
+        "manual://pasted-hiring-post",  # rejected when raw_text is empty
+    ],
+)
+def test_ingest_posts_endpoint_rejects_ssrf_urls_with_422_without_fetching(
+    attack_url: str,
+    monkeypatch,
+):
+    engine, factory = _make_leads_sqlite_session_factory()
+    try:
+        fetch_called = False
+
+        async def _forbid_fetch(self, _url: str):
+            nonlocal fetch_called
+            fetch_called = True
+            raise AssertionError("HTTP hydration must never be invoked for disallowed URLs")
+
+        monkeypatch.setattr(
+            SerperBraveSerpProvider,
+            "fetch_public_post_json_ld",
+            _forbid_fetch,
+        )
+
+        app = FastAPI()
+        app.include_router(leads_api.router, prefix="/api")
+
+        def override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_db
+        client = TestClient(app)
+
+        resp = client.post(
+            "/api/leads/ingest-posts",
+            json={
+                "posts": [{"post_url": attack_url, "raw_text": None}],
+                "run_triage": False,
+            },
+        )
+        assert resp.status_code == 422, resp.text
+        assert fetch_called is False
+    finally:
+        engine.dispose()
+
+
+def test_ingest_posts_endpoint_accepts_valid_linkedin_and_manual_pasted_posts(
+    monkeypatch,
+):
+    engine, factory = _make_leads_sqlite_session_factory()
+    try:
+        hydrated_urls: list[str] = []
+
+        async def _fake_fetch(self, url: str):
+            hydrated_urls.append(url)
+            return (
+                {
+                    "post_url": url,
+                    "author_name": "Alice",
+                    "raw_text": "We are hiring a Python engineer in HK!",
+                    "image_urls": [],
+                    "_hydration_mode": "public_json_ld",
+                },
+                None,
+            )
+
+        monkeypatch.setattr(
+            SerperBraveSerpProvider,
+            "fetch_public_post_json_ld",
+            _fake_fetch,
+        )
+
+        app = FastAPI()
+        app.include_router(leads_api.router, prefix="/api")
+
+        def override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_db
+        client = TestClient(app)
+
+        valid_post_url = "https://www.linkedin.com/posts/alice_hiring-activity-711111111111-AbCd"
+        valid_feed_url = "https://www.linkedin.com/feed/update/urn:li:activity:722222222222/"
+        resp = client.post(
+            "/api/leads/ingest-posts",
+            json={
+                "posts": [
+                    {"post_url": valid_post_url},
+                    {"post_url": valid_feed_url},
+                    {
+                        "post_url": "manual://pasted-hiring-post",
+                        "raw_text": "Hiring Staff Engineer in Singapore - DM me!",
+                    },
+                ],
+                "run_triage": False,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["ingested_count"] == 3
+        assert data["skipped"] == []
+        assert hydrated_urls == [valid_post_url, valid_feed_url]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_fetch_public_post_json_ld_blocks_disallowed_initial_url_and_cdp_fallback():
+    seen_http: list[str] = []
+    seen_cdp: list[str] = []
+
+    def _http_handler(request: httpx.Request) -> httpx.Response:
+        seen_http.append(str(request.url))
+        return httpx.Response(200, text="should never run")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_http_handler)
+    ) as post_client:
+        provider = SerperBraveSerpProvider(
+            provider="serper",
+            serper_api_key="key",
+            proxy_runtime=SourceProxyRuntime(
+                source_site="linkedin", mode="direct", enabled=False
+            ),
+            post_http_client=post_client,
+            max_attempts=2,
+            cdp_post_fetcher=lambda url: seen_cdp.append(url) or (None, "should_not_run"),
+        )
+        for bad_url in (
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://postgres-db:5432",
+            "https://evil.com/linkedin.com",
+            "https://user@www.linkedin.com/posts/1",
+            "https://www.linkedin.com:8443/posts/1",
+        ):
+            parsed, reason = await provider.fetch_public_post_json_ld(bad_url)
+            assert parsed is None
+            assert reason == "disallowed_url"
+
+    assert seen_http == []
+    assert seen_cdp == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "redirect_location",
+    [
+        "http://127.0.0.1/secret",
+        "http://169.254.169.254/latest/meta-data/",
+        "//127.0.0.1/protocol-relative",
+        "https://evil.com/linkedin.com/posts/1",
+        "http://www.linkedin.com/posts/downgraded-http",
+        "https://www.linkedin.com:8443/posts/non-443",
+        "https://user@www.linkedin.com/posts/userinfo",
+    ],
+)
+async def test_fetch_public_post_json_ld_blocks_cross_host_or_downgraded_redirects(
+    redirect_location: str,
+):
+    requested_urls: list[str] = []
+    cdp_called = False
+
+    def _redirect_handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        if len(requested_urls) == 1:
+            return httpx.Response(302, headers={"Location": redirect_location})
+        raise AssertionError(f"Disallowed redirect target was fetched: {request.url}")
+
+    def _forbid_cdp(_url: str):
+        nonlocal cdp_called
+        cdp_called = True
+        raise AssertionError("CDP fallback must not run after a disallowed redirect")
+
+    start_url = "https://www.linkedin.com/posts/alice_hiring-activity-7000001-Ab"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_redirect_handler)
+    ) as post_client:
+        provider = SerperBraveSerpProvider(
+            provider="serper",
+            serper_api_key="key",
+            proxy_runtime=SourceProxyRuntime(
+                source_site="linkedin", mode="direct", enabled=False
+            ),
+            post_http_client=post_client,
+            max_attempts=3,
+            cdp_post_fetcher=_forbid_cdp,
+        )
+        parsed, reason = await provider.fetch_public_post_json_ld(start_url)
+
+    assert parsed is None
+    assert reason == "disallowed_redirect_url"
+    assert requested_urls == [start_url]
+    assert cdp_called is False
+
+
+@pytest.mark.asyncio
+async def test_fetch_public_post_json_ld_follows_valid_linkedin_redirect_and_caps_loops():
+    valid_html = """
+    <html><head>
+      <script type="application/ld+json">
+      {"@type": "SocialMediaPosting", "articleBody": "We are hiring in HK!", "author": {"name": "Grace"}}
+      </script>
+    </head><body></body></html>
+    """
+    seen_hops: list[str] = []
+
+    def _valid_redirect_handler(request: httpx.Request) -> httpx.Response:
+        seen_hops.append(str(request.url))
+        if request.url.path == "/posts/short":
+            return httpx.Response(
+                302,
+                headers={"Location": "/posts/canonical-activity-999"},
+            )
+        if request.url.path == "/posts/canonical-activity-999":
+            return httpx.Response(200, text=valid_html)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_valid_redirect_handler)
+    ) as post_client:
+        provider = SerperBraveSerpProvider(
+            provider="serper",
+            serper_api_key="key",
+            proxy_runtime=SourceProxyRuntime(
+                source_site="linkedin", mode="direct", enabled=False
+            ),
+            post_http_client=post_client,
+            max_attempts=1,
+        )
+        parsed, reason = await provider.fetch_public_post_json_ld(
+            "https://www.linkedin.com/posts/short"
+        )
+
+    assert reason is None
+    assert parsed is not None
+    assert parsed["author_name"] == "Grace"
+    assert seen_hops == [
+        "https://www.linkedin.com/posts/short",
+        "https://www.linkedin.com/posts/canonical-activity-999",
+    ]
+
+    # Redirect loop terminates cleanly after hop cap
+    loop_hops = 0
+
+    def _loop_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal loop_hops
+        loop_hops += 1
+        return httpx.Response(
+            302,
+            headers={"Location": f"https://www.linkedin.com/posts/loop-{loop_hops}"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_loop_handler)
+    ) as loop_client:
+        loop_provider = SerperBraveSerpProvider(
+            provider="serper",
+            serper_api_key="key",
+            proxy_runtime=SourceProxyRuntime(
+                source_site="linkedin", mode="direct", enabled=False
+            ),
+            post_http_client=loop_client,
+            max_attempts=1,
+            cdp_post_fetcher=lambda _url: (None, "no_live_browser"),
+        )
+        loop_parsed, loop_reason = await loop_provider.fetch_public_post_json_ld(
+            "https://www.linkedin.com/posts/loop-0"
+        )
+
+    assert loop_parsed is None
+    assert loop_reason == "too_many_redirects"
+    assert loop_hops == 6  # initial GET + 5 redirects max
+
+
+@pytest.mark.asyncio
+async def test_fetch_public_post_via_live_browser_rejects_disallowed_url_before_cdp(
+    monkeypatch,
+):
+    from app.manual_actions import live_browser_registry as registry_mod
+
+    def _forbid_registry():
+        raise AssertionError("LiveBrowserRegistry must not be touched for disallowed URLs")
+
+    monkeypatch.setattr(registry_mod, "get_live_browser_registry", _forbid_registry)
+
+    for bad_url in (
+        "http://127.0.0.1:9222/json/list",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.com/linkedin.com",
+        "https://www.linkedin.com:8443/posts/1",
+    ):
+        parsed, reason = await fetch_public_post_via_live_browser(bad_url)
+        assert parsed is None
+        assert reason == "disallowed_url"

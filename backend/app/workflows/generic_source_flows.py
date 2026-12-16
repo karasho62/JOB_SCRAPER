@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 import inspect
 import logging
 import random
@@ -36,8 +37,8 @@ from app.scraper.manual_action import (
     derive_source_browser_profile_path,
 )
 from app.scraper.proxy_rotation import (
+    ProxyLease,
     SourceProxyRuntime,
-    _build_playwright_proxy_config_from_url,
     build_source_proxy_runtime,
 )
 from app.search.meilisearch_service import (
@@ -693,22 +694,80 @@ def _mark_listing_detail_status(
         db.close()
 
 
-async def _acquire_proxy_url(
+_LOCAL_CDP_BLOCK_REASONS = frozenset({"cdp_browser_closed", "cdp_session_unavailable"})
+
+
+async def _acquire_proxy_lease(
+    proxy_runtime: SourceProxyRuntime,
+) -> ProxyLease | None:
+    if not proxy_runtime.enabled:
+        return None
+    lease = proxy_runtime.acquire_lease()
+    if inspect.isawaitable(lease):
+        lease = await lease
+    return lease
+
+
+async def _report_proxy_success(
     proxy_runtime: SourceProxyRuntime,
     *,
     stage: str,
-) -> str | None:
-    if not proxy_runtime.enabled:
-        return None
-    try:
-        lease = proxy_runtime.acquire_lease(stage=stage)
-        if inspect.isawaitable(lease):
-            lease = await lease
-        if lease is not None:
-            return getattr(lease, "proxy_url", None)
-    except Exception:  # noqa: BLE001
-        return None
-    return None
+    lease: ProxyLease | None,
+) -> None:
+    if not proxy_runtime.enabled or lease is None:
+        return
+    await proxy_runtime.report_success(stage=stage, lease=lease)
+
+
+async def _report_proxy_block(
+    proxy_runtime: SourceProxyRuntime,
+    *,
+    stage: str,
+    lease: ProxyLease | None,
+    exc: SourceBlockedError,
+) -> None:
+    if not proxy_runtime.enabled or lease is None:
+        return
+    reason = str(exc.evidence.get("reason") or "").strip().lower()
+    if reason in _LOCAL_CDP_BLOCK_REASONS:
+        return
+    if exc.classification != "waf_challenge" and exc.http_status in {403, 429, 999}:
+        await proxy_runtime.report_http_failure(
+            stage=stage,
+            lease=lease,
+            status_code=exc.http_status,
+        )
+        return
+    await proxy_runtime.report_challenge(stage=stage, lease=lease)
+
+
+async def _report_proxy_http_failure(
+    proxy_runtime: SourceProxyRuntime,
+    *,
+    stage: str,
+    lease: ProxyLease | None,
+    status_code: int | None,
+) -> None:
+    if not proxy_runtime.enabled or lease is None:
+        return
+    if status_code in {404, 410}:
+        return
+    await proxy_runtime.report_http_failure(
+        stage=stage,
+        lease=lease,
+        status_code=status_code,
+    )
+
+
+async def _report_proxy_network_failure(
+    proxy_runtime: SourceProxyRuntime,
+    *,
+    stage: str,
+    lease: ProxyLease | None,
+) -> None:
+    if not proxy_runtime.enabled or lease is None:
+        return
+    await proxy_runtime.report_network_failure(stage=stage, lease=lease)
 
 
 @flow(name="generic-source-crawl-flow")
@@ -764,18 +823,24 @@ async def generic_source_crawl_flow(
     async def _make_client_and_proxy(
         *,
         acquire_proxy: bool = True,
-    ) -> tuple[httpx.AsyncClient, str | None]:
-        proxy_url = (
-            await _acquire_proxy_url(resolved_proxy, stage=f"{crawl_phase}_page")
+    ) -> tuple[httpx.AsyncClient, ProxyLease | None]:
+        proxy_lease = (
+            await _acquire_proxy_lease(resolved_proxy)
             if acquire_proxy
             else None
         )
         if client_factory is not None:
-            return client_factory(), proxy_url
-        kwargs: dict[str, Any] = {"timeout": 30.0, "follow_redirects": True}
-        if proxy_url:
-            kwargs["proxy"] = proxy_url
-        return httpx.AsyncClient(**kwargs), proxy_url
+            return client_factory(), proxy_lease
+        kwargs: dict[str, Any] = {
+            "timeout": (
+                resolved_proxy.request_timeout_s
+                if proxy_lease is not None
+                else 30.0
+            ),
+            "follow_redirects": True,
+            **resolved_proxy.build_httpx_client_kwargs(proxy_lease),
+        }
+        return httpx.AsyncClient(**kwargs), proxy_lease
 
     # ------------------------------------------------------------------
     # LISTING PHASE
@@ -824,10 +889,11 @@ async def generic_source_crawl_flow(
                 enabled=enable_pacing,
                 stop_event=coordinator.stop_event,
             )
-            client, proxy_url = await _make_client_and_proxy(acquire_proxy=True)
+            client, proxy_lease = await _make_client_and_proxy(acquire_proxy=True)
+            proxy_url = proxy_lease.proxy_url if proxy_lease is not None else None
             browser_proxy_config = (
-                _build_playwright_proxy_config_from_url(proxy_url)
-                if (is_browser and proxy_url)
+                resolved_proxy.build_playwright_proxy_config(proxy_lease)
+                if (is_browser and proxy_lease is not None)
                 else None
             )
             browser_cm = (
@@ -904,6 +970,12 @@ async def generic_source_crawl_flow(
                                         browser_runner=browser_cm,
                                     )
                                 except SourceBlockedError as exc:
+                                    await _report_proxy_block(
+                                        resolved_proxy,
+                                        stage="listing_page",
+                                        lease=proxy_lease,
+                                        exc=exc,
+                                    )
                                     coordinator.signal_manual_action(
                                         _build_manual_action_from_block(
                                             source_site=resolved_source,
@@ -933,7 +1005,26 @@ async def generic_source_crawl_flow(
                                             exc.request.url if exc.request is not None else "",
                                         )
                                         break
+                                    await _report_proxy_http_failure(
+                                        resolved_proxy,
+                                        stage="listing_page",
+                                        lease=proxy_lease,
+                                        status_code=status_code,
+                                    )
                                     raise
+                                except httpx.HTTPError:
+                                    await _report_proxy_network_failure(
+                                        resolved_proxy,
+                                        stage="listing_page",
+                                        lease=proxy_lease,
+                                    )
+                                    raise
+
+                                await _report_proxy_success(
+                                    resolved_proxy,
+                                    stage="listing_page",
+                                    lease=proxy_lease,
+                                )
 
                                 new_in_page = 0
                                 for rank, card in enumerate(page_result.cards, start=1):
@@ -1061,12 +1152,12 @@ async def generic_source_crawl_flow(
             stop_event=coordinator.stop_event,
         )
         needs_browser = is_browser and not hydrates_by_spec
-        client, proxy_url = await _make_client_and_proxy(
+        client, proxy_lease = await _make_client_and_proxy(
             acquire_proxy=not hydrates_by_spec
         )
         browser_proxy_config = (
-            _build_playwright_proxy_config_from_url(proxy_url)
-            if (needs_browser and proxy_url)
+            resolved_proxy.build_playwright_proxy_config(proxy_lease)
+            if (needs_browser and proxy_lease is not None)
             else None
         )
         browser_cm = (
@@ -1087,7 +1178,8 @@ async def generic_source_crawl_flow(
             else None
         )
 
-        async with client:
+        async with AsyncExitStack() as client_stack:
+            client = await client_stack.enter_async_context(client)
             try:
                 if browser_cm is not None:
                     try:
@@ -1126,6 +1218,11 @@ async def generic_source_crawl_flow(
                                 hydrated_count += 1
 
                         if detail_obj is None:
+                            if resolved_proxy.enabled and proxy_lease is None:
+                                proxied_client, proxy_lease = await _make_client_and_proxy(
+                                    acquire_proxy=True
+                                )
+                                client = await client_stack.enter_async_context(proxied_client)
                             can_proceed = await pacer.before_request(
                                 cancel_check=cancel_check
                             )
@@ -1139,6 +1236,12 @@ async def generic_source_crawl_flow(
                                 )
                                 fetched_count += 1
                             except SourceBlockedError as exc:
+                                await _report_proxy_block(
+                                    resolved_proxy,
+                                    stage="detail_page",
+                                    lease=proxy_lease,
+                                    exc=exc,
+                                )
                                 _mark_listing_detail_status(
                                     resolved_factory,
                                     listing_ids=listing_ids,
@@ -1158,6 +1261,32 @@ async def generic_source_crawl_flow(
                                     )
                                 )
                                 return
+                            except httpx.HTTPStatusError as exc:
+                                status_code = (
+                                    exc.response.status_code
+                                    if exc.response is not None
+                                    else None
+                                )
+                                await _report_proxy_http_failure(
+                                    resolved_proxy,
+                                    stage="detail_page",
+                                    lease=proxy_lease,
+                                    status_code=status_code,
+                                )
+                                raise
+                            except httpx.HTTPError:
+                                await _report_proxy_network_failure(
+                                    resolved_proxy,
+                                    stage="detail_page",
+                                    lease=proxy_lease,
+                                )
+                                raise
+
+                            await _report_proxy_success(
+                                resolved_proxy,
+                                stage="detail_page",
+                                lease=proxy_lease,
+                            )
 
                         outcome = await asyncio.to_thread(
                             _ingest_generic_detail,
