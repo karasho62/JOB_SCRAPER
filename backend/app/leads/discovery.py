@@ -11,6 +11,7 @@ STRICT COMPLIANCE:
 
 from __future__ import annotations
 
+from contextlib import suppress
 import html as html_lib
 import ipaddress
 import json
@@ -277,6 +278,90 @@ def is_linkedin_post_blocked(
     return False, None
 
 
+async def _navigate_public_post(
+    page: Any, url: str, timeout_ms: int
+) -> tuple[int, str, str] | str:
+    """Return status, URL and HTML, or a terminal navigation error."""
+    redirect_error: str | None = None
+    next_url: str | None = None
+    redirects = 0
+
+    async def guard_navigation(route: Any) -> None:
+        nonlocal redirect_error, next_url, redirects
+        request = route.request
+        if not request.is_navigation_request() or (
+            getattr(request, "frame", None) != getattr(page, "main_frame", None)
+        ):
+            await route.continue_()
+            return
+
+        if not is_allowed_linkedin_post_url(request.url):
+            redirect_error = "disallowed_redirect_url"
+            await route.abort("blockedbyclient")
+            return
+        if not hasattr(route, "fetch"):
+            await route.continue_()
+            return
+
+        try:
+            upstream = await route.fetch(max_redirects=0)
+        except Exception:
+            await route.abort("failed")
+            return
+
+        try:
+            location = None
+            if 300 <= upstream.status < 400:
+                location = upstream.headers.get("location") or upstream.headers.get("Location")
+            if location:
+                try:
+                    next_url = validate_linkedin_post_url(urljoin(request.url, location.strip()))
+                except ValueError:
+                    redirect_error = "disallowed_redirect_url"
+                redirects += 1
+                if redirects > _MAX_PUBLIC_POST_REDIRECTS and not redirect_error:
+                    redirect_error = "too_many_redirects"
+                if redirect_error:
+                    await route.abort("blockedbyclient")
+                    return
+
+                # Chromium auto-continues subsequent hops without a new route callback.
+                # Finish this navigation inertly and start a routed GET for the target.
+                await route.fulfill(
+                    response=upstream, status=200, headers={"content-type": "text/html"}, body=""
+                )
+                return
+            await route.fulfill(response=upstream)
+        finally:
+            if hasattr(upstream, "dispose"):
+                await upstream.dispose()
+
+    if hasattr(page, "route"):
+        await page.route("**/*", guard_navigation)
+    try:
+        while True:
+            next_url = None
+            try:
+                response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            except Exception:
+                if redirect_error:
+                    return redirect_error
+                raise
+            if redirect_error:
+                return redirect_error
+            final_url = page.url or url
+            if not is_allowed_linkedin_post_url(final_url):
+                return "disallowed_redirect_url"
+            if next_url is None:
+                status = response.status if response is not None else 200
+                return status, final_url, await page.content()
+            url = next_url
+    finally:
+        if hasattr(page, "unroute"):
+            with suppress(Exception):
+                await page.unroute("**/*", guard_navigation)
+
+
 async def fetch_public_post_via_live_browser(
     post_url: str,
     *,
@@ -321,19 +406,13 @@ async def fetch_public_post_via_live_browser(
                 return None, "live_browser_no_context"
             page = await context.new_page()
             try:
-                response = await page.goto(
-                    validated_url,
-                    wait_until="domcontentloaded",
-                    timeout=timeout_ms,
-                )
-                status_code = response.status if response is not None else 200
-                final_url = page.url or validated_url
-                html = await page.content()
+                result = await _navigate_public_post(page, validated_url, timeout_ms)
+                if isinstance(result, str):
+                    return None, result
+                status_code, final_url, html = result
             finally:
-                try:
+                with suppress(Exception):
                     await page.close()
-                except Exception:  # noqa: BLE001
-                    pass
     except Exception as exc:  # noqa: BLE001
         logger.debug(
             "Live browser CDP post hydration unavailable for %s: %s",
@@ -341,14 +420,6 @@ async def fetch_public_post_via_live_browser(
             type(exc).__name__,
         )
         return None, f"live_browser_error:{type(exc).__name__}"
-
-    if not is_allowed_linkedin_post_url(final_url):
-        logger.warning(
-            "Live-browser LinkedIn post hydration landed on disallowed URL: from=%s to=%s",
-            validated_url,
-            final_url,
-        )
-        return None, "disallowed_redirect_url"
 
     blocked, reason = is_linkedin_post_blocked(status_code, final_url, html)
     if blocked:
@@ -670,12 +741,18 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
         """GET a LinkedIn post URL while manually validating every redirect hop."""
         current_url = start_url
         for hop in range(_MAX_PUBLIC_POST_REDIRECTS + 1):
-            response = await http_client.get(
-                current_url,
-                headers=headers,
-                follow_redirects=False,
-                timeout=self.timeout_s,
-            )
+            try:
+                response = await http_client.get(
+                    current_url,
+                    headers=headers,
+                    follow_redirects=False,
+                    timeout=self.timeout_s,
+                )
+            except httpx.RemoteProtocolError as exc:
+                # HTTPX builds next_request even with follow_redirects=False.
+                if str(exc).startswith("Invalid URL in location header:"):
+                    return None, "disallowed_redirect_url", True
+                raise
             if response.status_code not in _REDIRECT_STATUS_CODES:
                 return response, None, False
 
@@ -683,14 +760,13 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
             if not location or not location.strip():
                 return response, None, False
 
-            next_url = urljoin(current_url, location.strip())
             try:
-                next_url = validate_linkedin_post_url(next_url)
+                next_url = validate_linkedin_post_url(urljoin(current_url, location.strip()))
             except ValueError:
                 logger.warning(
                     "Blocked disallowed redirect during LinkedIn post hydration: from=%s to=%s",
                     current_url,
-                    next_url,
+                    location,
                 )
                 return None, "disallowed_redirect_url", True
 
@@ -779,7 +855,7 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                         )
             except httpx.HTTPError as exc:
                 await self.proxy_runtime.report_network_failure(
-                    stage="detail", lease=lease
+                    stage="detail_page", lease=lease
                 )
                 last_reason = f"network_error:{type(exc).__name__}"
                 logger.warning(
@@ -793,14 +869,14 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                     continue
                 break
 
-            if terminal_disallowed:
+            if terminal_disallowed or redirect_error == "too_many_redirects":
                 return None, redirect_error or "disallowed_redirect_url"
 
             if response is None:
                 last_reason = redirect_error or "redirect_error"
                 if redirect_error == "authwall":
                     await self.proxy_runtime.report_challenge(
-                        stage="detail",
+                        stage="detail_page",
                         lease=lease,
                         immediate=True,
                     )
@@ -821,14 +897,14 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                 last_reason = reason
                 if response.status_code in {403, 429, 999}:
                     await self.proxy_runtime.report_http_failure(
-                        stage="detail",
+                        stage="detail_page",
                         lease=lease,
                         status_code=response.status_code,
                         immediate=True,
                     )
                 else:
                     await self.proxy_runtime.report_challenge(
-                        stage="detail",
+                        stage="detail_page",
                         lease=lease,
                         immediate=True,
                     )
@@ -852,7 +928,7 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
 
             if response.status_code >= 400:
                 await self.proxy_runtime.report_http_failure(
-                    stage="detail",
+                    stage="detail_page",
                     lease=lease,
                     status_code=response.status_code,
                 )
@@ -861,7 +937,7 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                     continue
                 break
 
-            await self.proxy_runtime.report_success(stage="detail", lease=lease)
+            await self.proxy_runtime.report_success(stage="detail_page", lease=lease)
             parsed = parse_linkedin_post_json_ld(
                 response.text, fallback_url=validated_url
             )

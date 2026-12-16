@@ -878,6 +878,14 @@ class SourceProxyRuntime:
             return None
         return self._active_sticky_lease.lease_id
 
+    def is_lease_usable(self, lease: ProxyLease | None) -> bool:
+        if not self.enabled or lease is None:
+            return False
+        now = self._clock()
+        if self.health_service.is_quarantined(lease.identity, now=now):
+            return False
+        return not isinstance(lease, StickySessionLease) or not lease.is_expired(now=now)
+
     async def acquire_lease(self) -> ProxyLease | None:
         if not self.enabled or self.provider is None:
             return None

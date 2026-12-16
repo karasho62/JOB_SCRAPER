@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AsyncExitStack
 import inspect
 import logging
 import random
@@ -708,6 +707,11 @@ async def _acquire_proxy_lease(
     return lease
 
 
+def _is_proxy_lease_usable(proxy_runtime: SourceProxyRuntime, lease: ProxyLease) -> bool:
+    check = getattr(proxy_runtime, "is_lease_usable", None)
+    return check(lease) if check is not None else True
+
+
 async def _report_proxy_success(
     proxy_runtime: SourceProxyRuntime,
     *,
@@ -842,6 +846,25 @@ async def generic_source_crawl_flow(
         }
         return httpx.AsyncClient(**kwargs), proxy_lease
 
+    def _make_browser_runner(
+        worker_idx: int, lease: ProxyLease | None
+    ) -> GenericBrowserSourceRunner:
+        return GenericBrowserSourceRunner(
+            source_site=resolved_source,
+            crawl_job_id=crawl_job_id,
+            worker_index=worker_idx,
+            crawl_mode=crawl_mode,
+            lightweight_page_mode=lightweight_page_mode,
+            reuse_open_browser=reuse_open_browser,
+            browser_profile_path=resume_profile_path,
+            proxy_config=(
+                resolved_proxy.build_playwright_proxy_config(lease) if lease is not None else None
+            ),
+            session_factory=resolved_factory,
+            cancellation_token=cancellation_token,
+            coordinator=coordinator,
+        )
+
     # ------------------------------------------------------------------
     # LISTING PHASE
     # ------------------------------------------------------------------
@@ -889,30 +912,12 @@ async def generic_source_crawl_flow(
                 enabled=enable_pacing,
                 stop_event=coordinator.stop_event,
             )
-            client, proxy_lease = await _make_client_and_proxy(acquire_proxy=True)
+            reusing_cdp_browser = is_browser and reuse_open_browser
+            client, proxy_lease = await _make_client_and_proxy(
+                acquire_proxy=not reusing_cdp_browser
+            )
             proxy_url = proxy_lease.proxy_url if proxy_lease is not None else None
-            browser_proxy_config = (
-                resolved_proxy.build_playwright_proxy_config(proxy_lease)
-                if (is_browser and proxy_lease is not None)
-                else None
-            )
-            browser_cm = (
-                GenericBrowserSourceRunner(
-                    source_site=resolved_source,
-                    crawl_job_id=crawl_job_id,
-                    worker_index=worker_idx,
-                    crawl_mode=crawl_mode,
-                    lightweight_page_mode=lightweight_page_mode,
-                    reuse_open_browser=reuse_open_browser,
-                    browser_profile_path=resume_profile_path,
-                    proxy_config=browser_proxy_config,
-                    session_factory=resolved_factory,
-                    cancellation_token=cancellation_token,
-                    coordinator=coordinator,
-                )
-                if is_browser
-                else None
-            )
+            browser_cm = _make_browser_runner(worker_idx, proxy_lease) if is_browser else None
             async with client:
                 try:
                     if browser_cm is not None:
@@ -1152,34 +1157,16 @@ async def generic_source_crawl_flow(
             stop_event=coordinator.stop_event,
         )
         needs_browser = is_browser and not hydrates_by_spec
+        reusing_cdp_browser = needs_browser and reuse_open_browser
+        should_use_proxy = resolved_proxy.enabled and not reusing_cdp_browser
         client, proxy_lease = await _make_client_and_proxy(
-            acquire_proxy=not hydrates_by_spec
+            acquire_proxy=should_use_proxy and not hydrates_by_spec
         )
-        browser_proxy_config = (
-            resolved_proxy.build_playwright_proxy_config(proxy_lease)
-            if (needs_browser and proxy_lease is not None)
-            else None
-        )
-        browser_cm = (
-            GenericBrowserSourceRunner(
-                source_site=resolved_source,
-                crawl_job_id=crawl_job_id,
-                worker_index=worker_idx,
-                crawl_mode=crawl_mode,
-                lightweight_page_mode=lightweight_page_mode,
-                reuse_open_browser=reuse_open_browser,
-                browser_profile_path=resume_profile_path,
-                proxy_config=browser_proxy_config,
-                session_factory=resolved_factory,
-                cancellation_token=cancellation_token,
-                coordinator=coordinator,
-            )
-            if needs_browser
-            else None
-        )
-
-        async with AsyncExitStack() as client_stack:
-            client = await client_stack.enter_async_context(client)
+        browser_cm = None
+        try:
+            await client.__aenter__()
+            if needs_browser:
+                browser_cm = _make_browser_runner(worker_idx, proxy_lease)
             try:
                 if browser_cm is not None:
                     try:
@@ -1218,17 +1205,30 @@ async def generic_source_crawl_flow(
                                 hydrated_count += 1
 
                         if detail_obj is None:
-                            if resolved_proxy.enabled and proxy_lease is None:
-                                proxied_client, proxy_lease = await _make_client_and_proxy(
-                                    acquire_proxy=True
-                                )
-                                client = await client_stack.enter_async_context(proxied_client)
                             can_proceed = await pacer.before_request(
                                 cancel_check=cancel_check
                             )
                             if not can_proceed:
                                 break
                             try:
+                                if should_use_proxy and (
+                                    proxy_lease is None
+                                    or not _is_proxy_lease_usable(resolved_proxy, proxy_lease)
+                                ):
+                                    proxy_lease = None
+                                    if browser_cm is not None:
+                                        await browser_cm.close()
+                                        browser_cm = None
+                                    await client.aclose()
+                                    client, new_lease = await _make_client_and_proxy(
+                                        acquire_proxy=True
+                                    )
+                                    await client.__aenter__()
+                                    if needs_browser:
+                                        browser_cm = _make_browser_runner(worker_idx, new_lease)
+                                        await browser_cm.__aenter__()
+                                    # Only reuse a replacement once both transports are ready.
+                                    proxy_lease = new_lease
                                 detail_obj = await resolved_connector.fetch_job_detail(
                                     client,
                                     card_payload,
@@ -1345,6 +1345,8 @@ async def generic_source_crawl_flow(
                                 crawl_job_uuid=crawl_job_uuid,
                                 error_message=str(exc),
                             )
+                    except CrawlCancellationRequested:
+                        return
                     except InvalidIngestPayloadError as exc:
                         jobs_failed += 1
                         _mark_listing_detail_status(
@@ -1376,6 +1378,8 @@ async def generic_source_crawl_flow(
             finally:
                 if browser_cm is not None:
                     await browser_cm.close()
+        finally:
+            await client.aclose()
 
     try:
         if backlog_items:

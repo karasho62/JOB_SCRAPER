@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
 import httpx
@@ -52,7 +54,7 @@ from app.models.crawl_run import CrawlRun
 from app.models.schedule import ScheduleExecution, ScrapeSchedule
 from app.models.social_hiring import SocialHiringLead, SocialHiringPost
 from app.repositories.crawl_job_repository import CrawlJobRepository
-from app.scraper.proxy_rotation import SourceProxyRuntime
+from app.scraper.proxy_rotation import SourceProxyRuntime, StaticProxyProvider
 from app.source_classifications.domain import SourceQueryTarget, payload_fingerprint
 
 
@@ -524,6 +526,8 @@ async def test_fetch_public_post_json_ld_blocks_disallowed_initial_url_and_cdp_f
     "redirect_location",
     [
         "http://127.0.0.1/secret",
+        "http://[::1",  # HTTPX rejects the Location while building next_request
+        "https://[bad",  # HTTPX accepts this, but urljoin raises ValueError
         "http://169.254.169.254/latest/meta-data/",
         "//127.0.0.1/protocol-relative",
         "https://evil.com/linkedin.com/posts/1",
@@ -619,6 +623,7 @@ async def test_fetch_public_post_json_ld_follows_valid_linkedin_redirect_and_cap
 
     # Redirect loop terminates cleanly after hop cap
     loop_hops = 0
+    cdp_fetcher = AsyncMock(return_value=(None, "no_live_browser"))
 
     def _loop_handler(request: httpx.Request) -> httpx.Response:
         nonlocal loop_hops
@@ -639,7 +644,7 @@ async def test_fetch_public_post_json_ld_follows_valid_linkedin_redirect_and_cap
             ),
             post_http_client=loop_client,
             max_attempts=1,
-            cdp_post_fetcher=lambda _url: (None, "no_live_browser"),
+            cdp_post_fetcher=cdp_fetcher,
         )
         loop_parsed, loop_reason = await loop_provider.fetch_public_post_json_ld(
             "https://www.linkedin.com/posts/loop-0"
@@ -647,6 +652,7 @@ async def test_fetch_public_post_json_ld_follows_valid_linkedin_redirect_and_cap
 
     assert loop_parsed is None
     assert loop_reason == "too_many_redirects"
+    cdp_fetcher.assert_not_called()
     assert loop_hops == 6  # initial GET + 5 redirects max
 
 
@@ -670,3 +676,139 @@ async def test_fetch_public_post_via_live_browser_rejects_disallowed_url_before_
         parsed, reason = await fetch_public_post_via_live_browser(bad_url)
         assert parsed is None
         assert reason == "disallowed_url"
+
+
+@pytest.fixture
+def live_post_page(monkeypatch):
+    from app.manual_actions import live_browser_registry
+
+    page = AsyncMock()
+    page.main_frame = object()
+    page.content.return_value = (
+        '<script type="application/ld+json">'
+        '{"@type":"SocialMediaPosting","articleBody":"Hiring in HK"}</script>'
+    )
+    session = SimpleNamespace(status="live", debug_port=9222)
+    registry = SimpleNamespace(get=lambda _: session)
+    monkeypatch.setattr(live_browser_registry, "get_live_browser_registry", lambda: registry)
+    context = SimpleNamespace(new_page=AsyncMock(return_value=page))
+    browser = SimpleNamespace(contexts=[context])
+    playwright = MagicMock()
+    playwright.__aenter__.return_value.chromium.connect_over_cdp = AsyncMock(return_value=browser)
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: playwright)
+
+    return page
+
+
+@pytest.mark.asyncio
+async def test_live_browser_rejects_disallowed_final_url_before_content(live_post_page):
+    live_post_page.url = "http://127.0.0.1/admin"
+    result = await fetch_public_post_via_live_browser(
+        "https://www.linkedin.com/posts/short", profile_path="/test"
+    )
+    assert result == (None, "disallowed_redirect_url")
+    live_post_page.content.assert_not_called()
+    live_post_page.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("locations", "error"),
+    [
+        (["http://127.0.0.1/admin"], "disallowed_redirect_url"),
+        (["http://[::1"], "disallowed_redirect_url"),
+        (["/posts/next", "http://127.0.0.1/admin"], "disallowed_redirect_url"),
+        (["/posts/loop"] * 6, "too_many_redirects"),
+        (["https://hk.linkedin.com/posts/canonical"], None),
+    ],
+)
+async def test_live_browser_checks_every_redirect_before_navigation(
+    live_post_page, locations, error
+):
+    start_url = "https://www.linkedin.com/posts/short"
+    page = live_post_page
+    routes = []
+
+    async def goto(url, **kwargs):
+        page.url = url
+        handler = page.route.await_args.args[1]
+        route = AsyncMock()
+        route.request = SimpleNamespace(
+            is_navigation_request=lambda: True, frame=page.main_frame, url=url
+        )
+        idx = len(routes)
+        routes.append(route)
+        route.fetch.return_value = SimpleNamespace(
+            status=302 if idx < len(locations) else 200,
+            headers={"location": locations[idx]} if idx < len(locations) else {},
+        )
+        await handler(route)
+        if route.abort.called:
+            raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+        return SimpleNamespace(status=200)
+
+    page.goto.side_effect = goto
+
+    parsed, reason = await fetch_public_post_via_live_browser(start_url, profile_path="/test")
+    assert reason == error
+    page.route.assert_awaited_once_with("**/*", page.route.await_args.args[1])
+    page.unroute.assert_awaited_once_with(*page.route.await_args.args)
+    page.close.assert_awaited_once()
+    assert len(routes) == (len(locations) if error else len(locations) + 1)
+    for route in routes:
+        assert is_allowed_linkedin_post_url(route.request.url)
+        route.fetch.assert_awaited_once_with(max_redirects=0)
+        route.continue_.assert_not_called()
+    if error:
+        assert parsed is None
+        routes[-1].abort.assert_awaited_once_with("blockedbyclient")
+        routes[-1].fulfill.assert_not_called()
+        page.content.assert_not_called()
+    else:
+        assert parsed["raw_text"] == "Hiring in HK"
+        assert page.url == locations[0]
+        page.content.assert_awaited_once()
+        for route in routes:
+            route.abort.assert_not_called()
+            route.fulfill.assert_awaited_once()
+            assert route.fulfill.await_args.kwargs["response"] is route.fetch.return_value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "metric"),
+    [
+        (200, "Hiring in HK", "success"),
+        (503, "", "http_fail"),
+        (429, "", "http_fail"),
+        (200, "authwall", "challenge"),
+        (302, "", "challenge"),
+        (None, "", "network_fail"),
+    ],
+)
+async def test_public_post_metrics_use_detail_page_stage(status, body, metric):
+    runtime = SourceProxyRuntime(
+        source_site="linkedin",
+        mode="rotating_request",
+        provider=StaticProxyProvider(proxy_url="http://proxy.test:8080", identity="post"),
+    )
+
+    def respond(request):
+        if status is None:
+            raise httpx.ConnectError("offline", request=request)
+        headers = {"Location": "/authwall"} if status == 302 else {}
+        return httpx.Response(status, text=body, headers=headers)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        provider = SerperBraveSerpProvider(
+            provider="serper",
+            proxy_runtime=runtime,
+            post_http_client=client,
+            max_attempts=1,
+            cdp_post_fetcher=lambda _: (None, "no_live_browser"),
+        )
+        await provider.fetch_public_post_json_ld("https://www.linkedin.com/posts/test")
+
+    stage = runtime.metrics_snapshot()["proxy_metrics_by_stage"]["detail_page"]
+    assert stage["proxy_requests_total"] == 1
+    assert stage[f"proxy_requests_{metric}"] == 1
