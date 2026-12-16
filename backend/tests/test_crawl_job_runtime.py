@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
+from app.database import Base
+from app.models.crawl_job import CrawlJob
+from app.models.crawl_job_listing import CrawlJobListing
+from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository
+from app.repositories.crawl_job_repository import CrawlJobRepository
+from app.repositories.job_repository import JobRepository
 from app.services.crawl_cancellation_token import CrawlCancellationToken
 from app.services.crawl_job_cancellation_service import CrawlJobCancellationService
 from app.services.crawl_job_dispatch_service import CrawlJobDispatchService
 from app.services.crawl_job_runtime import CrawlJobRuntime
+from app.services.crawl_runtime.detail_executor import CrawlDetailExecutor
+from app.services.crawl_runtime.progress_reporter import CrawlProgressReporter
 
 
 class _Db:
@@ -237,3 +250,149 @@ def test_failed_detail_run_releases_owned_rows_and_records_recovery() -> None:
     assert repository.events[1]["payload"]["records"][0]["outcome"] == (
         "failed_retryable"
     )
+
+
+def _build_sqlite_listing_session_factory():
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    sqlite_safe_tables = [
+        table
+        for table in Base.metadata.sorted_tables
+        if not any("~" in str(getattr(c, "sqltext", "")) for c in table.constraints)
+    ]
+    Base.metadata.create_all(bind=engine, tables=sqlite_safe_tables)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    return engine, factory
+
+
+def test_revert_detail_running_to_pending_delegates_to_crawl_job_listing_repository() -> (
+    None
+):
+    engine, factory = _build_sqlite_listing_session_factory()
+    try:
+        listing_job_id = uuid4()
+        detail_job_id = uuid4()
+        other_detail_job_id = uuid4()
+        listing_1_id = uuid4()
+        listing_2_id = uuid4()
+        listing_other_id = uuid4()
+        now = datetime.now(UTC)
+
+        with factory() as db:
+            db.add_all(
+                [
+                    CrawlJob(
+                        id=listing_job_id,
+                        source_site="jobsdb",
+                        status="completed",
+                        trigger_type="manual",
+                        request_payload={},
+                    ),
+                    CrawlJob(
+                        id=detail_job_id,
+                        source_site="jobsdb",
+                        status="running",
+                        trigger_type="manual",
+                        request_payload={},
+                    ),
+                    CrawlJob(
+                        id=other_detail_job_id,
+                        source_site="jobsdb",
+                        status="running",
+                        trigger_type="manual",
+                        request_payload={},
+                    ),
+                ]
+            )
+            db.flush()
+            db.add_all(
+                [
+                    CrawlJobListing(
+                        id=listing_1_id,
+                        crawl_job_id=listing_job_id,
+                        source_site="jobsdb",
+                        source_job_id="job-1",
+                        source_url="https://hk.jobsdb.com/job/job-1",
+                        listing_payload={"id": "job-1"},
+                        detail_status="running",
+                        last_detail_crawl_job_id=detail_job_id,
+                        detail_started_at=now,
+                        detail_error_message="transient error",
+                    ),
+                    CrawlJobListing(
+                        id=listing_2_id,
+                        crawl_job_id=listing_job_id,
+                        source_site="jobsdb",
+                        source_job_id="job-2",
+                        source_url="https://hk.jobsdb.com/job/job-2",
+                        listing_payload={"id": "job-2"},
+                        detail_status="running",
+                        last_detail_crawl_job_id=detail_job_id,
+                        detail_started_at=now,
+                        detail_error_message="another transient error",
+                    ),
+                    CrawlJobListing(
+                        id=listing_other_id,
+                        crawl_job_id=listing_job_id,
+                        source_site="jobsdb",
+                        source_job_id="job-other",
+                        source_url="https://hk.jobsdb.com/job/job-other",
+                        listing_payload={"id": "job-other"},
+                        detail_status="running",
+                        last_detail_crawl_job_id=other_detail_job_id,
+                        detail_started_at=now,
+                        detail_error_message="owned by another detail run",
+                    ),
+                ]
+            )
+            db.commit()
+
+        # 1) Direct unmocked call on CrawlDetailExecutor
+        crawl_job_repo = CrawlJobRepository()
+        listing_repo = CrawlJobListingRepository()
+        executor = CrawlDetailExecutor(
+            factory,
+            crawl_job_repository=crawl_job_repo,
+            crawl_job_listing_repository=listing_repo,
+            job_repository=JobRepository(),
+            progress_reporter=CrawlProgressReporter(
+                factory,
+                crawl_job_repository=crawl_job_repo,
+                crawl_job_listing_repository=listing_repo,
+            ),
+        )
+        executor.revert_detail_running_to_pending(
+            listing_ids=[listing_1_id, listing_other_id],
+            detail_crawl_job_id=detail_job_id,
+        )
+
+        with factory() as db:
+            row_1 = db.get(CrawlJobListing, listing_1_id)
+            row_other = db.get(CrawlJobListing, listing_other_id)
+            assert row_1 is not None
+            assert row_1.detail_status == "pending"
+            assert row_1.detail_started_at is None
+            assert row_1.detail_completed_at is None
+            assert row_1.detail_error_message is None
+            assert row_other is not None
+            assert row_other.detail_status == "running"
+
+        # 2) Unmocked call routed through CrawlJobRuntime -> CrawlDetailExecutor
+        runtime = CrawlJobRuntime(db_session_factory=factory)
+        runtime.revert_detail_running_to_pending(
+            listing_id=listing_2_id,
+            detail_crawl_job_id=detail_job_id,
+        )
+
+        with factory() as db:
+            row_2 = db.get(CrawlJobListing, listing_2_id)
+            assert row_2 is not None
+            assert row_2.detail_status == "pending"
+            assert row_2.detail_started_at is None
+            assert row_2.detail_completed_at is None
+            assert row_2.detail_error_message is None
+    finally:
+        engine.dispose()

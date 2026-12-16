@@ -45,6 +45,13 @@ from app.scraper.manual_action import (
     ManualActionRequiredError,
     derive_source_browser_profile_path,
 )
+from app.scraper.proxy_rotation import (
+    InMemoryProxyHealthService,
+    ProxyLease,
+    ProxySelectionPolicy,
+    SourceProxyRuntime,
+    StaticProxyProvider,
+)
 from app.services.canonical_employer_service import (
     CanonicalEmployerService,
     detect_agency_kind,
@@ -890,3 +897,463 @@ def test_browser_runner_cdp_attach_resolves_configured_host_and_reuses_open_tab(
         assert page_closed["value"] is False
 
     asyncio.run(_exercise())
+
+
+class _RecordingProxyProvider:
+    provider_name = "recording_test_pool"
+
+    def __init__(self, leases: list[ProxyLease]) -> None:
+        self._leases = list(leases)
+        self._index = 0
+        self.quarantined: list[ProxyLease] = []
+
+    async def acquire_lease(self) -> ProxyLease:
+        lease = self._leases[min(self._index, len(self._leases) - 1)]
+        self._index += 1
+        return lease
+
+    async def quarantine(self, lease: ProxyLease) -> None:
+        self.quarantined.append(lease)
+
+
+def _extract_httpx_mount_proxy_urls(client: httpx.AsyncClient) -> dict[str, str]:
+    proxy_urls: dict[str, str] = {}
+    for pattern, transport in getattr(client, "_mounts", {}).items():
+        pool = getattr(transport, "_pool", None)
+        proxy_url = getattr(pool, "_proxy_url", None)
+        if proxy_url is not None:
+            proxy_urls[str(pattern.pattern)] = str(proxy_url)
+    return proxy_urls
+
+
+def test_generic_source_flow_acquires_proxy_lease_and_reports_success(
+    stage9_session_factory,
+):
+    proxy_url = "http://proxy_user:proxy_pass@10.20.30.40:8080"
+    proxy_runtime = SourceProxyRuntime(
+        source_site="jobs_gov_hk",
+        mode="rotating_request",
+        provider=StaticProxyProvider(
+            proxy_url=proxy_url,
+            identity="jobs-gov-hk-proxy-1",
+            provider_name="static_test",
+        ),
+        health_service=InMemoryProxyHealthService(),
+        selection_policy=ProxySelectionPolicy(source_site="jobs_gov_hk"),
+        enabled=True,
+    )
+
+    observed_listing_target_proxies: list[str | None] = []
+    observed_listing_client_mounts: list[dict[str, str]] = []
+    observed_detail_client_mounts: list[dict[str, str]] = []
+
+    class _ProxyInspectingConnector(BaseSourceConnector):
+        source_site = "jobs_gov_hk"
+        payload_hydrates_detail = False
+
+        def categories(self) -> tuple[ConnectorCategory, ...]:
+            return (ConnectorCategory(native_id="eng", label="Engineering"),)
+
+        async def fetch_listing_page(
+            self,
+            client: httpx.AsyncClient,
+            target: Mapping[str, Any],
+            page: int,
+            *,
+            browser_runner=None,
+        ) -> ListingPageResult:
+            del browser_runner
+            observed_listing_target_proxies.append(target.get("proxy_url"))
+            observed_listing_client_mounts.append(_extract_httpx_mount_proxy_urls(client))
+            return ListingPageResult(
+                cards=[
+                    ListingCard(
+                        source_job_id=f"jobs-gov-proxy-{page}",
+                        source_url=f"https://www2.jobs.gov.hk/jobs/jobs-gov-proxy-{page}",
+                        title="Platform Engineer",
+                        company_name="HK Gov Tech",
+                        location="Hong Kong",
+                        source_classification_id="eng",
+                        source_classification_name="Engineering",
+                        has_full_detail=False,
+                    )
+                ],
+                has_more=False,
+            )
+
+        async def fetch_job_detail(
+            self,
+            client: httpx.AsyncClient,
+            card: Mapping[str, Any],
+            *,
+            browser_runner=None,
+        ) -> JobDetailData:
+            del browser_runner
+            observed_detail_client_mounts.append(_extract_httpx_mount_proxy_urls(client))
+            return JobDetailData(
+                source_job_id=str(card["source_job_id"]),
+                source_url=str(card["source_url"]),
+                title=str(card["title"]),
+                description="Full job description fetched through proxy.",
+                company_name=str(card.get("company_name") or "HK Gov Tech"),
+                location="Hong Kong",
+            )
+
+    db = stage9_session_factory()
+    try:
+        crawl_job = CrawlJob(
+            source_site="jobs_gov_hk",
+            status="running",
+            trigger_type="manual",
+            request_payload={"crawl_phase": "listing"},
+        )
+        db.add(crawl_job)
+        db.commit()
+        crawl_job_id = str(crawl_job.id)
+    finally:
+        db.close()
+
+    connector = _ProxyInspectingConnector()
+    listing_result = asyncio.run(
+        generic_source_crawl_flow.fn(
+            source_site="jobs_gov_hk",
+            crawl_phase="listing",
+            query_targets=[{"classification_id": "eng", "classification_name": "Engineering"}],
+            max_pages=1,
+            crawl_job_id=crawl_job_id,
+            session_factory=stage9_session_factory,
+            connector=connector,
+            proxy_runtime=proxy_runtime,
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+    )
+    assert listing_result["status"] == "completed"
+    assert listing_result["listings_staged"] == 1
+    assert observed_listing_target_proxies == [proxy_url]
+    assert len(observed_listing_client_mounts) == 1
+    assert "10.20.30.40" in observed_listing_client_mounts[0]["all://"]
+    assert "8080" in observed_listing_client_mounts[0]["all://"]
+
+    snap_after_listing = proxy_runtime.metrics_snapshot()
+    assert snap_after_listing["proxy_requests_total"] == 1
+    assert snap_after_listing["proxy_requests_success"] == 1
+    assert (
+        snap_after_listing["proxy_metrics_by_stage"]["listing_page"]["proxy_requests_success"]
+        == 1
+    )
+
+    detail_result = asyncio.run(
+        generic_source_crawl_flow.fn(
+            source_site="jobs_gov_hk",
+            crawl_phase="detail",
+            crawl_job_id=crawl_job_id,
+            session_factory=stage9_session_factory,
+            connector=connector,
+            proxy_runtime=proxy_runtime,
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+    )
+    assert detail_result["status"] == "completed"
+    assert detail_result["jobs_created"] == 1
+    assert len(observed_detail_client_mounts) == 1
+    assert "10.20.30.40" in observed_detail_client_mounts[0]["all://"]
+    assert "8080" in observed_detail_client_mounts[0]["all://"]
+
+    snap_after_detail = proxy_runtime.metrics_snapshot()
+    assert snap_after_detail["proxy_requests_total"] == 2
+    assert snap_after_detail["proxy_requests_success"] == 2
+    assert (
+        snap_after_detail["proxy_metrics_by_stage"]["detail_page"]["proxy_requests_success"]
+        == 1
+    )
+    health_state = proxy_runtime.health_service.get_state("jobs-gov-hk-proxy-1")
+    assert health_state is not None
+    assert health_state.success_count == 2
+
+
+def test_generic_source_flow_reports_challenge_http_failure_and_quarantines_proxy(
+    stage9_session_factory,
+):
+    lease = ProxyLease(
+        proxy_url="http://u:p@10.99.0.1:8080",
+        provider_name="recording_test_pool",
+        identity="bad-proxy-1",
+    )
+    listing_provider = _RecordingProxyProvider([lease, lease])
+    listing_proxy_runtime = SourceProxyRuntime(
+        source_site="hkstp",
+        mode="rotating_request",
+        provider=listing_provider,
+        health_service=InMemoryProxyHealthService(),
+        selection_policy=ProxySelectionPolicy(source_site="hkstp"),
+        enabled=True,
+    )
+
+    class _ChallengeListingConnector(BaseSourceConnector):
+        source_site = "hkstp"
+
+        def categories(self) -> tuple[ConnectorCategory, ...]:
+            return (ConnectorCategory(native_id="eng", label="Engineering"),)
+
+        async def fetch_listing_page(
+            self,
+            client: httpx.AsyncClient,
+            target: Mapping[str, Any],
+            page: int,
+            *,
+            browser_runner=None,
+        ) -> ListingPageResult:
+            del client, target, page, browser_runner
+            raise SourceBlockedError(
+                "Cloudflare challenge",
+                source_site="hkstp",
+                classification="waf_challenge",
+                blocked_url="https://www.hkstp.org/jobs",
+                http_status=403,
+            )
+
+    with pytest.raises(ManualActionRequiredError):
+        asyncio.run(
+            generic_source_crawl_flow.fn(
+                source_site="hkstp",
+                crawl_phase="listing",
+                query_targets=[{"classification_id": "eng"}],
+                max_pages=1,
+                session_factory=stage9_session_factory,
+                connector=_ChallengeListingConnector(),
+                proxy_runtime=listing_proxy_runtime,
+                enable_pacing=False,
+            )
+        )
+
+    assert listing_proxy_runtime.metrics_snapshot()["proxy_requests_challenge"] == 1
+    assert (
+        listing_proxy_runtime.metrics_snapshot()["proxy_metrics_by_stage"]["listing_page"][
+            "proxy_requests_challenge"
+        ]
+        == 1
+    )
+    assert listing_proxy_runtime.health_service.is_quarantined("bad-proxy-1") is False
+
+    class _Http429ListingConnector(BaseSourceConnector):
+        source_site = "hkstp"
+
+        def categories(self) -> tuple[ConnectorCategory, ...]:
+            return (ConnectorCategory(native_id="eng", label="Engineering"),)
+
+        async def fetch_listing_page(
+            self,
+            client: httpx.AsyncClient,
+            target: Mapping[str, Any],
+            page: int,
+            *,
+            browser_runner=None,
+        ) -> ListingPageResult:
+            del client, target, page, browser_runner
+            req = httpx.Request("GET", "https://www.hkstp.org/jobs")
+            resp = httpx.Response(429, request=req)
+            raise httpx.HTTPStatusError("Too Many Requests", request=req, response=resp)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(
+            generic_source_crawl_flow.fn(
+                source_site="hkstp",
+                crawl_phase="listing",
+                query_targets=[{"classification_id": "eng"}],
+                max_pages=1,
+                session_factory=stage9_session_factory,
+                connector=_Http429ListingConnector(),
+                proxy_runtime=listing_proxy_runtime,
+                enable_pacing=False,
+            )
+        )
+
+    listing_snap = listing_proxy_runtime.metrics_snapshot()
+    assert listing_snap["proxy_requests_http_fail"] == 1
+    assert (
+        listing_snap["proxy_metrics_by_stage"]["listing_page"]["proxy_requests_http_fail"]
+        == 1
+    )
+    # 2 consecutive block outcomes (WAF challenge + HTTP 429) quarantine the lease
+    assert listing_proxy_runtime.health_service.is_quarantined("bad-proxy-1") is True
+    assert listing_snap["proxy_quarantined_total"] == 1
+    assert listing_provider.quarantined == [lease]
+
+    # Detail phase: 404 is not penalized, 503 reports HTTP failure, WAF challenge reports challenge
+    detail_lease = ProxyLease(
+        proxy_url="http://u:p@10.99.0.2:8080",
+        provider_name="recording_test_pool",
+        identity="detail-proxy-1",
+    )
+    detail_proxy_runtime = SourceProxyRuntime(
+        source_site="jobs_gov_hk",
+        mode="rotating_request",
+        provider=_RecordingProxyProvider([detail_lease]),
+        health_service=InMemoryProxyHealthService(),
+        selection_policy=ProxySelectionPolicy(source_site="jobs_gov_hk"),
+        enabled=True,
+    )
+
+    db = stage9_session_factory()
+    try:
+        listing_job_id = uuid4()
+        db.add(
+            CrawlJob(
+                id=listing_job_id,
+                source_site="jobs_gov_hk",
+                status="completed",
+                trigger_type="manual",
+                request_payload={},
+            )
+        )
+        db.flush()
+        for rank, job_id in enumerate(("job-404", "job-503", "job-waf"), start=1):
+            db.add(
+                CrawlJobListing(
+                    id=uuid4(),
+                    crawl_job_id=listing_job_id,
+                    source_site="jobs_gov_hk",
+                    source_job_id=job_id,
+                    source_url=f"https://www2.jobs.gov.hk/jobs/{job_id}",
+                    listing_page=1,
+                    listing_rank=rank,
+                    detail_status="pending",
+                    listing_payload={
+                        "source_job_id": job_id,
+                        "source_url": f"https://www2.jobs.gov.hk/jobs/{job_id}",
+                        "title": f"Role {job_id}",
+                        "has_full_detail": False,
+                    },
+                )
+            )
+        db.commit()
+    finally:
+        db.close()
+
+    class _DetailOutcomeConnector(BaseSourceConnector):
+        source_site = "jobs_gov_hk"
+        payload_hydrates_detail = False
+
+        def categories(self) -> tuple[ConnectorCategory, ...]:
+            return (ConnectorCategory(native_id="eng", label="Engineering"),)
+
+        async def fetch_listing_page(
+            self,
+            client: httpx.AsyncClient,
+            target: Mapping[str, Any],
+            page: int,
+            *,
+            browser_runner=None,
+        ) -> ListingPageResult:
+            raise NotImplementedError
+
+        async def fetch_job_detail(
+            self,
+            client: httpx.AsyncClient,
+            card: Mapping[str, Any],
+            *,
+            browser_runner=None,
+        ) -> JobDetailData:
+            del client, browser_runner
+            job_id = str(card["source_job_id"])
+            req = httpx.Request("GET", str(card["source_url"]))
+            if job_id == "job-404":
+                raise httpx.HTTPStatusError(
+                    "Not Found", request=req, response=httpx.Response(404, request=req)
+                )
+            if job_id == "job-503":
+                raise httpx.HTTPStatusError(
+                    "Service Unavailable",
+                    request=req,
+                    response=httpx.Response(503, request=req),
+                )
+            raise SourceBlockedError(
+                "Turnstile challenge",
+                source_site="jobs_gov_hk",
+                classification="waf_challenge",
+                blocked_url=str(card["source_url"]),
+                http_status=403,
+            )
+
+    with pytest.raises(ManualActionRequiredError):
+        asyncio.run(
+            generic_source_crawl_flow.fn(
+                source_site="jobs_gov_hk",
+                crawl_phase="detail",
+                session_factory=stage9_session_factory,
+                connector=_DetailOutcomeConnector(),
+                proxy_runtime=detail_proxy_runtime,
+                sync_meilisearch=False,
+                enable_pacing=False,
+            )
+        )
+
+    detail_snap = detail_proxy_runtime.metrics_snapshot()
+    detail_stage = detail_snap["proxy_metrics_by_stage"]["detail_page"]
+    assert detail_stage["proxy_requests_total"] == 2
+    assert detail_stage["proxy_requests_http_fail"] == 1
+    assert detail_stage["proxy_requests_challenge"] == 1
+    detail_health = detail_proxy_runtime.health_service.get_state("detail-proxy-1")
+    assert detail_health is not None
+    assert detail_health.http_5xx_count == 1
+    assert detail_health.challenge_count == 1
+
+
+def test_generic_source_flow_does_not_swallow_proxy_programming_errors(
+    stage9_session_factory,
+):
+    class _NoopConnector(BaseSourceConnector):
+        source_site = "hkstp"
+
+        def categories(self) -> tuple[ConnectorCategory, ...]:
+            return (ConnectorCategory(native_id="eng", label="Engineering"),)
+
+        async def fetch_listing_page(
+            self,
+            client: httpx.AsyncClient,
+            target: Mapping[str, Any],
+            page: int,
+            *,
+            browser_runner=None,
+        ) -> ListingPageResult:
+            raise AssertionError("fetch_listing_page must not run when acquire_lease fails")
+
+    class _BadSignatureProxyRuntime:
+        enabled = True
+
+        async def acquire_lease(self, unexpected_required_arg: str):
+            del unexpected_required_arg
+            return None
+
+    with pytest.raises(TypeError):
+        asyncio.run(
+            generic_source_crawl_flow.fn(
+                source_site="hkstp",
+                crawl_phase="listing",
+                query_targets=[{"classification_id": "eng"}],
+                max_pages=1,
+                session_factory=stage9_session_factory,
+                connector=_NoopConnector(),
+                proxy_runtime=_BadSignatureProxyRuntime(),  # type: ignore[arg-type]
+                enable_pacing=False,
+            )
+        )
+
+    class _MissingAcquireLeaseProxyRuntime:
+        enabled = True
+
+    with pytest.raises(AttributeError):
+        asyncio.run(
+            generic_source_crawl_flow.fn(
+                source_site="hkstp",
+                crawl_phase="listing",
+                query_targets=[{"classification_id": "eng"}],
+                max_pages=1,
+                session_factory=stage9_session_factory,
+                connector=_NoopConnector(),
+                proxy_runtime=_MissingAcquireLeaseProxyRuntime(),  # type: ignore[arg-type]
+                enable_pacing=False,
+            )
+        )

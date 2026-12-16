@@ -1037,7 +1037,7 @@ class CrawlDetailExecutor:
         db = self.session_factory()
         try:
             for item_id in normalized_ids:
-                self.listing_repository.revert_detail_running_to_pending(
+                self.crawl_job_listing_repository.revert_detail_running_to_pending(
                     db,
                     listing_id=item_id,
                     detail_crawl_job_id=detail_crawl_job_id,
