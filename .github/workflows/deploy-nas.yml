@@ -1,0 +1,144 @@
+name: Deploy to NAS
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Optional git branch to deploy (leave empty to track NAS current branch)"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Force deploy even if active crawl/AI/Prefect tasks are running"
+        required: false
+        default: false
+        type: boolean
+      skip_backup:
+        description: "Skip pre-deploy PostgreSQL snapshot"
+        required: false
+        default: false
+        type: boolean
+      no_build:
+        description: "Skip Docker image rebuild (--no-build; reloads backend only)"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Preview incoming commits and active tasks without changing NAS"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-nas
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy via Tailscale SSH
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Validate required secrets and inputs
+        env:
+          INPUT_BRANCH: ${{ inputs.branch }}
+          HAS_TS_CLIENT: ${{ secrets.TS_OAUTH_CLIENT_ID != '' }}
+          HAS_TS_SECRET: ${{ secrets.TS_OAUTH_SECRET != '' }}
+          HAS_SSH_KEY: ${{ secrets.NAS_SSH_PRIVATE_KEY != '' }}
+          HAS_SSH_HOST: ${{ secrets.NAS_SSH_HOST != '' }}
+          HAS_SSH_USER: ${{ secrets.NAS_SSH_USER != '' }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ "$HAS_TS_CLIENT" == "true" ]] || missing+=("TS_OAUTH_CLIENT_ID")
+          [[ "$HAS_TS_SECRET" == "true" ]] || missing+=("TS_OAUTH_SECRET")
+          [[ "$HAS_SSH_KEY" == "true" ]] || missing+=("NAS_SSH_PRIVATE_KEY")
+          [[ "$HAS_SSH_HOST" == "true" ]] || missing+=("NAS_SSH_HOST")
+          [[ "$HAS_SSH_USER" == "true" ]] || missing+=("NAS_SSH_USER")
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing required GitHub Secrets: ${missing[*]}. See deploy/nas/README.md for setup."
+            exit 1
+          fi
+          if [[ -n "$INPUT_BRANCH" ]]; then
+            if [[ "$INPUT_BRANCH" == -* || "$INPUT_BRANCH" == *".."* || ! "$INPUT_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::Invalid branch input: ${INPUT_BRANCH}"
+              exit 1
+            fi
+          fi
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Run deploy/nas/deploy.sh on NAS
+        env:
+          NAS_SSH_PRIVATE_KEY: ${{ secrets.NAS_SSH_PRIVATE_KEY }}
+          NAS_SSH_HOST: ${{ secrets.NAS_SSH_HOST }}
+          NAS_SSH_USER: ${{ secrets.NAS_SSH_USER }}
+          NAS_SSH_HOST_KEY: ${{ secrets.NAS_SSH_HOST_KEY }}
+          NAS_APP_DIR: ${{ vars.NAS_APP_DIR }}
+          INPUT_BRANCH: ${{ inputs.branch }}
+          INPUT_FORCE: ${{ inputs.force }}
+          INPUT_SKIP_BACKUP: ${{ inputs.skip_backup }}
+          INPUT_NO_BUILD: ${{ inputs.no_build }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          trap 'rm -f "$HOME/.ssh/nas_deploy_key" "$HOME/.ssh/known_hosts"' EXIT
+
+          printf '%s\n' "$NAS_SSH_PRIVATE_KEY" | tr -d '\r' > "$HOME/.ssh/nas_deploy_key"
+          chmod 600 "$HOME/.ssh/nas_deploy_key"
+
+          SSH_OPTS=(
+            -i "$HOME/.ssh/nas_deploy_key"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=20
+          )
+
+          if [[ -n "${NAS_SSH_HOST_KEY:-}" ]]; then
+            printf '%s\n' "$NAS_SSH_HOST_KEY" | tr -d '\r' > "$HOME/.ssh/known_hosts"
+            chmod 600 "$HOME/.ssh/known_hosts"
+            SSH_OPTS+=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$HOME/.ssh/known_hosts")
+          else
+            SSH_OPTS+=(-o StrictHostKeyChecking=accept-new)
+          fi
+
+          APP_DIR="${NAS_APP_DIR:-~/apps/JOB_SCRAPER}"
+          if [[ "$APP_DIR" == *".."* ]] || [[ ! "$APP_DIR" =~ ^(~/|/)[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid NAS_APP_DIR variable (must start with ~/ or /)"
+            exit 1
+          fi
+
+          REMOTE_ARGS=()
+          [[ -n "$INPUT_BRANCH" ]] && REMOTE_ARGS+=(--branch "$INPUT_BRANCH")
+          [[ "$INPUT_FORCE" == "true" ]] && REMOTE_ARGS+=(--force)
+          [[ "$INPUT_SKIP_BACKUP" == "true" ]] && REMOTE_ARGS+=(--skip-backup)
+          [[ "$INPUT_NO_BUILD" == "true" ]] && REMOTE_ARGS+=(--no-build)
+          [[ "$INPUT_DRY_RUN" == "true" ]] && REMOTE_ARGS+=(--dry-run)
+
+          if [[ "$APP_DIR" == "~/"* ]]; then
+            REL_DIR="${APP_DIR#\~/}"
+            REMOTE_SCRIPT="\"\$HOME\"/$(printf '%q' "${REL_DIR}/deploy/nas/deploy.sh")"
+          else
+            REMOTE_SCRIPT="$(printf '%q' "${APP_DIR}/deploy/nas/deploy.sh")"
+          fi
+
+          REMOTE_CMD="${REMOTE_SCRIPT}"
+          for arg in "${REMOTE_ARGS[@]}"; do
+            REMOTE_CMD+=" $(printf '%q' "$arg")"
+          done
+
+          ssh "${SSH_OPTS[@]}" -- "${NAS_SSH_USER}@${NAS_SSH_HOST}" "$REMOTE_CMD"
