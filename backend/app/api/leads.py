@@ -7,7 +7,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, tuple_
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -23,6 +23,8 @@ from app.leads.discovery import (
     DiscoveredSocialPost,
     SerperBraveSerpProvider,
     extract_activity_urn,
+    is_allowed_linkedin_post_url,
+    validate_linkedin_post_url,
 )
 from app.leads.promotion_service import LeadPromotionError, LeadPromotionService
 from app.leads.triage_service import (
@@ -87,6 +89,9 @@ class LeadTriageTriggerRequest(BaseModel):
     retry_failed: bool = False
 
 
+_MANUAL_PASTED_POST_URL = "manual://pasted-hiring-post"
+
+
 class ManualSocialPostIngestItem(BaseModel):
     """One operator-submitted LinkedIn hiring post URL or copied post payload."""
 
@@ -98,6 +103,17 @@ class ManualSocialPostIngestItem(BaseModel):
     author_headline: str | None = None
     author_profile_url: str | None = None
     image_urls: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_post_url_allowlist(self) -> ManualSocialPostIngestItem:
+        cleaned_url = self.post_url.strip()
+        if not cleaned_url:
+            raise ValueError("post_url must not be empty")
+        if cleaned_url == _MANUAL_PASTED_POST_URL and str(self.raw_text or "").strip():
+            self.post_url = cleaned_url
+            return self
+        self.post_url = validate_linkedin_post_url(cleaned_url)
+        return self
 
 
 class ManualSocialPostIngestRequest(BaseModel):
@@ -817,7 +833,17 @@ async def ingest_manual_social_posts(
         hydration_mode = "operator_submitted"
         blocked_reason: str | None = None
 
-        if not raw_text and post_url.startswith(("http://", "https://")):
+        if not raw_text:
+            try:
+                post_url = validate_linkedin_post_url(post_url)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "INVALID_LINKEDIN_POST_URL",
+                        "message": str(exc),
+                    },
+                ) from exc
             hydrated, blocked_reason = await hydrator.fetch_public_post_json_ld(post_url)
             if isinstance(hydrated, dict):
                 hydration_mode = hydrated.pop("_hydration_mode", "public_json_ld")
@@ -830,18 +856,24 @@ async def ingest_manual_social_posts(
                 for img in hydrated.get("image_urls") or []:
                     if img not in image_urls:
                         image_urls.append(img)
-                if hydrated.get("post_url"):
-                    post_url = str(hydrated["post_url"]).strip()
+                hydrated_url = str(hydrated.get("post_url") or "").strip()
+                if hydrated_url and is_allowed_linkedin_post_url(hydrated_url):
+                    post_url = hydrated_url
 
         if not raw_text and not image_urls:
+            skip_message = (
+                "Blocked redirect to a disallowed non-LinkedIn URL."
+                if blocked_reason in {"disallowed_url", "disallowed_redirect_url"}
+                else (
+                    "Could not fetch public post content automatically. "
+                    "Open LinkedIn in your verification browser or paste the post text directly."
+                )
+            )
             skipped.append(
                 {
                     "post_url": post_url,
                     "reason": blocked_reason or "empty_post_content",
-                    "message": (
-                        "Could not fetch public post content automatically. "
-                        "Open LinkedIn in your verification browser or paste the post text directly."
-                    ),
+                    "message": skip_message,
                 }
             )
             continue

@@ -12,6 +12,7 @@ STRICT COMPLIANCE:
 from __future__ import annotations
 
 import html as html_lib
+import ipaddress
 import json
 import logging
 import re
@@ -21,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import inspect
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 
@@ -90,6 +91,94 @@ _AUTHWALL_BODY_MARKERS = (
     "sign in to view",
     "checkpoint/challenge",
 )
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_URL_DISALLOWED_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s\\]")
+_MAX_PUBLIC_POST_REDIRECTS = 5
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+def validate_linkedin_post_url(url: str | None) -> str:
+    """Validate that a public LinkedIn post URL strictly targets ``https://[*.]linkedin.com[:443]``.
+
+    Used by both API input validation and discovery/CDP hydration as SSRF defense-in-depth.
+    """
+    if not isinstance(url, str):
+        raise ValueError("LinkedIn post URL must be a string")
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("LinkedIn post URL must not be empty")
+    if _URL_DISALLOWED_CHARS_RE.search(cleaned):
+        raise ValueError(
+            "LinkedIn post URL contains disallowed whitespace, control characters, or backslashes"
+        )
+
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("LinkedIn post URL must use the https scheme")
+    if not parsed.netloc:
+        raise ValueError("LinkedIn post URL must include a host")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
+        raise ValueError("LinkedIn post URL must not include userinfo credentials")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("LinkedIn post URL specifies an invalid port") from exc
+    if port is not None and port != 443:
+        raise ValueError("LinkedIn post URL must not specify a non-443 port")
+
+    if "[" in parsed.netloc or "]" in parsed.netloc:
+        raise ValueError("LinkedIn post URL must not use an IP literal host")
+    if ":" in parsed.netloc:
+        _, raw_port = parsed.netloc.rsplit(":", 1)
+        if raw_port != "443":
+            raise ValueError("LinkedIn post URL must not specify a non-443 port")
+
+    raw_host = (parsed.hostname or "").lower()
+    if not raw_host:
+        raise ValueError("LinkedIn post URL must include a hostname")
+
+    normalized_host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if (
+        not normalized_host
+        or normalized_host.startswith(".")
+        or normalized_host.endswith(".")
+        or ".." in normalized_host
+    ):
+        raise ValueError("LinkedIn post URL has an invalid hostname")
+
+    try:
+        ipaddress.ip_address(normalized_host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("LinkedIn post URL must not use an IP literal host")
+
+    labels = normalized_host.split(".")
+    if not all(_DNS_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError("LinkedIn post URL contains invalid hostname characters")
+
+    if normalized_host != "linkedin.com" and not normalized_host.endswith(
+        ".linkedin.com"
+    ):
+        raise ValueError(
+            "LinkedIn post URL host must be linkedin.com or a *.linkedin.com subdomain"
+        )
+
+    return cleaned
+
+
+def is_allowed_linkedin_post_url(url: str | None) -> bool:
+    """Return True when ``url`` satisfies the strict LinkedIn HTTPS allowlist."""
+    try:
+        validate_linkedin_post_url(url)
+    except ValueError:
+        return False
+    return True
 
 
 class PublicPostFetchBlockedError(RuntimeError):
@@ -195,6 +284,15 @@ async def fetch_public_post_via_live_browser(
     timeout_ms: int = 30_000,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Hydrate a public LinkedIn post via an already-open verified operator browser (CDP)."""
+    try:
+        validated_url = validate_linkedin_post_url(post_url)
+    except ValueError:
+        logger.warning(
+            "Rejected disallowed URL for live-browser LinkedIn post hydration: %s",
+            post_url,
+        )
+        return None, "disallowed_url"
+
     from app.manual_actions.live_browser_registry import get_live_browser_registry
 
     resolved_profile = profile_path or resolve_linkedin_browser_profile_path()
@@ -224,12 +322,12 @@ async def fetch_public_post_via_live_browser(
             page = await context.new_page()
             try:
                 response = await page.goto(
-                    post_url,
+                    validated_url,
                     wait_until="domcontentloaded",
                     timeout=timeout_ms,
                 )
                 status_code = response.status if response is not None else 200
-                final_url = page.url or post_url
+                final_url = page.url or validated_url
                 html = await page.content()
             finally:
                 try:
@@ -239,17 +337,25 @@ async def fetch_public_post_via_live_browser(
     except Exception as exc:  # noqa: BLE001
         logger.debug(
             "Live browser CDP post hydration unavailable for %s: %s",
-            post_url,
+            validated_url,
             type(exc).__name__,
         )
         return None, f"live_browser_error:{type(exc).__name__}"
+
+    if not is_allowed_linkedin_post_url(final_url):
+        logger.warning(
+            "Live-browser LinkedIn post hydration landed on disallowed URL: from=%s to=%s",
+            validated_url,
+            final_url,
+        )
+        return None, "disallowed_redirect_url"
 
     blocked, reason = is_linkedin_post_blocked(status_code, final_url, html)
     if blocked:
         return None, reason
     if status_code >= 400:
         return None, f"http_{status_code}"
-    return parse_linkedin_post_json_ld(html, fallback_url=post_url), None
+    return parse_linkedin_post_json_ld(html, fallback_url=validated_url), None
 
 
 def _parse_iso_datetime(value: Any) -> datetime | None:
@@ -554,17 +660,77 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
         results = web.get("results") or []
         return [item for item in results if isinstance(item, dict)]
 
+    async def _get_public_post_following_linkedin_redirects(
+        self,
+        http_client: httpx.AsyncClient,
+        start_url: str,
+        *,
+        headers: dict[str, str],
+    ) -> tuple[httpx.Response | None, str | None, bool]:
+        """GET a LinkedIn post URL while manually validating every redirect hop."""
+        current_url = start_url
+        for hop in range(_MAX_PUBLIC_POST_REDIRECTS + 1):
+            response = await http_client.get(
+                current_url,
+                headers=headers,
+                follow_redirects=False,
+                timeout=self.timeout_s,
+            )
+            if response.status_code not in _REDIRECT_STATUS_CODES:
+                return response, None, False
+
+            location = response.headers.get("location")
+            if not location or not location.strip():
+                return response, None, False
+
+            next_url = urljoin(current_url, location.strip())
+            try:
+                next_url = validate_linkedin_post_url(next_url)
+            except ValueError:
+                logger.warning(
+                    "Blocked disallowed redirect during LinkedIn post hydration: from=%s to=%s",
+                    current_url,
+                    next_url,
+                )
+                return None, "disallowed_redirect_url", True
+
+            blocked_redirect, redirect_reason = is_linkedin_post_blocked(
+                response.status_code,
+                next_url,
+                "",
+            )
+            if blocked_redirect:
+                return None, redirect_reason, False
+
+            if hop >= _MAX_PUBLIC_POST_REDIRECTS:
+                return None, "too_many_redirects", False
+
+            current_url = next_url
+
+        return None, "too_many_redirects", False
+
     async def fetch_public_post_json_ld(
         self,
         post_url: str,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Fetch a public LinkedIn ``/posts/`` page via standard ``httpx`` + proxy runtime.
 
-        Quarantines burned leases immediately on strike 1 (403/429/999 or authwall),
-        retries bounded attempts on fresh leases, and if still blocked falls back to
-        an already-open verified operator browser in ``LiveBrowserRegistry`` when present.
-        Returns ``(parsed_json_ld_dict, blocked_reason)``. Never bypasses authwalls.
+        Validates that the initial URL and every redirect target remain strictly on
+        ``https://[*.]linkedin.com[:443]`` before issuing HTTP requests or falling back
+        to a live browser over CDP. Quarantines burned leases immediately on strike 1
+        (403/429/999 or authwall), retries bounded attempts on fresh leases, and if
+        still blocked falls back to an already-open verified operator browser in
+        ``LiveBrowserRegistry`` when present. Returns ``(parsed_json_ld_dict, blocked_reason)``.
         """
+        try:
+            validated_url = validate_linkedin_post_url(post_url)
+        except ValueError:
+            logger.warning(
+                "Rejected disallowed URL for LinkedIn public post hydration: %s",
+                post_url,
+            )
+            return None, "disallowed_url"
+
         headers = self.proxy_runtime.merge_request_headers(
             dict(_STANDARD_PUBLIC_HEADERS)
         )
@@ -578,7 +744,7 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                     "Public LinkedIn post proxy pool exhausted (attempt=%s/%s url=%s error=%s)",
                     attempt,
                     self.max_attempts,
-                    post_url,
+                    validated_url,
                     type(exc).__name__,
                 )
                 last_reason = last_reason or f"proxy_pool_exhausted:{type(exc).__name__}"
@@ -586,20 +752,31 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
 
             try:
                 if self._post_http_client is not None:
-                    response = await self._post_http_client.get(
-                        post_url,
+                    (
+                        response,
+                        redirect_error,
+                        terminal_disallowed,
+                    ) = await self._get_public_post_following_linkedin_redirects(
+                        self._post_http_client,
+                        validated_url,
                         headers=headers,
-                        follow_redirects=True,
-                        timeout=self.timeout_s,
                     )
                 else:
                     client_kwargs = self.proxy_runtime.build_httpx_client_kwargs(lease)
                     async with httpx.AsyncClient(
-                        follow_redirects=True,
+                        follow_redirects=False,
                         timeout=self.timeout_s,
                         **client_kwargs,
                     ) as http_client:
-                        response = await http_client.get(post_url, headers=headers)
+                        (
+                            response,
+                            redirect_error,
+                            terminal_disallowed,
+                        ) = await self._get_public_post_following_linkedin_redirects(
+                            http_client,
+                            validated_url,
+                            headers=headers,
+                        )
             except httpx.HTTPError as exc:
                 await self.proxy_runtime.report_network_failure(
                     stage="detail", lease=lease
@@ -609,11 +786,30 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                     "Public LinkedIn post network error attempt=%s/%s url=%s error=%s",
                     attempt,
                     self.max_attempts,
-                    post_url,
+                    validated_url,
                     type(exc).__name__,
                 )
                 if attempt < self.max_attempts:
                     continue
+                break
+
+            if terminal_disallowed:
+                return None, redirect_error or "disallowed_redirect_url"
+
+            if response is None:
+                last_reason = redirect_error or "redirect_error"
+                if redirect_error == "authwall":
+                    await self.proxy_runtime.report_challenge(
+                        stage="detail",
+                        lease=lease,
+                        immediate=True,
+                    )
+                    if (
+                        attempt < self.max_attempts
+                        and lease is not None
+                        and bool(lease.identity)
+                    ):
+                        continue
                 break
 
             blocked, reason = is_linkedin_post_blocked(
@@ -640,7 +836,7 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                     "Public LinkedIn post blocked cleanly (no bypass): attempt=%s/%s url=%s status=%s reason=%s",
                     attempt,
                     self.max_attempts,
-                    post_url,
+                    validated_url,
                     response.status_code,
                     reason,
                 )
@@ -666,18 +862,22 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                 break
 
             await self.proxy_runtime.report_success(stage="detail", lease=lease)
-            parsed = parse_linkedin_post_json_ld(response.text, fallback_url=post_url)
+            parsed = parse_linkedin_post_json_ld(
+                response.text, fallback_url=validated_url
+            )
             parsed["_hydration_mode"] = "public_json_ld"
             return parsed, None
 
         # Compliant fallback: if operator already has a live verified LinkedIn browser open, hydrate via CDP.
         if self._cdp_post_fetcher is not None:
-            cdp_result = self._cdp_post_fetcher(post_url)
+            cdp_result = self._cdp_post_fetcher(validated_url)
             if inspect.isawaitable(cdp_result):
                 cdp_result = await cdp_result
             cdp_parsed, _cdp_err = cdp_result
         else:
-            cdp_parsed, _cdp_err = await fetch_public_post_via_live_browser(post_url)
+            cdp_parsed, _cdp_err = await fetch_public_post_via_live_browser(
+                validated_url
+            )
         if cdp_parsed is not None:
             cdp_parsed["_hydration_mode"] = "live_browser_cdp"
             return cdp_parsed, None
@@ -982,6 +1182,8 @@ __all__ = [
     "SerperBraveSerpProvider",
     "build_post_discovery_provider",
     "extract_activity_urn",
+    "is_allowed_linkedin_post_url",
     "is_linkedin_post_blocked",
     "parse_linkedin_post_json_ld",
+    "validate_linkedin_post_url",
 ]
