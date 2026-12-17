@@ -10,7 +10,10 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { Badge, Button, Input, NativeSelect, TechnicalDetails } from '@/components/ui';
+import {
+  Badge, Button, Input, NativeSelect, Sheet, SheetContent, SheetTitle, TechnicalDetails,
+} from '@/components/ui';
+import { useMediaQuery } from '@/lib/useMediaQuery';
 import { cn } from '@/lib/utils';
 import type { JobsRouteSearch } from '@/router';
 import { JobDetailPane } from './JobDetailPane';
@@ -110,7 +113,14 @@ export function JobsWorkspace() {
   const draftFiltersRef = React.useRef<JobsFilterState>(initialFilters);
   const appliedFiltersRef = React.useRef<JobsFilterState>(initialFilters);
   const [page, setPage] = React.useState(1);
-  const [railOpen, setRailOpen] = React.useState(true);
+  const compactFilters = useMediaQuery('(width < 64rem)');
+  const compactDetail = useMediaQuery('(width < 80rem)');
+  const [desktopRailOpen, setDesktopRailOpen] = React.useState(true);
+  const [filterSheetOpen, setFilterSheetOpen] = React.useState(false);
+  const railOpen = compactFilters ? filterSheetOpen : desktopRailOpen;
+  const [savedPreview, setSavedPreview] = React.useState(false);
+  const lastOption = React.useRef<HTMLElement | null>(null);
+  const filterButton = React.useRef<HTMLButtonElement | null>(null);
   const [selectedJobId, setSelectedJobId] = React.useState<string | null>(
     routeSearch.job_id ?? null,
   );
@@ -171,6 +181,8 @@ export function JobsWorkspace() {
     (nextFilters: JobsFilterState) => {
       appliedFiltersRef.current = nextFilters;
       setAppliedFilters(nextFilters);
+      setFilterSheetOpen(false);
+      setSavedPreview(false);
       setPage(1);
       setPinnedJobId(null);
       if (hasActiveFilters(nextFilters)) {
@@ -248,7 +260,11 @@ export function JobsWorkspace() {
 
   // Sync direct /jobs?job_id=<new> navigation even when filter params are unchanged
   React.useEffect(() => {
-    if (!routeSearch.job_id) return;
+    if (!routeSearch.job_id) {
+      setPinnedJobId(null);
+      return;
+    }
+    setSavedPreview(false);
     setSelectedJobId(routeSearch.job_id);
     setPinnedJobId(routeSearch.job_id);
   }, [routeSearch.job_id]);
@@ -342,12 +358,19 @@ export function JobsWorkspace() {
   const handleSelectJob = React.useCallback((job: JobListItem) => {
     setPinnedJobId(null);
     setSelectedJobId(job.id);
-  }, []);
+    if (compactDetail) {
+      lastOption.current = document.activeElement as HTMLElement | null;
+      syncRouteSearch(appliedFiltersRef.current, { job_id: job.id }, { replace: false });
+    }
+  }, [compactDetail, syncRouteSearch]);
 
   const handleSelectJobById = React.useCallback((jobId: string) => {
     setSelectedJobId(jobId);
     setPinnedJobId(jobId);
-  }, []);
+    if (compactDetail) {
+      syncRouteSearch(appliedFiltersRef.current, { job_id: jobId });
+    }
+  }, [compactDetail, syncRouteSearch]);
 
   const handleToggleSkillFilter = React.useCallback(
     (skillId: string) => {
@@ -411,6 +434,7 @@ export function JobsWorkspace() {
     if (savedJob?.id) {
       setSelectedJobId(savedJob.id);
       setPinnedJobId(savedJob.id);
+      if (compactDetail) setSavedPreview(true);
     }
   };
 
@@ -642,23 +666,65 @@ export function JobsWorkspace() {
     updateAppliedChip,
   ]);
 
+  const filterRail = (
+    <JobsFacetRail
+      filters={effectiveFacetFilters}
+      facets={facets}
+      filterMeta={filterMetaQuery.data}
+      industryCatalog={industryCatalog}
+      industryOptions={industryOptions}
+      skillOptions={skillOptions}
+      savedSearches={savedSearches}
+      recentSearches={recentSearches}
+      hasUnappliedChanges={hasUnappliedChanges}
+      pendingChangeCount={pendingChangeCount}
+      hasAppliedFilters={hasActiveFilters(appliedFilters)}
+      onChangeDraft={updateDraft}
+      onApplyFilters={flushSearchNow}
+      onResetFilters={handleResetFilters}
+      onSaveSearch={handleSaveSearch}
+      onDeleteSavedSearch={handleDeleteSavedSearch}
+      onExecuteSavedSearch={handleExecuteSavedSearch}
+    />
+  );
+
+  const detailPane = (
+    <JobDetailPane
+      selectedJobId={effectiveSelectedJobId}
+      selectedSummary={selectedSummary}
+      activeSkillIds={appliedFilters.skillIds}
+      industryCatalog={industryCatalog}
+      searchRequestId={searchRequestId}
+      onFilterByCompany={handleFilterByCompany}
+      onNavigateToCompany={handleNavigateToCompany}
+      onToggleSkillFilter={handleToggleSkillFilter}
+      onSelectJobById={handleSelectJobById}
+      onEditJob={handleOpenEditDrawer}
+    />
+  );
+
   return (
     <div className="flex flex-col gap-3.5">
+      <h1 className="sr-only">Jobs</h1>
       {/* Top Sticky Search Bar */}
       <header className="sticky top-0 z-20 flex flex-col gap-2.5 rounded-lg border border-border-subtle bg-surface-1/95 p-3 backdrop-blur">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-[1.12fr_1fr_1fr] items-center gap-2 sm:flex sm:flex-wrap">
           <Button
             variant="secondary"
             size="sm"
             aria-label={railOpen ? 'Collapse filters' : 'Expand filters'}
             aria-expanded={railOpen}
-            onClick={() => setRailOpen((prev) => !prev)}
-            className="h-9 min-h-9 shrink-0 gap-1.5"
+            ref={filterButton}
+            onClick={() => {
+              if (compactFilters) setFilterSheetOpen(true);
+              else setDesktopRailOpen((prev) => !prev);
+            }}
+            className="h-9 min-h-9 shrink-0 gap-1.5 max-sm:order-last max-sm:px-1"
           >
             {railOpen ? (
-              <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+              <PanelLeftClose className="hidden h-4 w-4 sm:block" aria-hidden="true" />
             ) : (
-              <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+              <PanelLeftOpen className="hidden h-4 w-4 sm:block" aria-hidden="true" />
             )}
             <span>Filters</span>
             {activeFacetCount > 0 && (
@@ -674,7 +740,7 @@ export function JobsWorkspace() {
               event.preventDefault();
               flushSearchNow();
             }}
-            className="flex min-w-[240px] flex-1 items-center gap-1.5"
+            className="col-span-3 flex min-w-0 flex-1 basis-[235px] items-center gap-1.5"
           >
             <div className="relative flex min-w-0 flex-1 items-center">
               <Search
@@ -683,7 +749,7 @@ export function JobsWorkspace() {
               />
               <Input
                 aria-label="Search jobs"
-                placeholder="Search title, company, or description (EN / 中文)..."
+                placeholder={compactFilters ? 'Search jobs' : 'Search title, company, or description (EN / 中文)...'}
                 value={draftFilters.q}
                 onChange={(event) => updateDraft({ q: event.target.value })}
                 className="pr-8 pl-9"
@@ -739,9 +805,10 @@ export function JobsWorkspace() {
             )}
           </form>
 
-          <div className="w-[116px] shrink-0">
+          <div className="min-w-0 shrink-0 sm:w-[116px]">
             <NativeSelect
               aria-label="Retrieval mode"
+              className="max-sm:pl-1.5 max-sm:pr-6 max-sm:text-xs"
               value={draftFilters.retrievalMode}
               onChange={(event) =>
                 updateImmediate({
@@ -757,7 +824,7 @@ export function JobsWorkspace() {
             </NativeSelect>
           </div>
 
-          <div className="min-w-[168px] flex-1 shrink-0 sm:w-[180px] sm:flex-initial">
+          <div className="col-span-2 min-w-0 shrink-0 sm:w-[180px]">
             <NativeSelect
               aria-label="Sort by"
               value={draftFilters.sortBy}
@@ -778,14 +845,15 @@ export function JobsWorkspace() {
           <Button
             variant="secondary"
             size="md"
+            className="max-sm:order-last max-sm:gap-1 max-sm:px-1 max-sm:text-xs"
             disabled={isExporting}
             onClick={() => void handleExportCsv()}
           >
-            <Download className="h-4 w-4" aria-hidden="true" />
+            <Download className="hidden h-4 w-4 min-[380px]:block" aria-hidden="true" />
             {isExporting ? 'Exporting...' : 'Export CSV'}
           </Button>
 
-          <Button variant="primary" size="md" onClick={handleOpenAddDrawer}>
+          <Button variant="primary" size="md" className="max-sm:order-last max-sm:gap-1 max-sm:px-1 max-sm:text-xs" onClick={handleOpenAddDrawer}>
             <Plus className="h-4 w-4" aria-hidden="true" />
             Add Job
           </Button>
@@ -868,27 +936,22 @@ export function JobsWorkspace() {
 
       {/* Master-Detail Explorer Body */}
       <div className="flex flex-col gap-3.5 lg:flex-row lg:items-start">
-        {railOpen && (
-          <JobsFacetRail
-            filters={effectiveFacetFilters}
-            facets={facets}
-            filterMeta={filterMetaQuery.data}
-            industryCatalog={industryCatalog}
-            industryOptions={industryOptions}
-            skillOptions={skillOptions}
-            savedSearches={savedSearches}
-            recentSearches={recentSearches}
-            hasUnappliedChanges={hasUnappliedChanges}
-            pendingChangeCount={pendingChangeCount}
-            hasAppliedFilters={hasActiveFilters(appliedFilters)}
-            onChangeDraft={updateDraft}
-            onApplyFilters={flushSearchNow}
-            onResetFilters={handleResetFilters}
-            onSaveSearch={handleSaveSearch}
-            onDeleteSavedSearch={handleDeleteSavedSearch}
-            onExecuteSavedSearch={handleExecuteSavedSearch}
-          />
-        )}
+        {compactFilters ? (
+          <Sheet open={filterSheetOpen} onOpenChange={setFilterSheetOpen}>
+            <SheetContent
+              side="left"
+              aria-describedby={undefined}
+              className="gap-2 p-0 pt-5"
+              onCloseAutoFocus={(event) => {
+                event.preventDefault();
+                filterButton.current?.focus({ preventScroll: true });
+              }}
+            >
+              <SheetTitle className="mb-2 px-4 text-sm">Job filters</SheetTitle>
+              <div className="min-h-0 flex-1 overflow-y-auto">{filterRail}</div>
+            </SheetContent>
+          </Sheet>
+        ) : railOpen && filterRail}
 
         <JobsVirtualList
           jobs={jobs}
@@ -906,18 +969,34 @@ export function JobsWorkspace() {
           onResetFilters={handleResetFilters}
         />
 
-        <JobDetailPane
-          selectedJobId={effectiveSelectedJobId}
-          selectedSummary={selectedSummary}
-          activeSkillIds={appliedFilters.skillIds}
-          industryCatalog={industryCatalog}
-          searchRequestId={searchRequestId}
-          onFilterByCompany={handleFilterByCompany}
-          onNavigateToCompany={handleNavigateToCompany}
-          onToggleSkillFilter={handleToggleSkillFilter}
-          onSelectJobById={handleSelectJobById}
-          onEditJob={handleOpenEditDrawer}
-        />
+        {compactDetail ? (
+          <Sheet
+            open={Boolean(routeSearch.job_id || savedPreview) && !isDrawerOpen}
+            onOpenChange={(open) => {
+              if (!open) {
+                setSavedPreview(false);
+                setPinnedJobId(null);
+                syncRouteSearch(appliedFilters);
+              }
+            }}
+          >
+            <SheetContent
+              aria-describedby={undefined}
+              className="gap-2 p-2 pt-5"
+              onCloseAutoFocus={(event) => {
+                if (lastOption.current?.isConnected) {
+                  event.preventDefault();
+                  lastOption.current.focus({ preventScroll: true });
+                }
+              }}
+            >
+              <SheetTitle className="mb-2 px-3 text-sm">Job details</SheetTitle>
+              <div className="flex min-h-0 flex-1 flex-col overflow-y-auto" key={effectiveSelectedJobId}>
+                {detailPane}
+              </div>
+            </SheetContent>
+          </Sheet>
+        ) : detailPane}
       </div>
 
       {/* Slide-over + Add Job / Edit Job Drawer */}

@@ -1,5 +1,7 @@
 import {
   keepPreviousData,
+  type QueryClient,
+  useIsMutating,
   useMutation,
   useQuery,
   useQueryClient,
@@ -11,11 +13,8 @@ import {
   apiFetchJson,
   apiFetchJsonResponse,
 } from '@/api/client';
-import {
-  CAPABILITIES_QUERY_KEY,
-  CAPABILITIES_STALE_TIME_MS,
-  fetchRuntimeCapabilities,
-} from '@/lib/sourceCatalog';
+import { resourceKeys } from '@/api/workspaceQueries';
+export { useProxyPolicyQuery } from '@/api/workspaceQueries';
 import {
   hasActiveOrCancellingRuns,
   isActiveOrCancellingStatus,
@@ -28,7 +27,6 @@ import {
   type AutomationReviewRequest,
   type AutomationUpdateRequest,
   type BrowserReuseStatusResponse,
-  type CapabilitiesFallbackResponse,
   type CloseProfileWindowsResponse,
   type CrawlJobEventsResponse,
   type CrawlJobRecord,
@@ -56,7 +54,6 @@ import {
   type MultiSourceLaunchPreviewResponseV1,
   type OneOffRunRequest,
   type OpenVerificationBrowserResponse,
-  type ProxyPolicyResponse,
   type QueryWithRequestId,
   type ResumeStrategy,
   type SavedAutomationRunRequest,
@@ -277,6 +274,7 @@ export function usePrepareDispatchPlanMutation() {
     unknown,
     OneOffRunRequest | SavedAutomationRunRequest
   >({
+    gcTime: 0,
     mutationFn: async (request) => {
       return (await apiFetchJson(
         apiPath('/dispatch-plans'),
@@ -284,6 +282,13 @@ export function usePrepareDispatchPlanMutation() {
       )) as DispatchPlanPreparation;
     },
   });
+}
+
+function invalidateCrawlState(client: QueryClient) {
+  for (const key of ['runs', 'board', 'multi-source-backlog-summary', 'scraper-pacing']) {
+    void client.invalidateQueries({ queryKey: ['collection', key] });
+  }
+  void client.invalidateQueries({ queryKey: resourceKeys.manualCrawlTasks() });
 }
 
 export function useDispatchPlanMutation() {
@@ -297,6 +302,8 @@ export function useDispatchPlanMutation() {
       confirmationToken?: string | null;
     }
   >({
+    gcTime: 0,
+    retry: false,
     mutationFn: async ({
       planId,
       expectedPlanFingerprint,
@@ -314,12 +321,8 @@ export function useDispatchPlanMutation() {
         ),
       )) as DispatchPlanDispatchResponse;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'runs'] });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
+    onSettled: () => {
+      invalidateCrawlState(queryClient);
     },
   });
 }
@@ -344,6 +347,7 @@ export function useMultiSourceLaunchPreviewMutation() {
     unknown,
     MultiSourceLaunchPreviewRequestV1
   >({
+    gcTime: 0,
     mutationFn: async (request) => {
       return (await apiFetchJson(
         apiPath('/dispatch-plans/multi-source/preview'),
@@ -353,6 +357,12 @@ export function useMultiSourceLaunchPreviewMutation() {
   });
 }
 
+const multiSourceDispatchKey = ['collection', 'multi-source-dispatch'] as const;
+
+export function useMultiSourceDispatchPending() {
+  return useIsMutating({ mutationKey: multiSourceDispatchKey }) > 0;
+}
+
 export function useMultiSourceLaunchDispatchMutation() {
   const queryClient = useQueryClient();
   return useMutation<
@@ -360,21 +370,17 @@ export function useMultiSourceLaunchDispatchMutation() {
     unknown,
     MultiSourceLaunchDispatchRequestV1
   >({
+    mutationKey: multiSourceDispatchKey,
+    gcTime: 0,
+    retry: false,
     mutationFn: async (request) => {
       return (await apiFetchJson(
         apiPath('/dispatch-plans/multi-source/dispatch'),
         jsonRequestInit(request, 'POST', HEAVY_API_TIMEOUT_MS),
       )) as MultiSourceLaunchDispatchResponseV1;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'runs'] });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
+    onSettled: () => {
+      invalidateCrawlState(queryClient);
     },
   });
 }
@@ -424,6 +430,7 @@ export function useCrawlTasksQuery(filters: CrawlTasksFilter) {
       );
     },
     placeholderData: keepPreviousData,
+    refetchOnWindowFocus: true,
     retry: false,
   });
 }
@@ -447,15 +454,15 @@ export function useCrawlTaskDetailQuery(
     },
     refetchInterval: (query) => {
       const detailStatus = query.state.data?.data?.run?.status;
-      const isActive = detailStatus
-        ? isActiveOrCancellingStatus(detailStatus)
-        : pollActive;
+      const isActive = isActiveOrCancellingStatus(detailStatus) ||
+        (pollActive && (!detailStatus || query.state.status === 'error'));
       return resolveCollectionPollInterval(
         isActive,
         query.state.status,
         query.state.errorUpdateCount,
       );
     },
+    refetchOnWindowFocus: true,
     retry: false,
   });
 }
@@ -463,6 +470,7 @@ export function useCrawlTaskDetailQuery(
 export function useCrawlJobEventsQuery(
   crawlJobId: string | null,
   pollActive: boolean,
+  latestSequence: number | null,
 ) {
   return useQuery<CrawlJobEventsResponse>({
     queryKey: ['collection', 'runs', 'events', crawlJobId],
@@ -470,14 +478,18 @@ export function useCrawlJobEventsQuery(
     queryFn: async ({ signal }) => {
       return (await apiFetchJson(
         apiPath(
-          `/crawl-jobs/${encodeURIComponent(crawlJobId as string)}/events?limit=100`,
+          `/crawl-jobs/${encodeURIComponent(crawlJobId as string)}/events?limit=100&view=summary`,
         ),
         { signal },
       )) as CrawlJobEventsResponse;
     },
     refetchInterval: (query) =>
       resolveCollectionPollInterval(
-        pollActive,
+        pollActive && (
+          latestSequence == null ||
+          query.state.status === 'error' ||
+          (query.state.data?.events.at(-1)?.sequence_no ?? 0) < latestSequence
+        ),
         query.state.status,
         query.state.errorUpdateCount,
       ),
@@ -516,8 +528,7 @@ export function useCancelCrawlJobMutation() {
       )) as CrawlJobRecord;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'runs'] });
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
+      invalidateCrawlState(queryClient);
     },
   });
 }
@@ -536,8 +547,7 @@ export function useResumeCrawlJobMutation() {
       )) as CrawlJobRecord;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'runs'] });
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
+      invalidateCrawlState(queryClient);
     },
   });
 }
@@ -554,8 +564,7 @@ export function useResetBrowserProfileMutation() {
       )) as Record<string, unknown>;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'runs'] });
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
+      invalidateCrawlState(queryClient);
     },
   });
 }
@@ -579,8 +588,7 @@ export function useDismissFailedAttentionMutation() {
       )) as DismissFailedAttentionResponse;
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'runs'] });
-      void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
+      invalidateCrawlState(queryClient);
     },
   });
 }
@@ -740,9 +748,18 @@ export function useCloseProfileWindowsMutation() {
 // Tab 3: Keywords (OfferToday & LinkedIn)
 // ---------------------------------------------------------------------------
 
+const keywordPackKey = (source: KeywordSourceSite) => ['collection', 'keywords', source] as const;
+
+async function refreshKeywordPack(client: QueryClient, source: KeywordSourceSite) {
+  await Promise.all([
+    client.invalidateQueries({ queryKey: keywordPackKey(source) }),
+    client.invalidateQueries({ queryKey: ['collection', 'board', source] }),
+  ]);
+}
+
 export function useKeywordPacksQuery(source: KeywordSourceSite) {
   return useQuery<KeywordPackList>({
-    queryKey: ['collection', 'keywords', source],
+    queryKey: keywordPackKey(source),
     queryFn: async ({ signal }) => {
       return (await apiFetchJson(apiPath(keywordPackBasePath(source)), {
         signal,
@@ -761,11 +778,7 @@ export function useCreateKeywordEntryMutation(source: KeywordSourceSite) {
         jsonRequestInit(payload, 'POST'),
       )) as KeywordInlineMutation;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'keywords', source],
-      });
-    },
+    onSuccess: () => refreshKeywordPack(queryClient, source),
   });
 }
 
@@ -784,11 +797,7 @@ export function useUpdateKeywordEntryMutation(source: KeywordSourceSite) {
         jsonRequestInit(payload, 'PATCH'),
       )) as KeywordInlineMutation;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'keywords', source],
-      });
-    },
+    onSuccess: () => refreshKeywordPack(queryClient, source),
   });
 }
 
@@ -803,11 +812,7 @@ export function useDeleteKeywordEntryMutation(source: KeywordSourceSite) {
         { method: 'DELETE' },
       )) as KeywordInlineMutation;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'keywords', source],
-      });
-    },
+    onSuccess: () => refreshKeywordPack(queryClient, source),
   });
 }
 
@@ -841,6 +846,7 @@ export async function downloadKeywordPackCsv(
 
 export function usePreviewKeywordCsvMutation(source: KeywordSourceSite) {
   return useMutation<KeywordCsvPreview, unknown, string>({
+    gcTime: 0,
     mutationFn: async (csvContent) => {
       return (await apiFetchJson(
         apiPath(`${keywordPackBasePath(source)}/csv/preview`),
@@ -857,6 +863,7 @@ export function useConfirmKeywordCsvMutation(source: KeywordSourceSite) {
     unknown,
     { confirmationToken: string; csvHash: string }
   >({
+    gcTime: 0,
     mutationFn: async ({ confirmationToken, csvHash }) => {
       return (await apiFetchJson(
         apiPath(`${keywordPackBasePath(source)}/csv/confirm`),
@@ -873,11 +880,7 @@ export function useConfirmKeywordCsvMutation(source: KeywordSourceSite) {
         } as RequestInit,
       )) as KeywordCsvConfirm;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'keywords', source],
-      });
-    },
+    onSuccess: () => refreshKeywordPack(queryClient, source),
   });
 }
 
@@ -885,9 +888,26 @@ export function useConfirmKeywordCsvMutation(source: KeywordSourceSite) {
 // Tab 4: Pacing & Proxy Policy
 // ---------------------------------------------------------------------------
 
+const pacingKey = ['collection', 'scraper-pacing'] as const;
+
+function updatePacingCache(
+  client: QueryClient,
+  saved: ScraperPacingSettingsListResponse | ScraperPacingSettings | GlobalBrowserWorkerBudgetResponse,
+) {
+  client.setQueryData<ScraperPacingSettingsListResponse>(pacingKey, (current) => {
+    if ('items' in saved) return saved;
+    if (!current) return current;
+    if (!('source_site' in saved)) return { ...current, ...saved };
+    const items = current.items.filter((row) => row.source_site !== saved.source_site);
+    return { ...current, items: [...items, saved] };
+  });
+  void client.invalidateQueries({ queryKey: pacingKey });
+  void client.invalidateQueries({ queryKey: ['collection', 'multi-source-backlog-summary'] });
+}
+
 export function useScraperPacingQuery() {
   return useQuery<ScraperPacingSettingsListResponse>({
-    queryKey: ['collection', 'scraper-pacing'],
+    queryKey: pacingKey,
     queryFn: async ({ signal }) => {
       return (await apiFetchJson(apiPath('/settings/scraper-pacing'), {
         signal,
@@ -910,14 +930,7 @@ export function useUpdateScraperPacingMutation() {
         jsonRequestInit(payload, 'PUT'),
       )) as ScraperPacingSettings;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
-    },
+    onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
 
@@ -932,14 +945,7 @@ export function useResetScraperPacingMutation() {
         jsonRequestInit({}, 'POST'),
       )) as ScraperPacingSettings;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
-    },
+    onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
 
@@ -956,14 +962,7 @@ export function useUpdateGlobalBrowserBudgetMutation() {
         jsonRequestInit(payload, 'PUT'),
       )) as GlobalBrowserWorkerBudgetResponse;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
-    },
+    onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
 
@@ -976,14 +975,7 @@ export function useApplyAllPolitePacingMutation() {
         jsonRequestInit({}, 'POST'),
       )) as ScraperPacingSettingsListResponse;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
-    },
+    onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
 
@@ -998,14 +990,7 @@ export function useApplySourcePolitePacingMutation() {
         jsonRequestInit({}, 'POST'),
       )) as ScraperPacingSettings;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
-    },
+    onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
 
@@ -1018,14 +1003,7 @@ export function useApplyAllBalancedPacingMutation() {
         jsonRequestInit({}, 'POST'),
       )) as ScraperPacingSettingsListResponse;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
-    },
+    onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
 
@@ -1040,47 +1018,6 @@ export function useApplySourceBalancedPacingMutation() {
         jsonRequestInit({}, 'POST'),
       )) as ScraperPacingSettings;
     },
-    onSuccess: () => {
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'scraper-pacing'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['collection', 'multi-source-backlog-summary'],
-      });
-    },
-  });
-}
-
-export function useProxyPolicyQuery() {
-  const queryClient = useQueryClient();
-
-  return useQuery<ProxyPolicyResponse>({
-    queryKey: ['collection', 'proxy-policy'],
-    queryFn: async ({ signal }) => {
-      try {
-        const direct = (await apiFetchJson(
-          apiPath('/settings/proxy-policy'),
-          { signal },
-        )) as ProxyPolicyResponse | null;
-        if (direct && typeof direct === 'object' && direct.sources) {
-          return direct;
-        }
-      } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
-          throw error;
-        }
-        // Fallback to shared /api/capabilities when /api/settings/proxy-policy is unavailable
-      }
-      const capabilities = (await queryClient.fetchQuery({
-        queryKey: CAPABILITIES_QUERY_KEY,
-        queryFn: ({ signal: capSignal }) => fetchRuntimeCapabilities(capSignal),
-        staleTime: CAPABILITIES_STALE_TIME_MS,
-      })) as CapabilitiesFallbackResponse | null;
-      if (capabilities?.proxy_policy && capabilities.proxy_policy.sources) {
-        return capabilities.proxy_policy;
-      }
-      throw new Error('Proxy policy information is unavailable.');
-    },
-    retry: false,
+    onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }

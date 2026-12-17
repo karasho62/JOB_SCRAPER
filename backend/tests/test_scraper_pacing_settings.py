@@ -1,6 +1,4 @@
 import pytest
-from types import SimpleNamespace
-from unittest.mock import MagicMock
 from pydantic import ValidationError
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -103,18 +101,22 @@ def test_schema_rejects_unknown_fields():
         )
 
 
-def test_active_manual_detail_count_ignores_listing_payloads():
-    db = MagicMock()
-    db.query.return_value.filter.return_value.all.return_value = [
-        SimpleNamespace(request_payload={"crawl_phase": "detail"}),
-        SimpleNamespace(request_payload={"crawl_phase": "listing"}),
-        SimpleNamespace(request_payload={"crawl_phase": "DETAIL"}),
-        SimpleNamespace(request_payload={}),
-    ]
+def test_active_manual_detail_count_ignores_listing_payloads(db):
+    from app.models.crawl_job import CrawlJob
 
-    count = CrawlJobRepository().count_active_manual_detail_jobs(
-        db,
-        statuses=frozenset({"running", "cancelling"}),
-    )
-
-    assert count == 2
+    CrawlJob.__table__.create(db.get_bind())
+    for payload in ({"crawl_phase": "detail"}, {"crawl_phase": "listing"}, {"crawl_phase": "DETAIL"}, {}):
+        db.add(CrawlJob(
+            source_site="jobsdb", trigger_type="manual", status="running",
+            request_payload={**payload, "snapshot": "x" * 128_000},
+        ))
+    db.commit()
+    db.expunge_all()
+    repository = CrawlJobRepository()
+    statuses = {"running", "cancelling"}
+    assert repository.count_active_manual_detail_jobs(db, statuses=statuses) == 2
+    counts, conflicts = repository.active_counts_and_detail_conflicts(db, statuses=statuses)
+    assert counts == {"jobsdb": 4} and not db.identity_map
+    matching = repository.list_active_manual_detail_jobs_for_update(db, source_site="jobsdb", statuses=statuses)
+    assert len(matching) == 2 and conflicts["jobsdb"] in {job.id for job in matching}
+    assert all("request_payload" not in job.__dict__ for job in matching)

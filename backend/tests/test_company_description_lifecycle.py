@@ -1,5 +1,8 @@
 """Company description status and run contracts through HTTP and PostgreSQL."""
 
+import asyncio
+import csv
+from io import StringIO
 from datetime import datetime, timedelta
 import os
 import uuid
@@ -11,14 +14,16 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
-from app.api import companies as companies_api
+from app.api import companies as companies_api, jobs as jobs_api
 from app.database import Base, get_db
-from app.models import Company, CompanyEnrichmentRun, CompanyEnrichmentRunItem, Job
+from app.models import CanonicalEmployer, Company, CompanyEnrichmentRun, CompanyEnrichmentRunItem, Job
 from app.models.app_runtime_settings import AppRuntimeSettings
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.company_enrichment_run_service import CompanyEnrichmentRunService
 from app.services.company_enrichment_service import CompanyEnrichmentService
 from app.services import company_enrichment_service
+from app.workflows.enrichment_flows import canonical_employer_enrichment_flow, poll_batch_enrichment_runs_flow
+from app.workflows.prefect_runtime import PrefectOrchestrator, PrefectTriggerResult
 
 
 @pytest.fixture
@@ -46,13 +51,24 @@ def company_database():
 def company_client(company_database, monkeypatch):
     app = FastAPI()
     app.include_router(companies_api.router, prefix="/api")
+    app.include_router(jobs_api.router, prefix="/api")
 
     def session():
         with company_database() as db:
             yield db
 
+    def dispatch_locally(_orchestrator, run_id, *, execution_mode):
+        # Exercise the actual worker and its independent transaction without a
+        # network Prefect deployment. The request has already committed the run.
+        asyncio.run(canonical_employer_enrichment_flow.fn(
+            run_id, execution_mode=execution_mode, session_factory=company_database,
+        ))
+        return PrefectTriggerResult(triggered=True, flow_run_id=str(uuid.uuid4()))
+
     app.dependency_overrides[get_db] = session
-    monkeypatch.setattr(companies_api, "SessionLocal", company_database)
+    monkeypatch.setattr(
+        PrefectOrchestrator, "trigger_company_enrichment_flow", dispatch_locally
+    )
     monkeypatch.setattr(company_enrichment_service, "SessionLocal", company_database)
     monkeypatch.setattr(
         companies_api, "ensure_profile_runtime_ready", lambda _scope: None
@@ -653,3 +669,142 @@ def test_regenerate_excludes_blank_descriptions_and_legacy_generate_skips_ready(
     assert legacy.json()["processed_count"] == 1
     assert legacy.json()["companies"][0]["company_id"] == missing
     assert len(llm.calls) == 2
+
+
+def _linked_companies(factory, description=None):
+    with factory() as db:
+        employer = CanonicalEmployer(
+            canonical_name="Shared Platform Ltd", normalized_key="shared platform",
+            ai_description=description,
+        )
+        db.add(employer)
+        db.flush()
+        linked = [
+            Company(
+                company_id=f"{site}:101", source_site=site, source_company_id="101",
+                name=f"{site} subsidiary", canonical_employer_id=employer.id,
+                created_at=datetime(2026, 1, day),
+            )
+            for day, site in enumerate(("jobsdb", "jobstreet_sg"), 1)
+        ]
+        db.add_all(linked)
+        db.flush()
+        job = Job(
+            job_id="jobsdb:501", company_id=linked[0].id, source_site="jobsdb",
+            source_job_id="501", title="Platform Engineer", description="Build services",
+        )
+        db.add(job)
+        db.commit()
+        return employer.id, linked[0].id, linked[1].id, job.id
+
+
+def test_shared_description_pagination_lookup_job_detail_export_and_selection(
+    company_client, company_database,
+):
+    description = "One shared profile for both markets."
+    employer_id, hk, sg, job_id = _linked_companies(company_database, description)
+    independent = store_company(company_database, "Independent", None)
+    pages = [
+        company_client.get(
+            "/api/companies", params={"status": "all", "page": page, "page_size": 1},
+        ).json()
+        for page in (1, 2, 3)
+    ]
+    assert all(page["total"] == 2 and page["total_pages"] == 2 for page in pages)
+    assert pages[0]["items"][0]["id"] == independent
+    assert pages[2]["items"] == []
+    grouped, = pages[1]["items"]
+    assert grouped["canonical_employer_id"] == str(employer_id)
+    assert grouped["ai_description"] == description
+    assert {row["id"] for row in grouped["linked_companies"]} == {str(hk), str(sg)}
+    for label in ("Shared Platform", "jobsdb subsidiary", "jobstreet_sg subsidiary"):
+        response = company_client.get("/api/companies", params={"q": label, "status": "ready"})
+        assert response.json()["items"] == [grouped]
+    detail = company_client.get(f"/api/jobs/{job_id}")
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["company_ai_description"] == description
+    export = company_client.post("/api/jobs/search/export", json={
+        "scope": {"layers": [{"client_id": "all"}]}, "include_facets": False,
+    })
+    assert export.status_code == 200, export.text
+    row, = list(csv.DictReader(StringIO(export.text)))
+    assert row["company_ai_description"] == description
+    with company_database() as db:
+        service = CompanyEnrichmentRunService(db)
+        assert db.get(Job, job_id).company_ai_description == description
+        pending = service.create_pending_run(requested_limit=100)
+        assert [str(item.company_id) for item in pending.items] == [independent]
+        refresh = service.create_pending_run(mode="regenerate_existing", requested_limit=100)
+        only, = refresh.items
+        assert only.canonical_employer_id == employer_id
+        assert only.company_id in {hk, sg}
+        assert service.list_run_items_or_none(refresh.id, company_ids=[sg]) == [only]
+        assert service.list_run_items_or_none(refresh.id, company_ids=[hk]) == [only]
+
+
+@pytest.mark.parametrize("relink", [False, True])
+async def test_provider_batch_retains_employer_and_ignores_duplicate_results(
+    company_database, monkeypatch, relink,
+):
+    employer_id, hk, sg, _ = _linked_companies(company_database)
+    with company_database() as db:
+        service = CompanyEnrichmentRunService(db)
+        run = service.create_pending_run(
+            company_ids=[str(hk), str(sg), str(hk)], requested_limit=10, execution_mode="batch",
+        )
+        db.commit()
+        assert run.total_items == run.pending_items == 1
+        assert run.items[0].canonical_employer_id == employer_id
+        run_id = run.id
+
+    class Adapter:
+        async def submit_batch(self, batch_items, **kwargs):
+            batch_item, = batch_items
+            assert batch_item.custom_id == str(employer_id)
+            assert batch_item.metadata["company_id"] == str(hk)
+            return {"provider_batch_id": "isolated-batch"}
+
+        async def poll_batch(self, batch_id):
+            assert batch_id == "isolated-batch"
+            return {
+                "status": "completed",
+                "results": [
+                    {"custom_id": str(employer_id), "parsed_output": {"ai_description": text}}
+                    for text in ("Shared platform business.", "Duplicate result must not replace it.")
+                ],
+            }
+
+    adapter = Adapter()
+    monkeypatch.setattr(
+        CompanyEnrichmentService, "_sync_linked_company_jobs_best_effort", lambda *_: None
+    )
+    submitted = await canonical_employer_enrichment_flow.fn(
+        run_id, execution_mode="batch", session_factory=company_database, batch_adapter=adapter,
+    )
+    assert submitted["submitted_items"] == 1
+    if relink:
+        with company_database() as db:
+            new_owner = CanonicalEmployer(canonical_name="Other", normalized_key="other")
+            db.add(new_owner)
+            db.flush()
+            db.get(Company, hk).canonical_employer_id = new_owner.id
+            db.commit()
+
+    await poll_batch_enrichment_runs_flow.fn(
+        session_factory=company_database, company_batch_adapter=adapter,
+    )
+    with company_database() as db:
+        saved = db.get(CompanyEnrichmentRun, run_id)
+        if relink:
+            assert saved.status == "failed"
+            assert all(company.ai_description is None for company in db.query(Company))
+            assert all(owner.ai_description is None for owner in db.query(CanonicalEmployer))
+            retry = CompanyEnrichmentRunService(db).create_retry_run_from_failed_items(run_id)
+            only, = retry.items
+            assert only.canonical_employer_id == employer_id
+            assert only.company_id == sg
+        else:
+            assert saved.status == "completed"
+            assert saved.completed_items == 1
+            assert db.get(CanonicalEmployer, employer_id).ai_description == "Shared platform business."
+            assert db.get(Company, hk).ai_description == db.get(Company, sg).ai_description

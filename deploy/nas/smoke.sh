@@ -92,18 +92,12 @@ for cname in postgres-db meilisearch prefect-server backend-api web-gateway; do
   fi
 done
 
-# 2. Worker containers running
+# 2. Worker containers healthy and polling
 for svc in prefect-worker-default prefect-worker-crawler; do
-  cid="$(docker compose "${COMPOSE_ARGS[@]}" ps -q "$svc" 2>/dev/null | head -n 1 || true)"
-  if [[ -z "$cid" ]]; then
-    fail "worker service ${svc} container not found"
+  if nas_worker_ready "$svc"; then
+    pass "worker service $svc is ready"
   else
-    wstate="$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null || echo "unknown")"
-    if [[ "$wstate" == "running" ]]; then
-      pass "worker service ${svc} is running"
-    else
-      fail "worker service ${svc} state is '${wstate}' (expected running)"
-    fi
+    fail "worker service $svc is missing, stopped or unhealthy"
   fi
 done
 

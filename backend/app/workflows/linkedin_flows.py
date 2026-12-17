@@ -6,7 +6,9 @@ import asyncio
 import inspect
 import logging
 import random
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
@@ -14,25 +16,26 @@ import httpx
 from prefect import flow, task
 from prefect.cache_policies import NO_CACHE
 from prefect.context import FlowRunContext
-from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import select
 
 from app.config import settings
-from app.database import SessionLocal
+from app.crawl_cancellation import CrawlCancellationRequested
+from app.database import SessionLocal, runtime_table_names
 from app.models.canonical_employer import CompanyIndustry
-from app.models.crawl_job import CrawlJob
 from app.models.crawl_job_listing import CrawlJobListing
 from app.models.linkedin_coverage import LinkedInKeywordEntry
 from app.repositories.company_repository import CompanyRepository
-from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository
 from app.repositories.crawl_job_repository import CrawlJobRepository
 from app.repositories.job_repository import JobRepository
+from app.scraper.http_clients import crawl_http_clients
 from app.scraper.isolated_worker_pool import (
     IsolatedWorkerPoolCoordinator,
+    run_worker_io,
     clamp_worker_count,
     discover_reusable_worker_profiles,
     strip_worker_profile_suffix,
 )
+from app.scraper.request_errors import crawl_error_message
 from app.scraper.manual_action import (
     RESUMABLE_SESSION_CLASSIFICATIONS,
     RESUME_STRATEGY_REUSE_OPEN_BROWSER,
@@ -70,12 +73,12 @@ from app.sources.linkedin.constants import (
     LINKEDIN_STALLED_CONSECUTIVE_PAGES,
 )
 from app.sources.linkedin.parsers import (
+    LinkedInDetailIdentityError,
     parse_linkedin_detail_html,
     parse_linkedin_search_cards,
 )
 from app.sources.linkedin.request import (
     LinkedInAccessBlockedError,
-    StalledQueryTargetTracker,
     build_linkedin_detail_url,
     build_linkedin_public_search_url,
     build_linkedin_search_params,
@@ -86,9 +89,25 @@ from app.sources.linkedin.request import (
     resolve_linkedin_browser_profile_path,
     resolve_linkedin_geo_id,
 )
+from app.sources.linkedin.retry import linkedin_retry_window
 from app.utils.source_identity import strip_source_prefix
+from app.utils.time import utc_now
 from app.workflows.crawl_flows import sync_meilisearch_task
+from app.workflows.detail_backlog import (
+    DetailWorkQueue,
+    detail_snapshot_metrics_for_plan,
+    frozen_detail_queue,
+    mark_listing_detail_status,
+    record_detail_progress,
+    standalone_detail_queue,
+)
 from app.workflows.ingest_service import InvalidIngestPayloadError, JobIngestService
+from app.workflows.linkedin_listing_progress import LinkedInListingProgress
+from app.workflows.listing_checkpoint import (
+    ListingCheckpoint,
+    load_resume_state,
+    stage_listing_page,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,20 +129,23 @@ def _build_linkedin_meilisearch_sync_buffer(
     summary: dict[str, Any] = {"synced_count": 0, "job_ids": []}
     if not sync_meilisearch:
         return None, summary
+    summary_lock = threading.Lock()
 
-    def _flush_batch(_db: Any, batch: Sequence[UUID]) -> None:
+    def _flush_batch(_db: Any, batch: Sequence[UUID]) -> Any:
         batch_ids = [str(item) for item in batch]
         outcome = _invoke_callable(
             sync_meilisearch_task,
             batch_ids,
             session_factory=resolved_factory,
         )
-        if isinstance(outcome, dict):
-            summary["synced_count"] += int(outcome.get("synced_count") or 0)
-            summary["job_ids"].extend(list(outcome.get("job_ids") or ()))
-        else:
-            summary["synced_count"] += len(batch_ids)
-            summary["job_ids"].extend(batch_ids)
+        with summary_lock:
+            if isinstance(outcome, dict):
+                summary["synced_count"] += int(outcome.get("synced_count") or 0)
+                summary["job_ids"].extend(list(outcome.get("job_ids") or ()))
+            else:
+                summary["synced_count"] += len(batch_ids)
+                summary["job_ids"].extend(batch_ids)
+        return outcome
 
     return (
         BatchedMeilisearchSyncBuffer(
@@ -156,13 +178,6 @@ def _merge_listing_and_detail(
     return merged
 
 
-def _table_exists(db: Any, table_name: str) -> bool:
-    try:
-        return bool(sa_inspect(db.connection()).has_table(table_name))
-    except (SQLAlchemyError, AttributeError, TypeError):
-        return False
-
-
 def _parse_optional_uuid(value: str | UUID | None) -> UUID | None:
     if value is None:
         return None
@@ -186,77 +201,6 @@ def _is_cancelled(cancel_check: Callable[[], bool] | None) -> bool:
         return False
 
 
-def _extract_resume_state(resume_context: Any) -> dict[str, Any]:
-    if resume_context is None:
-        return {}
-    if isinstance(resume_context, Mapping):
-        return dict(resume_context)
-    if hasattr(resume_context, "model_dump"):
-        return dict(resume_context.model_dump())
-    return {
-        key: getattr(resume_context, key)
-        for key in (
-            "resume_strategy",
-            "strategy",
-            "target_index",
-            "start_offset",
-            "source_job_id",
-            "browser_profile_path",
-            "listing_id",
-        )
-        if hasattr(resume_context, key)
-    }
-
-
-def _load_checkpoint_from_manual_action_event(
-    session_factory: Any,
-    *,
-    crawl_job_uuid: UUID | None,
-    resume_state: dict[str, Any],
-) -> dict[str, Any]:
-    if crawl_job_uuid is None:
-        return resume_state
-    if (
-        resume_state.get("target_index") is not None
-        or resume_state.get("start_offset") is not None
-        or resume_state.get("source_job_id") is not None
-    ):
-        return resume_state
-    event_seq = resume_state.get("manual_action_event_sequence")
-    if not event_seq:
-        return resume_state
-    try:
-        from app.models.crawl_job_event import CrawlJobEvent
-    except ImportError:
-        return resume_state
-    db = session_factory()
-    try:
-        if not _table_exists(db, CrawlJobEvent.__tablename__):
-            return resume_state
-        event_row = (
-            db.query(CrawlJobEvent)
-            .filter(
-                CrawlJobEvent.crawl_job_id == crawl_job_uuid,
-                CrawlJobEvent.sequence == int(event_seq),
-            )
-            .one_or_none()
-        )
-        if event_row is None or not isinstance(event_row.payload, dict):
-            return resume_state
-        event_resume = event_row.payload.get("resume_context")
-        if isinstance(event_resume, dict):
-            merged = dict(event_resume)
-            merged.update(
-                {k: v for k, v in resume_state.items() if v is not None}
-            )
-            return merged
-    except Exception:  # noqa: BLE001
-        return resume_state
-    finally:
-        db.close()
-    return resume_state
-
-
 def _resolve_linkedin_pacing(
     session_factory: Any,
     pacing_override: Mapping[str, float | int] | None,
@@ -267,7 +211,7 @@ def _resolve_linkedin_pacing(
         return ResolvedDetailPacing.from_payload(dict(pacing_override), phase=phase)
     db = session_factory()
     try:
-        if _table_exists(db, "scraper_pacing_settings"):
+        if "scraper_pacing_settings" in runtime_table_names(db):
             return ScraperPacingSettingsService(db).resolve("linkedin", phase=phase)
     except Exception:  # noqa: BLE001
         pass
@@ -485,86 +429,82 @@ def _normalize_query_targets(
 
 
 def _record_keyword_evidence_best_effort(
-    session_factory: Any,
-    *,
-    classification_id: str | None,
-    normalized_keyword: str | None,
-    newly_contributed_job_ids: int,
-    duplicate_rate: float,
-) -> bool:
-    if not classification_id or not normalized_keyword:
-        return False
+    session_factory: Any, progress: LinkedInListingProgress, crawl_job_uuid: UUID | None,
+) -> None:
     db = session_factory()
     try:
-        if not _table_exists(db, LinkedInKeywordEntry.__tablename__):
-            return False
-        updated = LinkedInKeywordCatalog(db).record_completed_execution_evidence(
-            classification_id=classification_id,
-            normalized_keyword=normalized_keyword,
-            newly_contributed_job_ids=newly_contributed_job_ids,
-            duplicate_rate=duplicate_rate,
-        )
+        updates = progress.updates()
+        if not updates or LinkedInKeywordEntry.__tablename__ not in runtime_table_names(db):
+            return
+        if crawl_job_uuid is not None:
+            job = CrawlJobRepository().lock_progress_row(db, crawl_job_uuid)
+            if job.status != "running" or job.source_site != "linkedin":
+                return
+        LinkedInKeywordCatalog(db).record_completed_targets(updates)
         db.commit()
-        return updated
     except Exception as exc:  # noqa: BLE001
         db.rollback()
-        logger.warning(
-            "Failed to record LinkedIn keyword evidence for %s/%s: %s",
-            classification_id,
-            normalized_keyword,
-            exc,
-        )
-        return False
+        logger.warning("Failed to record LinkedIn keyword evidence: %s", exc)
     finally:
         db.close()
 
 
-def _stage_listing_best_effort(
+def _linkedin_resume_rows(
+    session_factory: Any, crawl_job_uuid: UUID, *, fetch_details: bool,
+) -> tuple[dict[str, UUID], set[str], int]:
+    """Keep the first rank, reusing pending IDs and skipping completed work."""
+    with session_factory() as db:
+        rows = db.execute(
+            select(
+                CrawlJobListing.source_job_id, CrawlJobListing.id, CrawlJobListing.listing_rank,
+                CrawlJobListing.detail_status, CrawlJobListing.published_job_id,
+            ).where(
+                CrawlJobListing.crawl_job_id == crawl_job_uuid,
+                CrawlJobListing.source_site == "linkedin",
+            ).execution_options(yield_per=1000)
+        )
+        persisted = {}
+        settled = set()
+        last_rank = 0
+        for source_id, listing_id, rank, status, published_id in rows:
+            persisted[source_id] = listing_id
+            last_rank = max(last_rank, rank or 0)
+            if status in {"completed", "terminal_unavailable", "identity_conflict"} or (
+                not fetch_details and published_id is not None
+            ):
+                settled.add(source_id)
+        return persisted, settled, last_rank
+
+
+def _stage_linkedin_page(
     session_factory: Any,
     *,
-    crawl_job_uuid: UUID | None,
-    card: dict[str, Any],
+    crawl_job_uuid: UUID,
+    cards: list[dict[str, Any]],
     classification_id: str | None,
     listing_page: int,
-    listing_rank: int,
-) -> UUID | None:
-    if crawl_job_uuid is None:
-        return None
-    db = session_factory()
-    try:
-        if not _table_exists(db, CrawlJobListing.__tablename__) or not _table_exists(
-            db, CrawlJob.__tablename__
-        ):
-            return None
-        if db.get(CrawlJob, crawl_job_uuid) is None:
-            return None
-        source_job_id = str(card.get("source_job_id") or "").strip()
-        if not source_job_id:
-            return None
-        source_url = (
-            str(card.get("source_url") or card.get("canonical_job_url") or "").strip()
-            or f"{LINKEDIN_JOB_VIEW_BASE_URL}/{source_job_id}"
-        )
-        listing, _action = CrawlJobListingRepository().upsert_listing(
-            db,
-            crawl_job_id=crawl_job_uuid,
-            source_site="linkedin",
-            source_job_id=source_job_id,
-            source_url=source_url,
-            source_classification_id=classification_id,
-            source_classification_name=None,
-            listing_page=listing_page,
-            listing_rank=listing_rank,
-            listing_payload=dict(card),
-            auto_commit=True,
-        )
-        return listing.id
-    except Exception as exc:  # noqa: BLE001
-        db.rollback()
-        logger.debug("Skipping LinkedIn listing staging for %s: %s", card.get("source_job_id"), exc)
-        return None
-    finally:
-        db.close()
+    first_rank: int,
+    persisted_sources: dict[str, UUID],
+    pages_processed: int,
+    cards_seen: int,
+) -> dict[str, UUID]:
+    rows = []
+    for rank, card in enumerate(cards, start=first_rank):
+        source_job_id = str(card["source_job_id"]).strip()
+        rows.append({
+            "source_job_id": source_job_id,
+            "source_url": str(card.get("source_url") or card.get("canonical_job_url") or "").strip()
+            or f"{LINKEDIN_JOB_VIEW_BASE_URL}/{source_job_id}",
+            "source_classification_id": classification_id,
+            "source_classification_name": None,
+            "listing_page": listing_page,
+            "listing_rank": rank,
+            "listing_payload": dict(card),
+        })
+    return stage_listing_page(
+        session_factory, crawl_job_uuid=crawl_job_uuid, source_site="linkedin",
+        rows=rows, known_ids=persisted_sources, pages_processed=pages_processed, cards_seen=cards_seen,
+    )
 
 
 def _load_existing_linkedin_source_job_ids(
@@ -579,55 +519,16 @@ def _load_existing_linkedin_source_job_ids(
         return set()
     db = session_factory()
     try:
-        if not _table_exists(db, "jobs"):
+        if "jobs" not in runtime_table_names(db):
             return set()
-        existing = JobRepository().list_existing_jobs_by_source_ids(
-            db,
-            source_site="linkedin",
-            source_job_ids=normalized_ids,
-            raise_on_error=False,
+        return JobRepository().published_source_ids(
+            db, source_site="linkedin", source_job_ids=normalized_ids,
         )
-        return set(existing.keys())
-    except Exception:  # noqa: BLE001
-        return set()
     finally:
         db.close()
 
 
-def _record_linkedin_progress_best_effort(
-    session_factory: Any,
-    *,
-    crawl_job_uuid: UUID | None,
-    pages_fetched: int,
-    cards_seen: int,
-    listings_staged: int,
-) -> None:
-    if crawl_job_uuid is None:
-        return
-    db = session_factory()
-    try:
-        if not _table_exists(db, CrawlJob.__tablename__):
-            return
-        if db.get(CrawlJob, crawl_job_uuid) is None:
-            return
-        CrawlJobRepository().merge_metrics(
-            db,
-            crawl_job_id=crawl_job_uuid,
-            metrics_patch={
-                "pages_processed": int(pages_fetched),
-                "job_ids_collected": int(cards_seen),
-                "listings_staged": int(listings_staged),
-            },
-            auto_commit=True,
-        )
-    except Exception as exc:  # noqa: BLE001
-        db.rollback()
-        logger.debug("Skipping LinkedIn progress metrics update: %s", exc)
-    finally:
-        db.close()
-
-
-@task(name="fetch-linkedin-search-page-task", retries=1, retry_delay_seconds=10, cache_policy=NO_CACHE)
+@task(name="fetch-linkedin-search-page-task", retries=0, cache_policy=NO_CACHE)
 async def fetch_linkedin_search_page_task(
     *,
     function_code: str | None = None,
@@ -669,8 +570,8 @@ async def fetch_linkedin_search_page_task(
                 params=params,
                 profile_path=browser_profile_path,
             )
-        cards = parse_linkedin_search_cards(
-            fetch_result.html, country_code=resolved_country
+        cards = await run_worker_io(
+            parse_linkedin_search_cards, fetch_result.html, country_code=resolved_country,
         )
         if function_code:
             normalized_fn = strip_source_prefix(function_code, "linkedin").lower()
@@ -697,7 +598,7 @@ async def fetch_linkedin_search_page_task(
     }
 
 
-@task(name="fetch-linkedin-job-detail-task", retries=1, retry_delay_seconds=10, cache_policy=NO_CACHE)
+@task(name="fetch-linkedin-job-detail-task", retries=0, cache_policy=NO_CACHE)
 async def fetch_linkedin_job_detail_task(
     source_job_id: str | int,
     *,
@@ -725,9 +626,9 @@ async def fetch_linkedin_job_detail_task(
                 kind="detail",
                 profile_path=browser_profile_path,
             )
-        detail = parse_linkedin_detail_html(
-            fetch_result.html,
-            source_job_id=source_job_id,
+        detail = await run_worker_io(
+            parse_linkedin_detail_html, fetch_result.html,
+            source_job_id=source_job_id, response_url=fetch_result.url,
             country_code=resolved_country,
         )
     else:
@@ -738,6 +639,9 @@ async def fetch_linkedin_job_detail_task(
             client_factory=client_factory,
             max_attempts=max_attempts,
         )
+    expected = strip_source_prefix(str(source_job_id), "linkedin")
+    if str(detail.get("source_job_id") or "") != expected:
+        raise LinkedInDetailIdentityError("LinkedIn detail posting ID differs from the requested job")
     merged = _merge_listing_and_detail(listing_card, detail)
     return {
         "detail": merged,
@@ -747,12 +651,22 @@ async def fetch_linkedin_job_detail_task(
     }
 
 
-@task(name="ingest-linkedin-job-task", retries=2, retry_delay_seconds=5, cache_policy=NO_CACHE)
+def _can_retry_ingest(_task, _run, state) -> bool:
+    """Replaying the same input cannot resolve a rejected identity or lost owner."""
+    return not isinstance(state.data, (InvalidIngestPayloadError, CrawlCancellationRequested))
+
+
+@task(
+    name="ingest-linkedin-job-task", retries=2, retry_delay_seconds=5,
+    cache_policy=NO_CACHE, retry_condition_fn=_can_retry_ingest,
+)
 def ingest_linkedin_job_task(
     parsed_job: dict[str, Any],
     *,
     crawl_job_id: str | None = None,
     listing_id: str | None = None,
+    complete_listing_ids: Sequence[str] = (),
+    attempt_started_at: datetime | None = None,
     session_factory: Any = None,
     sync_meilisearch: bool = True,
 ) -> dict[str, Any]:
@@ -820,12 +734,21 @@ def ingest_linkedin_job_task(
             result = ingest_service.ingest_canonical_job(
                 db,
                 canonical_job.to_dict(),
+                prepared_company=company,
                 crawl_job_id=crawl_job_id,
                 listing_id=listing_id,
+                complete_listing_ids=complete_listing_ids,
+                attempt_started_at=attempt_started_at,
+                detail_payload=parsed_job,
                 sync_meilisearch=False,
                 auto_commit=False,
                 emitted_by="prefect-linkedin-ingest-task",
             )
+            # Read ORM values while the objects are loaded, before commit expiry.
+            company_key = company.company_id
+            employer_id = str(employer.id) if employer is not None else None
+            industry_code = employer.primary_industry_code if employer is not None else None
+            employer_kind = employer.employer_kind if employer is not None else None
             db.commit()
 
         if sync_meilisearch:
@@ -836,12 +759,10 @@ def ingest_linkedin_job_task(
             "job_id": result.job_id,
             "compat_job_id": f"linkedin:{result.source_job_id}",
             "company_id": result.company_id,
-            "compat_company_id": company.company_id,
-            "canonical_employer_id": str(employer.id) if employer is not None else None,
-            "primary_industry_code": (
-                employer.primary_industry_code if employer is not None else None
-            ),
-            "employer_kind": employer.employer_kind if employer is not None else None,
+            "compat_company_id": company_key,
+            "canonical_employer_id": employer_id,
+            "primary_industry_code": industry_code,
+            "employer_kind": employer_kind,
             "source_site": result.source_site,
             "source_job_id": result.source_job_id,
             "country_code": canonical_job.raw_data.get("country_code"),
@@ -852,6 +773,59 @@ def ingest_linkedin_job_task(
         raise
     finally:
         db.close()
+
+
+def _ingest_and_queue_search(
+    job_payload: dict[str, Any],
+    *,
+    sync_buffer: BatchedMeilisearchSyncBuffer | None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    # Join one owned operation on cancellation. A committed job must enter the
+    # buffer before the pool's final flush even if the caller was cancelled.
+    outcome = _invoke_callable(
+        ingest_linkedin_job_task, job_payload, sync_meilisearch=False, **kwargs
+    )
+    if sync_buffer is not None:
+        sync_buffer.add(outcome["job_id"])
+    return outcome
+
+
+def _linkedin_detail_item(row: CrawlJobListing, ids: tuple[UUID, ...]) -> dict[str, Any]:
+    return {
+        "listing_id": row.id,
+        "listing_ids": tuple(str(lid) for lid in ids),
+        "source_job_id": row.source_job_id.strip(),
+        "country_code": str((row.listing_payload or {}).get("country_code") or "HK").strip().upper() or "HK",
+        "listing_card": dict(row.listing_payload or {}),
+    }
+
+
+def _linkedin_detail_candidates(
+    session_factory: Any, crawl_job_uuid: UUID | None, detail_runtime_plan: Any | None,
+    resume_state: dict[str, Any],
+) -> DetailWorkQueue:
+    if detail_runtime_plan is not None:
+        return frozen_detail_queue(
+            session_factory, source_site="linkedin", plan=detail_runtime_plan,
+            crawl_job_uuid=crawl_job_uuid, to_item=_linkedin_detail_item,
+        )
+
+    return standalone_detail_queue(
+        session_factory, source_site="linkedin", crawl_job_uuid=crawl_job_uuid,
+        to_item=_linkedin_detail_item, resume_job_id=str(resume_state.get("source_job_id") or "").strip(),
+    )
+
+
+async def _linkedin_worker_profiles(
+    count: int, *, use_live_browser: bool, profile_path: str | None
+) -> list[str | None]:
+    if use_live_browser and profile_path and count > 1:
+        profiles = await run_worker_io(
+            discover_reusable_worker_profiles, profile_path, requested_workers=count
+        )
+        return list(profiles) or [profile_path]
+    return [profile_path] * count
 
 
 async def _run_linkedin_detail_phase(
@@ -870,6 +844,7 @@ async def _run_linkedin_detail_phase(
     cdp_fetcher: Callable[..., Any] | None,
     browser_profile_path: str | None,
     resume_state: dict[str, Any],
+    detail_runtime_plan: Any | None = None,
     concurrency: int = 1,
     pacing_config: ResolvedDetailPacing | None = None,
     pacing_enabled: bool = True,
@@ -886,79 +861,41 @@ async def _run_linkedin_detail_phase(
     jobs_created = 0
     jobs_updated = 0
     jobs_skipped = 0
-    cancelled = False
     listings_processed = 0
 
-    listing_repo = CrawlJobListingRepository()
-    candidates: list[dict[str, Any]] = []
-    db = resolved_factory()
-    try:
-        if _table_exists(db, CrawlJobListing.__tablename__):
-            rows = listing_repo.list_detail_candidates(
-                db,
-                source_site="linkedin",
-                detail_crawl_job_id=crawl_job_uuid,
-            )
-            resume_job_id = str(resume_state.get("source_job_id") or "").strip()
-            if resume_job_id:
-                rows.sort(
-                    key=lambda row: (0 if row.source_job_id == resume_job_id else 1)
-                )
-            for row in rows:
-                payload = dict(row.listing_payload or {})
-                country = str(payload.get("country_code") or "HK").strip().upper() or "HK"
-                candidates.append(
-                    {
-                        "listing_id": row.id,
-                        "source_job_id": row.source_job_id,
-                        "country_code": country,
-                        "listing_card": payload,
-                    }
-                )
-    finally:
-        db.close()
+    candidates = await run_worker_io(
+        _linkedin_detail_candidates, resolved_factory, crawl_job_uuid, detail_runtime_plan, resume_state
+    )
+    coordinator = IsolatedWorkerPoolCoordinator()
 
     async def _process_one_candidate(
         candidate: dict[str, Any],
         *,
         worker_pacer: _LinkedInPolitePacer,
         worker_profile_path: str | None,
-        coordinator: IsolatedWorkerPoolCoordinator | None,
+        coordinator: IsolatedWorkerPoolCoordinator,
     ) -> bool:
-        nonlocal jobs_created, jobs_updated, jobs_skipped, cancelled, listings_processed
-        if _is_cancelled(cancel_check):
-            cancelled = True
-            if coordinator is not None:
-                coordinator.signal_cancel()
-            return False
-        if coordinator is not None and coordinator.should_stop():
-            return False
-
+        nonlocal jobs_created, jobs_updated, jobs_skipped, listings_processed
         listing_id = candidate["listing_id"]
         source_job_id = candidate["source_job_id"]
         country_code = candidate["country_code"]
 
-        if not await worker_pacer.before_request(cancel_check=cancel_check):
-            if _is_cancelled(cancel_check):
-                cancelled = True
-                if coordinator is not None:
-                    coordinator.signal_cancel()
-            return False
-        if coordinator is not None and coordinator.should_stop():
+        if coordinator.should_stop() or not await worker_pacer.before_request():
             return False
 
-        if crawl_job_uuid is not None:
-            mark_db = resolved_factory()
-            try:
-                listing_repo.mark_detail_running(
-                    mark_db,
-                    listing_id=listing_id,
-                    detail_crawl_job_id=crawl_job_uuid,
-                    auto_commit=True,
+        async def mark(status: str, error: Exception | None = None) -> None:
+            if crawl_job_uuid is not None:
+                await run_worker_io(
+                    mark_listing_detail_status,
+                    resolved_factory,
+                    listing_ids=candidate["listing_ids"],
+                    status=status,
+                    crawl_job_uuid=crawl_job_uuid,
+                    count_attempt=status == "running",
+                    error_message=crawl_error_message(error) if error is not None else None,
                 )
-            finally:
-                mark_db.close()
 
+        await mark("running")
         blocked_url = f"{LINKEDIN_JOB_VIEW_BASE_URL}/{source_job_id}/"
         try:
             detail_outcome = await _invoke_async_task(
@@ -973,20 +910,16 @@ async def _run_linkedin_detail_phase(
                 cdp_fetcher=cdp_fetcher,
                 browser_profile_path=worker_profile_path,
             )
+        except LinkedInDetailIdentityError as exc:
+            await mark("failed", exc)
+            failed_items.append({
+                "source_job_id": source_job_id, "error_type": type(exc).__name__, "reason": crawl_error_message(exc),
+            })
+            jobs_skipped += 1
+            return True
         except LinkedInAccessBlockedError as exc:
             quarantined_leases.extend(exc.quarantined_leases)
-            if crawl_job_uuid is not None:
-                mark_db = resolved_factory()
-                try:
-                    listing_repo.mark_detail_manual_action_required(
-                        mark_db,
-                        listing_id=listing_id,
-                        detail_crawl_job_id=crawl_job_uuid,
-                        error_message=str(exc),
-                        auto_commit=True,
-                    )
-                finally:
-                    mark_db.close()
+            await mark("manual_action_required", exc)
             if should_emit_manual_action:
                 manual_exc = _build_linkedin_manual_action(
                     stage="linkedin_detail",
@@ -1004,10 +937,8 @@ async def _run_linkedin_detail_phase(
                         "attempts": exc.attempts,
                     },
                 )
-                if coordinator is not None:
-                    coordinator.signal_manual_action(manual_exc)
-                    return False
-                raise manual_exc from exc
+                coordinator.signal_manual_action(manual_exc)
+                return False
             failed_items.append(
                 {
                     "source_job_id": source_job_id,
@@ -1019,18 +950,7 @@ async def _run_linkedin_detail_phase(
             return True
         except RuntimeError as exc:
             if "reuse_open_browser_unavailable" in str(exc):
-                if crawl_job_uuid is not None:
-                    mark_db = resolved_factory()
-                    try:
-                        listing_repo.mark_detail_manual_action_required(
-                            mark_db,
-                            listing_id=listing_id,
-                            detail_crawl_job_id=crawl_job_uuid,
-                            error_message=str(exc),
-                            auto_commit=True,
-                        )
-                    finally:
-                        mark_db.close()
+                await mark("manual_action_required", exc)
                 manual_exc = _build_linkedin_manual_action(
                     stage="reuse_open_browser_unavailable",
                     blocked_url=blocked_url,
@@ -1046,29 +966,15 @@ async def _run_linkedin_detail_phase(
                         "Open the verification browser again or choose Fresh Profile."
                     ),
                 )
-                if coordinator is not None:
-                    coordinator.signal_manual_action(manual_exc)
-                    return False
-                raise manual_exc from exc
+                coordinator.signal_manual_action(manual_exc)
+                return False
             raise
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code if exc.response is not None else None
             outcome_status = (
                 "terminal_unavailable" if status_code in {404, 410} else "failed"
             )
-            if crawl_job_uuid is not None:
-                mark_db = resolved_factory()
-                try:
-                    listing_repo.mark_detail_outcome(
-                        mark_db,
-                        listing_id=listing_id,
-                        detail_crawl_job_id=crawl_job_uuid,
-                        status=outcome_status,
-                        error_message=str(exc),
-                        auto_commit=True,
-                    )
-                finally:
-                    mark_db.close()
+            await mark(outcome_status, exc)
             failed_items.append(
                 {
                     "source_job_id": source_job_id,
@@ -1083,32 +989,22 @@ async def _run_linkedin_detail_phase(
         quarantined_leases.extend(detail_outcome.get("quarantined_leases") or ())
         job_payload = detail_outcome["detail"]
         try:
-            ingest_outcome = _invoke_callable(
-                ingest_linkedin_job_task,
+            ingest_outcome = await run_worker_io(
+                _ingest_and_queue_search,
                 job_payload,
                 crawl_job_id=crawl_job_id,
                 listing_id=str(listing_id),
+                complete_listing_ids=candidate["listing_ids"],
                 session_factory=resolved_factory,
-                sync_meilisearch=False,
+                sync_buffer=sync_buffer,
             )
         except InvalidIngestPayloadError as exc:
-            if crawl_job_uuid is not None:
-                mark_db = resolved_factory()
-                try:
-                    listing_repo.mark_detail_failed(
-                        mark_db,
-                        listing_id=listing_id,
-                        detail_crawl_job_id=crawl_job_uuid,
-                        error_message=str(exc),
-                        auto_commit=True,
-                    )
-                finally:
-                    mark_db.close()
+            await mark("failed", exc)
             failed_items.append(
                 {
                     "source_job_id": source_job_id,
                     "error_type": "InvalidIngestPayloadError",
-                    "reason": str(exc),
+                    "reason": crawl_error_message(exc),
                 }
             )
             jobs_skipped += 1
@@ -1116,8 +1012,6 @@ async def _run_linkedin_detail_phase(
 
         listings_processed += 1
         ingested_job_ids.append(ingest_outcome["job_id"])
-        if sync_buffer is not None:
-            await asyncio.to_thread(sync_buffer.add, ingest_outcome["job_id"])
         action = ingest_outcome["action"]
         if action == "created":
             jobs_created += 1
@@ -1126,112 +1020,54 @@ async def _run_linkedin_detail_phase(
         else:
             jobs_skipped += 1
 
-        if crawl_job_uuid is not None:
-            mark_db = resolved_factory()
-            try:
-                listing_repo.mark_detail_completed(
-                    mark_db,
-                    listing_id=listing_id,
-                    detail_crawl_job_id=crawl_job_uuid,
-                    detail_payload=job_payload,
-                    published_job_id=_parse_optional_uuid(ingest_outcome["job_id"]),
-                    auto_commit=True,
-                )
-            finally:
-                mark_db.close()
         return True
 
-    effective_concurrency = (
-        min(clamp_worker_count(concurrency, default=1), len(candidates))
-        if len(candidates) > 1
-        else 1
+    worker_count = min(clamp_worker_count(concurrency), candidates.target_count)
+    profiles = await _linkedin_worker_profiles(
+        worker_count, use_live_browser=use_live_browser, profile_path=browser_profile_path
     )
 
+    async def worker(index: int) -> None:
+        if not await coordinator.wait_stagger(index, sleep_fn=sleep_fn):
+            return
+        worker_pacer = _LinkedInPolitePacer(
+            config=pacing_config or pacer.config, enabled=pacing_enabled,
+            sleep_fn=sleep_fn, stop_event=coordinator.stop_event,
+        )
+        while not coordinator.should_stop():
+            candidate = await candidates.take()
+            if candidate is None or coordinator.should_stop() or not await _process_one_candidate(
+                candidate, worker_pacer=worker_pacer, worker_profile_path=profiles[index - 1],
+                coordinator=coordinator,
+            ):
+                return
+
     try:
-        if effective_concurrency <= 1:
-            for candidate in candidates:
-                keep_going = await _process_one_candidate(
-                    candidate,
-                    worker_pacer=pacer,
-                    worker_profile_path=browser_profile_path,
-                    coordinator=None,
-                )
-                if not keep_going:
-                    break
-        else:
-            if use_live_browser and browser_profile_path:
-                live_profiles = discover_reusable_worker_profiles(
-                    browser_profile_path,
-                    requested_workers=effective_concurrency,
-                )
-                worker_profiles: list[str | None] = (
-                    list(live_profiles) if live_profiles else [browser_profile_path]
-                )
-            else:
-                worker_profiles = [
-                    browser_profile_path for _ in range(effective_concurrency)
-                ]
-
-            logger.info(
-                "Starting isolated LinkedIn detail worker pool crawl_job_id=%s workers=%s candidates=%s",
-                crawl_job_id,
-                len(worker_profiles),
-                len(candidates),
-            )
-            coordinator = IsolatedWorkerPoolCoordinator()
-            cand_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            for cand in candidates:
-                cand_queue.put_nowait(cand)
-            worker_cfg = pacing_config or pacer.config
-
-            async def _li_detail_worker(
-                worker_idx: int,
-                slot_profile: str | None,
-            ) -> None:
-                if not await coordinator.wait_stagger(
-                    worker_idx,
-                    sleep_fn=sleep_fn,
-                ):
-                    return
-                worker_pacer = _LinkedInPolitePacer(
-                    config=worker_cfg,
-                    enabled=pacing_enabled,
-                    sleep_fn=sleep_fn,
-                    stop_event=coordinator.stop_event,
-                )
-                while not coordinator.should_stop():
-                    try:
-                        cand = cand_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        return
-                    try:
-                        keep_going = await _process_one_candidate(
-                            cand,
-                            worker_pacer=worker_pacer,
-                            worker_profile_path=slot_profile,
-                            coordinator=coordinator,
-                        )
-                        if not keep_going:
-                            return
-                    except Exception as exc:
-                        coordinator.signal_error(exc)
-                        return
-
-            await asyncio.gather(
-                *(
-                    _li_detail_worker(idx, slot_profile)
-                    for idx, slot_profile in enumerate(worker_profiles, start=1)
-                )
-            )
-            if coordinator.first_manual_action is not None:
-                raise coordinator.first_manual_action
-            if coordinator.first_unexpected_error is not None:
-                raise coordinator.first_unexpected_error
+        with linkedin_retry_window(), crawl_http_clients():
+            await coordinator.run_workers(worker, len(profiles), cancel_check=cancel_check)
     finally:
         if sync_buffer is not None:
-            await asyncio.to_thread(sync_buffer.flush)
+            await run_worker_io(sync_buffer.flush)
+    metrics = (
+        await run_worker_io(detail_snapshot_metrics_for_plan, resolved_factory, detail_runtime_plan)
+        if detail_runtime_plan is not None else {}
+    )
+    if "detail_run_completed" in metrics:
+        # The LinkedIn summary also counts unpublishable targets as skipped.
+        metrics["jobs_skipped"] = max(
+            jobs_skipped,
+            metrics.get("jobs_skipped", 0) + metrics["detail_run_failed"]
+            + metrics["detail_run_terminal_unavailable"],
+        )
+    if coordinator.first_manual_action is not None:
+        if metrics:
+            await run_worker_io(
+                record_detail_progress, resolved_factory,
+                crawl_job_uuid=crawl_job_uuid, metrics_patch=metrics,
+            )
+        raise coordinator.first_manual_action
     return {
-        "status": "cancelled" if cancelled else "completed",
+        "status": "cancelled" if coordinator.cancelled else "completed",
         "source_site": "linkedin",
         "crawl_phase": "detail",
         "targets_run": listings_processed,
@@ -1239,13 +1075,14 @@ async def _run_linkedin_detail_phase(
         "blocked_targets": [],
         "failed_items": failed_items,
         "pages_fetched": 0,
-        "cards_seen": len(candidates),
+        "cards_seen": candidates.loaded_count,
         "ingested_job_ids": ingested_job_ids,
         "jobs_created": jobs_created,
         "jobs_updated": jobs_updated,
         "jobs_skipped": jobs_skipped,
         "quarantined_leases": quarantined_leases,
         "meilisearch_sync": sync_summary,
+        **metrics,
     }
 
 
@@ -1287,11 +1124,9 @@ async def linkedin_jobs_crawl_flow(
     resolved_factory = session_factory or SessionLocal
     crawl_job_uuid = _parse_optional_uuid(crawl_job_id)
     normalized_phase = str(crawl_phase or "listing").strip().lower() or "listing"
-    resume_state = _load_checkpoint_from_manual_action_event(
-        resolved_factory,
-        crawl_job_uuid=crawl_job_uuid,
-        resume_state=_extract_resume_state(resume_context),
-    )
+    resume_state = await run_worker_io(
+        load_resume_state, resolved_factory, crawl_job_uuid, resume_context, "linkedin", normalized_phase
+    ) if resume_context is not None else {}
     resume_strategy = str(
         resume_state.get("resume_strategy") or resume_state.get("strategy") or ""
     ).strip().lower()
@@ -1306,8 +1141,11 @@ async def linkedin_jobs_crawl_flow(
         else bool(emit_manual_action_on_block)
     )
 
-    detail_pacing_config = _resolve_linkedin_pacing(
-        resolved_factory, detail_pacing, phase="detail"
+    if detail_runtime_plan is not None:
+        detail_pacing = getattr(detail_runtime_plan, "detail_pacing", None) or detail_pacing
+        detail_concurrency = getattr(detail_runtime_plan, "detail_concurrency", None) or detail_concurrency
+    detail_pacing_config = await run_worker_io(
+        _resolve_linkedin_pacing, resolved_factory, detail_pacing, phase="detail"
     )
     if enforce_pacing is not None:
         pacing_enabled = bool(enforce_pacing)
@@ -1323,18 +1161,12 @@ async def linkedin_jobs_crawl_flow(
         enabled=pacing_enabled,
         sleep_fn=sleep_fn,
     )
-    if listing_pacing is None and detail_pacing is not None:
+    if normalized_phase == "detail" or (listing_pacing is None and detail_pacing is not None):
         # Preserve single-override caller/test behavior when only detail_pacing is supplied.
         listing_pacing_config = detail_pacing_config
-        listing_pacer = detail_pacer
     else:
-        listing_pacing_config = _resolve_linkedin_pacing(
-            resolved_factory, listing_pacing, phase="listing"
-        )
-        listing_pacer = _LinkedInPolitePacer(
-            config=listing_pacing_config,
-            enabled=pacing_enabled,
-            sleep_fn=sleep_fn,
+        listing_pacing_config = await run_worker_io(
+            _resolve_linkedin_pacing, resolved_factory, listing_pacing, phase="listing"
         )
 
     resolved_detail_concurrency = clamp_worker_count(
@@ -1352,7 +1184,6 @@ async def linkedin_jobs_crawl_flow(
     )
 
     if normalized_phase == "detail":
-        _ = detail_runtime_plan
         return await _run_linkedin_detail_phase(
             crawl_job_id=crawl_job_id,
             crawl_job_uuid=crawl_job_uuid,
@@ -1368,6 +1199,7 @@ async def linkedin_jobs_crawl_flow(
             cdp_fetcher=cdp_fetcher,
             browser_profile_path=browser_profile_path,
             resume_state=resume_state,
+            detail_runtime_plan=detail_runtime_plan,
             concurrency=resolved_detail_concurrency,
             pacing_config=detail_pacing_config,
             pacing_enabled=pacing_enabled,
@@ -1397,6 +1229,19 @@ async def linkedin_jobs_crawl_flow(
         str(resume_state.get("source_job_id") or "").strip() or None
     )
 
+    checkpoint = ListingCheckpoint.restore(
+        resume_state, targets=len(targets), depth=len(offsets),
+        concurrency=resolved_listing_concurrency,
+        legacy_page=offsets.index(resume_start_offset) + 1 if resume_start_offset in offsets else 1,
+    )
+    progress = LinkedInListingProgress(targets)
+    if resume_state:
+        await run_worker_io(
+            progress.restore, resolved_factory, crawl_job_uuid, checkpoint,
+            resume_state.get("listing_checkpoint") or {},
+            max_consecutive_stalled_pages=max_consecutive_stalled_pages,
+            duplicate_ratio_threshold=duplicate_ratio_threshold,
+        )
     ingested_job_ids: list[str] = []
     flow_sync_buffer, sync_summary = _build_linkedin_meilisearch_sync_buffer(
         sync_meilisearch=sync_meilisearch,
@@ -1407,14 +1252,58 @@ async def linkedin_jobs_crawl_flow(
     blocked_targets: list[dict[str, Any]] = []
     failed_items: list[dict[str, Any]] = []
     targets_run = 0
-    pages_fetched = 0
-    cards_seen = 0
+    pages_fetched = checkpoint.pages_completed
+    cards_seen = checkpoint.cards_seen
     jobs_created = 0
     jobs_updated = 0
     jobs_skipped = 0
-    cancelled = False
+    coordinator = IsolatedWorkerPoolCoordinator()
+    progress_lock = asyncio.Lock()
+    page_requests = checkpoint.requests_settled
     page_cap_reached = False
-    listing_rank_counter = 0
+    persisted_sources: dict[str, UUID] = {}
+    staged_sources: set[str] = set()
+    last_rank = 0
+    if resume_state and crawl_job_uuid is not None:
+        persisted_sources, staged_sources, last_rank = await run_worker_io(
+            _linkedin_resume_rows, resolved_factory, crawl_job_uuid, fetch_details=fetch_details,
+        )
+
+    async def commit_page(selected_cards, classification_id, page_index, card_count):
+        nonlocal pages_fetched, cards_seen, last_rank
+        async with progress_lock:
+            if crawl_job_uuid is not None:
+                new_cards = [
+                    card for card in selected_cards
+                    if card["source_job_id"] not in persisted_sources
+                ]
+                staged_ids = await run_worker_io(
+                    _stage_linkedin_page,
+                    resolved_factory,
+                    crawl_job_uuid=crawl_job_uuid,
+                    cards=new_cards,
+                    classification_id=classification_id,
+                    listing_page=page_index,
+                    first_rank=last_rank + 1,
+                    persisted_sources=persisted_sources,
+                    pages_processed=pages_fetched + 1,
+                    cards_seen=cards_seen + card_count,
+                )
+                persisted_sources.update(staged_ids)
+                last_rank += len(staged_ids)
+            pages_fetched += 1
+            cards_seen += card_count
+
+    async def settle_inline_failure(
+        listing_id: UUID | None, started_at: datetime | None, status: str, message: str,
+    ) -> None:
+        if listing_id is None or crawl_job_uuid is None or started_at is None:
+            return
+        await run_worker_io(
+            mark_listing_detail_status, resolved_factory,
+            listing_ids=(listing_id,), crawl_job_uuid=crawl_job_uuid,
+            status=status, error_message=message, attempt_started_at=started_at,
+        )
 
     async def _run_one_listing_target(
         target_idx: int,
@@ -1423,19 +1312,14 @@ async def linkedin_jobs_crawl_flow(
         worker_listing_pacer: _LinkedInPolitePacer,
         worker_detail_pacer: _LinkedInPolitePacer,
         worker_profile_path: str | None,
-        coordinator: IsolatedWorkerPoolCoordinator | None,
+        coordinator: IsolatedWorkerPoolCoordinator,
     ) -> None:
-        nonlocal targets_run, pages_fetched, cards_seen, jobs_created, jobs_updated
-        nonlocal jobs_skipped, cancelled, page_cap_reached, listing_rank_counter
+        nonlocal targets_run, jobs_created, jobs_updated
+        nonlocal jobs_skipped, page_requests, page_cap_reached
 
-        if _is_cancelled(cancel_check):
-            cancelled = True
-            if coordinator is not None:
-                coordinator.signal_cancel()
+        if coordinator.should_stop():
             return
-        if coordinator is not None and coordinator.should_stop():
-            return
-        if page_budget is not None and pages_fetched >= page_budget:
+        if page_budget is not None and page_requests >= page_budget:
             page_cap_reached = True
             return
 
@@ -1443,52 +1327,42 @@ async def linkedin_jobs_crawl_flow(
         resolved_geo_id = target["geo_id"]
         function_code = target["function_code"]
         keyword = target["keyword"]
-        normalized_keyword = target["normalized_keyword"]
         target_time_range = target["time_range"]
         classification_id = target["classification_id"]
 
         targets_run += 1
-        tracker = StalledQueryTargetTracker(
-            max_consecutive_stalled_pages=max_consecutive_stalled_pages,
+        tracker = progress.tracker(
+            target_idx, max_consecutive_stalled_pages=max_consecutive_stalled_pages,
             duplicate_ratio_threshold=duplicate_ratio_threshold,
         )
-        target_total_cards = 0
-        target_new_ids = 0
-        target_dup_ids = 0
         target_aborted = False
 
+        start_page = checkpoint.claim(target_idx)
         for page_index, offset in enumerate(offsets, start=1):
-            if (
-                target_idx == resume_target_index
-                and resume_start_offset is not None
-                and offset < resume_start_offset
-            ):
+            if page_index < start_page:
                 continue
-            if _is_cancelled(cancel_check):
-                cancelled = True
-                target_aborted = True
-                if coordinator is not None:
-                    coordinator.signal_cancel()
-                break
-            if coordinator is not None and coordinator.should_stop():
+            if coordinator.should_stop():
                 target_aborted = True
                 break
-            if page_budget is not None and pages_fetched >= page_budget:
+            if page_budget is not None and page_requests >= page_budget:
                 page_cap_reached = True
                 target_aborted = True
                 break
 
-            if not await worker_listing_pacer.before_request(cancel_check=cancel_check):
-                if _is_cancelled(cancel_check):
-                    cancelled = True
-                    if coordinator is not None:
-                        coordinator.signal_cancel()
+            if not await worker_listing_pacer.before_request():
                 target_aborted = True
                 break
-            if coordinator is not None and coordinator.should_stop():
+            if coordinator.should_stop():
                 target_aborted = True
                 break
 
+            # Reserve before yielding to transport. A completed-page counter
+            # alone lets simultaneous requests exceed the reviewed cap.
+            if page_budget is not None and page_requests >= page_budget:
+                page_cap_reached = True
+                target_aborted = True
+                break
+            page_requests += 1
             public_search_url = build_linkedin_public_search_url(
                 function_code=function_code,
                 country_code=resolved_country,
@@ -1534,11 +1408,10 @@ async def linkedin_jobs_crawl_flow(
                             "attempts": exc.attempts,
                         },
                     )
-                    if coordinator is not None:
-                        coordinator.signal_manual_action(manual_exc)
-                        target_aborted = True
-                        break
-                    raise manual_exc from exc
+                    coordinator.signal_manual_action(manual_exc)
+                    target_aborted = True
+                    break
+                checkpoint.skip_target(target_idx)
                 blocked_targets.append(
                     {
                         "country_code": resolved_country,
@@ -1568,13 +1441,12 @@ async def linkedin_jobs_crawl_flow(
                             "Open the verification browser again or choose Fresh Profile."
                         ),
                     )
-                    if coordinator is not None:
-                        coordinator.signal_manual_action(manual_exc)
-                        target_aborted = True
-                        break
-                    raise manual_exc from exc
+                    coordinator.signal_manual_action(manual_exc)
+                    target_aborted = True
+                    break
                 raise
             except httpx.HTTPStatusError as exc:
+                checkpoint.skip_target(target_idx)
                 blocked_targets.append(
                     {
                         "country_code": resolved_country,
@@ -1592,31 +1464,31 @@ async def linkedin_jobs_crawl_flow(
                 target_aborted = True
                 break
 
-            pages_fetched += 1
             quarantined_leases.extend(
                 search_outcome.get("quarantined_leases") or ()
             )
             cards: list[dict[str, Any]] = list(search_outcome.get("cards") or ())
             if not cards:
+                await commit_page([], classification_id, page_index, 0)
+                checkpoint.complete_page(target_idx, page_index, 0, finished=True)
                 break
-            cards_seen += len(cards)
-            target_total_cards += len(cards)
-
-            decision = tracker.record_page([card["source_job_id"] for card in cards])
-            target_new_ids += len(decision.new_ids)
-            target_dup_ids += len(decision.duplicate_ids)
-            new_id_set = set(decision.new_ids)
-            existing_published_ids: set[str] = (
-                _load_existing_linkedin_source_job_ids(
-                    resolved_factory,
-                    list(new_id_set),
-                )
-                if skip_existing and fetch_details and new_id_set
-                else set()
-            )
+            # A manual pause inside a detail request must replay this page.
+            # Commit its duplicate history only after all selected cards settle.
+            page_ids = [str(card["source_job_id"] or "").strip() for card in cards]
+            new_id_set = {key for key in page_ids if key and key not in tracker.seen_job_ids}
+            if skip_existing and fetch_details:
+                # Already published and reserved identities need no more reads in
+                # overlapping queries. Recheck the shared set after yielding.
+                unchecked = new_id_set.difference(staged_sources)
+                if unchecked:
+                    published = await run_worker_io(
+                        _load_existing_linkedin_source_job_ids, resolved_factory, list(unchecked),
+                    )
+                    staged_sources.update(published)
             page_resume_skip_until_id: str | None = None
             if (
                 resume_source_job_id is not None
+                and not persisted_sources
                 and target_idx == resume_target_index
                 and resume_start_offset is not None
                 and offset == resume_start_offset
@@ -1628,25 +1500,11 @@ async def linkedin_jobs_crawl_flow(
             ):
                 page_resume_skip_until_id = resume_source_job_id
             reached_resume_card = page_resume_skip_until_id is None
-            _record_linkedin_progress_best_effort(
-                resolved_factory,
-                crawl_job_uuid=crawl_job_uuid,
-                pages_fetched=pages_fetched,
-                cards_seen=cards_seen,
-                listings_staged=listing_rank_counter + len(new_id_set),
-            )
-
-            for card in cards:
-                if _is_cancelled(cancel_check):
-                    cancelled = True
-                    target_aborted = True
-                    if coordinator is not None:
-                        coordinator.signal_cancel()
-                    break
-                if coordinator is not None and coordinator.should_stop():
+            selected_cards: list[dict[str, Any]] = []
+            for card, source_job_id in zip(cards, page_ids, strict=True):
+                if coordinator.should_stop():
                     target_aborted = True
                     break
-                source_job_id = card["source_job_id"]
                 if not reached_resume_card:
                     if source_job_id == page_resume_skip_until_id:
                         reached_resume_card = True
@@ -1655,34 +1513,34 @@ async def linkedin_jobs_crawl_flow(
                         continue
                 if source_job_id not in new_id_set:
                     continue
-                if skip_existing and fetch_details and source_job_id in existing_published_ids:
+                # Reserve before yielding. Different Query Targets can surface
+                # the same job while the first detail request is still in flight.
+                if source_job_id in staged_sources:
                     jobs_skipped += 1
                     continue
+                staged_sources.add(source_job_id)
+                selected_cards.append({**card, "source_job_id": source_job_id})
 
-                listing_rank_counter += 1
-                staged_listing_id = _stage_listing_best_effort(
-                    resolved_factory,
-                    crawl_job_uuid=crawl_job_uuid,
-                    card=card,
-                    classification_id=classification_id,
-                    listing_page=page_index,
-                    listing_rank=listing_rank_counter,
-                )
+            if coordinator.should_stop() or target_aborted:
+                break
+            await commit_page(selected_cards, classification_id, page_index, len(cards))
 
+            for card in selected_cards:
+                if coordinator.should_stop():
+                    target_aborted = True
+                    break
+                source_job_id = card["source_job_id"]
+                staged_listing_id = persisted_sources.get(source_job_id)
+                attempt_started_at = None
                 if fetch_details:
-                    if not await worker_detail_pacer.before_request(
-                        cancel_check=cancel_check
-                    ):
-                        if _is_cancelled(cancel_check):
-                            cancelled = True
-                            if coordinator is not None:
-                                coordinator.signal_cancel()
+                    if not await worker_detail_pacer.before_request():
                         target_aborted = True
                         break
-                    if coordinator is not None and coordinator.should_stop():
+                    if coordinator.should_stop():
                         target_aborted = True
                         break
                     detail_public_url = f"{LINKEDIN_JOB_VIEW_BASE_URL}/{source_job_id}/"
+                    attempt_started_at = utc_now()
                     try:
                         detail_outcome = await _invoke_async_task(
                             fetch_linkedin_job_detail_task,
@@ -1696,8 +1554,22 @@ async def linkedin_jobs_crawl_flow(
                             cdp_fetcher=cdp_fetcher,
                             browser_profile_path=worker_profile_path,
                         )
+                    except LinkedInDetailIdentityError as exc:
+                        await settle_inline_failure(
+                            staged_listing_id, attempt_started_at, "failed", crawl_error_message(exc),
+                        )
+                        failed_items.append({
+                            "source_job_id": source_job_id, "error_type": type(exc).__name__, "reason": crawl_error_message(exc),
+                        })
+                        jobs_skipped += 1
+                        continue
                     except LinkedInAccessBlockedError as exc:
                         quarantined_leases.extend(exc.quarantined_leases)
+                        await settle_inline_failure(
+                            staged_listing_id, attempt_started_at,
+                            "manual_action_required" if should_emit_manual_action else "failed",
+                            exc.evidence.reason,
+                        )
                         if should_emit_manual_action:
                             manual_exc = _build_linkedin_manual_action(
                                 stage="linkedin_detail",
@@ -1716,11 +1588,9 @@ async def linkedin_jobs_crawl_flow(
                                     "attempts": exc.attempts,
                                 },
                             )
-                            if coordinator is not None:
-                                coordinator.signal_manual_action(manual_exc)
-                                target_aborted = True
-                                break
-                            raise manual_exc from exc
+                            coordinator.signal_manual_action(manual_exc)
+                            target_aborted = True
+                            break
                         failed_items.append(
                             {
                                 "source_job_id": source_job_id,
@@ -1748,26 +1618,31 @@ async def linkedin_jobs_crawl_flow(
                                     "Open the verification browser again or choose Fresh Profile."
                                 ),
                             )
-                            if coordinator is not None:
-                                coordinator.signal_manual_action(manual_exc)
-                                target_aborted = True
-                                break
-                            raise manual_exc from exc
+                            coordinator.signal_manual_action(manual_exc)
+                            target_aborted = True
+                            break
                         raise
                     except httpx.HTTPStatusError as exc:
+                        status_code = exc.response.status_code
+                        await settle_inline_failure(
+                            staged_listing_id, attempt_started_at,
+                            "terminal_unavailable" if status_code in {404, 410} else "failed",
+                            f"LinkedIn detail returned HTTP {status_code}",
+                        )
                         failed_items.append(
                             {
                                 "source_job_id": source_job_id,
                                 "error_type": "HTTPStatusError",
-                                "status_code": (
-                                    exc.response.status_code
-                                    if exc.response is not None
-                                    else None
-                                ),
+                                "status_code": status_code,
                             }
                         )
                         jobs_skipped += 1
                         continue
+                    except httpx.TransportError as exc:
+                        await settle_inline_failure(
+                            staged_listing_id, attempt_started_at, "failed", type(exc).__name__,
+                        )
+                        raise
                     quarantined_leases.extend(
                         detail_outcome.get("quarantined_leases") or ()
                     )
@@ -1776,35 +1651,40 @@ async def linkedin_jobs_crawl_flow(
                     job_payload = dict(card)
 
                 try:
-                    ingest_outcome = _invoke_callable(
-                        ingest_linkedin_job_task,
+                    ingest_outcome = await run_worker_io(
+                        _ingest_and_queue_search,
                         job_payload,
+                        attempt_started_at=attempt_started_at,
+                        complete_listing_ids=(
+                            (str(staged_listing_id),) if fetch_details and staged_listing_id else ()
+                        ),
                         crawl_job_id=crawl_job_id,
                         listing_id=(
                             str(staged_listing_id) if staged_listing_id else None
                         ),
                         session_factory=resolved_factory,
-                        sync_meilisearch=False,
+                        sync_buffer=flow_sync_buffer,
                     )
                 except InvalidIngestPayloadError as exc:
+                    await settle_inline_failure(
+                        staged_listing_id, attempt_started_at, "failed", crawl_error_message(exc),
+                    )
                     logger.warning(
                         "Skipping invalid LinkedIn job payload source_job_id=%s: %s",
                         source_job_id,
-                        exc,
+                        crawl_error_message(exc),
                     )
                     failed_items.append(
                         {
                             "source_job_id": source_job_id,
                             "error_type": "InvalidIngestPayloadError",
-                            "reason": str(exc),
+                            "reason": crawl_error_message(exc),
                         }
                     )
                     jobs_skipped += 1
                     continue
 
                 ingested_job_ids.append(ingest_outcome["job_id"])
-                if flow_sync_buffer is not None:
-                    await asyncio.to_thread(flow_sync_buffer.add, ingest_outcome["job_id"])
                 action = ingest_outcome["action"]
                 if action == "created":
                     jobs_created += 1
@@ -1813,27 +1693,14 @@ async def linkedin_jobs_crawl_flow(
                 else:
                     jobs_skipped += 1
 
-                if fetch_details and staged_listing_id is not None and crawl_job_uuid is not None:
-                    mark_db = resolved_factory()
-                    try:
-                        CrawlJobListingRepository().mark_detail_completed(
-                            mark_db,
-                            listing_id=staged_listing_id,
-                            detail_crawl_job_id=crawl_job_uuid,
-                            detail_payload=job_payload,
-                            published_job_id=_parse_optional_uuid(
-                                ingest_outcome["job_id"]
-                            ),
-                            auto_commit=True,
-                        )
-                    except Exception:  # noqa: BLE001
-                        mark_db.rollback()
-                    finally:
-                        mark_db.close()
-
-            if cancelled or target_aborted:
+            if coordinator.should_stop() or target_aborted:
                 break
 
+            decision = progress.settle(target_idx, page_ids)
+            checkpoint.complete_page(
+                target_idx, page_index, len(cards),
+                finished=decision.is_stalled or page_index == len(offsets),
+            )
             if decision.is_stalled:
                 stalled_targets.append(
                     {
@@ -1847,129 +1714,57 @@ async def linkedin_jobs_crawl_flow(
                 )
                 break
 
-        if not target_aborted and not cancelled and normalized_keyword:
-            duplicate_rate = (
-                (target_dup_ids / target_total_cards)
-                if target_total_cards > 0
-                else 0.0
-            )
-            _record_keyword_evidence_best_effort(
-                resolved_factory,
-                classification_id=classification_id,
-                normalized_keyword=normalized_keyword,
-                newly_contributed_job_ids=target_new_ids,
-                duplicate_rate=duplicate_rate,
-            )
+        if target_idx not in checkpoint.active:
+            progress.close(target_idx, completed=not target_aborted)
 
-    remaining_targets = [
-        (idx, target)
-        for idx, target in enumerate(targets)
-        if idx >= resume_target_index
-    ]
-    effective_listing_concurrency = (
-        min(resolved_listing_concurrency, len(remaining_targets))
-        if len(remaining_targets) > 1
-        else 1
+    remaining_count = len(checkpoint.active) + len(targets) - checkpoint.next_target
+    worker_count = min(resolved_listing_concurrency, remaining_count)
+    if page_budget is not None:
+        page_cap_reached = bool(remaining_count and page_requests >= page_budget)
+        worker_count = min(worker_count, max(0, page_budget - page_requests))
+    profiles = await _linkedin_worker_profiles(
+        worker_count, use_live_browser=use_live_browser, profile_path=browser_profile_path
     )
+    remaining = checkpoint.remaining(len(targets))
+
+    async def worker(index: int) -> None:
+        if not await coordinator.wait_stagger(index, sleep_fn=sleep_fn):
+            return
+        worker_detail = _LinkedInPolitePacer(
+            config=detail_pacing_config, enabled=pacing_enabled,
+            sleep_fn=sleep_fn, stop_event=coordinator.stop_event,
+        )
+        worker_listing = (
+            worker_detail if listing_pacing is None and detail_pacing is not None
+            else _LinkedInPolitePacer(
+                config=listing_pacing_config, enabled=pacing_enabled,
+                sleep_fn=sleep_fn, stop_event=coordinator.stop_event,
+            )
+        )
+        for idx in remaining:
+            if coordinator.should_stop() or page_cap_reached:
+                break
+            await _run_one_listing_target(
+                idx, targets[idx], worker_listing_pacer=worker_listing,
+                worker_detail_pacer=worker_detail, worker_profile_path=profiles[index - 1],
+                coordinator=coordinator,
+            )
 
     try:
-        if effective_listing_concurrency <= 1:
-            for target_idx, target in remaining_targets:
-                await _run_one_listing_target(
-                    target_idx,
-                    target,
-                    worker_listing_pacer=listing_pacer,
-                    worker_detail_pacer=detail_pacer,
-                    worker_profile_path=browser_profile_path,
-                    coordinator=None,
-                )
-                if cancelled or page_cap_reached:
-                    break
-        else:
-            if use_live_browser and browser_profile_path:
-                live_profiles = discover_reusable_worker_profiles(
-                    browser_profile_path,
-                    requested_workers=effective_listing_concurrency,
-                )
-                worker_profiles: list[str | None] = (
-                    list(live_profiles) if live_profiles else [browser_profile_path]
-                )
-            else:
-                worker_profiles = [
-                    browser_profile_path for _ in range(effective_listing_concurrency)
-                ]
-
-            logger.info(
-                "Starting isolated LinkedIn listing worker pool crawl_job_id=%s workers=%s targets=%s",
-                crawl_job_id,
-                len(worker_profiles),
-                len(remaining_targets),
+        with linkedin_retry_window(), crawl_http_clients():
+            await coordinator.run_workers(worker, len(profiles), cancel_check=cancel_check)
+        if coordinator.first_manual_action is not None:
+            coordinator.first_manual_action.resume_context["listing_checkpoint"] = await run_worker_io(
+                progress.save, resolved_factory, crawl_job_uuid, checkpoint,
             )
-            coordinator = IsolatedWorkerPoolCoordinator()
-            target_queue: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue()
-            for pair in remaining_targets:
-                target_queue.put_nowait(pair)
-
-            async def _li_listing_worker(
-                worker_idx: int,
-                slot_profile: str | None,
-            ) -> None:
-                if not await coordinator.wait_stagger(
-                    worker_idx,
-                    sleep_fn=sleep_fn,
-                ):
-                    return
-                w_detail_pacer = _LinkedInPolitePacer(
-                    config=detail_pacing_config,
-                    enabled=pacing_enabled,
-                    sleep_fn=sleep_fn,
-                    stop_event=coordinator.stop_event,
-                )
-                w_listing_pacer = (
-                    w_detail_pacer
-                    if (listing_pacing is None and detail_pacing is not None)
-                    else _LinkedInPolitePacer(
-                        config=listing_pacing_config,
-                        enabled=pacing_enabled,
-                        sleep_fn=sleep_fn,
-                        stop_event=coordinator.stop_event,
-                    )
-                )
-                while not coordinator.should_stop():
-                    if page_budget is not None and pages_fetched >= page_budget:
-                        break
-                    try:
-                        t_idx, t_item = target_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        return
-                    try:
-                        await _run_one_listing_target(
-                            t_idx,
-                            t_item,
-                            worker_listing_pacer=w_listing_pacer,
-                            worker_detail_pacer=w_detail_pacer,
-                            worker_profile_path=slot_profile,
-                            coordinator=coordinator,
-                        )
-                    except Exception as exc:
-                        coordinator.signal_error(exc)
-                        return
-
-            await asyncio.gather(
-                *(
-                    _li_listing_worker(idx, slot_profile)
-                    for idx, slot_profile in enumerate(worker_profiles, start=1)
-                )
-            )
-            if coordinator.first_manual_action is not None:
-                raise coordinator.first_manual_action
-            if coordinator.first_unexpected_error is not None:
-                raise coordinator.first_unexpected_error
+            raise coordinator.first_manual_action
+        if not coordinator.cancelled and progress.finished:
+            await run_worker_io(_record_keyword_evidence_best_effort, resolved_factory, progress, crawl_job_uuid)
     finally:
         if flow_sync_buffer is not None:
-            await asyncio.to_thread(flow_sync_buffer.flush)
+            await run_worker_io(flow_sync_buffer.flush)
     return {
-        "status": "cancelled" if cancelled else "completed",
+        "status": "cancelled" if coordinator.cancelled else "completed",
         "source_site": "linkedin",
         "crawl_phase": normalized_phase,
         "targets_run": targets_run,
@@ -1978,6 +1773,8 @@ async def linkedin_jobs_crawl_flow(
         "failed_items": failed_items,
         "pages_fetched": pages_fetched,
         "page_cap_reached": page_cap_reached,
+        "page_requests": page_requests,
+        "listings_staged": len(persisted_sources),
         "cards_seen": cards_seen,
         "ingested_job_ids": ingested_job_ids,
         "jobs_created": jobs_created,

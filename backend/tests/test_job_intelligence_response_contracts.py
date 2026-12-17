@@ -12,6 +12,7 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
+from tests.db_test_helpers import COMPANY_TABLES
 from app.api import ai as ai_api
 from app.api.jobs import (
     _build_export_rows,
@@ -79,7 +80,7 @@ def product_contract_db():
     with engine.begin() as connection:
         connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     tables = (
-        Company.__table__,
+        *COMPANY_TABLES,
         Job.__table__,
         ManualJobEvidence.__table__,
         JobRelatedJobsSnapshot.__table__,

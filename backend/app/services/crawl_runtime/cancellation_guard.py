@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.crawl_cancellation import runtime_transition_allowed
 from app.repositories.crawl_job_repository import CrawlJobRepository
 from app.services.crawl_job_cancellation_service import CrawlJobCancellationService
 from app.utils.time import utc_now
@@ -56,6 +57,10 @@ class CrawlCancellationGuard:
             )
             if crawl_job is None:
                 raise ValueError(f"Crawl job not found: {crawl_job_id}")
+            if not runtime_transition_allowed(
+                current_status=getattr(crawl_job, "status", None), next_status="failed",
+            ):
+                return
             timestamp = utc_now()
             recovered_records = self.release_running_detail_rows(
                 db,

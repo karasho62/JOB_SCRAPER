@@ -13,21 +13,25 @@ import time as time_module
 import weakref
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+from itertools import batched
 from datetime import date, datetime, time, timedelta
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict, TypeVar
 from uuid import UUID
 
 import meilisearch
 import requests
-from meilisearch.errors import MeilisearchApiError, MeilisearchError
-from sqlalchemy import UUID as SA_UUID, column, event, inspect, select, table
+from meilisearch.errors import (
+    MeilisearchApiError, MeilisearchCommunicationError, MeilisearchError, MeilisearchTimeoutError,
+)
+from sqlalchemy import UUID as SA_UUID, and_, case, column, event, func, inspect, or_, select, table, tuple_
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, undefer
+from sqlalchemy.orm import Session, SessionTransaction, load_only
 
 from app.config import settings
+from app.database import runtime_table_names
 from app.job_intelligence.current_taxonomies.read_model import CurrentTaxonomyReader
 from app.models.company import Company
 from app.models.current_taxonomy import (
@@ -42,10 +46,7 @@ from app.models.source_job_attributes import (
     JobSourceClassificationPathNode,
 )
 from app.search.classification_catalog import (
-    CLASSIFICATION_CATALOG_CACHE_TTL_SECONDS,
     get_cached_source_classification_catalog_rows,
-    is_classification_catalog_session_dirty,
-    register_classification_cache_invalidation_listener,
     resolve_engine_cache_key,
 )
 
@@ -120,6 +121,7 @@ MEILISEARCH_FILTERABLE_ATTRIBUTES: list[str] = [
     "job_origin",
     "region",
     "district",
+    "location",
     "db_id",
     "job_id",
 ]
@@ -233,9 +235,6 @@ _TABLE_NAMES_CACHE_LOCK = Lock()
 _TABLE_NAMES_CACHE: dict[tuple[int, str], tuple[float, frozenset[str]]] = {}
 _TABLE_NAMES_FINALIZERS: set[tuple[int, str]] = set()
 
-_REGISTRY_LABELS_CACHE_LOCK = Lock()
-_REGISTRY_LABELS_CACHE: dict[tuple[int, str], tuple[float, dict[str, str]]] = {}
-_REGISTRY_LABELS_FINALIZERS: set[tuple[int, str]] = set()
 
 
 def _evict_table_names_key(cache_key: tuple[int, str]) -> None:
@@ -269,13 +268,15 @@ def _get_cached_table_names(
     if resolved is None:
         return frozenset()
     engine, cache_key = resolved
+    if engine.dialect.name == "postgresql":
+        return runtime_table_names(db)
     now = time_module.monotonic()
     with _TABLE_NAMES_CACHE_LOCK:
         cached = _TABLE_NAMES_CACHE.get(cache_key)
         if cached is not None and cached[0] > now:
             return cached[1]
     try:
-        names = frozenset(inspect(engine).get_table_names())
+        names = frozenset(inspect(db.connection()).get_table_names())
     except SQLAlchemyError:
         return frozenset()
     expires_at = time_module.monotonic() + float(ttl_seconds)
@@ -288,26 +289,6 @@ def _get_cached_table_names(
             except TypeError:
                 _TABLE_NAMES_FINALIZERS.discard(cache_key)
     return names
-
-
-def _invalidate_registry_labels_key(cache_key: tuple[int, str] | None) -> None:
-    with _REGISTRY_LABELS_CACHE_LOCK:
-        if cache_key is None:
-            _REGISTRY_LABELS_CACHE.clear()
-        else:
-            _REGISTRY_LABELS_CACHE.pop(cache_key, None)
-
-
-def _evict_registry_labels_key(cache_key: tuple[int, str] | None) -> None:
-    with _REGISTRY_LABELS_CACHE_LOCK:
-        if cache_key is None:
-            _REGISTRY_LABELS_CACHE.clear()
-        else:
-            _REGISTRY_LABELS_CACHE.pop(cache_key, None)
-            _REGISTRY_LABELS_FINALIZERS.discard(cache_key)
-
-
-register_classification_cache_invalidation_listener(_invalidate_registry_labels_key)
 
 
 def _prepare_meilisearch_query_text(query_text: str) -> str:
@@ -403,6 +384,22 @@ def _sort_ranked_hits(
 
 MEILISEARCH_MAX_TOTAL_HITS = 200_000
 
+# Keep scope membership predicates bounded independently of the CSV export limit.
+_SCOPE_BATCH_SIZE = 512
+_MAX_SCOPE_FILTER_BYTES = 32 * 1024
+
+
+class SearchFilterTooBroad(MeilisearchError):
+    """The exact SQL filter cannot fit in a bounded index query."""
+
+
+@dataclass(frozen=True)
+class _RankedIntersection:
+    structured_filter: str | None
+    prior_query: str
+    prior_total: int
+
+
 _SOURCE_FACET_FIELDS = frozenset({"source_site", "source_sites", "job_origin"})
 _EMPLOYMENT_TYPE_FACET_FIELDS = frozenset({"employment_type", "employment_type_codes"})
 _CLASSIFICATION_FACET_FIELDS = frozenset({"source_classification_ids"})
@@ -412,7 +409,9 @@ _COMPANY_INDUSTRY_FACET_FIELDS = frozenset(
 )
 _EMPLOYER_KIND_FACET_FIELDS = frozenset({"employer_kind", "direct_employers_only"})
 
+_HEALTHY_PROBE_TTL_SECONDS = 1.0
 _UNAVAILABLE_RETRY_SECONDS = 15.0
+_POST_COMMIT_READY_KEY = "_meilisearch_committed_transaction"
 _POST_COMMIT_HOOK_INSTALLED_KEY = "_meilisearch_post_commit_hook_installed"
 _POST_COMMIT_JOB_IDS_KEY = "_meilisearch_pending_job_ids"
 _POST_COMMIT_COMPANY_IDS_KEY = "_meilisearch_pending_company_ids"
@@ -477,11 +476,11 @@ def _safe_orm_attr(obj: Any, name: str, default: Any = None) -> Any:
         return default
 
 
-def _extract_country_code(job: Job) -> str:
+def _extract_country_code(job: Job, country_hint: dict | None = None) -> str:
     source_site = str(_safe_orm_attr(job, "source_site", None) or "jobsdb").strip().lower()
     source_default = SOURCE_DEFAULT_COUNTRY.get(source_site)
     explicit = _safe_orm_attr(job, "country_code", None)
-    raw_data = _safe_orm_attr(job, "raw_data", None)
+    raw_data = country_hint if country_hint is not None else _safe_orm_attr(job, "raw_data", None)
     raw_country = None
     if isinstance(raw_data, dict):
         candidate = raw_data.get("country_code") or raw_data.get("country")
@@ -669,6 +668,47 @@ def _escape_filter_string(value: str) -> str:
 def _build_in_filter(field: str, values: Sequence[str]) -> str:
     quoted = ", ".join(_escape_filter_string(v) for v in values)
     return f"{field} IN [{quoted}]"
+
+
+def _membership_filter(hits: Sequence[Mapping[str, Any]]) -> str | None:
+    """Prefer database identity, retaining legacy documents missing that field."""
+    by_field: dict[str, list[str]] = defaultdict(list)
+    for hit in hits:
+        field = "db_id" if hit.get("db_id") else "job_id"
+        if hit.get(field):
+            by_field[field].append(str(hit[field]))
+    predicates = [
+        _build_in_filter(field, list(dict.fromkeys(values)))
+        for field, values in by_field.items()
+    ]
+    if not predicates:
+        return None
+    expression = " OR ".join(predicates)
+    if len(hits) > _SCOPE_BATCH_SIZE or len(expression.encode()) > _MAX_SCOPE_FILTER_BYTES:
+        raise SearchFilterTooBroad("Membership filter exceeds the bounded query size")
+    return f"({expression})" if len(predicates) > 1 else expression
+
+
+def _location_filter(db: Session, location: str) -> str | None:
+    # Many thousands of jobs can share a location. Match the original substring
+    # in SQL and send distinct, already indexed labels, preserving literal % and _.
+    labels = db.scalars(
+        select(Job.location)
+        .where(
+            Job.is_deleted.is_(False),
+            Job.location.ilike(f"%{escape_like_literal(location)}%", escape="\\"),
+        )
+        .distinct()
+        .limit(_SCOPE_BATCH_SIZE + 1)
+    ).all()
+    if not labels:
+        return None
+    if len(labels) > _SCOPE_BATCH_SIZE or any(len(label.encode()) > 400 for label in labels):
+        raise SearchFilterTooBroad("Too many or overly long location labels")
+    expression = _build_in_filter("location", sorted(labels))
+    if len(expression.encode()) > _MAX_SCOPE_FILTER_BYTES:
+        raise SearchFilterTooBroad("Location filter exceeds the bounded query size")
+    return expression
 
 
 def _scope_without_fields(
@@ -1036,6 +1076,7 @@ def build_job_document(
     source_classification_ids: Sequence[str] = (),
     employment_type_codes: Sequence[str] = (),
     hiring_contact_evidence: dict[str, Any] | None = None,
+    country_hint: dict | None = None,
     vector: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     """Serialize one PostgreSQL Job row and its governed attributes into a Meilisearch doc."""
@@ -1045,7 +1086,7 @@ def build_job_document(
         if source_site == "manual"
         else ("social_post" if source_site == "social_post" else source_site)
     )
-    country_code = _extract_country_code(job)
+    country_code = _extract_country_code(job, country_hint)
     location_raw = _safe_orm_attr(job, "location", None) or ""
     normalized_loc = normalize_location(
         location_raw,
@@ -1311,6 +1352,7 @@ def build_meilisearch_filter(
     db: Session | None = None,
     exclude_fields: frozenset[str] = frozenset(),
     resolved_salary_currency: str | None = None,
+    _location_cache: dict[str, str | None] | None = None,
 ) -> tuple[str | None, bool]:
     """Compile all scope layers into a Meilisearch filter expression.
 
@@ -1330,6 +1372,7 @@ def build_meilisearch_filter(
     )
     clauses: list[str] = []
     emitted_inferred_currency = False
+    locations = {} if _location_cache is None else _location_cache
 
     for layer in effective_scope.layers:
         filters = layer.structured_filters
@@ -1435,19 +1478,12 @@ def build_meilisearch_filter(
             and not filters.district
             and db is not None
         ):
-            escaped_location = escape_like_literal(filters.location)
-            matching_ids = [
-                str(row_id)
-                for row_id in db.scalars(
-                    select(Job.id).where(
-                        Job.is_deleted.is_(False),
-                        Job.location.ilike(f"%{escaped_location}%", escape="\\"),
-                    )
-                ).all()
-            ]
-            if not matching_ids:
+            if filters.location not in locations:
+                locations[filters.location] = _location_filter(db, filters.location)
+            location_clause = locations[filters.location]
+            if not location_clause:
                 return None, True
-            clauses.append(_build_in_filter("db_id", matching_ids))
+            clauses.append(location_clause)
 
         if filters.effective_salary_currency:
             clauses.append(
@@ -1479,7 +1515,10 @@ def build_meilisearch_filter(
                 f"normalized_monthly_salary_max <= {max_val}))"
             )
 
-    return (" AND ".join(clauses) if clauses else None), False
+    expression = " AND ".join(dict.fromkeys(clauses))
+    if len(expression.encode()) > _MAX_SCOPE_FILTER_BYTES:
+        raise SearchFilterTooBroad("Combined filters exceed the bounded query size")
+    return expression or None, False
 
 
 @dataclass(frozen=True)
@@ -1499,6 +1538,13 @@ class MeilisearchSimilarHit:
     title: str
     cosine_score: float
     ranking_score: float
+
+
+class JobSyncResult(TypedDict):
+    indexed: int
+    deleted: int
+    # Included for a partial batch so a missing row is not reported as synced.
+    synced_ids: NotRequired[list[str]]
 
 
 class MeilisearchSyncService:
@@ -1533,7 +1579,9 @@ class MeilisearchSyncService:
         self._client = meilisearch.Client(self.url, self.api_key, timeout=timeout)
         self._settings_applied = False
         self._lock = Lock()
-        self._unavailable_until: float = 0.0
+        self._probe_lock = Lock()
+        self._probe_until = 0.0
+        self._probe_ok = False
 
     @property
     def client(self) -> meilisearch.Client:
@@ -1572,21 +1620,25 @@ class MeilisearchSyncService:
         return None
 
     def is_available(self, *, force_check: bool = False) -> bool:
-        import time as time_module
+        """Share a short health sample across concurrent reads and crawl flushes."""
+        with self._probe_lock:
+            if not force_check and time_module.monotonic() < self._probe_until:
+                return self._probe_ok
+            try:
+                probe = meilisearch.Client(self.url, self.api_key, timeout=2)
+                health = probe.health()
+                self._probe_ok = isinstance(health, dict) and health.get("status") == "available"
+            except (MeilisearchError, requests.RequestException, OSError, ValueError) as exc:
+                logger.debug("Meilisearch health check failed error_type=%s", type(exc).__name__)
+                self._probe_ok = False
+            lifetime = _HEALTHY_PROBE_TTL_SECONDS if self._probe_ok else _UNAVAILABLE_RETRY_SECONDS
+            self._probe_until = time_module.monotonic() + lifetime
+            return self._probe_ok
 
-        now = time_module.monotonic()
-        if not force_check and now < self._unavailable_until:
-            return False
-        try:
-            probe_client = meilisearch.Client(self.url, self.api_key, timeout=2)
-            health = probe_client.health()
-            if isinstance(health, dict) and health.get("status") == "available":
-                self._unavailable_until = 0.0
-                return True
-        except (MeilisearchError, requests.RequestException, OSError, ValueError) as exc:
-            logger.debug("Meilisearch health check failed for %s: %s", self.url, exc)
-        self._unavailable_until = now + _UNAVAILABLE_RETRY_SECONDS
-        return False
+    def _invalidate_successful_probe(self) -> None:
+        with self._probe_lock:
+            if self._probe_ok:
+                self._probe_until = 0.0
 
     def _wait_task(self, task_info: Any, *, timeout_ms: int = 30000) -> Any:
         task_uid = (
@@ -1863,6 +1915,8 @@ class MeilisearchSyncService:
         db: Session,
         rows: Sequence[tuple[Job, Company | None]],
         *,
+        country_hints: Mapping[UUID, dict] | None = None,
+        embed: bool = True,
         vectors: Sequence[Sequence[float] | None] | None = None,
     ) -> list[dict[str, Any]]:
         if not rows:
@@ -1906,21 +1960,113 @@ class MeilisearchSyncService:
                     source_classification_ids=cls_ids_map.get(job.id, ()),
                     employment_type_codes=emp_codes_map.get(job.id, ()),
                     hiring_contact_evidence=social_contact_map.get(job.id),
+                    country_hint=country_hints.get(job.id) if country_hints is not None else None,
                     vector=(vectors[idx] if vectors is not None else None),
                 )
             )
 
-        if vectors is None and self.uses_user_provided_embedder:
-            provider = self.get_vector_provider()
-            if provider is not None:
-                texts = [_build_embedding_source_text(doc) for doc in docs]
-                computed_vectors = provider.embed_texts(texts)
-                for doc, vec in zip(docs, computed_vectors):
-                    doc["_vectors"] = {
-                        MEILISEARCH_EMBEDDER_NAME: [float(v) for v in vec],
-                    }
-
+        if embed and vectors is None:
+            self._embed_documents(docs)
         return docs
+
+    def _embed_documents(self, docs: list[dict[str, Any]]) -> None:
+        if not docs or not self.uses_user_provided_embedder:
+            return
+        provider = self.get_vector_provider()
+        if provider is None:
+            return
+        computed = provider.embed_texts([_build_embedding_source_text(doc) for doc in docs])
+        for doc, vector in zip(docs, computed, strict=True):
+            doc["_vectors"] = {MEILISEARCH_EMBEDDER_NAME: [float(v) for v in vector]}
+
+    @staticmethod
+    def _document_query(db: Session):
+        # Source payloads can be much larger than descriptions. Only two
+        # legacy country hints from those payloads contribute to the index.
+        foreign_defaults = tuple(site for site, code in SOURCE_DEFAULT_COUNTRY.items() if code != "HK")
+        country = func.upper(func.trim(Job.country_code))
+        needs_hint = or_(
+            Job.country_code.is_(None),
+            func.length(country) != 2,
+            and_(country == "HK", Job.source_site.in_(foreign_defaults)),
+        )
+        return (
+            db.query(
+                Job, Company,
+                case((needs_hint, Job.raw_data["country_code"])).label("raw_country_code"),
+                case((needs_hint, Job.raw_data["country"])).label("raw_country"),
+            )
+            .outerjoin(Company, Company.id == Job.company_id)
+            .options(
+                load_only(
+                    Job.id, Job.job_id, Job.is_deleted, Job.company_id, Job.source_site, Job.title,
+                    Job.description, Job.location, Job.country_code, Job.salary_range, Job.salary_currency,
+                    Job.effective_salary_currency, Job.currency_inferred, Job.salary_period, Job.salary_min,
+                    Job.salary_max, Job.normalized_monthly_salary_min, Job.normalized_monthly_salary_max,
+                    Job.experience_min_years, Job.experience_max_years, Job.experience_level,
+                    Job.posted_date, Job.created_at, Job.ai_enriched_at,
+                ),
+                load_only(Company.id, Company.name, Company.canonical_employer_id),
+            )
+        )
+
+    def _read_index_batch(self, db: Session, query):
+        # A caller with a transaction (e.g. an admin repair) retains control
+        # of it. Otherwise release our read connection before ONNX or HTTP.
+        with nullcontext() if db.in_transaction() else db.begin():
+            rows = query.all()
+            cursor = (rows[-1][0].created_at, rows[-1][0].id) if rows else None
+            active = []
+            deleted = []
+            hints = {}
+            for job, company, code, country in rows:
+                if job.is_deleted:
+                    deleted.append(str(job.id))
+                    continue
+                active.append((job, company))
+                hints[job.id] = {"country_code": code, "country": country}
+            docs = self.build_documents_for_rows(
+                db, active, country_hints=hints, embed=False,
+            )
+        self._embed_documents(docs)
+        return docs, deleted, cursor
+
+    def _iter_index_batches(
+        self, db: Session, *, batch_size: int, job_ids: Sequence[UUID] | None = None,
+        company_id: UUID | None = None,
+    ):
+        step = max(1, int(batch_size))
+        query = self._document_query(db)
+        if job_ids is not None:
+            for chunk in batched(dict.fromkeys(job_ids), step):
+                docs, deleted, _ = self._read_index_batch(db, query.filter(Job.id.in_(chunk)))
+                yield docs, deleted
+            return
+
+        query = query.filter(Job.is_deleted.is_(False))
+        if company_id is not None:
+            query = query.filter(Job.company_id == company_id)
+        # A disappearing earlier row must not shift the next page. Preserve
+        # the historical creation order, with UUID as a stable tiebreaker.
+        query = query.order_by(Job.created_at.asc().nulls_last(), Job.id)
+        cursor = None
+        while True:
+            page = query
+            if cursor is not None:
+                stamp, last_id = cursor
+                if stamp is None:
+                    page = page.filter(Job.created_at.is_(None), Job.id > last_id)
+                else:
+                    page = page.filter(or_(
+                        tuple_(Job.created_at, Job.id) > (stamp, last_id),
+                        Job.created_at.is_(None),
+                    ))
+            docs, deleted, cursor = self._read_index_batch(db, page.limit(step))
+            if not docs:
+                return
+            yield docs, deleted
+            if len(docs) < step:
+                return
 
     def iter_job_document_batches(
         self,
@@ -1929,39 +2075,11 @@ class MeilisearchSyncService:
         job_ids: Sequence[UUID] | None = None,
         batch_size: int = 500,
     ) -> Iterator[list[dict[str, Any]]]:
-        """Yield batches of Meilisearch job documents for active PostgreSQL rows."""
-        effective_batch_size = max(1, int(batch_size))
-        if job_ids is not None:
-            unique_ids = list(dict.fromkeys(job_ids))
-            for start in range(0, len(unique_ids), effective_batch_size):
-                chunk_ids = unique_ids[start : start + effective_batch_size]
-                rows = (
-                    db.query(Job, Company)
-                    .outerjoin(Company, Company.id == Job.company_id)
-                    .options(undefer(Job.source_site), undefer(Job.source_job_id))
-                    .filter(Job.id.in_(chunk_ids), Job.is_deleted.is_(False))
-                    .all()
-                )
-                if rows:
-                    yield self.build_documents_for_rows(db, rows)
-            return
+        """Yield bounded document batches for active PostgreSQL rows."""
+        for docs, _ in self._iter_index_batches(db, job_ids=job_ids, batch_size=batch_size):
+            if docs:
+                yield docs
 
-        offset = 0
-        while True:
-            rows = (
-                db.query(Job, Company)
-                .outerjoin(Company, Company.id == Job.company_id)
-                .options(undefer(Job.source_site), undefer(Job.source_job_id))
-                .filter(Job.is_deleted.is_(False))
-                .order_by(Job.created_at.asc(), Job.id.asc())
-                .offset(offset)
-                .limit(effective_batch_size)
-                .all()
-            )
-            if not rows:
-                break
-            yield self.build_documents_for_rows(db, rows)
-            offset += len(rows)
 
     def sync_documents(
         self,
@@ -1986,40 +2104,33 @@ class MeilisearchSyncService:
         wait: bool = False,
     ) -> bool:
         """Synchronize one job (by UUID or external job_id) to Meilisearch idempotently."""
-        parsed_uuid: UUID | None = None
-        if isinstance(job_id, UUID):
-            parsed_uuid = job_id
+        try:
+            parsed_uuid = job_id if isinstance(job_id, UUID) else UUID(str(job_id))
+        except ValueError:
+            parsed_uuid = None
+
+        predicate = Job.id == parsed_uuid if parsed_uuid is not None else Job.job_id == str(job_id)
+        docs, deleted, _ = self._read_index_batch(db, self._document_query(db).filter(predicate))
+        if docs:
+            self.sync_documents(docs, wait=wait)
+            return True
+        if deleted:
+            self.delete_by_db_id(deleted[0], wait=wait)
+        elif parsed_uuid is not None:
+            self.delete_by_db_id(parsed_uuid, wait=wait)
         else:
-            try:
-                parsed_uuid = UUID(str(job_id))
-            except ValueError:
-                parsed_uuid = None
+            self.delete_job_id(str(job_id), wait=wait)
+        return False
 
-        query = (
-            db.query(Job, Company)
-            .outerjoin(Company, Company.id == Job.company_id)
-            .options(undefer(Job.source_site), undefer(Job.source_job_id))
-        )
-        if parsed_uuid is not None:
-            row = query.filter(Job.id == parsed_uuid).one_or_none()
-        else:
-            row = query.filter(Job.job_id == str(job_id)).one_or_none()
-
-        if row is None:
-            if parsed_uuid is not None:
-                self.delete_by_db_id(parsed_uuid, wait=wait)
-            else:
-                self.delete_job_id(str(job_id), wait=wait)
-            return False
-
-        job, company = row
-        if job.is_deleted:
-            self.delete_job_id(job.job_id, wait=wait)
-            return False
-
-        docs = self.build_documents_for_rows(db, [(job, company)])
-        self.sync_documents(docs, wait=wait)
-        return True
+    def _delete_db_ids(self, ids: Sequence[UUID | str], *, wait: bool) -> None:
+        # The SDK accepts filters for batch deletion. UUIDs avoid both external
+        # key collisions and unbounded filters when a caller requests a huge batch.
+        for chunk in batched(ids, _SCOPE_BATCH_SIZE):
+            task = self.index.delete_documents(
+                filter=_build_in_filter("db_id", [str(uid) for uid in chunk]),
+            )
+            if wait:
+                self._wait_task(task)
 
     def sync_job_ids(
         self,
@@ -2028,36 +2139,24 @@ class MeilisearchSyncService:
         *,
         batch_size: int = 500,
         wait: bool = False,
-    ) -> dict[str, int]:
-        """Synchronize multiple PostgreSQL Job UUIDs (upserting active, deleting soft-deleted)."""
+    ) -> JobSyncResult:
+        """Read active and soft-deleted keys together, never sending a run-sized filter."""
         unique_ids = list(dict.fromkeys(job_ids))
         if not unique_ids:
             return {"indexed": 0, "deleted": 0}
         self._ensure_settings_once()
-
-        indexed = 0
-        for batch_docs in self.iter_job_document_batches(
-            db, job_ids=unique_ids, batch_size=batch_size
-        ):
-            task = self.index.add_documents(batch_docs, primary_key="id")
-            if wait:
-                self._wait_task(task)
-            indexed += len(batch_docs)
-
-        deleted_rows = (
-            db.query(Job.job_id)
-            .filter(Job.id.in_(unique_ids), Job.is_deleted.is_(True))
-            .all()
-        )
-        deleted_raw_ids = [str(row[0]) for row in deleted_rows if row[0]]
-        if deleted_raw_ids:
-            del_task = self.index.delete_documents(
-                filter=_build_in_filter("job_id", deleted_raw_ids)
-            )
-            if wait:
-                self._wait_task(del_task)
-
-        return {"indexed": indexed, "deleted": len(deleted_raw_ids)}
+        indexed = deleted = 0
+        confirmed = set()
+        for docs, removed in self._iter_index_batches(db, job_ids=unique_ids, batch_size=batch_size):
+            indexed += self.sync_documents(docs, wait=wait)
+            self._delete_db_ids(removed, wait=wait)
+            deleted += len(removed)
+            confirmed.update(doc["db_id"] for doc in docs)
+            confirmed.update(removed)
+        result: JobSyncResult = {"indexed": indexed, "deleted": deleted}
+        if len(confirmed) < len(unique_ids):
+            result["synced_ids"] = [str(uid) for uid in unique_ids if str(uid) in confirmed]
+        return result
 
     def sync_company_jobs(
         self,
@@ -2067,16 +2166,12 @@ class MeilisearchSyncService:
         batch_size: int = 500,
         wait: bool = False,
     ) -> dict[str, int]:
-        """Re-sync all non-deleted jobs belonging to a company (e.g. after name change)."""
-        job_ids = list(
-            db.scalars(
-                select(Job.id).where(
-                    Job.company_id == company_id,
-                    Job.is_deleted.is_(False),
-                )
-            ).all()
-        )
-        return self.sync_job_ids(db, job_ids, batch_size=batch_size, wait=wait)
+        """Stream active jobs of one company without collecting its full ID list."""
+        indexed = 0
+        for docs, _ in self._iter_index_batches(db, company_id=company_id, batch_size=batch_size):
+            indexed += self.sync_documents(docs, wait=wait)
+        return {"indexed": indexed, "deleted": 0}
+
 
     def delete_job_id(self, job_id: str, *, wait: bool = False) -> None:
         """Delete one job document by its raw external `job_id`."""
@@ -2157,23 +2252,19 @@ class MeilisearchSyncService:
 
         deleted = 0
         if not reset_index:
-            deleted_job_ids = [
-                str(jid)
-                for jid in db.scalars(
-                    select(Job.job_id).where(Job.is_deleted.is_(True))
-                ).all()
-                if jid
-            ]
-            if deleted_job_ids:
-                step = max(1, int(batch_size))
-                for start in range(0, len(deleted_job_ids), step):
-                    chunk = deleted_job_ids[start : start + step]
-                    del_task = self.index.delete_documents(
-                        filter=_build_in_filter("job_id", chunk)
-                    )
-                    if wait:
-                        self._wait_task(del_task)
-                    deleted += len(chunk)
+            step = max(1, int(batch_size))
+            last_key = None
+            while True:
+                query = select(Job.id).where(Job.is_deleted.is_(True))
+                if last_key is not None:
+                    query = query.where(Job.id > last_key)
+                with nullcontext() if db.in_transaction() else db.begin():
+                    chunk = db.scalars(query.order_by(Job.id).limit(step)).all()
+                self._delete_db_ids(chunk, wait=wait)
+                deleted += len(chunk)
+                if len(chunk) < step:
+                    break
+                last_key = chunk[-1]
 
         if deferred_embedders:
             self.ensure_index_settings(wait=True, include_embedders=True)
@@ -2191,11 +2282,66 @@ class MeilisearchSyncService:
             "total_in_index": total_in_index,
         }
 
+    def _search_ranked_intersection(
+        self,
+        query_text: str,
+        params: dict[str, Any],
+        scope: _RankedIntersection,
+    ) -> dict[str, Any]:
+        """Validate bounded windows in rank order against a broad lexical layer.
+
+        A prior layer can match more than the export limit. Probe only the IDs
+        in each ranked window and stop once the public top-K is full.
+        """
+        options = dict(params)
+        page = int(options.pop("page", 1))
+        size = int(options.pop("hitsPerPage", options.pop("limit", RANKED_RESULT_LIMIT)))
+        offset = int(options.pop("offset", (page - 1) * size))
+        if scope.structured_filter:
+            options["filter"] = scope.structured_filter
+        attributes = options.get("attributesToRetrieve")
+        if attributes is not None:
+            options["attributesToRetrieve"] = list(dict.fromkeys([*attributes, "db_id", "job_id"]))
+        matched: list[dict[str, Any]] = []
+        target = min(scope.prior_total, RANKED_RESULT_LIMIT)
+        index = self.index
+        for start in range(0, MEILISEARCH_MAX_TOTAL_HITS, _SCOPE_BATCH_SIZE):
+            window = index.search(
+                query_text,
+                {**options, "offset": start, "limit": _SCOPE_BATCH_SIZE},
+            )
+            hits = window.get("hits") or []
+            membership = _membership_filter(hits)
+            if membership:
+                eligible = index.search(
+                    scope.prior_query,
+                    {
+                        "matchingStrategy": "all",
+                        "filter": membership,
+                        "attributesToRetrieve": ["db_id", "job_id"],
+                        "limit": len(hits),
+                    },
+                )
+                accepted = {
+                    hit.get("db_id") or hit.get("job_id")
+                    for hit in eligible.get("hits") or []
+                }
+                matched.extend(
+                    hit for hit in hits
+                    if (hit.get("db_id") or hit.get("job_id")) in accepted
+                )
+            if len(matched) >= target or len(hits) < _SCOPE_BATCH_SIZE:
+                break
+        return {
+            "hits": matched[:target][offset : offset + size],
+            "totalHits": min(len(matched), target),
+        }
+
     def search_documents(
         self,
         query: str = "",
         *,
-        filter_expression: str | None = None,
+        filter_expression: str | _RankedIntersection | None = None,
         sort: list[str] | None = None,
         facets: list[str] | None = None,
         page: int | None = None,
@@ -2212,7 +2358,7 @@ class MeilisearchSyncService:
     ) -> dict[str, Any]:
         """Run a lexical, semantic, or hybrid search directly against Meilisearch."""
         params: dict[str, Any] = {}
-        if filter_expression:
+        if isinstance(filter_expression, str) and filter_expression:
             params["filter"] = filter_expression
         if sort:
             params["sort"] = list(sort)
@@ -2266,6 +2412,8 @@ class MeilisearchSyncService:
                     "semanticRatio": ratio,
                 }
 
+        if isinstance(filter_expression, _RankedIntersection):
+            return self._search_ranked_intersection(effective_query, params, filter_expression)
         return self.index.search(effective_query, params)
 
     def _compile_scope_search_params(
@@ -2275,7 +2423,7 @@ class MeilisearchSyncService:
         *,
         retrieval_mode: str,
         query_vector: Sequence[float] | None = None,
-    ) -> tuple[str, str | None, bool, str, Sequence[float] | None]:
+    ) -> tuple[str, str | _RankedIntersection | None, bool, str, Sequence[float] | None]:
         """Return (query_text, filter_expression, impossible, effective_mode, vector)."""
         filter_expr, impossible = build_meilisearch_filter(scope, db=db)
         if impossible:
@@ -2311,32 +2459,20 @@ class MeilisearchSyncService:
                 prior_query,
                 filter_expression=filter_expr,
                 page=1,
-                hits_per_page=JOB_SEARCH_EXPORT_MAX_ROWS,
+                hits_per_page=_SCOPE_BATCH_SIZE + 1,
                 retrieval_mode="lexical",
                 attributes_to_retrieve=["db_id", "job_id"],
             )
-            prior_hits = list(prior_response.get("hits") or [])
-            prior_db_ids = list(
-                dict.fromkeys(
-                    str(hit["db_id"]) for hit in prior_hits if hit.get("db_id")
-                )
+            prior_hits = prior_response.get("hits") or []
+            prior_total = max(
+                len(prior_hits), int(prior_response.get("totalHits") or 0)
             )
-            if prior_db_ids:
-                prior_filter = _build_in_filter("db_id", prior_db_ids)
-                filter_expr = (
-                    f"({filter_expr}) AND {prior_filter}"
-                    if filter_expr
-                    else prior_filter
-                )
+            if prior_total > _SCOPE_BATCH_SIZE or prior_total > len(prior_hits):
+                filter_expr = _RankedIntersection(filter_expr, prior_query, prior_total)
             else:
-                prior_job_ids = list(
-                    dict.fromkeys(
-                        str(hit["job_id"]) for hit in prior_hits if hit.get("job_id")
-                    )
-                )
-                if not prior_job_ids:
+                prior_filter = _membership_filter(prior_hits)
+                if not prior_filter:
                     return "", None, True, retrieval_mode, None
-                prior_filter = _build_in_filter("job_id", prior_job_ids)
                 filter_expr = (
                     f"({filter_expr}) AND {prior_filter}"
                     if filter_expr
@@ -2367,7 +2503,6 @@ class MeilisearchSyncService:
         include_facets: bool = True,
         query_vector: Sequence[float] | None = None,
         sort_by: str = "relevance",
-        extra_hits: int = 0,
     ) -> MeilisearchScopeSearchResult:
         """Execute a paginated multi-layer search scope on Meilisearch."""
         (
@@ -2401,12 +2536,6 @@ class MeilisearchSyncService:
             effective_mode=effective_mode,
             query_text=query_text,
         )
-        fetch_page_size = (
-            min(page_size + int(extra_hits), 100)
-            if (extra_hits and int(extra_hits) > 0 and page == 1 and page_size < 100)
-            else page_size
-        )
-
         is_ranked = effective_mode in {"semantic", "hybrid"}
         prefetched_facet_distribution: dict[str, dict[str, int]] | None = None
         prefetched_plan: tuple[dict[str | None, list[tuple[str, str]]], str] | None = None
@@ -2443,7 +2572,7 @@ class MeilisearchSyncService:
                 total = min(estimated, RANKED_RESULT_LIMIT)
                 hits: list[dict[str, Any]] = []
             else:
-                effective_limit = min(fetch_page_size, RANKED_RESULT_LIMIT - offset)
+                effective_limit = min(page_size, RANKED_RESULT_LIMIT - offset)
                 use_semantic_pool_sort = bool(sort) and effective_mode == "semantic"
                 if sort and effective_mode == "hybrid":
                     # Filter out low-cosine noise when explicitly sorting hybrid search so
@@ -2453,7 +2582,7 @@ class MeilisearchSyncService:
                         filter_expression=filter_expr,
                         sort=sort,
                         page=page,
-                        hits_per_page=fetch_page_size,
+                        hits_per_page=page_size,
                         retrieval_mode="hybrid",
                         semantic_ratio=_SORTED_HYBRID_SEMANTIC_RATIO,
                         ranking_score_threshold=_SORTED_HYBRID_SCORE_THRESHOLD,
@@ -2477,7 +2606,7 @@ class MeilisearchSyncService:
                         filter_expression=filter_expr,
                         sort=sort,
                         page=page,
-                        hits_per_page=fetch_page_size,
+                        hits_per_page=page_size,
                         retrieval_mode=effective_mode,
                         query_vector=resolved_vector,
                         show_ranking_score=True,
@@ -2494,7 +2623,7 @@ class MeilisearchSyncService:
                 if use_semantic_pool_sort and sort:
                     pool_limit = min(
                         RANKED_RESULT_LIMIT,
-                        max(_SORTED_SEMANTIC_POOL_SIZE, offset + fetch_page_size),
+                        max(_SORTED_SEMANTIC_POOL_SIZE, offset + page_size),
                     )
                     sort_attrs = _extract_sort_attributes(sort)
                     pool_response = self.search_documents(
@@ -2538,7 +2667,7 @@ class MeilisearchSyncService:
                 sort=sort,
                 facets=piggyback_facets,
                 page=page,
-                hits_per_page=fetch_page_size,
+                hits_per_page=page_size,
                 retrieval_mode="lexical",
                 attributes_to_retrieve=["id", "db_id", "job_id"],
             )
@@ -2715,12 +2844,14 @@ class MeilisearchSyncService:
             ("employer_kinds", _EMPLOYER_KIND_FACET_FIELDS, "employer_kind"),
         )
         grouped: dict[str | None, list[tuple[str, str]]] = {}
+        locations: dict[str, str | None] = {}
         for dim_name, exclude_fields, facet_attr in dimensions:
             filter_expr, impossible = build_meilisearch_filter(
                 facet_scope,
                 db=db,
                 exclude_fields=exclude_fields,
                 resolved_salary_currency=scope_currency,
+                _location_cache=locations,
             )
             if impossible:
                 continue
@@ -3036,29 +3167,53 @@ def reset_default_meilisearch_service() -> None:
         _default_service = None
 
 
+_SyncResult = TypeVar("_SyncResult")
+
+
+def _try_index_write(
+    db: Session | None,
+    service: MeilisearchSyncService | None,
+    action: str,
+    write: Callable[[MeilisearchSyncService], _SyncResult],
+    fallback: _SyncResult,
+) -> _SyncResult:
+    """Index committed data without letting an outage break the write response."""
+    if service is None and db is not None and (not isinstance(db, Session) or _is_sqlite_session(db)):
+        return fallback
+    caller_transaction = isinstance(db, Session) and db.in_transaction()
+    target = service
+    try:
+        if target is None:
+            target = get_meilisearch_service()
+            if not target.is_available():
+                return fallback
+        return write(target)
+    except (
+        SQLAlchemyError, MeilisearchError, requests.RequestException, OSError, RuntimeError, ValueError,
+    ) as exc:
+        # Never hide an aborted transaction owned by a caller, nor roll back
+        # their writes. Our normal post-commit reads own their transaction.
+        if caller_transaction and isinstance(exc, SQLAlchemyError):
+            raise
+        if not caller_transaction and isinstance(db, Session) and db.in_transaction():
+            db.rollback()
+        if isinstance(target, MeilisearchSyncService) and isinstance(
+            exc, (MeilisearchCommunicationError, MeilisearchTimeoutError, requests.RequestException),
+        ):
+            target._invalidate_successful_probe()
+        logger.warning("Meilisearch %s failed error_type=%s", action, type(exc).__name__)
+        return fallback
+
+
 def sync_job_id_best_effort(
     db: Session,
     job_id: UUID | str,
     *,
     service: MeilisearchSyncService | None = None,
 ) -> bool:
-    """Synchronize one job to Meilisearch without ever failing the caller's write path."""
-    if service is None and (not isinstance(db, Session) or _is_sqlite_session(db)):
-        return False
-    target = service or get_meilisearch_service()
-    if service is None and not target.is_available():
-        return False
-    try:
-        return target.sync_job_id(db, job_id, wait=False)
-    except (
-        SQLAlchemyError,
-        MeilisearchError,
-        requests.RequestException,
-        OSError,
-        RuntimeError,
-    ) as exc:
-        logger.warning("Best-effort Meilisearch sync failed for job_id=%s: %s", job_id, exc)
-        return False
+    return _try_index_write(
+        db, service, "job sync", lambda target: target.sync_job_id(db, job_id, wait=False), False,
+    )
 
 
 def sync_job_ids_best_effort(
@@ -3066,30 +3221,13 @@ def sync_job_ids_best_effort(
     job_ids: Sequence[UUID],
     *,
     service: MeilisearchSyncService | None = None,
-) -> dict[str, int]:
-    """Synchronize multiple jobs to Meilisearch without failing the caller."""
+) -> JobSyncResult:
     if not job_ids:
         return {"indexed": 0, "deleted": 0}
-    if service is None and (not isinstance(db, Session) or _is_sqlite_session(db)):
-        return {"indexed": 0, "deleted": 0}
-    target = service or get_meilisearch_service()
-    if service is None and not target.is_available():
-        return {"indexed": 0, "deleted": 0}
-    try:
-        return target.sync_job_ids(db, job_ids, wait=False)
-    except (
-        SQLAlchemyError,
-        MeilisearchError,
-        requests.RequestException,
-        OSError,
-        RuntimeError,
-    ) as exc:
-        logger.warning(
-            "Best-effort Meilisearch batch sync failed for %d jobs: %s",
-            len(job_ids),
-            exc,
-        )
-        return {"indexed": 0, "deleted": 0}
+    return _try_index_write(
+        db, service, "batch sync", lambda target: target.sync_job_ids(db, job_ids, wait=False),
+        {"indexed": 0, "deleted": 0},
+    )
 
 
 def sync_company_jobs_best_effort(
@@ -3098,27 +3236,10 @@ def sync_company_jobs_best_effort(
     *,
     service: MeilisearchSyncService | None = None,
 ) -> dict[str, int]:
-    """Re-sync all active jobs of a company after company name updates."""
-    if service is None and (not isinstance(db, Session) or _is_sqlite_session(db)):
-        return {"indexed": 0, "deleted": 0}
-    target = service or get_meilisearch_service()
-    if service is None and not target.is_available():
-        return {"indexed": 0, "deleted": 0}
-    try:
-        return target.sync_company_jobs(db, company_id, wait=False)
-    except (
-        SQLAlchemyError,
-        MeilisearchError,
-        requests.RequestException,
-        OSError,
-        RuntimeError,
-    ) as exc:
-        logger.warning(
-            "Best-effort Meilisearch company sync failed for company_id=%s: %s",
-            company_id,
-            exc,
-        )
-        return {"indexed": 0, "deleted": 0}
+    return _try_index_write(
+        db, service, "company sync", lambda target: target.sync_company_jobs(db, company_id, wait=False),
+        {"indexed": 0, "deleted": 0},
+    )
 
 
 def delete_job_id_best_effort(
@@ -3127,20 +3248,11 @@ def delete_job_id_best_effort(
     db: Session | None = None,
     service: MeilisearchSyncService | None = None,
 ) -> bool:
-    """Remove a deleted job document from Meilisearch without failing the caller."""
-    if service is None and _is_sqlite_session(db):
-        return False
-    target = service or get_meilisearch_service()
-    if service is None and not target.is_available():
-        return False
-    try:
+    def remove(target: MeilisearchSyncService) -> bool:
         target.delete_job_id(job_id, wait=False)
         return True
-    except (MeilisearchError, requests.RequestException, OSError, RuntimeError) as exc:
-        logger.warning(
-            "Best-effort Meilisearch delete failed for job_id=%s: %s", job_id, exc
-        )
-        return False
+
+    return _try_index_write(db, service, "job deletion", remove, False)
 
 
 _SUPPRESS_POST_COMMIT_SYNC_KEY = "_meilisearch_suppress_post_commit_sync"
@@ -3180,15 +3292,15 @@ class BatchedMeilisearchSyncBuffer:
         self._sync_fn = sync_fn
         self._manages_own_session = bool(manages_own_session)
         self._lock = Lock()
-        self._pending: list[UUID] = []
-        self._pending_set: set[UUID] = set()
-        self.total_flushed: int = 0
-        self.flush_calls: int = 0
+        self._pending: dict[UUID, None] = {}
+        self._retry: dict[UUID, None] = {}
+        self.total_flushed = 0
+        self.flush_calls = 0
 
     @property
     def pending_count(self) -> int:
         with self._lock:
-            return len(self._pending)
+            return len(self._pending) + len(self._retry)
 
     def add(self, job_id: UUID | str | None) -> int:
         if job_id is None:
@@ -3198,48 +3310,30 @@ class BatchedMeilisearchSyncBuffer:
         except (TypeError, ValueError):
             return 0
 
-        batch_to_flush: list[UUID] | None = None
         with self._lock:
-            if parsed not in self._pending_set:
-                self._pending.append(parsed)
-                self._pending_set.add(parsed)
-            if len(self._pending) >= self.batch_size:
-                batch_to_flush = self._pending[: self.batch_size]
-                self._pending = self._pending[self.batch_size :]
-                for item in batch_to_flush:
-                    self._pending_set.discard(item)
-
-        if batch_to_flush:
-            return self._flush_batch(batch_to_flush)
-        return 0
+            self._retry.pop(parsed, None)
+            self._pending[parsed] = None
+            if len(self._pending) < self.batch_size:
+                return 0
+            batch = list(self._pending)
+            self._pending.clear()
+        return self._flush_batch(batch)
 
     def flush(self) -> int:
+        # Take a finite snapshot. Failed IDs are eligible on the next explicit
+        # flush (including teardown), never in a tight loop during an outage.
         with self._lock:
-            if not self._pending:
-                return 0
-            batch_to_flush = list(self._pending)
-            self._pending.clear()
-            self._pending_set.clear()
-        return self._flush_batch(batch_to_flush)
+            retry, pending = self._retry, self._pending
+            self._retry, self._pending = {}, {}
+        total = 0
+        for batch in batched(retry | pending, self.batch_size):
+            total += self._flush_batch(list(batch))
+        return total
 
-    def _flush_batch(self, batch: list[UUID]) -> int:
-        if not batch:
-            return 0
+    def _send_batch(self, batch: list[UUID]):
         sync_fn = self._sync_fn or sync_job_ids_best_effort
         if self._manages_own_session and self._sync_fn is not None:
-            try:
-                sync_fn(None, batch)
-                with self._lock:
-                    self.total_flushed += len(batch)
-                    self.flush_calls += 1
-                return len(batch)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Batched Meilisearch sync failed (non-fatal) count=%s error=%s",
-                    len(batch),
-                    exc,
-                )
-                return 0
+            return sync_fn(None, batch)
         session_factory = self._session_factory
         if session_factory is None:
             from app.database import SessionLocal
@@ -3247,20 +3341,40 @@ class BatchedMeilisearchSyncBuffer:
             session_factory = SessionLocal
         db = session_factory()
         try:
-            sync_fn(db, batch)
-            with self._lock:
-                self.total_flushed += len(batch)
-                self.flush_calls += 1
-            return len(batch)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "Batched Meilisearch sync failed (non-fatal) count=%s error=%s",
-                len(batch),
-                exc,
-            )
-            return 0
+            return sync_fn(db, batch)
         finally:
             db.close()
+
+    def _flush_batch(self, batch: list[UUID]) -> int:
+        confirmed = set(batch)
+        try:
+            outcome = self._send_batch(batch)
+            if isinstance(outcome, Mapping):
+                keys = outcome.get("synced_ids", outcome.get("job_ids"))
+                if keys is not None:
+                    reported = {str(value) for value in keys}
+                    confirmed = {value for value in batch if str(value) in reported}
+                else:
+                    count = outcome.get("synced_count")
+                    if count is None:
+                        count = int(outcome.get("indexed") or 0) + int(outcome.get("deleted") or 0)
+                    if count != len(batch):
+                        confirmed.clear()
+        except Exception as exc:  # Search is best effort after durable publication.
+            confirmed.clear()
+            logger.warning(
+                "Batched Meilisearch sync failed count=%s error_type=%s", len(batch), type(exc).__name__,
+            )
+        with self._lock:
+            self.flush_calls += 1
+            self.total_flushed += len(confirmed)
+            for key in batch:
+                if key in confirmed:
+                    self._retry.pop(key, None)
+                elif key not in self._pending:
+                    self._retry[key] = None
+        return len(confirmed)
+
 
     def __enter__(self) -> "BatchedMeilisearchSyncBuffer":
         return self
@@ -3272,136 +3386,84 @@ class BatchedMeilisearchSyncBuffer:
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
-        import asyncio
+        from app.utils.async_work import run_sync_step
 
-        await asyncio.to_thread(self.flush)
+        await run_sync_step(self.flush)
 
 
-def _ensure_post_commit_hooks(db: Session) -> None:
-    if db.info.get(_POST_COMMIT_HOOK_INSTALLED_KEY):
+def _mark_search_sync_committed(db: Session) -> None:
+    # SQLAlchemy emits after_commit for SAVEPOINTs too. The owning connection
+    # is still checked out here, so never open a second session in this hook.
+    db.info[_POST_COMMIT_READY_KEY] = db.get_nested_transaction() or db.get_transaction()
+
+
+def _finish_search_sync(db: Session, transaction: SessionTransaction) -> None:
+    committed = db.info.get(_POST_COMMIT_READY_KEY) is transaction
+    if committed:
+        db.info.pop(_POST_COMMIT_READY_KEY, None)
+    publish = committed and not db.info.get(_SUPPRESS_POST_COMMIT_SYNC_KEY)
+
+    def resolve(key: str) -> list[UUID]:
+        by_transaction = db.info.get(key)
+        if not by_transaction:
+            return []
+        ids = by_transaction.pop(transaction, {})
+        if publish and ids and transaction.parent is not None:
+            by_transaction.setdefault(transaction.parent, {}).update(ids)
+        if not by_transaction:
+            db.info.pop(key, None)
+        return list(ids) if publish and transaction.parent is None else []
+
+    # Rollback and close discard only this transaction's pending work. Nested
+    # commits inherit the parent's fate and preserve insertion order.
+    jobs = resolve(_POST_COMMIT_JOB_IDS_KEY)
+    companies = resolve(_POST_COMMIT_COMPANY_IDS_KEY)
+    if not jobs and not companies:
         return
-    db.info[_POST_COMMIT_HOOK_INSTALLED_KEY] = True
-
-    def _on_after_commit(session: Session) -> None:
-        pending_jobs: list[UUID] = list(
-            dict.fromkeys(session.info.pop(_POST_COMMIT_JOB_IDS_KEY, []))
-        )
-        pending_companies: list[UUID] = list(
-            dict.fromkeys(session.info.pop(_POST_COMMIT_COMPANY_IDS_KEY, []))
-        )
-        if session.info.get(_SUPPRESS_POST_COMMIT_SYNC_KEY):
-            return
-        if not pending_jobs and not pending_companies:
-            return
-        if _is_sqlite_session(session):
-            return
+    try:
         target = get_meilisearch_service()
         if not target.is_available():
             return
-        # SQLAlchemy 2.0 forbids emitting SQL on `session` while inside an
-        # `after_commit` listener (session state is 'committed'). Open a short-lived
-        # read session on the same bind instead so post-commit sync never fails.
-        bind = session.get_bind()
-        if bind is None:
-            return
-        try:
-            with Session(bind=bind) as sync_session:
-                if pending_jobs:
-                    sync_job_ids_best_effort(sync_session, pending_jobs, service=target)
-                for company_id in pending_companies:
-                    sync_company_jobs_best_effort(sync_session, company_id, service=target)
-        except (
-            SQLAlchemyError,
-            MeilisearchError,
-            requests.RequestException,
-            OSError,
-            RuntimeError,
-        ) as exc:
-            logger.warning("Post-commit Meilisearch sync failed (non-fatal): %s", exc)
+        with Session(bind=db.get_bind()) as sync_session:
+            if jobs:
+                sync_job_ids_best_effort(sync_session, jobs, service=target)
+            for company_id in companies:
+                sync_company_jobs_best_effort(sync_session, company_id, service=target)
+    except (
+        SQLAlchemyError,
+        MeilisearchError,
+        requests.RequestException,
+        OSError,
+        RuntimeError,
+    ) as exc:
+        logger.warning("Post-commit Meilisearch sync failed error_type=%s", type(exc).__name__)
 
-    def _on_after_rollback(session: Session, *_args: Any) -> None:
-        session.info.pop(_POST_COMMIT_JOB_IDS_KEY, None)
-        session.info.pop(_POST_COMMIT_COMPANY_IDS_KEY, None)
 
-    event.listen(db, "after_commit", _on_after_commit)
-    event.listen(db, "after_rollback", _on_after_rollback)
-    event.listen(db, "after_soft_rollback", _on_after_rollback)
+def _schedule_search_sync(db: Session, key: str, value: UUID) -> None:
+    if _is_sqlite_session(db) or db.info.get(_SUPPRESS_POST_COMMIT_SYNC_KEY):
+        return
+    if not db.info.get(_POST_COMMIT_HOOK_INSTALLED_KEY):
+        event.listen(db, "after_commit", _mark_search_sync_committed)
+        event.listen(db, "after_transaction_end", _finish_search_sync)
+        db.info[_POST_COMMIT_HOOK_INSTALLED_KEY] = True
+    transaction = db.get_nested_transaction() or db.get_transaction() or db.begin()
+    db.info.setdefault(key, {}).setdefault(transaction, {})[value] = None
 
 
 def schedule_post_commit_job_sync(db: Session, job_id: UUID) -> None:
-    """Queue a Job UUID to sync to Meilisearch once the current transaction commits."""
-    if _is_sqlite_session(db) or db.info.get(_SUPPRESS_POST_COMMIT_SYNC_KEY):
-        return
-    _ensure_post_commit_hooks(db)
-    pending = db.info.setdefault(_POST_COMMIT_JOB_IDS_KEY, [])
-    if job_id not in pending:
-        pending.append(job_id)
+    """Queue a Job UUID to sync to Meilisearch once the outer transaction commits."""
+    _schedule_search_sync(db, _POST_COMMIT_JOB_IDS_KEY, job_id)
 
 
 def schedule_post_commit_company_sync(db: Session, company_id: UUID) -> None:
     """Queue a Company UUID to re-sync its jobs to Meilisearch once committed."""
-    if _is_sqlite_session(db) or db.info.get(_SUPPRESS_POST_COMMIT_SYNC_KEY):
-        return
-    _ensure_post_commit_hooks(db)
-    pending = db.info.setdefault(_POST_COMMIT_COMPANY_IDS_KEY, [])
-    if company_id not in pending:
-        pending.append(company_id)
-
-
-def load_source_classification_registry_labels(
-    db: Session,
-    *,
-    ttl_seconds: float = CLASSIFICATION_CATALOG_CACHE_TTL_SECONDS,
-) -> dict[str, str]:
-    """Load authoritative classification_id -> label map with a per-engine TTL cache."""
-    table_names = _get_cached_table_names(db)
-    if "source_classifications" not in table_names:
-        return {}
-
-    dirty = is_classification_catalog_session_dirty(db)
-    resolved = resolve_engine_cache_key(db) if (not dirty and ttl_seconds > 0) else None
-    now = time_module.monotonic()
-    if resolved is not None:
-        engine, cache_key = resolved
-        with _REGISTRY_LABELS_CACHE_LOCK:
-            cached = _REGISTRY_LABELS_CACHE.get(cache_key)
-            if cached is not None and cached[0] > now:
-                return dict(cached[1])
-    else:
-        engine = None
-        cache_key = None
-
-    sc_tbl = table(
-        "source_classifications",
-        column("classification_id"),
-        column("label"),
-    )
-    try:
-        rows = db.execute(select(sc_tbl.c.classification_id, sc_tbl.c.label)).all()
-    except SQLAlchemyError:
-        return {}
-    labels = {
-        str(cid): str(label).strip()
-        for cid, label in rows
-        if cid and label and str(label).strip()
-    }
-    if cache_key is not None and engine is not None:
-        expires_at = time_module.monotonic() + float(ttl_seconds)
-        with _REGISTRY_LABELS_CACHE_LOCK:
-            _REGISTRY_LABELS_CACHE[cache_key] = (expires_at, dict(labels))
-            if cache_key not in _REGISTRY_LABELS_FINALIZERS:
-                _REGISTRY_LABELS_FINALIZERS.add(cache_key)
-                try:
-                    weakref.finalize(engine, _evict_registry_labels_key, cache_key)
-                except TypeError:
-                    _REGISTRY_LABELS_FINALIZERS.discard(cache_key)
-    return labels
+    _schedule_search_sync(db, _POST_COMMIT_COMPANY_IDS_KEY, company_id)
 
 
 def resolve_source_classification_label(
     classification_id: str,
     node_label: str | None,
-    registry_labels: Mapping[str, str],
+    registry_label: str | None,
 ) -> str:
     """Resolve raw numeric/slug source classification labels using registry metadata."""
     cleaned = str(node_label or "").strip()
@@ -3410,7 +3472,7 @@ def resolve_source_classification_label(
         if ":" in classification_id
         else classification_id.strip()
     )
-    registry_label = str(registry_labels.get(classification_id) or "").strip()
+    registry_label = str(registry_label or "").strip()
     if registry_label and (
         not cleaned
         or cleaned.isdigit()
@@ -3428,7 +3490,6 @@ def build_source_classification_facet_entries(
 ) -> list[dict[str, Any]]:
     """Build deduplicated Source Category catalog entries with human-readable labels."""
     rows = get_cached_source_classification_catalog_rows(db)
-    registry_labels = load_source_classification_registry_labels(db)
     resolved_counts = counts or {}
     entries: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -3444,7 +3505,7 @@ def build_source_classification_facet_entries(
         label = resolve_source_classification_label(
             classification_id,
             row.label,
-            registry_labels,
+            row.registry_label,
         )
         breadcrumb.append(label)
         if classification_id not in seen_ids:

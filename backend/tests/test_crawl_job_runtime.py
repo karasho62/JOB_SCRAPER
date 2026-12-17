@@ -55,6 +55,10 @@ class _CrawlRepository:
 
 class _ExecutionRepository:
     @staticmethod
+    def live_worker_jobs(_db, _ids, **_kwargs):
+        return set()
+
+    @staticmethod
     def get_latest_active_for_job(_db, _crawl_job_id, *, for_update=False):
         return None
 
@@ -206,6 +210,9 @@ def test_acknowledgement_preserves_metrics_marks_listing_partial_and_orders_even
 
 
 class _CancellationDb:
+    def scalar(self, _statement):
+        return "generation-id"
+
     def commit(self) -> None:
         return None
 

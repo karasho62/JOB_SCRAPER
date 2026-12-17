@@ -445,7 +445,7 @@ def evaluate_page_transition(
         condition_stop_reason = "cursor_contract_violation"
     elif (
         stop_policy.unique_job_cap is not None
-        and len(reconciliation.candidate_accepted_job_ids) >= stop_policy.unique_job_cap
+        and reconciliation.candidate_accepted_job_count >= stop_policy.unique_job_cap
     ):
         attempt_stop_reason = "target_cap"
         condition_stop_reason = "target_cap"

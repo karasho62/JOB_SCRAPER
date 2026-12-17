@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, or_
+from sqlalchemy.orm import Session, load_only
 from sqlalchemy.orm.exc import NoResultFound
 
 from app.ai.gateway import GatewayLLMClient, MockClient, run_structured_output
@@ -24,13 +24,14 @@ from app.data.company_industries import (
     is_valid_industry_code,
     reconcile_company_industry_taxonomy,
 )
-from app.database import SessionLocal
+from app.database import SessionLocal, runtime_table_names
 from app.models import CanonicalEmployer, Company, CompanyIndustry, Job
 from app.services.canonical_employer_service import (
     resolve_or_create_canonical_employer,
 )
 from app.utils.async_work import run_sync_step
 from app.utils.company_descriptions import has_company_description
+from app.utils.db_transactions import release_implicit_read
 from app.utils.time import utc_now
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,26 @@ class _GeneratedEmployerProfile:
 
     profile: CanonicalEmployerProfileOutput
     structured: bool = True
+
+
+@dataclass(frozen=True)
+class _ProfileInput:
+    """Plain evidence retained while the provider runs without a connection."""
+
+    company_id: UUID
+    employer_id: UUID | None
+    description: str | None
+    description_at: datetime | None
+    employer_description: str | None
+    employer_description_at: datetime | None
+    prompt: str | None
+
+    @property
+    def needs_mirror(self) -> bool:
+        return (
+            has_company_description(self.employer_description)
+            and self.description != self.employer_description
+        )
 
 
 def _format_industry_taxonomy_reference() -> str:
@@ -70,10 +91,7 @@ _INDUSTRY_TAXONOMY_PROMPT_BLOCK = _format_industry_taxonomy_reference()
 def _table_exists(db: Session, table_name: str) -> bool:
     if not isinstance(db, Session):
         return False
-    try:
-        return bool(sa_inspect(db.connection()).has_table(table_name))
-    except (SQLAlchemyError, AttributeError):
-        return False
+    return table_name in runtime_table_names(db)
 
 
 class CompanyEnrichmentService:
@@ -92,24 +110,19 @@ class CompanyEnrichmentService:
         meilisearch_sync_buffer=None,
     ) -> dict:
         """Generate and persist employer intelligence for a Company and its CanonicalEmployer."""
-        existing = await run_sync_step(self._existing_description, company, force, db)
-        if existing is not None:
-            return existing
-
-        generated = await self._generate_company_profile(
-            company,
-            db,
-            web_search_enabled=web_search_enabled,
+        (prepared,) = await run_sync_step(
+            self._prepare_profiles, [company], db, force, web_search_enabled,
         )
-        if meilisearch_sync_buffer is not None:
-            return await run_sync_step(
-                self._publish_description,
-                company,
-                db,
-                generated,
-                meilisearch_sync_buffer=meilisearch_sync_buffer,
-            )
-        return await run_sync_step(self._publish_description, company, db, generated)
+        if prepared.prompt is None and not prepared.needs_mirror:
+            return {"company_id": str(prepared.company_id), "ai_description": prepared.description}
+        generated = (
+            await self._generate_from_prompt(prepared.prompt, web_search_enabled)
+            if prepared.prompt is not None else None
+        )
+        return await run_sync_step(
+            self._publish_description, company, db, prepared, generated,
+            meilisearch_sync_buffer=meilisearch_sync_buffer,
+        )
 
     async def enrich_canonical_employer(
         self,
@@ -147,42 +160,36 @@ class CompanyEnrichmentService:
             )
         return company
 
-    def _existing_description(
-        self,
-        company,
-        force: bool,
-        db: Session | None = None,
-        *,
-        commit_mirror: bool = True,
-    ):
-        if self._has_ai_description(company) and not force:
-            return {
-                "company_id": str(company.id),
-                "ai_description": company.ai_description,
+    def _prepare_profiles(self, companies, db, force, web_search_enabled):
+        employer_ids = {
+            c.canonical_employer_id for c in companies if getattr(c, "canonical_employer_id", None)
+        }
+        employers = {}
+        if employer_ids and _table_exists(db, CanonicalEmployer.__tablename__):
+            employers = {
+                employer.id: employer for employer in db.query(CanonicalEmployer)
+                .filter(CanonicalEmployer.id.in_(employer_ids))
             }
-
-        # Reuse CanonicalEmployer enrichment across sibling Source companies without re-paying LLM.
-        if (
-            not force
-            and db is not None
-            and getattr(company, "canonical_employer_id", None) is not None
-            and _table_exists(db, CanonicalEmployer.__tablename__)
-        ):
-            employer = db.get(CanonicalEmployer, company.canonical_employer_id)
-            if employer is not None and has_company_description(employer.ai_description):
-                company.ai_description = employer.ai_description
-                company.ai_description_updated_at = (
-                    employer.ai_description_updated_at or utc_now()
-                )
-                if commit_mirror:
-                    db.commit()
-                    db.refresh(company)
-                    self._sync_linked_company_jobs_best_effort(db, [company.id])
-                return {
-                    "company_id": str(company.id),
-                    "ai_description": company.ai_description,
-                }
-        return None
+        inputs = []
+        requested = set()
+        for company in companies:
+            employer_id = getattr(company, "canonical_employer_id", None)
+            employer = employers.get(employer_id)
+            employer_description = employer.ai_description if employer else None
+            description = company.ai_description
+            prompt = None
+            key = employer_id or company.id
+            if key not in requested and (force or not (
+                has_company_description(employer_description) or has_company_description(description)
+            )):
+                prompt = self._prepare_company_prompt(company, db, web_search_enabled)
+                requested.add(key)
+            inputs.append(_ProfileInput(
+                company.id, employer_id, description, company.ai_description_updated_at,
+                employer_description, employer.ai_description_updated_at if employer else None, prompt,
+            ))
+        release_implicit_read(db)
+        return inputs
 
     def _ensure_seeded_industry(self, db: Session, code: str) -> str | None:
         if not is_valid_industry_code(code):
@@ -213,6 +220,22 @@ class CompanyEnrichmentService:
             profile = CanonicalEmployerProfileOutput(ai_description=normalized)
             structured = False
 
+        # Recheck the representative after the external LLM wait. Never apply
+        # results to a different employer if a Source Company was relinked.
+        employer_id = getattr(company, "canonical_employer_id", None)
+        if employer_id is not None and isinstance(db, Session):
+            current = (
+                db.query(Company.id)
+                .filter(
+                    Company.id == company.id,
+                    Company.canonical_employer_id == employer_id,
+                    Company.is_deleted.is_(False),
+                )
+                .with_for_update()
+                .first()
+            )
+            if not current:
+                raise NoResultFound("Source Company no longer belongs to this employer")
         now = utc_now()
         description = profile.ai_description
         company.ai_description = description
@@ -261,21 +284,12 @@ class CompanyEnrichmentService:
         return linked_company_ids
 
     def _publish_description(
-        self, company, db, payload, *, meilisearch_sync_buffer=None
+        self, company, db, prepared, generated, *, meilisearch_sync_buffer=None,
     ):
-        linked_ids = self._stage_description(company, payload, db=db)
-        db.commit()
-        db.refresh(company)
-        if meilisearch_sync_buffer is not None:
-            self._enqueue_linked_company_jobs_to_buffer(
-                db, linked_ids, meilisearch_sync_buffer
-            )
-        else:
-            self._sync_linked_company_jobs_best_effort(db, linked_ids)
-        return {
-            "company_id": str(company.id),
-            "ai_description": company.ai_description,
-        }
+        return self._publish_batch(
+            [company], db, [prepared], {prepared.company_id: generated},
+            meilisearch_sync_buffer=meilisearch_sync_buffer,
+        )["companies"][0]
 
     def _enqueue_linked_company_jobs_to_buffer(
         self,
@@ -283,18 +297,26 @@ class CompanyEnrichmentService:
         company_ids: list[UUID],
         meilisearch_sync_buffer,
     ) -> None:
-        if not company_ids or not _table_exists(db, Job.__tablename__):
+        if not company_ids:
             return
-        rows = (
-            db.query(Job.id)
-            .filter(
-                Job.company_id.in_(company_ids),
-                Job.is_deleted.is_(False),
-            )
-            .all()
-        )
-        for (job_id,) in rows:
-            meilisearch_sync_buffer.add(job_id)
+        cursor = None
+        while True:
+            # This method runs only after committing the company changes.
+            # Do not retain the read connection during a blocking bulk flush.
+            with db.begin():
+                if not _table_exists(db, Job.__tablename__):
+                    return
+                jobs = db.query(Job.id).filter(
+                    Job.company_id.in_(company_ids), Job.is_deleted.is_(False),
+                )
+                if cursor is not None:
+                    jobs = jobs.filter(Job.id > cursor)
+                ids = [row[0] for row in jobs.order_by(Job.id).limit(500)]
+            for job_id in ids:
+                meilisearch_sync_buffer.add(job_id)
+            if len(ids) < 500:
+                break
+            cursor = ids[-1]
 
     def _sync_linked_company_jobs_best_effort(
         self, db: Session, company_ids: list[UUID]
@@ -310,9 +332,8 @@ class CompanyEnrichmentService:
                 sync_company_jobs_best_effort(db, cid)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "Best-effort Meilisearch sync failed for company %s: %s",
-                    cid,
-                    exc,
+                    "Meilisearch sync failed for company %s error_type=%s",
+                    cid, type(exc).__name__,
                 )
 
     def _load_company(self, db, company_id):
@@ -335,11 +356,14 @@ class CompanyEnrichmentService:
         web_search_enabled: bool = False,
         *,
         meilisearch_sync_buffer=None,
+        canonical_employer_id: UUID | None = None,
     ) -> dict:
         """Generate employer enrichment using an isolated DB session."""
         db = SessionLocal()
         try:
             company = await run_sync_step(self._load_company, db, company_id)
+            if canonical_employer_id is not None and company.canonical_employer_id != canonical_employer_id:
+                raise NoResultFound("Source Company no longer belongs to the scheduled employer")
             if meilisearch_sync_buffer is not None:
                 return await self.enrich_company_description(
                     company,
@@ -367,99 +391,99 @@ class CompanyEnrichmentService:
         meilisearch_sync_buffer=None,
     ) -> dict:
         """Generate and persist employer intelligence for a batch of companies."""
-        enriched_companies = []
-        enriched_canonical_ids: set[UUID] = set()
-        all_linked_ids: list[UUID] = []
-        seen_linked_ids: set[UUID] = set()
-        try:
-            for company in companies:
-                canonical_id = getattr(company, "canonical_employer_id", None)
-                if canonical_id is not None and canonical_id in enriched_canonical_ids:
-                    enriched_companies.append(company)
-                    continue
-                had_description = self._has_ai_description(company)
-                existing = await run_sync_step(
-                    self._existing_description,
-                    company,
-                    force,
-                    db,
-                    commit_mirror=False,
+        companies = list(companies)
+        prepared = await run_sync_step(
+            self._prepare_profiles, companies, db, force, web_search_enabled,
+        )
+        # Generate all responses first, then publish as one atomic batch.
+        generated = {}
+        for item in prepared:
+            if item.prompt is not None:
+                generated[item.company_id] = await self._generate_from_prompt(
+                    item.prompt, web_search_enabled,
                 )
-                if existing is not None:
-                    if not had_description:
-                        enriched_companies.append(company)
-                        if (
-                            getattr(company, "id", None)
-                            and company.id not in seen_linked_ids
-                        ):
-                            seen_linked_ids.add(company.id)
-                            all_linked_ids.append(company.id)
-                    continue
-                generated = await self._generate_company_profile(
-                    company,
-                    db,
-                    web_search_enabled=web_search_enabled,
-                )
-                linked_ids = await run_sync_step(
-                    self._stage_description, company, generated, db
-                )
-                resolved_ce_id = getattr(company, "canonical_employer_id", None)
-                if resolved_ce_id is not None:
-                    enriched_canonical_ids.add(resolved_ce_id)
-                for cid in linked_ids:
-                    if cid not in seen_linked_ids:
-                        seen_linked_ids.add(cid)
-                        all_linked_ids.append(cid)
-                enriched_companies.append(company)
-            return await run_sync_step(
-                self._publish_batch,
-                enriched_companies,
-                db,
-                all_linked_ids,
-                meilisearch_sync_buffer=meilisearch_sync_buffer,
+        return await run_sync_step(
+            self._publish_batch, companies, db, prepared, generated,
+            meilisearch_sync_buffer=meilisearch_sync_buffer,
+        )
+
+    @staticmethod
+    def _lock_profile_targets(db, prepared):
+        """Lock in stable order and recheck ownership, including unlinked sources."""
+        db.flush()
+        employer_ids = {item.employer_id for item in prepared if item.employer_id}
+        current = {
+            c.id: c for c in db.query(Company)
+            .filter(
+                or_(
+                    Company.id.in_([item.company_id for item in prepared]),
+                    Company.canonical_employer_id.in_(employer_ids),
+                ),
+                Company.is_deleted.is_(False),
             )
-        except Exception:
-            await run_sync_step(db.rollback)
-            raise
+            .order_by(Company.id)
+            .populate_existing()
+            .with_for_update()
+        }
+        employers = {}
+        if employer_ids and _table_exists(db, CanonicalEmployer.__tablename__):
+            employers = {
+                e.id: e for e in db.query(CanonicalEmployer)
+                .filter(CanonicalEmployer.id.in_(employer_ids))
+                .order_by(CanonicalEmployer.id)
+                .populate_existing()
+                .with_for_update()
+            }
+        for item in prepared:
+            company = current.get(item.company_id)
+            if company is None or company.canonical_employer_id != item.employer_id:
+                raise NoResultFound("Source Company no longer belongs to this employer")
+            employer = employers.get(item.employer_id)
+            if (
+                company.ai_description != item.description
+                or company.ai_description_updated_at != item.description_at
+                or (employer.ai_description if employer else None) != item.employer_description
+                or (employer.ai_description_updated_at if employer else None) != item.employer_description_at
+            ):
+                raise ValueError("Company description changed during generation. Retry with the current profile.")
 
     def _publish_batch(
-        self,
-        enriched_companies,
-        db,
-        linked_company_ids: list[UUID] | None = None,
-        *,
-        meilisearch_sync_buffer=None,
+        self, companies, db, prepared, generated, *, meilisearch_sync_buffer=None,
     ):
-        if enriched_companies:
+        changed = {item.employer_id or item.company_id for item in prepared if item.prompt is not None}
+        targets = [
+            item for item in prepared
+            if (item.employer_id or item.company_id) in changed or item.needs_mirror
+        ]
+        if not targets:
+            return {"processed_count": 0, "companies": []}
+        linked = {}
+        output = []
+        try:
+            if isinstance(db, Session):
+                self._lock_profile_targets(db, targets)
+            for company, item in zip(companies, prepared, strict=True):
+                if item.prompt is not None:
+                    ids = self._stage_description(company, generated[item.company_id], db=db)
+                    linked.update(dict.fromkeys(ids))
+                elif item.needs_mirror and item.employer_id not in changed:
+                    company.ai_description = item.employer_description
+                    company.ai_description_updated_at = item.employer_description_at or utc_now()
+                    linked[item.company_id] = None
+            # Capture plain results before commit expires ORM attributes.
+            for company, item in zip(companies, prepared, strict=True):
+                if item.company_id in linked:
+                    output.append({"company_id": str(item.company_id), "ai_description": company.ai_description})
             db.commit()
-        for company in enriched_companies:
-            db.refresh(company)
-        target_company_ids = (
-            linked_company_ids
-            if linked_company_ids is not None
-            else [c.id for c in enriched_companies if getattr(c, "id", None)]
-        )
+        except Exception:
+            if isinstance(db, Session):
+                db.rollback()
+            raise
         if meilisearch_sync_buffer is not None:
-            self._enqueue_linked_company_jobs_to_buffer(
-                db, target_company_ids, meilisearch_sync_buffer
-            )
+            self._enqueue_linked_company_jobs_to_buffer(db, list(linked), meilisearch_sync_buffer)
         else:
-            self._sync_linked_company_jobs_best_effort(db, target_company_ids)
-
-        return {
-            "processed_count": len(enriched_companies),
-            "companies": [
-                {
-                    "company_id": str(company.id),
-                    "ai_description": company.ai_description,
-                }
-                for company in enriched_companies
-            ],
-        }
-
-    def _has_ai_description(self, company) -> bool:
-        """Return whether the company already has a usable AI description."""
-        return has_company_description(company.ai_description)
+            self._sync_linked_company_jobs_best_effort(db, list(linked))
+        return {"processed_count": len(output), "companies": output}
 
     async def _generate_company_description(
         self,
@@ -469,23 +493,12 @@ class CompanyEnrichmentService:
         web_search_enabled: bool = False,
     ) -> str:
         """Backward-compatible text-only helper returning normalized ai_description."""
-        generated = await self._generate_company_profile(
-            company, db, web_search_enabled=web_search_enabled
-        )
+        prompt = await run_sync_step(self._prepare_company_prompt, company, db, web_search_enabled)
+        generated = await self._generate_from_prompt(prompt, web_search_enabled)
         return generated.profile.ai_description
 
-    async def _generate_company_profile(
-        self,
-        company,
-        db: Session,
-        *,
-        web_search_enabled: bool = False,
-    ) -> _GeneratedEmployerProfile:
+    async def _generate_from_prompt(self, prompt: str, web_search_enabled: bool) -> _GeneratedEmployerProfile:
         """Generate structured CanonicalEmployer profile with legacy generate() fallback."""
-        prompt = await run_sync_step(
-            self._prepare_company_prompt, company, db, web_search_enabled
-        )
-
         if isinstance(self.llm, GatewayLLMClient):
             profile = await run_structured_output(
                 CanonicalEmployerProfileOutput,
@@ -596,28 +609,72 @@ class CompanyEnrichmentService:
             f"{_INDUSTRY_TAXONOMY_PROMPT_BLOCK}\n"
         )
 
-    def build_batch_user_prompt(self, company, db: Session) -> str:
-        """Build the per-employer dynamic prompt slice paired with build_batch_system_prompt."""
-        linked_companies = self._load_linked_companies(company, db)
-        company_ids = [c.id for c in linked_companies if getattr(c, "id", None)]
-        if not company_ids:
-            company_ids = [company.id]
+    def build_batch_user_prompt(self, company: Company, db: Session) -> str:
+        """Build the dynamic prompt slice paired with build_batch_system_prompt."""
+        return self.build_batch_user_prompts([company], db)[company.id]
 
-        jobs = (
-            db.query(Job)
-            .filter(
-                Job.company_id.in_(company_ids),
-                Job.is_deleted.is_(False),
-            )
-            .order_by(
-                Job.posted_date.desc(),
-                Job.created_at.desc(),
-                Job.id.desc(),
-            )
-            .limit(5)
-            .all()
+    @staticmethod
+    def batch_company_columns():
+        return load_only(
+            Company.id, Company.canonical_employer_id, Company.name, Company.website,
+            Company.industry, Company.location, Company.is_deleted,
         )
-        cohort = linked_companies or [company]
+
+    def build_batch_user_prompts(self, companies: list[Company], db: Session) -> dict[UUID, str]:
+        """Load sibling names and the latest five jobs per employer for one bounded chunk."""
+        if not companies:
+            return {}
+        by_employer: dict[UUID, list[Company]] = {}
+        employer_ids = {c.canonical_employer_id for c in companies if c.canonical_employer_id}
+        if employer_ids and _table_exists(db, CanonicalEmployer.__tablename__):
+            siblings = (
+                db.query(Company)
+                .options(self.batch_company_columns())
+                .filter(Company.canonical_employer_id.in_(employer_ids), Company.is_deleted.is_(False))
+                .order_by(Company.created_at, Company.id)
+            )
+            for sibling in siblings:
+                by_employer.setdefault(sibling.canonical_employer_id, []).append(sibling)
+
+        cohorts = {
+            c.id: by_employer.get(c.canonical_employer_id) or [c] for c in companies
+        }
+        source_ids = {c.id for cohort in cohorts.values() for c in cohort}
+        # Rank narrow rows before reading descriptions. An unlinked company forms
+        # its own cohort, even when multiple source companies have no employer.
+        partition = [Job.company_id]
+        if by_employer:
+            partition = [
+                Company.canonical_employer_id,
+                case((Company.canonical_employer_id.is_(None), Job.company_id)),
+            ]
+        rank = func.row_number().over(
+            partition_by=partition,
+            order_by=(Job.posted_date.desc(), Job.created_at.desc(), Job.id.desc()),
+        )
+        ranked = db.query(Job.id.label("job_id"), rank.label("position")).select_from(Job)
+        if by_employer:
+            ranked = ranked.join(Company, Company.id == Job.company_id)
+        ranked = ranked.filter(Job.company_id.in_(source_ids), Job.is_deleted.is_(False)).subquery()
+        rows = (
+            db.query(Job.company_id, Job.title, Job.description, Job.source_classification_name, ranked.c.position)
+            .join(ranked, ranked.c.job_id == Job.id)
+            .filter(ranked.c.position <= 5)
+            .order_by(ranked.c.position)
+        )
+        recent_by_source = {}
+        for row in rows:
+            recent_by_source.setdefault(row.company_id, []).append(row)
+        prompts = {}
+        for company in companies:
+            cohort = cohorts[company.id]
+            jobs = [job for c in cohort for job in recent_by_source.get(c.id, ())]
+            jobs.sort(key=lambda row: row.position)
+            prompts[company.id] = self._format_batch_user_prompt(company, cohort, jobs[:5])
+        return prompts
+
+    @staticmethod
+    def _format_batch_user_prompt(company, cohort, jobs) -> str:
         websites: list[str] = []
         source_industry_labels: list[str] = []
         locations: list[str] = []

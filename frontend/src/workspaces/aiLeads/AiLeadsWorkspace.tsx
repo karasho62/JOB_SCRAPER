@@ -70,10 +70,13 @@ export function AiLeadsWorkspace({
       </header>
 
       <Tabs value={activeTab} onValueChange={handleTabChange}>
-        <TabsList aria-label="AI and Leads sections">
+        <TabsList
+          aria-label="AI and Leads sections"
+          className="grid w-full grid-cols-3 items-stretch lg:inline-flex lg:w-fit"
+        >
           <TabsTrigger value="jobs">Job AI Enrichment</TabsTrigger>
           <TabsTrigger value="employers">Canonical Employer AI</TabsTrigger>
-          <TabsTrigger value="leads" className="gap-2">
+          <TabsTrigger value="leads" className="flex-wrap gap-1 lg:gap-2">
             <span>LinkedIn Lead Inbox</span>
             {pendingLeadsCount > 0 && (
               <Badge variant="default" className="px-1.5 py-0 text-[11px]">

@@ -2,8 +2,8 @@
 
 from typing import NotRequired, TypedDict
 
-from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, aliased
 
 from app.models.enrichment_run import EnrichmentRunItem
 from app.models.job import Job
@@ -33,49 +33,31 @@ def derive_excluded_summary(
     if not run_ids:
         return {}
 
-    excluded_jobs = db.query(EnrichmentRunItem.job_id).filter(
-        EnrichmentRunItem.run_id.in_(run_ids),
-        EnrichmentRunItem.status == "excluded",
-    )
-    ranked_roots = (
-        db.query(
-            JobSourceClassificationPath.job_id.label("job_id"),
-            JobSourceClassificationPathNode.source_classification_id.label("root_id"),
-            JobSourceClassificationPathNode.label.label("root_name"),
-            func.row_number()
-            .over(
-                partition_by=JobSourceClassificationPath.job_id,
-                order_by=(
-                    JobSourceClassificationPath.source_order.asc(),
-                    JobSourceClassificationPath.id.asc(),
-                ),
-            )
-            .label("root_order"),
-        )
+    # The per-job (job_id, source_order) and (path_id, source_position)
+    # indexes provide the first authoritative root without re-ranking all
+    # excluded jobs for each outer row on a cold PostgreSQL query plan.
+    root = aliased(JobSourceClassificationPathNode)
+    first_root_id = (
+        select(JobSourceClassificationPathNode.id)
+        .select_from(JobSourceClassificationPath)
         .join(
             JobSourceClassificationPathNode,
             JobSourceClassificationPathNode.path_id == JobSourceClassificationPath.id,
         )
-        .filter(
-            JobSourceClassificationPath.job_id.in_(excluded_jobs),
+        .where(
+            JobSourceClassificationPath.job_id == EnrichmentRunItem.job_id,
             JobSourceClassificationPathNode.source_position == 0,
         )
-        .subquery()
-    )
-    first_roots = (
-        db.query(
-            ranked_roots.c.job_id,
-            ranked_roots.c.root_id,
-            ranked_roots.c.root_name,
-        )
-        .filter(ranked_roots.c.root_order == 1)
-        .subquery()
+        .order_by(JobSourceClassificationPath.source_order, JobSourceClassificationPath.id)
+        .limit(1)
+        .correlate(EnrichmentRunItem)
+        .scalar_subquery()
     )
     ordered_items = (
         db.query(
             EnrichmentRunItem.run_id.label("run_id"),
-            first_roots.c.root_id,
-            first_roots.c.root_name,
+            root.source_classification_id.label("root_id"),
+            root.label.label("root_name"),
             Job.source_classification_id.label("source_id"),
             Job.source_classification_name.label("source_name"),
             EnrichmentRunItem.error_message.label("reason"),
@@ -87,7 +69,7 @@ def derive_excluded_summary(
             .label("item_order"),
         )
         .join(Job, Job.id == EnrichmentRunItem.job_id)
-        .outerjoin(first_roots, first_roots.c.job_id == Job.id)
+        .outerjoin(root, root.id == first_root_id)
         .filter(
             EnrichmentRunItem.run_id.in_(run_ids),
             EnrichmentRunItem.status == "excluded",

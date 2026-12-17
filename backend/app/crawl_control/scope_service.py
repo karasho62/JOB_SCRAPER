@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from sqlalchemy import inspect as sa_inspect, select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.crawl_control.contracts import (
@@ -357,10 +356,12 @@ class CrawlScopeService:
                 .order_by(SourceClassification.classification_id)
             )
         )
-        catalog = OfferTodayKeywordCatalog(self.db)
-        keywords = catalog.enabled_entries_for_classification(root_id)
-        catalog_fingerprint = catalog.catalog_fingerprint()
-        catalog_updated_at = catalog.catalog_updated_at()
+        catalog = OfferTodayKeywordCatalog(self.db).snapshot()
+        if root_id not in catalog.enabled:
+            raise ScopeRuleInvalidError("The selected OfferToday classification is no longer active")
+        keywords = catalog.enabled[root_id]
+        catalog_fingerprint = catalog.fingerprint
+        catalog_updated_at = catalog.updated_at
         catalog_updated_value = (
             catalog_updated_at.isoformat() if catalog_updated_at is not None else None
         )
@@ -421,10 +422,10 @@ class CrawlScopeService:
                 target(
                     root,
                     target_kind="keyword",
-                    keyword=entry.keyword,
-                    normalized_keyword=entry.normalized_keyword,
+                    keyword=keyword,
+                    normalized_keyword=normalized,
                 )
-                for entry in keywords
+                for keyword, normalized in keywords
             ),
         )
         expansion_hash = payload_fingerprint(
@@ -487,18 +488,13 @@ class CrawlScopeService:
                 context={"source_site": "linkedin"},
             )
 
-        has_keyword_table = False
-        try:
-            has_keyword_table = bool(
-                sa_inspect(self.db.connection()).has_table(
-                    LinkedInKeywordEntry.__tablename__
-                )
-            )
-        except (SQLAlchemyError, AttributeError):
-            has_keyword_table = False
-
-        catalog = LinkedInKeywordCatalog(self.db) if has_keyword_table else None
-        catalog_fingerprint = catalog.catalog_fingerprint() if catalog is not None else None
+        has_keyword_table = sa_inspect(self.db.connection()).has_table(
+            LinkedInKeywordEntry.__tablename__
+        )
+        catalog = LinkedInKeywordCatalog(self.db).snapshot() if has_keyword_table else None
+        if catalog is not None and not set(selected_ids) <= catalog.enabled.keys():
+            raise ScopeRuleInvalidError("A selected LinkedIn classification is no longer active")
+        catalog_fingerprint = catalog.fingerprint if catalog is not None else None
 
         compiled_targets: list[SourceQueryTarget] = []
         for classification_id in selected_ids:
@@ -524,12 +520,8 @@ class CrawlScopeService:
                 ).strip().upper()
                 country_codes = (default_country,)
 
-            entries = (
-                catalog.enabled_entries_for_classification(classification_id)
-                if catalog is not None
-                else ()
-            )
-            keywords = [entry.keyword for entry in entries]
+            entries = catalog.enabled.get(classification_id, ()) if catalog is not None else ()
+            keywords = [keyword for keyword, _normalized in entries]
             compile_sweep = getattr(adapter, "compile_keyword_sweep", None)
             for country_code in country_codes:
                 if callable(compile_sweep):

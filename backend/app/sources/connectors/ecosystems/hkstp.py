@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -370,7 +371,8 @@ class HKSTPOpenDataConnector(BaseSourceConnector):
             raise blocked
         response.raise_for_status()
 
-        return parse_hkstp_feed(
+        return await run_worker_io(
+            parse_hkstp_feed,
             response.text,
             category_native_id=native_id,
             classification_id=classification_id,

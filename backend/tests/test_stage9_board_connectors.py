@@ -1233,3 +1233,102 @@ async def test_wellfound_hk_browser_connector_apollo_detail_and_waf() -> None:
             )
         assert exc_info.value.source_site == "wellfound"
         assert exc_info.value.classification == "waf_challenge"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_recruit_navigation_uses_real_postback_destination_for_deep_resume(stalled):
+    from urllib.parse import parse_qs
+
+    calls = []
+    connector = RecruitHKConnector()
+
+    def serve(request):
+        key = request.headers["x-test"]
+        page = 1
+        if request.method == "POST":
+            values = parse_qs(request.content.decode())
+            owner, previous = values["__VIEWSTATE"][0].split("-")
+            assert owner == key
+            assert values["__EVENTTARGET"] == ["next"]
+            page = int(previous) + (0 if stalled else 1)
+        calls.append((key, page))
+        html = f"""<form><input name="__VIEWSTATE" value="{key}-{page}">
+            <table><tr class="JobGrid" id="L012345678{page}"><td>
+              <a class="title" href="/job-detail/qa/L012345678{page}">QA page {page}</a>
+            </td></tr></table><span id="pagerBottom"><span class="CurrentPage">{page}</span>
+              <a class="next-page" href="javascript:__doPostBack('next','')">Next</a>
+            </span></form>"""
+        return httpx.Response(200, text=html)
+
+    def client(key):
+        return httpx.AsyncClient(transport=httpx.MockTransport(serve), headers={"X-Test": key})
+
+    async with client("a") as a, client("b") as b:
+        assert (await connector.fetch_listing_page(a, {}, 1)).cards[0].title == "QA page 1"
+        if stalled:
+            with pytest.raises(ValueError, match="returned page 1 when page 2 was requested"):
+                await connector.fetch_listing_page(b, {}, 3)
+            assert calls == [("a", 1), ("b", 1), ("b", 1)]
+        else:
+            resume = await connector.fetch_listing_page(b, {}, 13)
+            assert resume.cards[0].title == "QA page 13"
+            assert (await connector.fetch_listing_page(a, {}, 2)).cards[0].title == "QA page 2"
+            assert calls == [("a", 1), *(("b", n) for n in range(1, 14)), ("a", 2)]
+
+
+@pytest.mark.parametrize("payload", [
+    {"data": None},
+    {"data": {"job_search": {}}},
+    {"data": {"job_search": {"result": [], "total": 4}}},
+    {"data": {"job_search": {"result": [{"job_name": "No ID"}]}}},
+    {"errors": [{"message": "private details"}], "data": {"job_search": {"result": []}}},
+])
+def test_moovup_broken_search_does_not_end_pagination(payload):
+    with pytest.raises(ValueError, match="Moovup") as failure:
+        parse_moovup_search_payload(payload)
+    assert "private details" not in str(failure.value)
+
+
+def test_moovup_end_and_duplicate_counts_use_raw_slots():
+    assert not parse_moovup_search_payload({"job_search": {"result": [], "total": 0}}).has_more
+    job = {"_id": "one", "job_name": "QA"}
+    result = parse_moovup_search_payload({"job_search": {"result": [job, job]}}, page_size=2)
+    assert len(result.cards) == 1 and result.has_more
+    last = parse_moovup_search_payload(
+        {"job_search": {"result": [job, job], "total": 2}}, page_size=2,
+    )
+    assert len(last.cards) == 1 and not last.has_more
+
+
+@pytest.mark.parametrize("jobs", [None, [], [{}], [{"_id": "other", "job_name": "QA"}], [{"_id": "one"}]])
+def test_moovup_never_publishes_an_unconfirmed_detail_from_listing_fields(jobs):
+    card = {"source_job_id": "one", "title": "Listing only", "description": "Preview"}
+    with pytest.raises(ValueError, match="Moovup"):
+        parse_moovup_detail_payload({"data": {"get_jobs": jobs}}, fallback_card=card)
+    result = parse_moovup_detail_payload(
+        {"data": {"get_jobs": [{"_id": "other"}, {"_id": "one", "job_name": "Confirmed"}]}},
+        fallback_card=card,
+    )
+    assert (result.source_job_id, result.title) == ("one", "Confirmed")
+
+
+async def test_moovup_different_workers_do_not_share_anonymous_session_state():
+    calls = []
+
+    def handle(request):
+        worker = request.headers["x-test"]
+        if request.url.path.endswith("create-anonymous"):
+            calls.append(worker)
+            return httpx.Response(200, json={"access_token": f"test-{worker}"})
+        assert request.headers["authorization"] == f"Bearer test-{worker}"
+        return httpx.Response(200, json={"data": {"job_search": {"result": [], "total": 0}}})
+
+    def client(worker):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), headers={"x-test": worker})
+
+    connector = MoovupConnector()
+    async with client("first") as first, client("second") as second:
+        for worker in (first, second, first, second):
+            assert not (await connector.fetch_listing_page(worker, {}, page=1)).cards
+    assert calls == ["first", "second"]

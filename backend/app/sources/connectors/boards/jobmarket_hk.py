@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     BaseSourceConnector,
@@ -18,7 +19,7 @@ from app.sources.connectors.base import (
     clean_text,
     detect_waf_or_block,
     html_to_text,
-    stable_slug_id,
+    require_job_rows,
 )
 
 JOBMARKET_API_BASE = "https://www.jobmarket.com.hk/api/app"
@@ -215,22 +216,15 @@ def parse_jobmarket_hk_search_payload(
     classification_name: str | None = None,
 ) -> ListingPageResult:
     """Parse JobMarket HK /api/app/jobs/search/es JSON + pagination headers."""
-    items = payload.get("data")
-    if not isinstance(items, list):
-        items = []
+    items = require_job_rows(payload, "data", "jobmarket_hk")
 
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
     for item in items:
-        if not isinstance(item, Mapping):
-            continue
         title = clean_text(item.get("jobTitle"))
-        if not title:
-            continue
-        raw_id = clean_text(item.get("_id")) or clean_text(item.get("shortId"))
-        source_job_id = raw_id or stable_slug_id(
-            "jobmarket_hk", title, item.get("jobMarketRef")
-        )
+        source_job_id = clean_text(item.get("_id")) or clean_text(item.get("shortId"))
+        if not title or not source_job_id:
+            raise ValueError("JobMarket listing is missing a title or job ID")
         if source_job_id in seen_ids:
             continue
         seen_ids.add(source_job_id)
@@ -271,20 +265,21 @@ def parse_jobmarket_hk_search_payload(
             )
         )
 
-    current_page = _parse_int_header(headers, "x-pagination-current-page") or page
+    current_page = _parse_int_header(headers, "x-pagination-current-page")
     last_page = _parse_int_header(headers, "x-pagination-last-page")
     total_count = _parse_int_header(headers, "x-pagination-total")
-    if last_page is not None:
-        has_more = current_page < last_page
-    else:
-        has_more = len(cards) >= JOBMARKET_PAGE_SIZE
-
-    return ListingPageResult(
+    has_more = page < last_page if last_page is not None else len(items) >= JOBMARKET_PAGE_SIZE
+    result = ListingPageResult(
         cards=cards,
         has_more=has_more,
         next_page=(page + 1) if has_more else None,
         total_count=total_count,
+        observed_page=current_page,
     )
+    result.require_page("jobmarket_hk", page)
+    if not cards and has_more:
+        raise ValueError("JobMarket returned an empty intermediate page")
+    return result
 
 
 def parse_jobmarket_hk_detail_payload(
@@ -295,25 +290,24 @@ def parse_jobmarket_hk_detail_payload(
 ) -> JobDetailData:
     """Parse JobMarket HK /api/app/jobs/{id} JSON response into JobDetailData."""
     card = fallback_card or {}
-    item = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
-    if not isinstance(item, Mapping):
-        item = {}
-
-    raw_id = (
-        clean_text(item.get("_id"))
-        or clean_text(card.get("source_job_id"))
-        or (
-            re.search(r"/Details/([^/?#]+)", source_url or "").group(1)
-            if source_url and re.search(r"/Details/([^/?#]+)", source_url)
-            else stable_slug_id("jobmarket_hk", source_url or item.get("jobTitle"))
-        )
-    )
+    item = payload.get("data", payload)
+    if payload.get("success") is False or not isinstance(item, Mapping):
+        raise ValueError("JobMarket returned an unsuccessful detail response")
+    native_id = clean_text(item.get("_id"))
+    short_id = clean_text(item.get("shortId"))
+    title = clean_text(item.get("jobTitle"))
+    if not title or not (native_id or short_id):
+        raise ValueError("JobMarket detail is missing a title or job ID")
+    url_id = re.search(r"/Details/([^/?#]+)", source_url or "")
+    requested = clean_text(card.get("source_job_id")) or (url_id.group(1) if url_id else None)
+    if requested and requested not in (native_id, short_id):
+        raise ValueError("JobMarket detail returned a different job ID")
+    raw_id = requested or native_id or short_id
     resolved_url = (
         source_url
         or str(card.get("source_url") or "").strip()
         or f"{JOBMARKET_WEB_DETAIL_BASE}/{raw_id}"
     )
-    title = clean_text(item.get("jobTitle")) or clean_text(card.get("title")) or ""
     industry_code = clean_text(item.get("jobIndustry"))
     industry_label = (
         (JOBMARKET_HK_INDUSTRY_MAP.get(industry_code) if industry_code else None)
@@ -424,10 +418,9 @@ class JobMarketHKConnector(BaseSourceConnector):
         if blocked is not None:
             raise blocked
         response.raise_for_status()
-        payload = response.json()
-        if not isinstance(payload, Mapping):
-            return ListingPageResult(cards=[], has_more=False, next_page=None)
-        return parse_jobmarket_hk_search_payload(
+        payload = await run_worker_io(response.json)
+        return await run_worker_io(
+            parse_jobmarket_hk_search_payload,
             payload,
             headers=response.headers,
             page=page_num,
@@ -458,7 +451,8 @@ class JobMarketHKConnector(BaseSourceConnector):
         payload = await self.get_json(client, detail_api_url)
         if not isinstance(payload, Mapping):
             raise ValueError("jobmarket_hk detail API returned non-mapping payload")
-        return parse_jobmarket_hk_detail_payload(
+        return await run_worker_io(
+            parse_jobmarket_hk_detail_payload,
             payload,
             source_url=source_url or f"{JOBMARKET_WEB_DETAIL_BASE}/{source_job_id}",
             fallback_card=card,

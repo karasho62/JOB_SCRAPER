@@ -1,4 +1,6 @@
 import * as React from 'react';
+import { KeywordCsvReview } from './KeywordCsvReview';
+import { KeywordPagination } from './KeywordPagination';
 import {
   AlertCircle,
   Check,
@@ -52,7 +54,8 @@ function readFileAsText(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result ?? ''));
-    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'));
+    reader.onerror = () =>
+      reject(reader.error ?? new Error('Failed to read file'));
     reader.readAsText(file);
   });
 }
@@ -62,8 +65,42 @@ function formatDuplicateRate(rate: number | null | undefined): string {
   return `${Math.round(rate * 100)}%`;
 }
 
+const KEYWORDS_PER_PAGE = 30;
+
 export function KeywordsPanel() {
   const [source, setSource] = React.useState<KeywordSourceSite>('offertoday');
+  const selectedButton = React.useRef<HTMLButtonElement>(null);
+  const previousSource = React.useRef(source);
+  React.useLayoutEffect(() => {
+    if (previousSource.current !== source) {
+      previousSource.current = source;
+      selectedButton.current?.focus({ preventScroll: true });
+    }
+  }, [source]);
+  // A pending upload or mutation must only update the source it belongs to.
+  return (
+    <KeywordCatalog
+      key={source}
+      source={source}
+      onSourceChange={setSource}
+      selectedButton={selectedButton}
+    />
+  );
+}
+
+function KeywordCatalog({
+  source,
+  onSourceChange,
+  selectedButton,
+}: {
+  source: KeywordSourceSite;
+  onSourceChange: (source: KeywordSourceSite) => void;
+  selectedButton: React.Ref<HTMLButtonElement>;
+}) {
+  const [page, setPage] = React.useState(1);
+  const tableRef = React.useRef<HTMLDivElement>(null);
+  const csvRevision = React.useRef(0);
+  const [readingFile, setReadingFile] = React.useState(false);
   const [searchQuery, setSearchQuery] = React.useState('');
   const [classificationFilter, setClassificationFilter] =
     React.useState<string>('all');
@@ -86,9 +123,12 @@ export function KeywordsPanel() {
   const [csvDrawerOpen, setCsvDrawerOpen] = React.useState(false);
   const [csvContent, setCsvContent] = React.useState('');
   const [csvFileName, setCsvFileName] = React.useState<string | null>(null);
-  const [csvPreview, setCsvPreview] = React.useState<KeywordCsvPreview | null>(
-    null,
-  );
+  const [csvReview, setCsvReview] = React.useState<{
+    preview: KeywordCsvPreview;
+    fingerprint?: string;
+    revision: number;
+  } | null>(null);
+  const csvPreview = csvReview?.preview;
   const [csvReceipt, setCsvReceipt] = React.useState<KeywordCsvConfirm | null>(
     null,
   );
@@ -100,6 +140,8 @@ export function KeywordsPanel() {
   const [actionSuccess, setActionSuccess] = React.useState<string | null>(null);
 
   const packsQuery = useKeywordPacksQuery(source);
+  const catalogChanged =
+    csvReview?.fingerprint !== packsQuery.data?.catalog_fingerprint;
   const classificationsQuery = useSourceClassificationsQuery(source, true);
   const createMutation = useCreateKeywordEntryMutation(source);
   const updateMutation = useUpdateKeywordEntryMutation(source);
@@ -115,25 +157,6 @@ export function KeywordsPanel() {
     () => packsQuery.data?.enabled_counts ?? {},
     [packsQuery.data],
   );
-
-  // Reset source-scoped transient state when switching between OfferToday & LinkedIn
-  const handleSourceChange = (nextSource: KeywordSourceSite) => {
-    if (nextSource === source) return;
-    setSource(nextSource);
-    setClassificationFilter('all');
-    setSearchQuery('');
-    setEditingEntryId(null);
-    setAddFormOpen(false);
-    setNewClassificationId('');
-    setNewKeyword('');
-    setNewNotes('');
-    setCsvContent('');
-    setCsvFileName(null);
-    setCsvPreview(null);
-    setCsvReceipt(null);
-    setActionError(null);
-    setActionSuccess(null);
-  };
 
   // Merge classifications from API + entries so selector is always usable
   const classificationOptions = React.useMemo(() => {
@@ -153,21 +176,22 @@ export function KeywordsPanel() {
       .sort((a, b) => a.label.localeCompare(b.label));
   }, [classificationsQuery.data, entries]);
 
-  // Keep default classification for Add form populated
-  React.useEffect(() => {
-    if (
-      classificationFilter !== 'all' &&
-      classificationOptions.some((opt) => opt.id === classificationFilter)
-    ) {
-      setNewClassificationId(classificationFilter);
-    } else if (
-      (!newClassificationId ||
-        !classificationOptions.some((opt) => opt.id === newClassificationId)) &&
-      classificationOptions.length > 0
-    ) {
-      setNewClassificationId(classificationOptions[0].id);
-    }
-  }, [classificationFilter, classificationOptions, newClassificationId]);
+  // Historical entries can remain searchable after their category is retired.
+  const activeOptions = React.useMemo(() => {
+    const available = classificationsQuery.data?.classifications;
+    if (!available) return classificationOptions;
+    const active = new Set(
+      available.filter((row) => row.active).map((row) => row.id),
+    );
+    return classificationOptions.filter((row) => active.has(row.id));
+  }, [classificationsQuery.data, classificationOptions]);
+  const defaultCategory =
+    activeOptions.find((row) => row.id === classificationFilter) ??
+    activeOptions[0];
+  const formCategory = newClassificationId || defaultCategory?.id || '';
+  const categoryAvailable = activeOptions.some(
+    (row) => row.id === formCategory,
+  );
 
   const filteredEntries = React.useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -188,6 +212,16 @@ export function KeywordsPanel() {
     });
   }, [entries, classificationFilter, searchQuery]);
 
+  const visiblePage = Math.max(
+    1,
+    Math.min(page, Math.ceil(filteredEntries.length / KEYWORDS_PER_PAGE)),
+  );
+  const pageStart = (visiblePage - 1) * KEYWORDS_PER_PAGE;
+  const visibleEntries = filteredEntries.slice(
+    pageStart,
+    pageStart + KEYWORDS_PER_PAGE,
+  );
+
   const displayedEnabledCount = React.useMemo(() => {
     if (classificationFilter !== 'all') {
       if (typeof enabledCounts[classificationFilter] === 'number') {
@@ -205,6 +239,14 @@ export function KeywordsPanel() {
     return entries.filter((entry) => entry.enabled).length;
   }, [classificationFilter, enabledCounts, entries]);
 
+  const discardCsvReview = () => {
+    csvRevision.current += 1;
+    setCsvReview(null);
+    setCsvReceipt(null);
+    setReadingFile(false);
+    previewCsvMutation.reset();
+  };
+
   const handleToggleEnabled = async (entry: KeywordEntry, checked: boolean) => {
     setActionError(null);
     setActionSuccess(null);
@@ -213,6 +255,7 @@ export function KeywordsPanel() {
         entryId: entry.id,
         payload: { enabled: checked },
       });
+      discardCsvReview();
     } catch (error) {
       setActionError(extractErrorInfo(error));
     }
@@ -224,7 +267,7 @@ export function KeywordsPanel() {
     setActionSuccess(null);
 
     const trimmedKeyword = newKeyword.trim();
-    if (!newClassificationId) {
+    if (!categoryAvailable) {
       setActionError({
         message: 'Select a category before adding a keyword.',
         code: null,
@@ -245,11 +288,13 @@ export function KeywordsPanel() {
 
     try {
       await createMutation.mutateAsync({
-        classification_id: newClassificationId,
+        classification_id: formCategory,
         keyword: trimmedKeyword,
         enabled: newEnabled,
         notes: newNotes.trim(),
       });
+      discardCsvReview();
+      setNewClassificationId('');
       setNewKeyword('');
       setNewNotes('');
       setNewEnabled(true);
@@ -289,6 +334,7 @@ export function KeywordsPanel() {
           notes: editNotes.trim(),
         },
       });
+      discardCsvReview();
       setEditingEntryId(null);
       setActionSuccess(`Updated keyword "${trimmedKeyword}".`);
     } catch (error) {
@@ -301,6 +347,8 @@ export function KeywordsPanel() {
     setActionSuccess(null);
     try {
       await deleteMutation.mutateAsync(entry.id);
+      discardCsvReview();
+      if (visibleEntries.length === 1) setPage(Math.max(1, visiblePage - 1));
       if (editingEntryId === entry.id) {
         setEditingEntryId(null);
       }
@@ -329,15 +377,22 @@ export function KeywordsPanel() {
   ) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    event.target.value = '';
+    discardCsvReview();
+    const revision = csvRevision.current;
     setActionError(null);
-    setCsvPreview(null);
-    setCsvReceipt(null);
+    setActionSuccess(null);
+    setReadingFile(true);
     try {
       const text = await readFileAsText(file);
+      if (revision !== csvRevision.current) return;
       setCsvFileName(file.name);
       setCsvContent(text);
     } catch (error) {
-      setActionError(extractErrorInfo(error));
+      if (revision === csvRevision.current)
+        setActionError(extractErrorInfo(error));
+    } finally {
+      if (revision === csvRevision.current) setReadingFile(false);
     }
   };
 
@@ -351,18 +406,33 @@ export function KeywordsPanel() {
       });
       return;
     }
+    discardCsvReview();
+    const revision = csvRevision.current;
     setActionError(null);
-    setCsvReceipt(null);
+    setActionSuccess(null);
     try {
       const preview = await previewCsvMutation.mutateAsync(csvContent);
-      setCsvPreview(preview);
+      if (revision === csvRevision.current) {
+        setCsvReview({
+          preview,
+          fingerprint: packsQuery.data?.catalog_fingerprint,
+          revision,
+        });
+      }
     } catch (error) {
-      setActionError(extractErrorInfo(error));
+      if (revision === csvRevision.current)
+        setActionError(extractErrorInfo(error));
     }
   };
 
   const handleConfirmCsv = async () => {
-    if (!csvPreview?.valid || !csvPreview.confirmation_token) return;
+    if (
+      !csvPreview?.valid ||
+      !csvPreview.confirmation_token ||
+      catalogChanged ||
+      isMutatingRow
+    )
+      return;
     setActionError(null);
     try {
       const receipt = await confirmCsvMutation.mutateAsync({
@@ -370,7 +440,7 @@ export function KeywordsPanel() {
         csvHash: csvPreview.csv_hash,
       });
       setCsvReceipt(receipt);
-      setCsvPreview(null);
+      setCsvReview(null);
       setCsvContent('');
       setCsvFileName(null);
       setActionSuccess(
@@ -387,7 +457,8 @@ export function KeywordsPanel() {
   const isMutatingRow =
     updateMutation.isPending ||
     deleteMutation.isPending ||
-    createMutation.isPending;
+    createMutation.isPending ||
+    confirmCsvMutation.isPending;
 
   return (
     <div className="flex flex-col gap-4">
@@ -401,7 +472,8 @@ export function KeywordsPanel() {
           <button
             type="button"
             aria-pressed={source === 'offertoday'}
-            onClick={() => handleSourceChange('offertoday')}
+            ref={source === 'offertoday' ? selectedButton : undefined}
+            onClick={() => onSourceChange('offertoday')}
             className={`min-h-8 cursor-pointer rounded-md px-3 py-1 text-sm font-medium transition-colors ${
               source === 'offertoday'
                 ? 'bg-surface-3 text-ink-primary'
@@ -413,7 +485,8 @@ export function KeywordsPanel() {
           <button
             type="button"
             aria-pressed={source === 'linkedin'}
-            onClick={() => handleSourceChange('linkedin')}
+            ref={source === 'linkedin' ? selectedButton : undefined}
+            onClick={() => onSourceChange('linkedin')}
             className={`min-h-8 cursor-pointer rounded-md px-3 py-1 text-sm font-medium transition-colors ${
               source === 'linkedin'
                 ? 'bg-surface-3 text-ink-primary'
@@ -442,6 +515,8 @@ export function KeywordsPanel() {
             size="sm"
             variant="primary"
             onClick={() => {
+              if (!addFormOpen && !newClassificationId)
+                setNewClassificationId(formCategory);
               setAddFormOpen((prev) => !prev);
               setActionError(null);
             }}
@@ -480,16 +555,22 @@ export function KeywordsPanel() {
           <Input
             aria-label="Search keywords"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search keywords, categories, or notes…"
+            onChange={(e) => {
+              setPage(1);
+              setSearchQuery(e.target.value);
+            }}
+            placeholder="Search keywords, categories, notes…"
             className="pl-9"
           />
         </div>
-        <div className="w-64">
+        <div className="w-full sm:w-64">
           <NativeSelect
             aria-label="Filter keywords by classification"
             value={classificationFilter}
-            onChange={(e) => setClassificationFilter(e.target.value)}
+            onChange={(e) => {
+              setPage(1);
+              setClassificationFilter(e.target.value);
+            }}
           >
             <option value="all">All Categories</option>
             {classificationOptions.map((option) => (
@@ -567,13 +648,19 @@ export function KeywordsPanel() {
               <span>Category</span>
               <NativeSelect
                 aria-label="New keyword category"
-                value={newClassificationId}
+                disabled={createMutation.isPending}
+                value={formCategory}
                 onChange={(e) => setNewClassificationId(e.target.value)}
               >
-                {classificationOptions.length === 0 && (
+                {formCategory && !categoryAvailable && (
+                  <option value={formCategory} disabled>
+                    Category unavailable
+                  </option>
+                )}
+                {activeOptions.length === 0 && (
                   <option value="">No categories loaded</option>
                 )}
-                {classificationOptions.map((option) => (
+                {activeOptions.map((option) => (
                   <option key={option.id} value={option.id}>
                     {option.label}
                   </option>
@@ -584,6 +671,7 @@ export function KeywordsPanel() {
               <span>Keyword</span>
               <Input
                 aria-label="New keyword text"
+                disabled={createMutation.isPending}
                 value={newKeyword}
                 onChange={(e) => setNewKeyword(e.target.value)}
                 placeholder="e.g. cloud architect"
@@ -593,6 +681,7 @@ export function KeywordsPanel() {
               <span>Notes (optional)</span>
               <Input
                 aria-label="New keyword notes"
+                disabled={createMutation.isPending}
                 value={newNotes}
                 onChange={(e) => setNewNotes(e.target.value)}
                 placeholder="Why this keyword is tracked"
@@ -603,6 +692,7 @@ export function KeywordsPanel() {
             <label className="flex cursor-pointer items-center gap-2 text-xs text-ink-secondary">
               <Switch
                 aria-label="Enable new keyword immediately"
+                disabled={createMutation.isPending}
                 checked={newEnabled}
                 onCheckedChange={setNewEnabled}
               />
@@ -620,7 +710,7 @@ export function KeywordsPanel() {
                 type="submit"
                 size="sm"
                 variant="primary"
-                disabled={createMutation.isPending}
+                disabled={isMutatingRow || !categoryAvailable}
               >
                 {createMutation.isPending ? 'Adding…' : 'Save Keyword'}
               </Button>
@@ -646,8 +736,8 @@ export function KeywordsPanel() {
             />
             <span>Bulk CSV Import &amp; Export</span>
           </span>
-          <span className="font-normal text-ink-muted">
-            Preview diffs before committing changes
+          <span className="hidden font-normal text-ink-muted sm:inline">
+            Preview changes before import
           </span>
         </CollapsibleTrigger>
         <CollapsibleContent className="space-y-3 border-t border-border-subtle p-4">
@@ -659,13 +749,15 @@ export function KeywordsPanel() {
                 type="file"
                 accept=".csv,text/csv"
                 aria-label="Upload keyword pack CSV"
+                disabled={confirmCsvMutation.isPending}
                 onChange={(e) => void handleCsvFileSelected(e)}
                 className="sr-only"
               />
             </label>
             {csvFileName && (
               <span className="text-xs text-ink-secondary">
-                Loaded: <strong className="text-ink-primary">{csvFileName}</strong>
+                Loaded:{' '}
+                <strong className="text-ink-primary">{csvFileName}</strong>
               </span>
             )}
             <Button
@@ -685,9 +777,13 @@ export function KeywordsPanel() {
               aria-label="CSV Content"
               rows={4}
               value={csvContent}
+              disabled={confirmCsvMutation.isPending}
               onChange={(e) => {
+                discardCsvReview();
+                setActionError(null);
+                setActionSuccess(null);
+                setCsvFileName(null);
                 setCsvContent(e.target.value);
-                setCsvPreview(null);
               }}
               placeholder="classification_id,classification_label,keyword,enabled,notes,last_new_job_ids,last_duplicate_rate,last_run_at"
               className="w-full rounded-md border border-border-strong bg-surface-0 px-3 py-2 font-mono text-xs text-ink-primary placeholder:text-ink-muted focus-visible:border-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
@@ -698,7 +794,12 @@ export function KeywordsPanel() {
             <Button
               size="sm"
               variant="outline"
-              disabled={!csvContent.trim() || previewCsvMutation.isPending}
+              disabled={
+                !csvContent.trim() ||
+                previewCsvMutation.isPending ||
+                readingFile ||
+                isMutatingRow
+              }
               onClick={() => void handlePreviewCsv()}
             >
               {previewCsvMutation.isPending ? (
@@ -710,61 +811,17 @@ export function KeywordsPanel() {
                 'Preview CSV'
               )}
             </Button>
-            {csvPreview && (
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={
-                  !csvPreview.valid ||
-                  !csvPreview.confirmation_token ||
-                  confirmCsvMutation.isPending
-                }
-                onClick={() => void handleConfirmCsv()}
-              >
-                {confirmCsvMutation.isPending
-                  ? 'Confirming…'
-                  : 'Confirm CSV Import'}
-              </Button>
-            )}
           </div>
 
-          {csvPreview && (
-            <div className="space-y-2 rounded-md border border-border-subtle bg-surface-0/70 p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-ink-primary">
-                  CSV Preview Result
-                </span>
-                <Badge variant={csvPreview.valid ? 'success' : 'danger'}>
-                  {csvPreview.valid ? 'Valid' : 'Validation Errors'}
-                </Badge>
-              </div>
-              <p className="text-ink-secondary">
-                Changes detected: {csvPreview.diff.length} · Warnings:{' '}
-                {csvPreview.warnings.length} · Errors: {csvPreview.errors.length}
-              </p>
-              {csvPreview.errors.length > 0 && (
-                <ul className="list-disc space-y-1 pl-4 text-status-danger">
-                  {csvPreview.errors.map((err, idx) => (
-                    <li key={idx}>
-                      {typeof err.message === 'string'
-                        ? err.message
-                        : JSON.stringify(err)}
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {csvPreview.warnings.length > 0 && (
-                <ul className="list-disc space-y-1 pl-4 text-status-warning">
-                  {csvPreview.warnings.map((warn, idx) => (
-                    <li key={idx}>
-                      {typeof warn.message === 'string'
-                        ? warn.message
-                        : JSON.stringify(warn)}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+          {csvReview && (
+            <KeywordCsvReview
+              key={csvReview.revision}
+              preview={csvReview.preview}
+              stale={catalogChanged}
+              busy={isMutatingRow}
+              submitting={confirmCsvMutation.isPending}
+              onConfirm={() => void handleConfirmCsv()}
+            />
           )}
 
           {csvReceipt && (
@@ -787,27 +844,45 @@ export function KeywordsPanel() {
           No keywords match the current filter.
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-border-subtle bg-surface-1">
-          <table className="w-full border-collapse text-left text-sm">
-            <thead>
+        <div
+          ref={tableRef}
+          className="rounded-lg border border-border-subtle bg-surface-1"
+        >
+          <KeywordPagination
+            label="Keywords"
+            size={KEYWORDS_PER_PAGE}
+            total={filteredEntries.length}
+            page={visiblePage}
+            onChange={(next) => {
+              setPage(next);
+              if ((tableRef.current?.getBoundingClientRect().top ?? 0) < 0) {
+                tableRef.current?.scrollIntoView?.({ block: 'start' });
+              }
+            }}
+          />
+          <table
+            aria-label="Keyword entries"
+            className="block w-full border-collapse text-left text-sm xl:table xl:table-fixed"
+          >
+            <thead className="sr-only xl:not-sr-only">
               <tr className="border-b border-border-subtle text-xs font-medium text-ink-muted">
-                <th className="px-4 py-2.5">Enabled</th>
+                <th className="w-22 px-4 py-2.5">Enabled</th>
                 <th className="px-4 py-2.5">Keyword</th>
                 <th className="px-4 py-2.5">Category</th>
                 <th className="px-4 py-2.5">Notes</th>
                 <th className="px-4 py-2.5">Last Yield</th>
-                <th className="px-4 py-2.5 text-right">Actions</th>
+                <th className="w-46 px-4 py-2.5 text-right">Actions</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-border-subtle">
-              {filteredEntries.map((entry) => {
+            <tbody className="grid gap-px bg-border-subtle md:grid-cols-2 xl:table-row-group xl:divide-y xl:divide-border-subtle xl:bg-transparent">
+              {visibleEntries.map((entry) => {
                 const isEditing = editingEntryId === entry.id;
                 return (
                   <tr
                     key={entry.id}
-                    className="transition-colors hover:bg-surface-2/40"
+                    className="grid grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_auto_1fr_auto_auto] items-start gap-x-3 gap-y-1.5 bg-surface-1 p-3 [overflow-wrap:anywhere] transition-colors hover:bg-surface-2 xl:table-row xl:p-0"
                   >
-                    <td className="px-4 py-3 align-middle">
+                    <td className="col-start-2 row-start-1 justify-self-end align-middle xl:px-4 xl:py-3">
                       <Switch
                         aria-label={`Toggle ${entry.keyword}`}
                         checked={entry.enabled}
@@ -817,10 +892,11 @@ export function KeywordsPanel() {
                         }
                       />
                     </td>
-                    <td className="px-4 py-3 align-middle">
+                    <td className="col-start-1 row-start-1 min-w-0 align-middle xl:px-4 xl:py-3">
                       {isEditing ? (
                         <Input
                           aria-label={`Edit keyword ${entry.keyword}`}
+                          disabled={updateMutation.isPending}
                           value={editKeyword}
                           onChange={(e) => setEditKeyword(e.target.value)}
                           className="h-8 text-xs"
@@ -837,24 +913,30 @@ export function KeywordsPanel() {
                         </span>
                       )}
                     </td>
-                    <td className="px-4 py-3 align-middle">
-                      <Badge variant="secondary">
+                    <td className="col-span-2 min-w-0 align-middle xl:px-4 xl:py-3">
+                      <Badge
+                        variant="secondary"
+                        className="max-w-full rounded-md whitespace-normal"
+                      >
                         {entry.classification_label}
                       </Badge>
                     </td>
-                    <td className="px-4 py-3 align-middle text-xs text-ink-secondary">
+                    <td className="col-span-2 min-w-0 align-middle text-xs text-ink-secondary xl:px-4 xl:py-3">
                       {isEditing ? (
                         <Input
                           aria-label={`Edit notes for ${entry.keyword}`}
+                          disabled={updateMutation.isPending}
                           value={editNotes}
                           onChange={(e) => setEditNotes(e.target.value)}
                           className="h-8 text-xs"
                         />
                       ) : (
-                        <span>{entry.notes || '—'}</span>
+                        <span className={entry.notes ? '' : 'hidden xl:inline'}>
+                          {entry.notes || '—'}
+                        </span>
                       )}
                     </td>
-                    <td className="px-4 py-3 align-middle text-xs text-ink-muted">
+                    <td className="col-span-2 align-middle text-xs text-ink-muted xl:px-4 xl:py-3">
                       {entry.last_run_at ? (
                         <div>
                           <span className="text-ink-primary">
@@ -869,7 +951,7 @@ export function KeywordsPanel() {
                         '—'
                       )}
                     </td>
-                    <td className="px-4 py-3 align-middle">
+                    <td className="col-span-2 align-middle xl:px-4 xl:py-3">
                       <div className="flex justify-end gap-1.5">
                         {isEditing ? (
                           <>
@@ -877,10 +959,13 @@ export function KeywordsPanel() {
                               size="sm"
                               variant="primary"
                               aria-label={`Save ${entry.keyword}`}
-                              disabled={updateMutation.isPending}
+                              disabled={isMutatingRow}
                               onClick={() => void handleSaveEdit(entry.id)}
                             >
-                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              <Check
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
                               Save
                             </Button>
                             <Button
@@ -900,7 +985,10 @@ export function KeywordsPanel() {
                               disabled={isMutatingRow}
                               onClick={() => handleStartEdit(entry)}
                             >
-                              <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
+                              <Edit3
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
                               Edit
                             </Button>
                             <Button
@@ -931,7 +1019,9 @@ export function KeywordsPanel() {
       {packsQuery.data?.catalog_fingerprint && (
         <TechnicalDetails label="Technical Details">
           <div className="space-y-1 font-mono text-[11px] break-all">
-            <div>Catalog Fingerprint: {packsQuery.data.catalog_fingerprint}</div>
+            <div>
+              Catalog Fingerprint: {packsQuery.data.catalog_fingerprint}
+            </div>
             <div>
               Catalog Updated:{' '}
               {formatDateTime(packsQuery.data.catalog_updated_at)}

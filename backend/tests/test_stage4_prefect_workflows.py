@@ -591,11 +591,24 @@ async def test_enrichment_flow_lazy_imports_batch_adapter(monkeypatch) -> None:
     fake_run = SimpleNamespace(
         id="run-batch-1",
         status="running",
+        started_at=None,
+        prefect_flow_run_id="flow-batch-1",
         execution_mode="batch",
         provider_batch_id=None,
     )
 
     class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.close()
+
+        def get(self, _model, run_id, *, populate_existing, with_for_update):
+            assert run_id == fake_run.id
+            assert populate_existing and with_for_update
+            return fake_run
+
         def commit(self):
             return None
 

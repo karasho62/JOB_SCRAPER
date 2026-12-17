@@ -9,11 +9,13 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import Any
 
-from sqlalchemy import event, func
+from sqlalchemy import and_, event, func, literal
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Query, Session
 
+from app.database import runtime_table_names
 from app.models import Job
+from app.models.source_classification import SourceClassification
 from app.models.source_job_attributes import (
     JobSourceClassificationPath,
     JobSourceClassificationPathNode,
@@ -34,6 +36,7 @@ class ClassificationCatalogRow:
     native_depth: int
     source_classification_id: str
     label: str | None
+    registry_label: str | None = None
 
 
 _CACHE_LOCK = Lock()
@@ -199,6 +202,23 @@ def source_classification_catalog_query(db: Session) -> Query:
     )
 
 
+def _read_catalog_snapshot(db: Session) -> tuple[ClassificationCatalogRow, ...]:
+    """Read labels only for retained paths, in the same transaction and cache."""
+    query = source_classification_catalog_query(db)
+    if SourceClassification.__tablename__ in runtime_table_names(db):
+        query = query.outerjoin(
+            SourceClassification,
+            and_(
+                SourceClassification.source_site == JobSourceClassificationPath.source_site,
+                SourceClassification.classification_id
+                == JobSourceClassificationPathNode.source_classification_id,
+            ),
+        ).add_columns(SourceClassification.label.label("registry_label"))
+    else:
+        query = query.add_columns(literal(None).label("registry_label"))
+    return tuple(ClassificationCatalogRow(**row._mapping) for row in query)
+
+
 def get_cached_source_classification_catalog_rows(
     db: Session,
     *,
@@ -206,18 +226,7 @@ def get_cached_source_classification_catalog_rows(
 ) -> tuple[ClassificationCatalogRow, ...]:
     """Fetch source classification catalog rows with a per-engine thread-safe TTL cache."""
     if is_classification_catalog_session_dirty(db) or ttl_seconds <= 0:
-        return tuple(
-            ClassificationCatalogRow(
-                id=row.id,
-                source_site=row.source_site,
-                source_order=row.source_order,
-                source_position=row.source_position,
-                native_depth=row.native_depth,
-                source_classification_id=row.source_classification_id,
-                label=row.label,
-            )
-            for row in source_classification_catalog_query(db).all()
-        )
+        return _read_catalog_snapshot(db)
 
     resolved = resolve_engine_cache_key(db)
     now = time.monotonic()
@@ -231,18 +240,7 @@ def get_cached_source_classification_catalog_rows(
         engine = None
         cache_key = None
 
-    rows = tuple(
-        ClassificationCatalogRow(
-            id=row.id,
-            source_site=row.source_site,
-            source_order=row.source_order,
-            source_position=row.source_position,
-            native_depth=row.native_depth,
-            source_classification_id=row.source_classification_id,
-            label=row.label,
-        )
-        for row in source_classification_catalog_query(db).all()
-    )
+    rows = _read_catalog_snapshot(db)
 
     if cache_key is not None and engine is not None:
         expires_at = time.monotonic() + float(ttl_seconds)

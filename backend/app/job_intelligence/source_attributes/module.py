@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Literal, overload
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, select
@@ -169,30 +170,37 @@ class SourceJobAttributes:
     def __init__(self, db: Session) -> None:
         self.db = db
 
+    @overload
     def project(
-        self,
-        job_id: UUID,
-        evidence: SourceJobAttributeEvidence,
-    ) -> ProjectionResult:
-        job = (
-            self.db.query(Job).filter(Job.id == job_id).with_for_update().one_or_none()
-        )
-        if job is None:
+        self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: Literal[True] = True,
+    ) -> ProjectionResult: ...
+
+    @overload
+    def project(
+        self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: Literal[False],
+    ) -> None: ...
+
+    def project(
+        self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: bool = True,
+    ) -> ProjectionResult | None:
+        """Serialize writers on the Job. Ingest callers need no read-back of the view."""
+        owner = self.db.execute(
+            select(Job.source_site).where(Job.id == job_id).with_for_update()
+        ).one_or_none()
+        if owner is None:
             raise ValueError(f"Job {job_id} does not exist")
-        if job.source_site != evidence.source_site:
+        if owner.source_site != evidence.source_site:
             raise ValueError(
                 "Source Job Attribute evidence Source does not match its Job"
             )
         self._validate_evidence(evidence)
 
         evidence_hash = normalized_content_hash(evidence.to_payload())
-        projection = self.db.get(JobSourceAttributeProjection, job_id)
+        # A prior read in this Session may predate a concurrent writer's
+        # commit. Compare the current hash only after obtaining the Job lock.
+        projection = self.db.get(JobSourceAttributeProjection, job_id, populate_existing=True)
         if projection is not None and projection.evidence_hash == evidence_hash:
-            view = self.get(job_id)
-            return ProjectionResult(
-                changed=False,
-                view=view,
-            )
+            return ProjectionResult(changed=False, view=self.get(job_id)) if load_view else None
 
         if projection is None:
             projection = JobSourceAttributeProjection(
@@ -268,11 +276,7 @@ class SourceJobAttributes:
             )
 
         self.db.flush()
-        view = self.get(job_id)
-        return ProjectionResult(
-            changed=True,
-            view=view,
-        )
+        return ProjectionResult(changed=True, view=self.get(job_id)) if load_view else None
 
     def get(self, job_id: UUID) -> SourceJobAttributesView:
         projection = self.db.get(

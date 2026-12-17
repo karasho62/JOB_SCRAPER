@@ -5,9 +5,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
-from app.database import Base
+from app.database import Base, build_application_session_factory
 from app.job_intelligence.enrichment_evidence import source_enrichment_input_fingerprint
 from app.models import (
     Company, EnrichmentRun, EnrichmentRunItem, Job,
@@ -27,7 +26,7 @@ def queue_db():
         pytest.fail("Queue snapshot tests require a dedicated *_test database")
     engine = create_engine(database_url)
     bootstrap_database(db_engine=engine)
-    with sessionmaker(bind=engine, expire_on_commit=False)() as db:
+    with build_application_session_factory(engine, autoflush=True, expire_on_commit=False)() as db:
         try:
             yield db
         finally:

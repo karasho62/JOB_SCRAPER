@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import json
+from dataclasses import dataclass
 import re
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     BaseSourceConnector,
@@ -24,6 +26,7 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 RECRUIT_HK_BASE_URL = "https://www.recruit.com.hk"
 
@@ -80,7 +83,9 @@ RECRUIT_HK_CATEGORIES: tuple[tuple[str, str, str], ...] = (
     ("54000", "Sciences / Lab / R&D", "/job-category/科學-實驗室-研究及開發-sciences-lab-r-d/54000"),
 )
 
-_POSTBACK_RE = re.compile(r"__doPostBack\('([^']+)','([^']*)'\)")
+_POSTBACK_RE = re.compile(
+    r"""__doPostBack\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]*)['"]\s*\)"""
+)
 _JOB_ID_RE = re.compile(r"/job-detail/[^/]+/[^/]+/([A-Za-z0-9_-]+)")
 _MISSING_SALARY_TOKENS = {"--", "-", "n/a", "na", "negotiable", "hkd n/a per month"}
 
@@ -104,40 +109,46 @@ def extract_recruit_job_id(href: str, row_id: str | None = None) -> str:
     return stable_slug_id("recruit_hk", href)
 
 
-def extract_recruit_postback_payload(
-    raw_html: str,
-    *,
-    target_page: int | None = None,
-) -> dict[str, str] | None:
-    """Extract ASP.NET WebForms postback fields to navigate to target_page or Next."""
-    soup = BeautifulSoup(raw_html or "", "html.parser")
+@dataclass(repr=False)
+class _RecruitPager:
+    fields: dict[str, str]
+    actions: dict[int | None, tuple[str, str]]
+    active_page: int | None
+
+    def payload(self, page: int | None) -> dict[str, str] | None:
+        action = self.actions.get(page)
+        if not action:
+            return None
+        target, argument = action
+        return {**self.fields, "__EVENTTARGET": target, "__EVENTARGUMENT": argument}
+
+
+def _read_pager(soup: BeautifulSoup) -> _RecruitPager:
     form = soup.find("form")
-    if form is None:
-        return None
-
     pager = soup.find(id=re.compile(r"pagerBottom|pagerTop", re.I)) or soup
-    chosen_href: str | None = None
-    if target_page is not None:
-        target_str = str(target_page)
-        for anchor in pager.find_all("a", href=_POSTBACK_RE):
-            if clean_text(anchor.get_text(" ", strip=True)) == target_str:
-                chosen_href = str(anchor.get("href") or "")
-                break
-    if not chosen_href:
-        next_anchor = pager.find(
-            "a",
-            class_=re.compile(r"next-page", re.I),
-            href=_POSTBACK_RE,
-        )
-        if next_anchor is not None and not next_anchor.has_attr("disabled"):
-            chosen_href = str(next_anchor.get("href") or "")
-    if not chosen_href:
-        return None
-
-    match = _POSTBACK_RE.search(chosen_href)
-    if not match:
-        return None
-
+    current = pager.find(class_=re.compile(r"^CurrentPage$", re.I))
+    text = current.get_text(strip=True) if current else ""
+    active_page = int(text) if text.isdecimal() else None
+    actions = {}
+    for anchor in pager.find_all("a", href=_POSTBACK_RE):
+        if (
+            anchor.has_attr("disabled")
+            or str(anchor.get("aria-disabled") or "").lower() == "true"
+            or "disabled" in anchor.get("class", [])
+        ):
+            continue
+        match = _POSTBACK_RE.search(str(anchor["href"]))
+        if not match:
+            continue
+        text = anchor.get_text(strip=True)
+        if text.isdecimal():
+            actions[int(text)] = match.groups()
+        if "next-page" in str(anchor.get("class") or "").lower():
+            actions[None] = match.groups()
+    if not actions:
+        return _RecruitPager({}, {}, active_page)
+    if not form:
+        raise ValueError("RecruitHK pagination is missing its form")
     data: dict[str, str] = {}
     for inp in form.find_all("input"):
         name = inp.get("name")
@@ -150,21 +161,28 @@ def extract_recruit_postback_payload(
             continue
         data[name] = str(inp.get("value") or "")
 
-    data["__EVENTTARGET"] = match.group(1)
-    data["__EVENTARGUMENT"] = match.group(2)
-    return data
+    return _RecruitPager(data, actions, active_page)
+
+
+def extract_recruit_postback_payload(
+    raw_html: str, *, target_page: int | None = None,
+) -> dict[str, str] | None:
+    """Extract a numbered action if present, otherwise the Next action."""
+    pager = _read_pager(BeautifulSoup(raw_html or "", "html.parser"))
+    return pager.payload(target_page) or pager.payload(None)
 
 
 def parse_recruit_hk_listing_html(
-    raw_html: str,
+    raw_html: str | BeautifulSoup,
     *,
     base_url: str = RECRUIT_HK_BASE_URL,
     page: int = 1,
     classification_id: str | None = None,
     classification_name: str | None = None,
+    pager: _RecruitPager | None = None,
 ) -> ListingPageResult:
     """Parse Recruit.com.hk category listing HTML into ListingPageResult."""
-    soup = BeautifulSoup(raw_html or "", "html.parser")
+    soup = raw_html if isinstance(raw_html, BeautifulSoup) else BeautifulSoup(raw_html or "", "html.parser")
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
 
@@ -262,49 +280,16 @@ def parse_recruit_hk_listing_html(
         if digits:
             total_count = int(digits.group(1).replace(",", ""))
 
-    pager = soup.find(id=re.compile(r"pagerBottom|pagerTop", re.I))
-    has_next = False
-    if pager is not None:
-        next_link = pager.find("a", class_=re.compile(r"next-page", re.I))
-        if (
-            next_link is not None
-            and not next_link.has_attr("disabled")
-            and next_link.get("href")
-        ):
-            has_next = True
-    has_more = bool(cards) and has_next
+    pager = pager or _read_pager(soup)
+    has_more = bool(cards) and (page + 1 in pager.actions or None in pager.actions)
 
     return ListingPageResult(
         cards=cards,
         has_more=has_more,
         next_page=(page + 1) if has_more else None,
         total_count=total_count,
+        observed_page=pager.active_page,
     )
-
-
-def _extract_lenient_json_ld_postings(raw_html: str) -> list[dict[str, Any]]:
-    """Extract schema.org JobPosting JSON-LD allowing unescaped newlines (strict=False)."""
-    if not raw_html or "ld+json" not in raw_html.lower():
-        return []
-    soup = BeautifulSoup(raw_html, "html.parser")
-    postings: list[dict[str, Any]] = []
-    for script in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
-        raw_text = (script.string or script.get_text() or "").strip()
-        if not raw_text:
-            continue
-        try:
-            parsed = json.loads(raw_text, strict=False)
-        except json.JSONDecodeError:
-            continue
-        nodes = parsed if isinstance(parsed, list) else [parsed]
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            node_type = node.get("@type")
-            types = node_type if isinstance(node_type, list) else [node_type]
-            if any(str(t or "").strip().lower() == "jobposting" for t in types):
-                postings.append(node)
-    return postings
 
 
 def parse_recruit_hk_detail_html(
@@ -320,17 +305,21 @@ def parse_recruit_hk_detail_html(
     )
     fallback_title = clean_text(card.get("title")) or ""
 
-    postings = _extract_lenient_json_ld_postings(raw_html)
-    if postings:
+    # RecruitHK sometimes embeds literal line breaks in JSON strings.
+    posting = select_detail_posting(
+        raw_html, card=card, source_url=source_url,
+        url_pattern=_JOB_ID_RE, strict=False,
+    )
+    if posting:
         detail = parse_json_ld_to_detail(
-            postings[0],
+            posting,
             fallback_id=fallback_id,
             fallback_url=source_url,
             fallback_title=fallback_title,
         )
         location = detail.location
         # Prefer streetAddress (e.g. "Central") if present in JSON-LD PostalAddress.
-        raw_loc = postings[0].get("jobLocation")
+        raw_loc = posting.get("jobLocation")
         first_loc = raw_loc[0] if isinstance(raw_loc, list) and raw_loc else raw_loc
         if isinstance(first_loc, Mapping):
             addr = first_loc.get("address")
@@ -364,7 +353,7 @@ def parse_recruit_hk_detail_html(
             raw_data={
                 **dict(card),
                 **detail.raw_data,
-                "occupational_category": clean_text(postings[0].get("occupationalCategory")),
+                "occupational_category": clean_text(posting.get("occupationalCategory")),
             },
         )
 
@@ -398,14 +387,39 @@ def parse_recruit_hk_detail_html(
     )
 
 
+@dataclass(repr=False)
+class _RecruitCursor:
+    category_url: str
+    final_url: str
+    page: int
+    pager: _RecruitPager
+    response_hash: int
+
+
+def _read_category(
+    html: str, page: int, requested: int, classification_id: str, classification_name: str,
+) -> tuple[_RecruitPager, ListingPageResult | None]:
+    soup = BeautifulSoup(html or "", "html.parser")
+    pager = _read_pager(soup)
+    if pager.active_page is not None and pager.active_page != page:
+        raise ValueError(f"RecruitHK returned page {pager.active_page} when page {page} was requested")
+    if page < requested:
+        return pager, None
+    return pager, parse_recruit_hk_listing_html(
+        soup, page=page, classification_id=classification_id,
+        classification_name=classification_name, pager=pager,
+    )
+
+
 class RecruitHKConnector(BaseSourceConnector):
     """Direct HTTP connector for Recruit.com.hk."""
 
     source_site = "recruit_hk"
 
     def __init__(self) -> None:
-        # Maps category listing URL -> (current_page, final_url, html) for WebForms postback.
-        self._pager_state: dict[str, tuple[int, str, str]] = {}
+        # Keep only one form per client. Different sessions cannot exchange
+        # WebForms state even when their category URLs match.
+        self._pager_state: WeakKeyDictionary[httpx.AsyncClient, _RecruitCursor] = WeakKeyDictionary()
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -475,44 +489,38 @@ class RecruitHKConnector(BaseSourceConnector):
         page_num = max(1, int(page))
         url = self._resolve_listing_url(target)
 
-        if page_num == 1:
-            raw_html, final_url = await self.get_html(client, url)
-            self._pager_state[url] = (1, final_url, raw_html)
-            return parse_recruit_hk_listing_html(
-                raw_html,
-                base_url=RECRUIT_HK_BASE_URL,
-                page=1,
-                classification_id=classification_id,
-                classification_name=classification_name,
+        cursor = self._pager_state.get(client)
+        if cursor and (cursor.category_url != url or cursor.page >= page_num):
+            self._pager_state.pop(client, None)
+            cursor = None
+
+        while True:
+            if cursor is None:
+                current = 1
+                html, final_url = await self.get_html(client, url)
+            else:
+                # A fallback Next advances ONE page, even if a later number
+                # was requested. Never stage an intermediate page as the target.
+                payload = cursor.pager.payload(page_num)
+                current = page_num
+                if payload is None:
+                    current = cursor.page + 1
+                    payload = cursor.pager.payload(current) or cursor.pager.payload(None)
+                if payload is None:
+                    return ListingPageResult(cards=[], has_more=False, next_page=None)
+                html, final_url = await self._post_webforms(client, cursor.final_url, payload)
+
+            # Some error responses silently replay the previous form without a CurrentPage.
+            response_hash = hash(html)
+            if cursor and cursor.response_hash == response_hash and cursor.pager.active_page is None:
+                raise ValueError("RecruitHK pagination returned the previous document")
+            pager, result = await run_worker_io(
+                _read_category, html, current, page_num, classification_id, classification_name,
             )
-
-        state = self._pager_state.get(url)
-        if state is None or state[0] >= page_num:
-            raw_html, final_url = await self.get_html(client, url)
-            current_page = 1
-        else:
-            current_page, final_url, raw_html = state
-
-        # Step via ASP.NET WebForms __doPostBack until reaching target page_num.
-        max_hops = min(page_num - current_page, 10)
-        for _ in range(max_hops):
-            next_target = page_num if (page_num - current_page) <= 4 else None
-            payload = extract_recruit_postback_payload(raw_html, target_page=next_target)
-            if payload is None:
-                return ListingPageResult(cards=[], has_more=False, next_page=None)
-            raw_html, final_url = await self._post_webforms(client, final_url, payload)
-            current_page = page_num if next_target == page_num else current_page + 1
-            self._pager_state[url] = (current_page, final_url, raw_html)
-            if current_page >= page_num:
-                break
-
-        return parse_recruit_hk_listing_html(
-            raw_html,
-            base_url=RECRUIT_HK_BASE_URL,
-            page=page_num,
-            classification_id=classification_id,
-            classification_name=classification_name,
-        )
+            cursor = _RecruitCursor(url, final_url, current, pager, response_hash)
+            self._pager_state[client] = cursor
+            if result is not None:
+                return result
 
     async def fetch_job_detail(
         self,
@@ -528,7 +536,8 @@ class RecruitHKConnector(BaseSourceConnector):
         if not source_url:
             raise ValueError("recruit_hk card is missing source_url")
         raw_html, final_url = await self.get_html(client, source_url)
-        return parse_recruit_hk_detail_html(
+        return await run_worker_io(
+            parse_recruit_hk_detail_html,
             raw_html,
             source_url=final_url or source_url,
             fallback_card=card,

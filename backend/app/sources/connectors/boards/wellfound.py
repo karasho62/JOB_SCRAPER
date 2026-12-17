@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -18,13 +19,13 @@ from app.sources.connectors.base import (
     ListingCard,
     ListingPageResult,
     clean_text,
-    extract_json_ld_job_postings,
     extract_main_description,
     extract_next_data,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 WELLFOUND_BASE_URL = "https://wellfound.com"
 
@@ -319,10 +320,13 @@ def parse_wellfound_detail_html(
     )
     fallback_title = clean_text(card.get("title")) or ""
 
-    postings = extract_json_ld_job_postings(raw_html)
-    if postings:
+    posting = select_detail_posting(
+        raw_html, card=card, source_url=source_url,
+        url_pattern=_WELLFOUND_JOB_HREF_RE,
+    )
+    if posting:
         detail = parse_json_ld_to_detail(
-            postings[0],
+            posting,
             fallback_id=fallback_id,
             fallback_url=source_url,
             fallback_title=fallback_title,
@@ -433,7 +437,8 @@ class WellfoundHKConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector="script#__NEXT_DATA__, a[href*='/jobs/']",
         )
-        return parse_wellfound_listing_html(
+        return await run_worker_io(
+            parse_wellfound_listing_html,
             raw_html,
             base_url=WELLFOUND_BASE_URL,
             page=page_num,
@@ -461,7 +466,8 @@ class WellfoundHKConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector="script[type='application/ld+json'], h1",
         )
-        return parse_wellfound_detail_html(
+        return await run_worker_io(
+            parse_wellfound_detail_html,
             raw_html,
             source_url=final_url or source_url,
             fallback_card=card,

@@ -3,27 +3,34 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timedelta
 import logging
+import os
 import threading
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Iterator
 from uuid import uuid4
 
-from sqlalchemy import text
+from sqlalchemy import or_, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
+from app.utils.async_work import await_owned
 from app.models.browser_worker_slot_lease import BrowserWorkerSlotLease
 from app.scraper.isolated_worker_pool import (
     IsolatedWorkerPoolCoordinator,
     WorkerPoolStopped,
+    run_worker_io,
 )
 from app.services.scraper_pacing_settings_service import (
     ScraperPacingSettingsService,
     is_browser_backed_source,
 )
+from app.utils.time import utc_now_naive
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +42,33 @@ BROWSER_WORKER_BUDGET_ADVISORY_LOCK_KEY = 73501601
 _SQLITE_FALLBACK_LOCK = threading.Lock()
 
 
-def _utc_now_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+# A paused flow and its replacement share the same CrawlJob. The prefix
+# travels with both in-process workers and the standalone script subprocess.
+BROWSER_LEASE_OWNER_ENV = "CRAWL_BROWSER_LEASE_OWNER"
+_lease_owner: ContextVar[str | None] = ContextVar("crawl_browser_lease_owner", default=None)
+
+
+def _lease_owner_prefix() -> str | None:
+    owner = _lease_owner.get() or os.environ.get(BROWSER_LEASE_OWNER_ENV, "")
+    if len(owner) == 32 and all(c in "0123456789abcdef" for c in owner):
+        return f"r{owner}:"
+    return None
+
+
+@contextmanager
+def browser_worker_scope(crawl_job_id: str) -> Iterator[str]:
+    """Clean up this invocation's leases, leaving any replacement flow alone."""
+    owner = uuid4().hex
+    token = _lease_owner.set(owner)
+    try:
+        yield owner
+    finally:
+        try:
+            get_browser_worker_budget_coordinator().release_all_for_crawl_job_sync(crawl_job_id)
+        except Exception:
+            logger.warning("Browser lease cleanup failed for crawl_job_id=%s", crawl_job_id, exc_info=True)
+        finally:
+            _lease_owner.reset(token)
 
 
 def should_consume_browser_budget(source_site: str | None) -> bool:
@@ -50,6 +82,10 @@ def _is_missing_lease_table_error(exc: Exception) -> bool:
         "browser_worker_slot_leases" in message
         and ("no such table" in message or "does not exist" in message or "undefinedtable" in message)
     )
+
+
+class BrowserWorkerLeaseLost(RuntimeError):
+    """The worker can no longer prove it owns a live global browser slot."""
 
 
 class GlobalBrowserWorkerBudgetCoordinator:
@@ -70,11 +106,13 @@ class GlobalBrowserWorkerBudgetCoordinator:
         lease_ttl_seconds: float = DEFAULT_SLOT_LEASE_TTL_SECONDS,
         heartbeat_interval_seconds: float = DEFAULT_SLOT_HEARTBEAT_INTERVAL_SECONDS,
         poll_interval_seconds: float = DEFAULT_QUEUE_POLL_INTERVAL_SECONDS,
-        clock: Callable[[], datetime] = _utc_now_naive,
+        clock: Callable[[], datetime] = utc_now_naive,
     ) -> None:
         self._session_factory = session_factory
         self._lease_ttl_seconds = max(float(lease_ttl_seconds), 5.0)
-        self._heartbeat_interval_seconds = max(float(heartbeat_interval_seconds), 0.5)
+        self._heartbeat_interval_seconds = min(
+            max(float(heartbeat_interval_seconds), 0.5), self._lease_ttl_seconds / 3,
+        )
         self._poll_interval_seconds = max(float(poll_interval_seconds), 0.02)
         self._clock = clock
         self._is_postgresql: bool | None = None
@@ -119,75 +157,48 @@ class GlobalBrowserWorkerBudgetCoordinator:
 
         Returns ``(acquired, active_count, budget, table_available)``.
         """
-        now = self._clock()
-        expires_at = now + timedelta(seconds=self._lease_ttl_seconds)
-
         def _execute_in_session() -> tuple[bool, int, int, bool]:
             db = self._session_factory()
             try:
                 self._acquire_db_lock(db)
+                now = self._clock()
+                expires_at = now + timedelta(seconds=self._lease_ttl_seconds)
                 db.query(BrowserWorkerSlotLease).filter(
                     BrowserWorkerSlotLease.expires_at <= now
                 ).delete(synchronize_session=False)
 
-                budget = ScraperPacingSettingsService(db).get_global_browser_worker_budget()
-                active_count = int(
-                    db.query(BrowserWorkerSlotLease)
-                    .filter(
-                        BrowserWorkerSlotLease.status == "active",
-                        BrowserWorkerSlotLease.expires_at > now,
-                        BrowserWorkerSlotLease.lease_id != lease_id,
-                    )
-                    .count()
+                snapshot = ScraperPacingSettingsService(db).get_browser_worker_budget_snapshot(
+                    now=now, exclude_lease_id=lease_id,
                 )
-                existing = (
-                    db.query(BrowserWorkerSlotLease)
-                    .filter(BrowserWorkerSlotLease.lease_id == lease_id)
-                    .one_or_none()
+                budget = snapshot["global_browser_worker_budget"]
+                active_count = snapshot["active_browser_workers"]
+                acquired = active_count < budget
+                status = "active" if acquired else "queued"
+                insert = pg_insert if self._detect_is_postgresql() else sqlite_insert
+                claim = insert(BrowserWorkerSlotLease).values(
+                    lease_id=lease_id,
+                    crawl_job_id=crawl_job_id[:64],
+                    source_site=source_site,
+                    worker_index=max(1, int(worker_index)),
+                    acquired_at=now, status=status, heartbeat_at=now, expires_at=expires_at,
                 )
-                if active_count < budget:
-                    if existing is None:
-                        db.add(
-                            BrowserWorkerSlotLease(
-                                lease_id=lease_id,
-                                crawl_job_id=crawl_job_id[:64],
-                                source_site=source_site,
-                                worker_index=max(1, int(worker_index)),
-                                status="active",
-                                acquired_at=now,
-                                heartbeat_at=now,
-                                expires_at=expires_at,
-                            )
-                        )
-                    else:
-                        existing.status = "active"
-                        existing.heartbeat_at = now
-                        existing.expires_at = expires_at
-                    db.commit()
-                    return True, active_count + 1, budget, True
-
-                if existing is None:
-                    db.add(
-                        BrowserWorkerSlotLease(
-                            lease_id=lease_id,
-                            crawl_job_id=crawl_job_id[:64],
-                            source_site=source_site,
-                            worker_index=max(1, int(worker_index)),
-                            status="queued",
-                            acquired_at=now,
-                            heartbeat_at=now,
-                            expires_at=expires_at,
-                        )
-                    )
-                else:
-                    existing.status = "queued"
-                    existing.heartbeat_at = now
-                    existing.expires_at = expires_at
+                # Polling for capacity should not rewrite the queued row four
+                # times per second. Renew only once per third of its TTL.
+                db.execute(claim.on_conflict_do_update(
+                    index_elements=["lease_id"],
+                    set_={"status": status, "heartbeat_at": now, "expires_at": expires_at},
+                    where=None if acquired else or_(
+                        BrowserWorkerSlotLease.status != status,
+                        BrowserWorkerSlotLease.heartbeat_at <= (
+                            now - timedelta(seconds=self._lease_ttl_seconds / 3)
+                        ),
+                    ),
+                ))
                 db.commit()
-                return False, active_count, budget, True
+                return acquired, active_count + int(acquired), budget, True
             except (OperationalError, ProgrammingError) as exc:
                 db.rollback()
-                if _is_missing_lease_table_error(exc):
+                if not self._detect_is_postgresql() and _is_missing_lease_table_error(exc):
                     logger.debug(
                         "BrowserWorkerSlotLease table unavailable; skipping budget gate"
                     )
@@ -204,30 +215,45 @@ class GlobalBrowserWorkerBudgetCoordinator:
                 return _execute_in_session()
         return _execute_in_session()
 
-    def _heartbeat_sync(self, lease_id: str) -> bool:
-        now = self._clock()
-        expires_at = now + timedelta(seconds=self._lease_ttl_seconds)
-        db = self._session_factory()
-        try:
-            updated = (
-                db.query(BrowserWorkerSlotLease)
-                .filter(BrowserWorkerSlotLease.lease_id == lease_id)
-                .update(
-                    {
-                        BrowserWorkerSlotLease.heartbeat_at: now,
-                        BrowserWorkerSlotLease.expires_at: expires_at,
-                    },
-                    synchronize_session=False,
+    def _heartbeat_sync(self, lease_id: str) -> bool | None:
+        """True renews ownership, False proves loss, None indicates a transient error."""
+        def _renew() -> bool | None:
+            db = self._session_factory()
+            try:
+                now = self._clock()
+                updated = (
+                    db.query(BrowserWorkerSlotLease)
+                    .filter(
+                        BrowserWorkerSlotLease.lease_id == lease_id,
+                        BrowserWorkerSlotLease.status == "active",
+                        BrowserWorkerSlotLease.expires_at > now,
+                    )
+                    .update(
+                        {
+                            BrowserWorkerSlotLease.heartbeat_at: now,
+                            BrowserWorkerSlotLease.expires_at: (
+                                now + timedelta(seconds=self._lease_ttl_seconds)
+                            ),
+                        },
+                        synchronize_session=False,
+                    )
                 )
-            )
-            db.commit()
-            return bool(updated)
-        except SQLAlchemyError as exc:
-            db.rollback()
-            logger.debug("Browser budget heartbeat failed lease=%s: %s", lease_id, exc)
-            return False
-        finally:
-            db.close()
+                db.commit()
+                return bool(updated)
+            except SQLAlchemyError as exc:
+                db.rollback()
+                logger.warning(
+                    "Browser budget heartbeat unavailable lease=%s error_type=%s",
+                    lease_id, type(exc).__name__,
+                )
+                return None
+            finally:
+                db.close()
+
+        if not self._detect_is_postgresql():
+            with _SQLITE_FALLBACK_LOCK:
+                return _renew()
+        return _renew()
 
     def _release_sync(self, lease_id: str) -> None:
         def _delete_in_session() -> None:
@@ -264,11 +290,13 @@ class GlobalBrowserWorkerBudgetCoordinator:
             db = self._session_factory()
             try:
                 self._acquire_db_lock(db)
-                deleted = (
-                    db.query(BrowserWorkerSlotLease)
-                    .filter(BrowserWorkerSlotLease.crawl_job_id == normalized)
-                    .delete(synchronize_session=False)
+                owned = db.query(BrowserWorkerSlotLease).filter(
+                    BrowserWorkerSlotLease.crawl_job_id == normalized,
                 )
+                prefix = _lease_owner_prefix()
+                if prefix:
+                    owned = owned.filter(BrowserWorkerSlotLease.lease_id.startswith(prefix))
+                deleted = owned.delete(synchronize_session=False)
                 db.commit()
                 return int(deleted or 0)
             except SQLAlchemyError:
@@ -283,57 +311,35 @@ class GlobalBrowserWorkerBudgetCoordinator:
         return _delete_all_in_session()
 
     def snapshot_sync(self) -> dict[str, int]:
-        db = self._session_factory()
-        try:
-            now = self._clock()
-            try:
-                with db.begin_nested():
-                    db.query(BrowserWorkerSlotLease).filter(
-                        BrowserWorkerSlotLease.expires_at <= now
-                    ).delete(synchronize_session=False)
-                db.commit()
-            except SQLAlchemyError:
-                db.rollback()
-            return ScraperPacingSettingsService(db).get_browser_worker_budget_snapshot(
-                now=now
-            )
-        finally:
-            db.close()
+        # A snapshot filters expired rows in SQL. Reaping belongs to the
+        # serialized writer, and a shared SQLite connection must not roll back
+        # another thread's in-flight claim when its reader closes.
+        def _read() -> dict[str, int]:
+            with self._session_factory() as db:
+                return ScraperPacingSettingsService(db).get_browser_worker_budget_snapshot(
+                    now=self._clock()
+                )
+
+        if not self._detect_is_postgresql():
+            with _SQLITE_FALLBACK_LOCK:
+                return _read()
+        return _read()
 
     async def _sleep_interruptibly(
-        self,
-        *,
-        seconds: float,
-        cancellation_token: Any | None = None,
-        coordinator: IsolatedWorkerPoolCoordinator | None = None,
-        stop_waiting_if: Callable[[], bool] | None = None,
+        self, coordinator: IsolatedWorkerPoolCoordinator | None,
     ) -> None:
-        if cancellation_token is not None and hasattr(
-            cancellation_token, "raise_if_cancelled"
-        ):
-            cancellation_token.raise_if_cancelled()
-        if coordinator is not None and coordinator.should_stop():
-            raise WorkerPoolStopped()
-        if stop_waiting_if is not None and stop_waiting_if():
-            raise WorkerPoolStopped()
-        if coordinator is not None:
-            try:
-                await asyncio.wait_for(
-                    coordinator.stop_event.wait(),
-                    timeout=max(float(seconds), 0.01),
-                )
-            except asyncio.TimeoutError:
-                pass
-            if coordinator.should_stop():
-                raise WorkerPoolStopped()
-        else:
-            await asyncio.sleep(max(float(seconds), 0.01))
-        if cancellation_token is not None and hasattr(
-            cancellation_token, "raise_if_cancelled"
-        ):
-            cancellation_token.raise_if_cancelled()
-        if stop_waiting_if is not None and stop_waiting_if():
-            raise WorkerPoolStopped()
+        # The acquisition loop checks cancellation and drained work before
+        # each poll. Avoid tripling those SQL checks around every sleep.
+        if coordinator is None:
+            await asyncio.sleep(self._poll_interval_seconds)
+            return
+        try:
+            await asyncio.wait_for(
+                coordinator.stop_event.wait(), timeout=self._poll_interval_seconds,
+            )
+        except asyncio.TimeoutError:
+            return
+        raise WorkerPoolStopped()
 
     @asynccontextmanager
     async def acquire_slot(
@@ -353,37 +359,36 @@ class GlobalBrowserWorkerBudgetCoordinator:
             return
 
         job_key = (str(crawl_job_id or "standalone").strip() or "standalone")[:64]
-        lease_id = f"{job_key[:32]}:w{int(worker_index)}:{uuid4().hex[:12]}"
+        prefix = _lease_owner_prefix() or f"{job_key[:32]}:"
+        lease_id = f"{prefix}w{int(worker_index)}:{uuid4().hex[:12]}"
         lease_may_exist = False
-        in_flight_acquire: asyncio.Task[tuple[bool, int, int, bool]] | None = None
         heartbeat_task: asyncio.Task[None] | None = None
+        expiry_timer: asyncio.TimerHandle | None = None
         logged_queued = False
+        loop = asyncio.get_running_loop()
 
         try:
             while True:
                 if cancellation_token is not None and hasattr(
                     cancellation_token, "raise_if_cancelled"
                 ):
-                    cancellation_token.raise_if_cancelled()
+                    await run_worker_io(cancellation_token.raise_if_cancelled)
                 if coordinator is not None and coordinator.should_stop():
                     raise WorkerPoolStopped()
                 if stop_waiting_if is not None and stop_waiting_if():
                     raise WorkerPoolStopped()
 
                 lease_may_exist = True
-                in_flight_acquire = asyncio.create_task(
-                    asyncio.to_thread(
-                        self._try_acquire_or_enqueue_sync,
-                        lease_id=lease_id,
-                        crawl_job_id=job_key,
-                        source_site=normalized_source,
-                        worker_index=int(worker_index),
-                    )
+                # Join the transaction even across repeated cancellation. A
+                # delayed INSERT must never run after our final DELETE.
+                acquire_started = loop.time()
+                acquired, active_count, budget, table_available = await run_worker_io(
+                    self._try_acquire_or_enqueue_sync,
+                    lease_id=lease_id,
+                    crawl_job_id=job_key,
+                    source_site=normalized_source,
+                    worker_index=int(worker_index),
                 )
-                acquired, active_count, budget, table_available = await asyncio.shield(
-                    in_flight_acquire
-                )
-                in_flight_acquire = None
                 if not table_available:
                     lease_may_exist = False
                     yield None
@@ -392,10 +397,12 @@ class GlobalBrowserWorkerBudgetCoordinator:
                     # If this worker waited in the queue and work was already drained
                     # (or the pool stopped) while waiting, release immediately without
                     # launching an idle browser.
+                    if cancellation_token is not None and hasattr(
+                        cancellation_token, "raise_if_cancelled"
+                    ):
+                        await run_worker_io(cancellation_token.raise_if_cancelled)
                     if (coordinator is not None and coordinator.should_stop()) or (
-                        logged_queued
-                        and stop_waiting_if is not None
-                        and stop_waiting_if()
+                        stop_waiting_if is not None and stop_waiting_if()
                     ):
                         raise WorkerPoolStopped()
                     logger.info(
@@ -418,72 +425,92 @@ class GlobalBrowserWorkerBudgetCoordinator:
                         active_count,
                         budget,
                     )
-                await self._sleep_interruptibly(
-                    seconds=self._poll_interval_seconds,
-                    cancellation_token=cancellation_token,
-                    coordinator=coordinator,
-                    stop_waiting_if=stop_waiting_if,
-                )
+                await self._sleep_interruptibly(coordinator)
 
             stop_heartbeat = asyncio.Event()
+            owner = asyncio.current_task()
+            lost: BrowserWorkerLeaseLost | None = None
+
+            def lose_lease() -> None:
+                nonlocal lost
+                if stop_heartbeat.is_set() or lost is not None:
+                    return
+                if coordinator is not None and coordinator.should_stop():
+                    return
+                if owner is not None and owner.cancelling():
+                    return
+                lost = BrowserWorkerLeaseLost(
+                    f"Browser worker lease lost for {normalized_source} worker {worker_index}"
+                )
+                logger.error("%s (crawl_job_id=%s)", lost, job_key)
+                if coordinator is not None:
+                    coordinator.signal_error(lost)
+                if owner is not None and not owner.done():
+                    owner.cancel(lost)
+
+            def arm_deadline(started: float) -> None:
+                nonlocal expiry_timer
+                if expiry_timer is not None:
+                    expiry_timer.cancel()
+                # A stalled database call must not keep a browser running past
+                # its last confirmed TTL. Use monotonic time, not the host clock.
+                expiry_timer = loop.call_at(started + self._lease_ttl_seconds, lose_lease)
 
             async def _heartbeat_loop() -> None:
-                while not stop_heartbeat.is_set():
+                interval = self._heartbeat_interval_seconds
+                while not stop_heartbeat.is_set() and lost is None:
                     try:
-                        await asyncio.wait_for(
-                            stop_heartbeat.wait(),
-                            timeout=self._heartbeat_interval_seconds,
-                        )
+                        await asyncio.wait_for(stop_heartbeat.wait(), timeout=interval)
                         return
                     except asyncio.TimeoutError:
-                        ok = await asyncio.to_thread(self._heartbeat_sync, lease_id)
-                        if not ok:
-                            logger.warning(
-                                "Browser worker budget lease heartbeat lost source=%s crawl_job_id=%s lease_id=%s",
-                                normalized_source,
-                                job_key,
-                                lease_id,
-                            )
+                        pass
+                    started = loop.time()
+                    try:
+                        ok = await run_worker_io(self._heartbeat_sync, lease_id)
+                    except Exception:
+                        logger.exception("Browser heartbeat crashed for %s", normalized_source)
+                        lose_lease()
+                        return
+                    if stop_heartbeat.is_set() or lost is not None:
+                        return
+                    if ok is False:
+                        lose_lease()
+                        return
+                    if ok is None:
+                        interval = min(self._heartbeat_interval_seconds, 1.0)
+                        continue
+                    interval = self._heartbeat_interval_seconds
+                    arm_deadline(started)
 
+            arm_deadline(acquire_started)
             heartbeat_task = asyncio.create_task(_heartbeat_loop())
             try:
                 yield lease_id
-            finally:
-                stop_heartbeat.set()
-                heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
+            except asyncio.CancelledError as exc:
+                if (
+                    lost is not None and exc.args == (lost,) and owner is asyncio.current_task()
+                    and owner is not None and owner.uncancel() == 0
+                ):
+                    raise lost from exc
+                raise
+            else:
+                if lost is not None:
+                    raise lost
         finally:
-            if heartbeat_task is not None and not heartbeat_task.done():
-                heartbeat_task.cancel()
-                try:
-                    await heartbeat_task
-                except asyncio.CancelledError:
-                    pass
-            # If cancelled while an acquire DB call was in flight on a worker thread,
-            # wait for it to finish committing before deleting the lease row so a late
-            # commit cannot recreate an orphaned active/queued lease.
-            if in_flight_acquire is not None:
-                try:
-                    await asyncio.shield(in_flight_acquire)
-                except BaseException:
-                    pass
-            if lease_may_exist:
-                try:
-                    await asyncio.shield(asyncio.to_thread(self._release_sync, lease_id))
-                except BaseException:
-                    # Final synchronous fallback when the event loop is shutting down
-                    # or a follow-up cancellation interrupts the shielded thread call.
-                    self._release_sync(lease_id)
-                logger.info(
-                    "Browser worker budget slot released source=%s crawl_job_id=%s worker_index=%s lease_id=%s",
-                    normalized_source,
-                    job_key,
-                    worker_index,
-                    lease_id,
-                )
+            try:
+                if expiry_timer is not None:
+                    expiry_timer.cancel()
+                if heartbeat_task is not None:
+                    stop_heartbeat.set()
+                    # Wake the sleeper, then join any active heartbeat query.
+                    await await_owned(heartbeat_task)
+            finally:
+                if lease_may_exist:
+                    await run_worker_io(self._release_sync, lease_id)
+                    logger.info(
+                        "Browser worker budget slot released source=%s crawl_job_id=%s worker_index=%s lease_id=%s",
+                        normalized_source, job_key, worker_index, lease_id,
+                    )
 
 
 _DEFAULT_COORDINATOR: GlobalBrowserWorkerBudgetCoordinator | None = None

@@ -4,9 +4,10 @@ from dataclasses import dataclass
 from typing import Iterable, Literal
 from uuid import UUID
 
-from sqlalchemy import inspect as sa_inspect, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.database import runtime_table_names
 from app.job_intelligence.enrichment_evidence import (
     MANUAL_ORIGIN,
     SOCIAL_POST_ORIGIN,
@@ -85,9 +86,7 @@ def read_job_intelligence_states(
     identities = tuple(dict.fromkeys(job_ids))
     if not identities:
         return {}
-    has_social = sa_inspect(db.connection()).has_table(
-        SocialPostJobEvidence.__tablename__
-    )
+    has_social = SocialPostJobEvidence.__tablename__ in runtime_table_names(db)
     columns = [
         Job.id,
         Job.source_site,

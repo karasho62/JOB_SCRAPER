@@ -218,18 +218,6 @@ def seed_evidence_state(db):
     jobs[
         "stale"
     ].description = "<p>Updated saved posting evidence; retained Python analysis.</p>"
-    if os.getenv("MANUAL_PRODUCT_EVIDENCE") == "1":
-        from app.models.job_embedding import JobEmbedding
-
-        for job in (jobs["stale"], manual):
-            db.add(
-                JobEmbedding(
-                    job_id=job.id,
-                    document_text="Owned fixed vector fixture",
-                    document_hash="b" * 64,
-                    embedding=[1.0] + [0.0] * 383,
-                )
-            )
     db.flush()
     return {
         **{key: str(job.id) for key, job in jobs.items()},
@@ -254,8 +242,8 @@ def evidence_snapshot(db, additional_tables=()):
         "job_related_jobs_snapshot_items",
         "manual_job_evidence",
         "manual_job_mutation_receipts",
-        "event_outbox",
-        "job_embeddings",
+        "social_post_job_evidence",
+        "canonical_employers",
     )
     return {
         table: db.execute(
@@ -380,25 +368,6 @@ def create_app(*, seed_evidence=seed_evidence_state):
                 ),
                 idempotency_key=f"evidence-reset-{uuid4()}",
             )
-            # Owned fixed-vector fixtures exercise the real pgvector read path.
-            # Reset may remove an empty-description vector; restore only this
-            # controlled fixture, never claim model production or semantic quality.
-            import os
-
-            if os.getenv("MANUAL_PRODUCT_EVIDENCE") == "1":
-                from app.models.job_embedding import JobEmbedding
-
-                for key in ("stale", "manual"):
-                    job_id = UUID(identities[key])
-                    if db.get(JobEmbedding, job_id) is None:
-                        db.add(
-                            JobEmbedding(
-                                job_id=job_id,
-                                document_text="Owned fixed vector fixture",
-                                document_hash="b" * 64,
-                                embedding=[1.0] + [0.0] * 383,
-                            )
-                        )
             db.commit()
         return {"reset": True}
 

@@ -219,9 +219,10 @@ function ScopeConfigCard({
   const updateMutation = useUpdateAiSettingsMutation();
   const testMutation = useTestAiProfileMutation();
 
-  const [draft, setDraft] = React.useState<ScopeDraftState>(() =>
-    buildScopeDraft(settings, scope),
-  );
+  const [edited, setEdited] = React.useState<ScopeDraftState | null>(null);
+  const revision = React.useRef(0);
+  // Pin the provider and its endpoint together while a key is being edited.
+  const draft = edited ?? buildScopeDraft(settings, scope);
   const [showKey, setShowKey] = React.useState(false);
   const [saveFeedback, setSaveFeedback] = React.useState<ScopeFeedback | null>(
     null,
@@ -230,14 +231,13 @@ function ScopeConfigCard({
     null,
   );
 
-  // Sync initial server load without clobbering user edits
-  const syncedOnceRef = React.useRef(false);
-  React.useEffect(() => {
-    if (settings && !syncedOnceRef.current) {
-      syncedOnceRef.current = true;
-      setDraft(buildScopeDraft(settings, scope));
-    }
-  }, [settings, scope]);
+  const setDraft = (next: ScopeDraftState) => {
+    revision.current += 1;
+    setEdited(next);
+    setSaveFeedback(null);
+    setTestFeedback(null);
+    if (!testMutation.isIdle) testMutation.reset();
+  };
 
   const { persisted, effective } = getProviderSection(
     settings,
@@ -261,30 +261,41 @@ function ScopeConfigCard({
   const statusMeta = getScopeStatusBadge(runtimeStatus);
 
   const handleProviderChange = (nextProvider: string) => {
-    setSaveFeedback(null);
-    setTestFeedback(null);
-    setDraft((prev) => ({
+    setShowKey(false);
+    setDraft({
       ...buildScopeDraft(settings, scope, nextProvider),
-      concurrency: prev.concurrency,
-    }));
+      concurrency: draft.concurrency,
+    });
   };
 
   const handleSave = (event: React.FormEvent) => {
     event.preventDefault();
     setSaveFeedback(null);
+    const submittedRevision = revision.current;
     const payload = buildUpdatePayloadForScope(scope, draft);
     updateMutation.mutate(payload, {
       onSuccess: (updated) => {
-        setDraft((prev) => ({
-          ...buildScopeDraft(updated, scope, prev.provider),
-          apiKey: '',
-        }));
+        const unchanged = submittedRevision === revision.current;
+        setShowKey(false);
+        setEdited((current) => {
+          if (unchanged || !current) return null;
+          if (current.provider !== draft.provider) return current;
+          const saved = buildScopeDraft(updated, scope, draft.provider);
+          for (const key of Object.keys(draft) as (keyof ScopeDraftState)[]) {
+            if (current[key] !== draft[key]) saved[key] = current[key];
+          }
+          return saved;
+        });
         setSaveFeedback({
           tone: 'success',
-          message: `${title} settings saved.`,
+          message: unchanged
+            ? `${title} settings saved.`
+            : 'Earlier settings saved. Newer edits are still unsaved.',
         });
       },
+      onSettled: () => updateMutation.reset(),
       onError: (err) => {
+        if (submittedRevision !== revision.current) return;
         setSaveFeedback({
           tone: 'danger',
           message: extractSettingsError(err),
@@ -297,6 +308,7 @@ function ScopeConfigCard({
     setTestFeedback(null);
     const payload = buildTestPayloadForScope(scope, draft);
     testMutation.mutate(payload, {
+      onSettled: () => testMutation.reset(),
       onSuccess: (result: AiSettingsTestResponse) => {
         const latency =
           result.latency_ms != null ? `${result.latency_ms} ms` : 'OK';

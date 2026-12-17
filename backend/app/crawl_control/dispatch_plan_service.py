@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 import hashlib
+from itertools import batched
 import secrets
 from typing import Callable
 from uuid import UUID, uuid4
@@ -66,7 +67,7 @@ DEFAULT_DISPATCH_PLAN_TTL = timedelta(minutes=15)
 MAX_DISPATCH_PLAN_TTL = timedelta(hours=24)
 DEFAULT_EXPIRED_PLAN_RETENTION = timedelta(days=7)
 
-_DETAIL_PACING_CAPABILITY_FIELDS = (
+_PACING_CAPABILITY_FIELDS = (
     "interval_min_seconds",
     "interval_max_seconds",
     "burst_size",
@@ -353,7 +354,7 @@ class DispatchPlanService:
         )
 
         try:
-            plan = self.repository.add_prepared(
+            self.repository.add_prepared(
                 self.db,
                 plan_id=plan_id,
                 content=content,
@@ -372,7 +373,6 @@ class DispatchPlanService:
             )
             if auto_commit:
                 self.db.commit()
-                self.db.refresh(plan)
         except Exception:
             if auto_commit:
                 self.db.rollback()
@@ -585,68 +585,62 @@ class DispatchPlanService:
     ) -> None:
         if snapshot.content.crawl_phase != "detail":
             return
-        listing_ids = tuple(
-            row.crawl_job_listing_id
-            for target in snapshot.targets
-            for row in target.rows
-        )
-        rows_by_id = {
-            row.id: row
-            for row in self.crawl_job_listing_repository.list_by_ids(
-                self.db,
-                listing_ids=listing_ids,
-                for_update=True,
-            )
-        }
-        if len(rows_by_id) != len(listing_ids):
-            raise DispatchPlanStaleError(
-                "Dispatch Plan detail membership is no longer complete",
-                plan_id=snapshot.plan_id,
-                reason="detail_target_row_missing",
-            )
-        claimed_at = self._now()
+        expected: dict[UUID, tuple[str, DispatchPlanTargetRowV1]] = {}
         for target in snapshot.targets:
             for frozen_row in target.rows:
-                row = rows_by_id[frozen_row.crawl_job_listing_id]
+                listing_id = frozen_row.crawl_job_listing_id
+                if listing_id in expected:
+                    raise DispatchPlanStaleError(
+                        "Dispatch Plan detail membership contains a duplicate row",
+                        plan_id=snapshot.plan_id,
+                        reason="detail_target_row_duplicate",
+                    )
+                expected[listing_id] = (target.source_job_id, frozen_row)
+
+        # Lock in a global order. The database keeps these locks across
+        # batches, so we can discard the JSON before reading the next batch.
+        # Validate the entire snapshot before issuing the first write.
+        ordered_ids = sorted(expected, key=str)
+        for chunk in batched(ordered_ids, 500):
+            rows = self.crawl_job_listing_repository.list_by_ids(
+                self.db, listing_ids=chunk, for_update=True, include_detail_payload=False,
+            )
+            if len(rows) != len(chunk):
+                raise DispatchPlanStaleError(
+                    "Dispatch Plan detail membership is no longer complete",
+                    plan_id=snapshot.plan_id,
+                    reason="detail_target_row_missing",
+                )
+            for row in rows:
+                source_job_id, frozen_row = expected[row.id]
                 if (
-                    str(row.source_site).strip().lower()
-                    != snapshot.content.source_site
-                    or str(row.source_job_id).strip() != target.source_job_id
+                    str(row.source_site).strip().lower() != snapshot.content.source_site
+                    or str(row.source_job_id).strip() != source_job_id
                 ):
                     raise DispatchPlanStaleError(
                         "Dispatch Plan detail target identity changed",
                         plan_id=snapshot.plan_id,
                         reason="detail_target_identity_changed",
                     )
-                expected_runtime_identity = str(
-                    frozen_row.status_metadata.get(
-                        "runtime_identity_fingerprint"
-                    )
-                    or ""
-                )
-                if (
-                    detail_row_runtime_identity_fingerprint(row)
-                    != expected_runtime_identity
+                if detail_row_runtime_identity_fingerprint(row) != frozen_row.status_metadata.get(
+                    "runtime_identity_fingerprint"
                 ):
                     raise DispatchPlanStaleError(
                         "Dispatch Plan detail target source inputs changed",
                         plan_id=snapshot.plan_id,
                         reason="detail_target_inputs_changed",
                     )
-                if (
-                    detail_row_eligibility_fingerprint(row)
-                    != frozen_row.eligibility_fingerprint
-                ):
+                if detail_row_eligibility_fingerprint(row) != frozen_row.eligibility_fingerprint:
                     raise DispatchPlanStaleError(
                         "Dispatch Plan detail target eligibility changed",
                         plan_id=snapshot.plan_id,
                         reason="detail_target_eligibility_changed",
                     )
-                row.detail_status = "running"
-                row.last_detail_crawl_job_id = crawl_job_id
-                row.detail_started_at = claimed_at
-                row.detail_completed_at = None
-                row.detail_error_message = None
+            del rows
+
+        self.crawl_job_listing_repository.claim_locked_detail_rows(
+            self.db, listing_ids=ordered_ids, crawl_job_id=crawl_job_id, claimed_at=self._now(),
+        )
         self.db.flush()
 
     def mark_consumed_in_transaction(
@@ -669,30 +663,36 @@ class DispatchPlanService:
     def detail_pacing_payload(
         snapshot: DispatchPlanSnapshotV1,
     ) -> dict[str, float | int] | None:
+        return DispatchPlanService._pacing_payload(snapshot, "detail")
+
+    @staticmethod
+    def listing_pacing_payload(
+        snapshot: DispatchPlanSnapshotV1,
+    ) -> dict[str, float | int] | None:
+        return DispatchPlanService._pacing_payload(snapshot, "listing")
+
+    @staticmethod
+    def _pacing_payload(
+        snapshot: DispatchPlanSnapshotV1, phase: str
+    ) -> dict[str, float | int] | None:
         capabilities = snapshot.readiness.capabilities
-        interval_min = capabilities.get("detail_pacing_interval_min_seconds")
-        interval_max = capabilities.get("detail_pacing_interval_max_seconds")
-        burst_size = capabilities.get("detail_pacing_burst_size")
-        burst_pause = capabilities.get("detail_pacing_burst_pause_seconds")
-        if any(
-            value is None
-            for value in (
-                interval_min,
-                interval_max,
-                burst_size,
-                burst_pause,
-            )
-        ):
+        fields = {
+            field: capabilities.get(f"{phase}_pacing_{field}")
+            for field in _PACING_CAPABILITY_FIELDS
+        }
+        if all(value is None for value in fields.values()):
+            # Existing prepared listing plans have no pacing snapshot.
             return None
-        assert interval_min is not None
-        assert interval_max is not None
-        assert burst_size is not None
-        assert burst_pause is not None
+        if any(value is None for value in fields.values()):
+            raise DispatchPlanStaleError(
+                f"Dispatch Plan {phase} pacing snapshot is incomplete",
+                plan_id=snapshot.plan_id,
+                reason=f"{phase}_pacing_missing",
+            )
         return {
-            "interval_min_seconds": float(interval_min),
-            "interval_max_seconds": float(interval_max),
-            "burst_size": int(burst_size),
-            "burst_pause_seconds": float(burst_pause),
+            field: int(value) if field == "burst_size" else float(value)
+            for field, value in fields.items()
+            if value is not None
         }
 
     @staticmethod
@@ -883,24 +883,25 @@ class DispatchPlanService:
                 )
             )
 
-        if content.crawl_phase == "listing":
-            capabilities["lightweight_page_mode"] = bool(
-                ScraperPacingSettingsService(self.db).resolve_lightweight_page_mode(
-                    content.source_site
-                )
-            )
-        elif content.crawl_phase == "detail":
-            resolved_pacing = ScraperPacingSettingsService(self.db).resolve(
-                content.source_site,
-                for_update=True,
+        pacing_service = ScraperPacingSettingsService(self.db)
+        # LinkedIn listing runs also fetch details inline. Freeze both request
+        # policies because a paused run may be resumed after settings change.
+        phases = (
+            ("listing", "detail")
+            if content.crawl_phase == "listing" and content.source_site == "linkedin"
+            else (content.crawl_phase,)
+        )
+        for phase in phases:
+            resolved_pacing = pacing_service.resolve(
+                content.source_site, phase=phase, for_update=True
             )
             pacing = resolved_pacing.to_payload()
-            for field in _DETAIL_PACING_CAPABILITY_FIELDS:
-                capabilities[f"detail_pacing_{field}"] = pacing[field]
-            capabilities["detail_concurrency"] = int(resolved_pacing.concurrency)
-            capabilities["lightweight_page_mode"] = bool(
-                resolved_pacing.lightweight_page_mode
-            )
+            for field in _PACING_CAPABILITY_FIELDS:
+                capabilities[f"{phase}_pacing_{field}"] = pacing[field]
+            capabilities[f"{phase}_concurrency"] = int(resolved_pacing.concurrency)
+            capabilities["lightweight_page_mode"] = bool(resolved_pacing.lightweight_page_mode)
+
+        if content.crawl_phase == "detail":
             if content.trigger_kind == "one_off":
                 conflicts = (
                     self.crawl_job_repository.list_active_manual_detail_jobs_for_update(
@@ -951,27 +952,7 @@ class DispatchPlanService:
             detail_settings=plan.detail_settings,
         )
         readiness = DispatchPlanReadinessV1.model_validate(plan.readiness)
-        targets = tuple(
-            DispatchPlanTargetV1(
-                source_site=target.source_site,
-                source_job_id=target.source_job_id,
-                selection_order=target.selection_order,
-                eligibility_fingerprint=target.eligibility_fingerprint,
-                eligibility_status=target.eligibility_status,
-                status_metadata=dict(target.status_metadata or {}),
-                rows=tuple(
-                    DispatchPlanTargetRowV1(
-                        crawl_job_listing_id=row.crawl_job_listing_id,
-                        row_order=row.row_order,
-                        eligibility_fingerprint=row.eligibility_fingerprint,
-                        eligibility_status=row.eligibility_status,
-                        status_metadata=dict(row.status_metadata or {}),
-                    )
-                    for row in sorted(target.rows, key=lambda value: value.row_order)
-                ),
-            )
-            for target in sorted(plan.targets, key=lambda value: value.selection_order)
-        )
+        targets = self.repository.snapshot_targets(self.db, plan.id)
         return DispatchPlanSnapshotV1(
             plan_id=plan.id,
             state=plan.state,

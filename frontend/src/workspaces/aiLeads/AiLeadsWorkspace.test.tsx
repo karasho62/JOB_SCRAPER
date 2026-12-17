@@ -642,6 +642,34 @@ describe('AiLeadsWorkspace', () => {
     });
   });
 
+  it('renders untrusted evidence and manual posts as plain text, keeping valid links', async () => {
+    const [lead, valid] = makeSampleLeads();
+    const unsafe = {
+      ...lead,
+      hiring_contact_evidence: {
+        ...lead.hiring_contact_evidence,
+        author_profile_url: 'javascript:alert(1)',
+        post_url: 'manual://pasted-hiring-post',
+      },
+      outbound_job_matches: [
+        { source_site: 'jobsdb', source_job_id: '382', url: 'data:text/html,unsafe' },
+      ],
+    };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(String(input), 'http://localhost');
+      return jsonResponse(url.pathname === '/api/leads' ? { items: [unsafe, valid], total: 2 } : {});
+    });
+    renderAiLeadsWorkspace({ initialTab: 'leads' });
+    expect((await screen.findByText('Grace Wong')).closest('a')).toBeNull();
+    expect(screen.getByText(/#382/).closest('a')).toBeNull();
+    expect(screen.getByRole('link', { name: 'Alex Tan' })).toHaveAttribute(
+      'href', valid.hiring_contact_evidence.author_profile_url,
+    );
+    expect(screen.getByRole('link', { name: /Source Post/ })).toHaveAttribute(
+      'href', valid.hiring_contact_evidence.post_url,
+    );
+  });
+
   it('triages LinkedIn Leads: displays evidence, toggles auto-promote, promotes ONLY modified fields in Review Sheet, and supports 1-click Promote/Dismiss', async () => {
     const user = userEvent.setup();
     const leads = makeSampleLeads();

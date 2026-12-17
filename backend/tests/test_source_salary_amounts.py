@@ -73,10 +73,15 @@ def database():
 @pytest.mark.parametrize("label,expected", [LABELS[0], LABELS[8], LABELS[10], LABELS[13], LABELS[16], LABELS[22]])
 def test_real_ingest_preserves_posting_and_public_amount_membership(database, broker, source, label, expected):
     job_id = currency.ingest(database, broker, label=label, source=source)
+    # ADR 0007 keeps the native marker empty while monthly filters use the HK projection.
+    inferred = label == "$25.5K - $30K"
+    effective_currency = "HKD" if inferred else expected[2]
     with database[1]() as db:
         job = db.get(Job, job_id)
         assert (job.salary_min, job.salary_max, job.salary_currency) == expected
         assert job.salary_range == label
+        assert job.effective_salary_currency == effective_currency
+        assert job.currency_inferred is inferred
     with currency.client_for(database[1]) as client:
         detail = client.get(f"/api/jobs/{job_id}")
         assert detail.status_code == 200, detail.text
@@ -94,7 +99,7 @@ def test_real_ingest_preserves_posting_and_public_amount_membership(database, br
         ]
         for point in (10000, 25500, 30000, 30001):
             filters = {"salary_min": point, "salary_max": point}
-            matched = int(expected[2] == "HKD" and expected[0] is not None
+            matched = int(effective_currency == "HKD" and expected[0] is not None
                           and expected[0] <= point <= expected[1])
             for result in (client.post("/api/jobs/search", json=currency.scope(filters)),
                            client.get("/api/jobs/search", params=filters)):

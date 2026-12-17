@@ -46,69 +46,189 @@ nas_release_lock() {
   fi
 }
 
+# 0 = confirmed idle, 1 = busy, 2 = incomplete observation. Never turn
+# transport errors, HTTP error documents or partial SQL output into an idle state.
+# A workflow_dispatch SHA identifies the workflow checkout. Print the NAS's
+# own evidence before a busy or unavailable guard can end the preflight.
+nas_report_release() {
+  local root="$1" head="$2" branch="$3" verified pending=no build=no
+  verified="$(nas_read_state_var "$root/.deploy-state" LAST_GOOD_COMMIT)"
+  if [[ ! "$verified" =~ ^[[:xdigit:]]{40}$ ]]; then
+    verified=unrecorded
+  fi
+  if [[ -f "$root/.deploy-pending" ]]; then pending=yes; fi
+  if [[ -f "$root/.deploy-image-build" ]]; then build=yes; fi
+  echo "[nas-ops] NAS checkout: $head (${branch:-DETACHED})"
+  echo "[nas-ops] Last smoke-verified commit: $verified"
+  echo "[nas-ops] Unverified deployment: $pending, unverified image build: $build"
+}
+
 nas_check_active_tasks() {
   local pg_container="${NAS_PG_CONTAINER:-postgres-db}"
   local pg_user="${NAS_PG_USER:-admin}"
   local pg_db="${NAS_PG_DB:-jobsdb}"
-  local has_active=0
-
-  # 1. Prefect active flow runs (RUNNING, PENDING, CANCELLING)
-  local prefect_resp
-  prefect_resp="$(curl -sS --max-time 5 -X POST http://127.0.0.1:4200/api/flow_runs/filter \
+  local has_active=0 prefect_count counts
+  if ! prefect_count="$(curl -fsS --max-time 5 -X POST http://127.0.0.1:4200/api/flow_runs/filter \
     -H 'Content-Type: application/json' \
-    -d '{"flow_runs":{"state":{"type":{"any_":["RUNNING","PENDING","CANCELLING"]}}},"limit":20}' 2>/dev/null || true)"
-  if [[ -n "$prefect_resp" ]]; then
-    local prefect_summary
-    prefect_summary="$(python3 - "$prefect_resp" <<'PY' 2>/dev/null || true
-import json, sys
+    -d '{"flow_runs":{"state":{"type":{"any_":["RUNNING","PENDING","CANCELLING"]}}},"limit":20}' |
+    python3 -c 'import json, sys
 try:
-    data = json.loads(sys.argv[1])
-except Exception:
-    sys.exit(0)
-if isinstance(data, list) and data:
-    lines = [f"  - Prefect {r.get('state_type')}: {r.get('name')} ({r.get('id')})" for r in data[:10] if isinstance(r, dict)]
-    print(f"Prefect active flow runs: {len(data)}")
-    if lines:
-        print("\n".join(lines))
-PY
-)"
-    if [[ -n "$prefect_summary" ]]; then
-      echo "$prefect_summary" >&2
-      has_active=1
-    fi
+    runs = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(runs, list):
+    sys.exit(1)
+print(len(runs))')"; then
+    echo "ERROR: Unable to verify Prefect task state." >&2
+    return 2
+  fi
+  if [[ "$prefect_count" != 0 ]]; then
+    echo "Prefect active flow runs: $prefect_count" >&2
+    has_active=1
   fi
 
-  # 2. PostgreSQL active crawl_jobs / enrichment_runs / company_enrichment_runs
-  if docker inspect -f '{{.State.Running}}' "$pg_container" 2>/dev/null | grep -qx "true"; then
-    local sql_active
-    sql_active="$(docker exec "$pg_container" psql -U "$pg_user" -d "$pg_db" -tAc "
-      SELECT 'crawl_jobs:' || count(*) FROM crawl_jobs WHERE lower(status) IN ('queued','dispatching','running','cancelling')
-      UNION ALL
-      SELECT 'crawl_manual_action:' || count(*) FROM crawl_jobs WHERE lower(status) = 'manual_action_required'
-      UNION ALL
-      SELECT 'enrichment_runs:' || count(*) FROM enrichment_runs WHERE lower(status) IN ('pending','running','stopping')
-      UNION ALL
-      SELECT 'company_enrichment_runs:' || count(*) FROM company_enrichment_runs WHERE lower(status) IN ('pending','running');
-    " 2>/dev/null || true)"
-
-    if [[ -n "$sql_active" ]]; then
-      local c_active c_manual e_active ce_active
-      c_active="$(echo "$sql_active" | awk -F: '$1=="crawl_jobs"{print $2}')"
-      c_manual="$(echo "$sql_active" | awk -F: '$1=="crawl_manual_action"{print $2}')"
-      e_active="$(echo "$sql_active" | awk -F: '$1=="enrichment_runs"{print $2}')"
-      ce_active="$(echo "$sql_active" | awk -F: '$1=="company_enrichment_runs"{print $2}')"
-
-      if [[ "${c_manual:-0}" -gt 0 ]]; then
-        echo "[nas-ops] Note: ${c_manual} crawl_jobs waiting in manual_action_required (non-blocking)." >&2
-      fi
-      if [[ "${c_active:-0}" -gt 0 || "${e_active:-0}" -gt 0 || "${ce_active:-0}" -gt 0 ]]; then
-        echo "Postgres active tasks: crawl_jobs=${c_active:-0}, enrichment_runs=${e_active:-0}, company_enrichment_runs=${ce_active:-0}" >&2
-        has_active=1
-      fi
-    fi
+  # A single statement gives a consistent snapshot of all application queues.
+  if ! counts="$(docker exec -e PGOPTIONS=-cstatement_timeout=8000 "$pg_container" \
+    psql -X -v ON_ERROR_STOP=1 -U "$pg_user" -d "$pg_db" -tAc "
+      SELECT count(*) FILTER (WHERE status IN ('queued','dispatching','running','cancelling')),
+             count(*) FILTER (WHERE status = 'manual_action_required'),
+             (SELECT count(*) FROM enrichment_runs WHERE status IN ('waiting','pending','running','stopping')),
+             (SELECT count(*) FROM company_enrichment_runs WHERE status IN ('pending','running')),
+             (SELECT count(*) FROM social_capture_runs WHERE status IN ('queued','running')),
+             (SELECT count(*) FROM browser_worker_slot_leases
+                WHERE status IN ('active','queued') AND expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))
+      FROM crawl_jobs;")" || [[ ! "$counts" =~ ^[0-9]+(\|[0-9]+){5}$ ]]; then
+    echo "ERROR: Unable to verify PostgreSQL task state." >&2
+    return 2
   fi
-
+  local crawl manual enrich company social browsers
+  IFS='|' read -r crawl manual enrich company social browsers <<< "$counts"
+  if [[ "$manual" != 0 ]]; then
+    echo "[nas-ops] Note: $manual crawl_jobs waiting in manual_action_required (non-blocking)." >&2
+  fi
+  if [[ "$crawl|$enrich|$company|$social|$browsers" != "0|0|0|0|0" ]]; then
+    echo "Postgres active tasks: crawl_jobs=$crawl, enrichment_runs=$enrich, company_enrichment_runs=$company, social_capture_runs=$social, browser_workers=$browsers" >&2
+    has_active=1
+  fi
   return "$has_active"
+}
+
+nas_require_idle() {
+  local result=0
+  nas_check_active_tasks || result=$?
+  if [[ "$result" == 1 && "$1" == 1 ]]; then
+    echo "WARNING: Continuing despite active tasks because --force was specified." >&2
+  elif [[ "$result" != 0 ]]; then
+    echo "ERROR: Operation aborted. Could not confirm that all tasks are idle." >&2
+    return 2
+  fi
+}
+
+# Parse exactly the values Compose resolves (including environment overrides).
+# Keep the configuration on a pipe, never in logs, command arguments or state.
+nas_validate_secrets() {
+  local repo="$1" config_dir="${2:-$1}"
+  if [[ ! -s "$repo/.env" || ! -s "$repo/deploy/nas/auth.caddy" ]]; then
+    echo "ERROR: Missing NAS .env or deploy/nas/auth.caddy." >&2
+    return 1
+  fi
+  docker compose --env-file "$repo/.env" --project-directory "$config_dir" \
+    -f "$config_dir/docker-compose.yml" -f "$config_dir/docker-compose.nas.yml" \
+    config --format json 2>/dev/null |
+    python3 -c 'import json, re, sys
+from pathlib import Path
+try:
+    services = json.load(sys.stdin)["services"]
+    secrets = {
+        "POSTGRES_PASSWORD": services["postgres-db"]["environment"]["POSTGRES_PASSWORD"],
+        "MEILISEARCH_MASTER_KEY": services["meilisearch"]["environment"]["MEILI_MASTER_KEY"],
+        "APP_SECRET_KEY": services["backend-api"]["environment"]["APP_SECRET_KEY"],
+    }
+except (ValueError, KeyError, TypeError):
+    sys.exit("ERROR: Check NAS Compose settings and required POSTGRES_PASSWORD, MEILISEARCH_MASTER_KEY and APP_SECRET_KEY.")
+for key, raw in secrets.items():
+    value = str(raw or "").strip()
+    if (not value or value.lower() in {"dev_password", "dev_meili_master_key_change_me", "password", "changeme"}
+        or re.search(r"(?i)^(?:<|replace[-_ ]|your[-_ ]|change[-_ ]?me|placeholder)", value)
+        or key == "MEILISEARCH_MASTER_KEY" and len(value.encode()) < 16):
+        sys.exit(f"ERROR: Supply a non-default production value for {key}.")
+auth = Path(sys.argv[1]).read_text()
+if not re.search(r"(?m)^[ \t]*[^#\s]\S*[ \t]+\$2[aby]\$(?:0[4-9]|[12]\d|3[01])\$[./A-Za-z0-9]{53}[ \t]*$", auth):
+    sys.exit("ERROR: auth.caddy requires a generated bcrypt hash.")' "$repo/deploy/nas/auth.caddy"
+}
+
+# The live containers read the current checkout through bind mounts. Keep
+# that tree intact during slow builds, including rollback builds. The archive
+# has the same directory basename for Compose's default image/project names.
+nas_build_target() (
+  set -Eeuo pipefail
+  local repo="$1" commit="$2" build_marker="$3" scratch source_dir
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/job-scraper-build.XXXXXXXX")"
+  trap 'rm -rf -- "$scratch"' EXIT
+  nas_setup_signal_traps
+  source_dir="$scratch/$(basename "$repo")"
+  mkdir "$source_dir"
+  git -C "$repo" archive --format=tar "$commit" | tar -xf - -C "$source_dir"
+  if [[ -e "$source_dir/.env" || -e "$source_dir/deploy/nas/auth.caddy" ]]; then
+    echo "ERROR: Refusing to deploy tracked NAS credentials." >&2
+    exit 1
+  fi
+  nas_validate_secrets "$repo" "$source_dir"
+  # Compose can retag some images even when the build or final idle check
+  # fails. A later --no-build must never start that unverified mixture.
+  nas_write_state "$build_marker" <<< "TARGET_COMMIT=$commit"
+  echo "[nas-ops] Building ${commit:0:8} from a clean archive before checkout..."
+  docker compose --env-file "$repo/.env" --project-directory "$source_dir" \
+    -f "$source_dir/docker-compose.yml" -f "$source_dir/docker-compose.nas.yml" build
+)
+
+nas_confirm_checkout() {
+  if [[ "$(git rev-parse HEAD)" != "$1" ||
+        "$(git symbolic-ref --quiet --short HEAD || true)" != "$2" ||
+        -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "ERROR: NAS checkout changed during preparation. Keeping the live tree intact." >&2
+    return 1
+  fi
+}
+
+nas_write_state() {
+  local file="$1" tmp
+  tmp="$(mktemp "$file.XXXXXX")"
+  if ! cat > "$tmp" || ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# No-build is for Python changes only. Keep the stateful containers running.
+nas_check_no_build() {
+  if [[ -f "$3" ]]; then
+    echo "ERROR: A previous build is unverified. Run without --no-build." >&2
+    return 1
+  fi
+  if ! git diff --quiet "$1" "$2" -- frontend/ backend/uv.lock backend/pyproject.toml \
+      'backend/Dockerfile.*' docker-compose.yml docker-compose.nas.yml deploy/nas/Caddyfile; then
+    echo "ERROR: Image or stack inputs changed. Run without --no-build." >&2
+    return 1
+  fi
+}
+
+nas_reload_apps() {
+  local -a compose=("$@")
+  "${compose[@]}" up --no-deps --no-build --force-recreate --exit-code-from db-migrate db-migrate
+  "${compose[@]}" up --no-deps --no-build --force-recreate --exit-code-from prefect-deploy prefect-deploy
+  "${compose[@]}" up -d --no-deps --no-build --force-recreate backend-api prefect-worker-default prefect-worker-crawler
+}
+
+# Readiness includes the Prefect polling loop. A rollback to an older image
+# without a health check still has to pass the pool check below.
+nas_worker_ready() {
+  local service="$1" cid status
+  cid="$(docker compose -f "$REPO_DIR/docker-compose.yml" -f "$REPO_DIR/docker-compose.nas.yml" \
+    ps -q "$service")" || return 1
+  [[ -n "$cid" ]] || return 1
+  status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid")" || return 1
+  [[ "$status" == healthy || "$status" == running ]]
 }
 
 nas_wait_for_stack_ready() {
@@ -126,7 +246,7 @@ nas_wait_for_stack_ready() {
       fi
     done
 
-    if [[ "$all_ok" -eq 1 ]]; then
+    if [[ "$all_ok" -eq 1 ]] && nas_worker_ready prefect-worker-default && nas_worker_ready prefect-worker-crawler; then
       local pools_json
       pools_json="$(curl -sS --max-time 5 -X POST http://127.0.0.1:4200/api/work_pools/filter \
         -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)"

@@ -5,7 +5,9 @@ from types import SimpleNamespace
 from pathlib import Path
 from uuid import UUID
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+import pytest
 
 import app.host_manual_action_helper as helper_module
 from app.host_manual_action_helper import (
@@ -73,8 +75,8 @@ def test_chromium_launch_uses_resolved_executable_and_registers_session(monkeypa
         lambda *_args, **_kwargs: "/Applications/Chromium.app/Contents/MacOS/Chromium",
     )
     monkeypatch.setattr(
-        "app.host_manual_action_helper._ensure_non_default_browser_profile",
-        lambda _profile: None,
+        "app.host_manual_action_helper.settings.jobsdb_headed_browser_user_data_dir",
+        "/tmp/jobsdb-profile",
     )
 
     def fake_launcher(command, **_kwargs):
@@ -186,3 +188,56 @@ def test_open_browser_runs_sync_launcher_outside_async_event_loop() -> None:
     assert response.status_code == 200
     assert launcher_threads and launcher_threads[0] != main_thread
     assert response.json()["browser_channel"] == "chromium"
+
+
+@pytest.mark.parametrize("path", [
+    r"C:\Users\user\AppData\Local\Google\Chrome\User Data\Default",
+    r"C:\Users\user\AppData\Local\Microsoft\Edge\User Data\Profile 3",
+    "/Users/user/Library/Application Support/Google/Chrome",
+    "/Users/user/Library/Application Support/Microsoft Edge/Default",
+    "/home/user/.config/google-chrome/Profile 2",
+    "/home/user/.config/microsoft-edge/Default",
+    "/home/user/.config/chromium/linkedin-social-browser-profile",
+])
+def test_reject_os_profile_and_descendants(path):
+    assert helper_module._is_default_browser_profile_path(path)
+    assert not helper_module._is_default_browser_profile_path("/tmp/runtime/chrome-for-jobs")
+
+
+def test_existing_parent_and_symlink_cannot_escape_profile_roots(monkeypatch, tmp_path):
+    managed = tmp_path / "managed"
+    other = tmp_path / "personal"
+    managed.mkdir()
+    other.mkdir()
+    (managed / "link").symlink_to(other, target_is_directory=True)
+    monkeypatch.setattr(helper_module, "_allowed_host_browser_profile_roots", lambda: (managed,))
+    monkeypatch.setattr(helper_module.settings, "jobsdb_headed_browser_user_data_dir", str(tmp_path / "custom"))
+    for path in (other / "profile", managed / "link" / "profile", tmp_path / "unrelated"):
+        with pytest.raises(HTTPException) as exc:
+            helper_module._require_host_browser_profile_parent(path)
+        assert exc.value.status_code == 409
+    helper_module._require_host_browser_profile_parent(managed / "ok")
+    helper_module._require_host_browser_profile_parent(tmp_path / "custom-w2")
+
+
+@pytest.mark.parametrize("endpoint", ["open-browser", "capture-screenshot"])
+def test_helper_does_not_open_site_during_server_wait(monkeypatch, endpoint):
+    def refuse(**kwargs):
+        pytest.fail("Loading the blocked URL during a server wait is not allowed")
+
+    monkeypatch.setattr(helper_module, "_load_manual_action_payload", lambda *args, **kwargs: {
+        "evidence": {"retry_after_utc": "2999-07-02T00:00:00+00:00"},
+        "blocked_url": "https://example.test/jobs",
+        "browser_channel": "chromium",
+        "source_site": "hkstp",
+        "browser_profile_path": "/tmp/qa-profile",
+    })
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=lambda: SimpleNamespace(close=lambda: None),
+        browser_launcher=refuse, screenshot_capturer=refuse,
+    )
+    response = TestClient(app).post(
+        f"/manual-actions/{endpoint}", json={"crawl_job_id": str(UUID(int=33))},
+    )
+    assert response.status_code == 409
+    assert "Retry after 2999-07-02" in response.json()["detail"]

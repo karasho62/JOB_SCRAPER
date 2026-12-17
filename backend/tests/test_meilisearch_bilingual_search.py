@@ -715,6 +715,12 @@ def test_live_meilisearch_index_settings_bilingual_symbols_phrases_and_facets(
     assert sim_payload["recommendations"][0]["job_id"] == rust_job.job_id
 
     go_job = jobs["go_staff"]
+    manual_hit, = [
+        row for row in rec_service.recommend_for_job(jobs["decoy_fuzzy"].id, limit=8)
+        if row["id"] == go_job.id
+    ]
+    assert manual_hit["origin"] == "manual_entry"
+    assert [item["code"] for item in manual_hit["employment_types"]] == ["permanent"]
     related_service.replace_snapshot(
         source_job_id=go_job.id,
         source_evidence_hash="a" * 64,
@@ -851,3 +857,104 @@ def test_post_commit_sync_hooks_and_description_projection(monkeypatch) -> None:
     finally:
         db.close()
         engine.dispose()
+
+
+def test_live_search_bounded_scopes_preserve_ranking_and_export(
+    isolated_meili_service, seeded_db, monkeypatch,
+):
+    db, _, _ = seeded_db
+    service = isolated_meili_service
+    run_reindex(db=db, service=service, batch_size=8, reset_index=False)
+    location = JobSearchScopeSchema(layers=[JobSearchLayerSchema(
+        client_id="location", structured_filters=JobSearchFiltersSchema(location="CENTRAL, Hong"),
+    )])
+    result = service.search_scope(db, location, include_facets=True)
+    assert result.total == 3
+    assert result.facets is not None
+
+    scope = JobSearchScopeSchema(layers=[
+        JobSearchLayerSchema(client_id="lexical", text_expression="Engineer"),
+        JobSearchLayerSchema(client_id="ranked", text_expression="systems"),
+    ])
+    baseline, total = service.collect_scope_hits(db, scope, retrieval_mode="semantic")
+    assert total > 2
+    monkeypatch.setattr(meili_module, "_SCOPE_BATCH_SIZE", 2)
+    hits, count = service.collect_scope_hits(db, scope, retrieval_mode="semantic")
+    assert count == total
+    assert {hit["db_id"] for hit in hits} == {hit["db_id"] for hit in baseline}
+    assert hits[0]["db_id"] == baseline[0]["db_id"]
+    pages = [
+        service.search_scope(
+            db, scope, retrieval_mode="semantic", page=page, page_size=2, include_facets=False
+        )
+        for page in range(1, (total + 1) // 2 + 1)
+    ]
+    assert all(page.total == total for page in pages)
+    assert [hit["db_id"] for page in pages for hit in page.hits] == [
+        hit["db_id"] for hit in hits
+    ]
+
+    # More distinct locations than the index budget must use the complete SQL
+    # scope rather than returning a partial page or losing a location.
+    broad = JobSearchScopeSchema(layers=[JobSearchLayerSchema(
+        client_id="broad", structured_filters=JobSearchFiltersSchema(location="Hong Kong"),
+    )])
+    retrieval = RetrievalService(db, meilisearch_service=service)
+    request = JobSearchRequestSchema(scope=broad, include_facets=False, fold_duplicates=False)
+    assert retrieval.search(request).total == 5
+    assert retrieval.export_csv(request).row_count == 5
+
+
+def test_live_folded_cards_never_reappear_after_the_first_page(isolated_meili_service, seeded_db):
+    db, _, _ = seeded_db
+    employers = [
+        Company(
+            company_id=f"{site}:fold", source_site=site, source_company_id="fold",
+            name="Cross site sample Ltd",
+        ) for site in ("jobsdb", "ctgoodjobs")
+    ]
+    db.add_all(employers)
+    db.flush()
+    all_rows = []
+    for index in range(11):
+        owner = employers[int(index == 1)]
+        job = Job(
+            job_id=f"{owner.source_site}:fold-{index}", source_site=owner.source_site,
+            source_job_id=f"fold-{index}", company_id=owner.id,
+            country_code="HK", title="Network Engineer" if index < 2 else f"Account Manager {index}",
+            description="Windowcheckexample", posted_date=datetime(2026, 1, 20) - timedelta(days=index),
+        )
+        all_rows.append(job)
+    db.add_all(all_rows)
+    db.commit()
+    run_reindex(db=db, service=isolated_meili_service, batch_size=8, reset_index=False)
+    retrieval = RetrievalService(db, meilisearch_service=isolated_meili_service)
+    request = JobSearchRequestSchema(
+        scope=JobSearchScopeSchema(layers=[
+            JobSearchLayerSchema(client_id="fold", text_expression="Windowcheckexample")
+        ]),
+        page_size=3, sort_by="posted_date_desc", include_facets=False,
+    )
+    pages = [retrieval.search(request.model_copy(update={"page": page})) for page in range(1, 5)]
+    assert all(page.total == 11 for page in pages)
+    primary = [job.job_id for page in pages for job in page.jobs]
+    assert primary == [row.job_id for i, row in enumerate(all_rows) if i != 1]
+    assert pages[0].jobs[0].alternate_sources[0].job_id == all_rows[1].job_id
+    assert [job.job_id for job in retrieval.search(request.model_copy(update={
+        "fold_duplicates": False,
+    })).jobs] == [job.job_id for job in all_rows[:3]]
+
+
+def test_live_batch_removal_is_bounded_and_keeps_unrelated_documents(
+    isolated_meili_service, seeded_db
+):
+    db, jobs, _ = seeded_db
+    service = isolated_meili_service
+    run_reindex(db=db, service=service, batch_size=3, reset_index=False)
+    before = {hit["db_id"] for hit in service.index.search("")["hits"]}
+    target = jobs["csharp_node"].id
+    assert str(target) in before
+    # More than two full batches. Only the last entry belongs to a live document.
+    service._delete_db_ids([uuid4() for _ in range(1024)] + [target], wait=True)
+    after = {hit["db_id"] for hit in service.index.search("")["hits"]}
+    assert after == before - {str(target)}

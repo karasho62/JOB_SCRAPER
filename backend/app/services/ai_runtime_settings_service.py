@@ -237,12 +237,12 @@ class AIRuntimeSettingsService:
             return self._cipher
         return SecretCipher()
 
-    def get_or_create(self) -> AppRuntimeSettings:
-        row = (
-            self.db.query(AppRuntimeSettings)
-            .filter(AppRuntimeSettings.id == 1)
-            .one_or_none()
-        )
+    def get_or_create(self, *, for_update: bool = False) -> AppRuntimeSettings:
+        query = self.db.query(AppRuntimeSettings).filter(AppRuntimeSettings.id == 1)
+        if for_update:
+            self.db.flush()
+            query = query.populate_existing().with_for_update()
+        row = query.one_or_none()
         if row is None:
             # Establish the savepoint before recovery so a pre-savepoint flush
             # failure remains the caller's error, not an initialization race.
@@ -253,17 +253,13 @@ class AIRuntimeSettingsService:
                     self.db.add(row)
                     self.db.flush()
             except IntegrityError:
-                row = (
-                    self.db.query(AppRuntimeSettings)
-                    .filter(AppRuntimeSettings.id == 1)
-                    .one_or_none()
-                )
+                row = query.one_or_none()
                 if row is None:
                     raise
         return row
 
     def update_settings(self, payload: dict[str, Any]) -> AppRuntimeSettings:
-        row = self.get_or_create()
+        row = self.get_or_create(for_update=True)
         raw_secret_values = {
             field_name: getattr(row, field_name) for field_name in SECRET_FIELD_NAMES
         }
@@ -316,9 +312,11 @@ class AIRuntimeSettingsService:
         self.db.refresh(row)
         return row
 
-    def get_effective_settings(self, scope: str = "jobs") -> EffectiveAIRuntimeSettings:
+    def get_effective_settings(
+        self, scope: str = "jobs", row: AppRuntimeSettings | None = None,
+    ) -> EffectiveAIRuntimeSettings:
         self._ensure_valid_scope(scope)
-        row = self.get_or_create()
+        row = row or self.get_or_create()
         return self._build_effective_settings(self._row_values(row), scope)
 
     def get_profile_runtime_metadata(
@@ -612,19 +610,18 @@ class AIRuntimeSettingsService:
             },
         }
 
-    def serialize_effective_config(self) -> dict[str, Any]:
-        job_effective = self.get_effective_settings("jobs")
-        company_effective = self.get_effective_settings("companies")
+    def serialize_effective_config(
+        self, row: AppRuntimeSettings | None = None,
+    ) -> dict[str, Any]:
+        values = self._row_values(row or self.get_or_create())
+        job_effective = self._build_effective_settings(values, "jobs")
+        company_effective = self._build_effective_settings(values, "companies")
         return {
             "llm_provider": job_effective.llm_provider,
             "company_llm_provider": company_effective.llm_provider,
-            "ai_enrichment_run_concurrency": self.get_effective_concurrency("jobs"),
-            "company_ai_enrichment_run_concurrency": self.get_effective_concurrency(
-                "companies"
-            ),
-            "auto_promote_high_confidence_leads": (
-                self.is_auto_promote_high_confidence_leads_enabled()
-            ),
+            "ai_enrichment_run_concurrency": job_effective.ai_enrichment_run_concurrency,
+            "company_ai_enrichment_run_concurrency": company_effective.ai_enrichment_run_concurrency,
+            "auto_promote_high_confidence_leads": bool(values.get("auto_promote_high_confidence_leads")),
             "anthropic": {
                 "model": job_effective.anthropic_model,
                 "base_url": job_effective.anthropic_base_url,
@@ -672,20 +669,22 @@ class AIRuntimeSettingsService:
     def get_effective_concurrency(self, scope: str = "jobs") -> int:
         self._ensure_valid_scope(scope)
         row = self.get_or_create()
+        return self._concurrency_from_values(scope, {
+            "ai_enrichment_run_concurrency": row.ai_enrichment_run_concurrency,
+            "company_ai_enrichment_run_concurrency": row.company_ai_enrichment_run_concurrency,
+        })
+
+    @staticmethod
+    def _concurrency_from_values(scope: str, values: dict[str, Any]) -> int:
+        candidate = None
         if scope == "companies":
-            candidate = getattr(row, "company_ai_enrichment_run_concurrency", None)
+            candidate = values.get("company_ai_enrichment_run_concurrency")
             if candidate is None:
-                candidate = getattr(
-                    settings, "company_ai_enrichment_run_concurrency", None
-                )
-            if candidate is None:
-                candidate = getattr(row, "ai_enrichment_run_concurrency", None)
-            if candidate is None:
-                candidate = getattr(settings, "ai_enrichment_run_concurrency", None)
-        else:
-            candidate = getattr(row, "ai_enrichment_run_concurrency", None)
-            if candidate is None:
-                candidate = getattr(settings, "ai_enrichment_run_concurrency", None)
+                candidate = getattr(settings, "company_ai_enrichment_run_concurrency", None)
+        if candidate is None:
+            candidate = values.get("ai_enrichment_run_concurrency")
+        if candidate is None:
+            candidate = getattr(settings, "ai_enrichment_run_concurrency", None)
         try:
             value = int(candidate if candidate is not None else 0)
         except (TypeError, ValueError):
@@ -743,12 +742,21 @@ class AIRuntimeSettingsService:
         )
         return f"{scope}:{hashlib.sha256(encoded).hexdigest()}"
 
+    @staticmethod
+    def profile_probe_revision(scope: str, row: AppRuntimeSettings) -> str:
+        """Detect a later save or test of this scope without retaining its credentials."""
+        fields = list(PROFILE_FIELD_NAME_MAP[scope].values())
+        fields.append(PROFILE_TEST_FIELD_MAP[scope]["tested_at"])
+        if scope == "companies":
+            fields.append("companies_web_search_last_tested_at")
+        data = [getattr(row, field) for field in fields]
+        return hashlib.sha256(json.dumps(data, default=str).encode()).hexdigest()
+
     def draft_profile_values_from_payload(
-        self, scope: str, payload: dict[str, Any]
+        self, scope: str, payload: dict[str, Any], *, row: AppRuntimeSettings | None = None,
     ) -> dict[str, Any]:
         self._ensure_valid_scope(scope)
-        row = self.get_or_create()
-        candidate = self._row_values(row)
+        candidate = self._row_values(row or self.get_or_create())
         profile_field_map = PROFILE_FIELD_NAME_MAP[scope]
 
         provider = self._normalize_optional_string(payload.get("llm_provider"))
@@ -951,7 +959,7 @@ class AIRuntimeSettingsService:
 
         return EffectiveAIRuntimeSettings(
             llm_provider=(provider.lower() if provider else None),
-            ai_enrichment_run_concurrency=self.get_effective_concurrency(scope),
+            ai_enrichment_run_concurrency=self._concurrency_from_values(scope, persisted_values),
             anthropic_api_key=self._normalize_optional_string(
                 persisted_values.get(field_map["anthropic_api_key"])
             ),

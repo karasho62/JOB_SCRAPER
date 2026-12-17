@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Sequence
+from itertools import batched
 from datetime import UTC, datetime
 import logging
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ai.gateway import safe_llm_error_message
@@ -32,6 +35,7 @@ from app.models.social_hiring import (
     SocialCaptureRun,
     SocialHiringPost,
 )
+from app.utils.async_work import run_sync_step
 from app.utils.time import utc_now
 from app.workflows.schedule_sync import (
     sync_social_capture_schedule,
@@ -143,8 +147,16 @@ class SocialCaptureService:
                 updated_at=utc_now(),
             )
             self.db.add(config)
-            self.db.commit()
-            self.db.refresh(config)
+            try:
+                self.db.commit()
+            except IntegrityError:
+                # A second API process may have initialized the singleton first.
+                self.db.rollback()
+                config = self.db.get(SocialCaptureConfig, 1)
+                if config is None:
+                    raise
+            else:
+                self.db.refresh(config)
         return config
 
     def count_runs_today(
@@ -168,6 +180,7 @@ class SocialCaptureService:
     def get_active_run(self) -> SocialCaptureRun | None:
         return (
             self.db.query(SocialCaptureRun)
+            .populate_existing()
             .filter(SocialCaptureRun.status.in_(ACTIVE_SOCIAL_CAPTURE_RUN_STATUSES))
             .order_by(SocialCaptureRun.created_at.desc())
             .first()
@@ -341,9 +354,37 @@ class SocialCaptureService:
         trigger_source: str = "manual",
         overrides: dict[str, Any] | None = None,
     ) -> SocialCaptureRun:
-        config = self.get_or_create_config()
-        override_map = dict(overrides or {})
+        self.get_or_create_config()
+        try:
+            # Serialize the active-run check, daily count and reservation. Always
+            # refresh the singleton after a concurrent operator configuration edit.
+            config = self.db.execute(
+                select(SocialCaptureConfig)
+                .where(SocialCaptureConfig.id == 1)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one()
+            return self._reserve_capture(config, trigger_source, dict(overrides or {}))
+        except IntegrityError as exc:
+            self.db.rollback()
+            active = self.get_active_run()
+            if active is None:
+                raise
+            active_id = str(active.id)
+            self.db.rollback()
+            raise SocialCaptureError(
+                "CAPTURE_RUN_ALREADY_ACTIVE",
+                f"A social capture run ({active_id}) is already active.",
+                status_code=409,
+                extra={"active_run_id": active_id},
+            ) from exc
+        except Exception:
+            self.db.rollback()
+            raise
 
+    def _reserve_capture(
+        self, config: SocialCaptureConfig, trigger_source: str, override_map: dict[str, Any],
+    ) -> SocialCaptureRun:
         active_run = self.get_active_run()
         if active_run is not None:
             raise SocialCaptureError(
@@ -486,6 +527,88 @@ class SocialCaptureService:
             .all()
         )
 
+    def _claim_capture(self, run_id: UUID) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        # Prefect may deliver a run more than once. Only the worker performing
+        # this transition owns the browser and may finalize the run.
+        now = utc_now()
+        row = self.db.execute(
+            update(SocialCaptureRun)
+            .where(SocialCaptureRun.id == run_id, SocialCaptureRun.status == "queued")
+            .values(status="running", started_at=now, updated_at=now)
+            .returning(SocialCaptureRun.config_snapshot, SocialCaptureRun.provider)
+        ).first()
+        if row is not None:
+            snapshot = dict(row.config_snapshot or {})
+            snapshot.setdefault("provider", row.provider)
+            self.db.commit()
+            return snapshot, {}
+        run = self.db.get(SocialCaptureRun, run_id, populate_existing=True)
+        state = {"run_id": str(run_id), "status": "not_found"}
+        if run is not None:
+            state.update(
+                status=run.status, stop_reason=run.stop_reason,
+                posts_ingested=int(run.posts_ingested or 0),
+                leads_created=int(run.leads_created or 0),
+            )
+        self.db.rollback()
+        return None, state
+
+    def _finish_capture(
+        self, run_id: UUID, status: str, *, reason: str | None = None,
+        error: str | None = None, **metrics: int,
+    ) -> dict[str, Any]:
+        # Clear a failed triage transaction before recording the final outcome.
+        self.db.rollback()
+        now = utc_now()
+        self.db.execute(
+            update(SocialCaptureRun)
+            .where(SocialCaptureRun.id == run_id, SocialCaptureRun.status == "running")
+            .values(
+                status=status, stop_reason=reason, error_message=error,
+                completed_at=now, updated_at=now, **metrics,
+            )
+        )
+        self.db.commit()
+        return {
+            "run_id": str(run_id), "status": status, "error": error,
+            "posts_ingested": 0, "leads_created": 0, **metrics,
+            **({"stop_reason": reason} if reason else {}),
+        }
+
+    def _existing_urns(self, urns: Sequence[str]) -> set[str]:
+        existing: set[str] = set()
+        try:
+            for batch in batched(dict.fromkeys(urns), 500):
+                existing.update(self.db.scalars(
+                    select(SocialHiringPost.activity_urn).where(SocialHiringPost.activity_urn.in_(batch))
+                ))
+            return existing
+        finally:
+            # Never hold a connection across the next scroll or pacing delay.
+            self.db.rollback()
+
+    def _pending_page(
+        self, cutoff: datetime, cursor: tuple[datetime, UUID] | None,
+    ) -> list[tuple[datetime, UUID]]:
+        post = SocialHiringPost
+        statement = select(post.discovered_at, post.id).where(
+            post.triage_status == "pending", post.discovered_at <= cutoff,
+        )
+        if cursor is not None:
+            stamp, last_id = cursor
+            statement = statement.where(
+                (post.discovered_at > stamp) |
+                ((post.discovered_at == stamp) & (post.id > last_id))
+            )
+        try:
+            return [
+                (stamp, post_id) for stamp, post_id in self.db.execute(
+                    statement.order_by(post.discovered_at, post.id).limit(200)
+                )
+            ]
+        finally:
+            self.db.rollback()
+
     async def execute_capture_run(
         self,
         run_id: UUID,
@@ -496,34 +619,41 @@ class SocialCaptureService:
         outbound_router: Callable[[list[dict[str, str]], Session], Any] | None = None,
         image_ocr_fn: Callable[[list[str]], Any] | None = None,
     ) -> dict[str, Any]:
-        run = self.db.get(SocialCaptureRun, run_id)
-        if run is None:
-            return {"run_id": str(run_id), "status": "not_found"}
+        claimed = False
 
-        # Already finalized (e.g., scheduled run skipped due to daily budget).
-        if run.status not in ACTIVE_SOCIAL_CAPTURE_RUN_STATUSES:
-            return {
-                "run_id": str(run.id),
-                "status": run.status,
-                "stop_reason": run.stop_reason,
-                "posts_ingested": int(run.posts_ingested or 0),
-                "leads_created": int(run.leads_created or 0),
-            }
+        def claim():
+            nonlocal claimed
+            snapshot, state = self._claim_capture(run_id)
+            claimed = snapshot is not None
+            return snapshot, state
 
-        snapshot = dict(run.config_snapshot or {})
-        provider_name = str(snapshot.get("provider") or run.provider or "linkedin_cdp").lower()
+        try:
+            snapshot, state = await run_sync_step(claim)
+            if snapshot is None:
+                return state
+            return await self._execute_claimed_capture(
+                run_id, snapshot, provider_instance=provider_instance,
+                intent_client=intent_client, extraction_client=extraction_client,
+                outbound_router=outbound_router, image_ocr_fn=image_ocr_fn,
+            )
+        except (asyncio.CancelledError, Exception) as exc:
+            if claimed:
+                await run_sync_step(
+                    self._finish_capture, run_id, "failed", reason=type(exc).__name__,
+                    error="Capture interrupted" if isinstance(exc, asyncio.CancelledError)
+                    else safe_llm_error_message(exc),
+                )
+            raise
+
+    async def _execute_claimed_capture(
+        self, run_id: UUID, snapshot: dict[str, Any], *, provider_instance: Any,
+        intent_client: Any, extraction_client: Any, outbound_router: Any, image_ocr_fn: Any,
+    ) -> dict[str, Any]:
+        provider_name = str(snapshot.get("provider") or "linkedin_cdp").lower()
         queries = [str(q).strip() for q in (snapshot.get("queries") or []) if str(q).strip()]
         limit_per_query = int(snapshot.get("max_posts_per_query") or 20)
         date_posted = str(snapshot.get("date_posted") or "past-week")
 
-        run.status = "running"
-        run.started_at = utc_now()
-        run.updated_at = utc_now()
-        self.db.commit()
-
-        existing_urns = set(
-            self.db.scalars(select(SocialHiringPost.activity_urn)).all()
-        )
         stats = CaptureExecutionStats()
         transient_images: dict[str, list[str]] = {}
 
@@ -546,7 +676,7 @@ class SocialCaptureService:
                     scroll_delay_max_s=float(snapshot.get("scroll_delay_max_s") or 6.0),
                     query_delay_min_s=float(snapshot.get("query_delay_min_s") or 6.0),
                     query_delay_max_s=float(snapshot.get("query_delay_max_s") or 12.0),
-                    existing_urns=existing_urns,
+                    lookup_existing_urns=self._existing_urns,
                 )
             elif provider_name in {"serper", "brave"}:
                 provider = build_post_discovery_provider(
@@ -570,67 +700,26 @@ class SocialCaptureService:
                 stats.queries_executed = len(queries)
                 stats.cards_scanned = len(discovered)
                 stats.posts_captured = len(discovered)
-        except LinkedInSocialBrowserUnavailableError as exc:
-            run.status = "skipped_browser_unavailable"
-            run.stop_reason = exc.reason
-            run.error_message = str(exc)
-            run.completed_at = utc_now()
-            run.updated_at = utc_now()
-            self.db.commit()
-            return {
-                "run_id": str(run.id),
-                "status": run.status,
-                "stop_reason": run.stop_reason,
-                "error": run.error_message,
-                "posts_ingested": 0,
-                "leads_created": 0,
-            }
-        except LinkedInSocialAuthRequiredError as exc:
-            run.status = "paused_auth_required"
-            run.stop_reason = exc.reason
-            run.error_message = str(exc)
-            run.completed_at = utc_now()
-            run.updated_at = utc_now()
-            self.db.commit()
-            return {
-                "run_id": str(run.id),
-                "status": run.status,
-                "stop_reason": run.stop_reason,
-                "error": run.error_message,
-                "posts_ingested": 0,
-                "leads_created": 0,
-            }
-        except LinkedInSocialRateLimitedError as exc:
-            run.status = "rate_limited"
-            run.stop_reason = exc.reason
-            run.error_message = str(exc)
-            run.completed_at = utc_now()
-            run.updated_at = utc_now()
-            self.db.commit()
-            return {
-                "run_id": str(run.id),
-                "status": run.status,
-                "stop_reason": run.stop_reason,
-                "error": run.error_message,
-                "posts_ingested": 0,
-                "leads_created": 0,
-            }
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Social capture run %s failed during discovery", run.id)
-            run.status = "failed"
-            run.stop_reason = type(exc).__name__
-            run.error_message = str(exc)[:1000]
-            run.completed_at = utc_now()
-            run.updated_at = utc_now()
-            self.db.commit()
-            return {
-                "run_id": str(run.id),
-                "status": run.status,
-                "stop_reason": run.stop_reason,
-                "error": run.error_message,
-                "posts_ingested": 0,
-                "leads_created": 0,
-            }
+        except (
+            LinkedInSocialBrowserUnavailableError,
+            LinkedInSocialAuthRequiredError,
+            LinkedInSocialRateLimitedError,
+        ) as exc:
+            if isinstance(exc, LinkedInSocialBrowserUnavailableError):
+                status = "skipped_browser_unavailable"
+            elif isinstance(exc, LinkedInSocialAuthRequiredError):
+                status = "paused_auth_required"
+            else:
+                status = "rate_limited"
+            return await run_sync_step(
+                self._finish_capture, run_id, status, reason=exc.reason, error=str(exc),
+            )
+        except Exception as exc:
+            logger.exception("Social capture run %s failed during discovery", run_id)
+            return await run_sync_step(
+                self._finish_capture, run_id, "failed", reason=type(exc).__name__,
+                error=safe_llm_error_message(exc),
+            )
 
         triage_service = SocialHiringTriageService(
             self.db,
@@ -639,35 +728,32 @@ class SocialCaptureService:
             outbound_router=outbound_router,
             image_ocr_fn=image_ocr_fn,
         )
-        persisted_posts = triage_service.ingest_discovered_posts(discovered)
-        duplicate_during_ingest = max(0, len(discovered) - len(persisted_posts))
 
-        target_post_ids: list[UUID] = [post.id for post in persisted_posts]
-        urn_by_post_id: dict[UUID, str] = {
-            post.id: post.activity_urn for post in persisted_posts
-        }
+        def persist():
+            posts = triage_service.ingest_discovered_posts(discovered)
+            return {post.id: post.activity_urn for post in posts}
 
-        if bool(snapshot.get("include_pending", True)):
-            pending_ids = list(
-                self.db.scalars(
-                    select(SocialHiringPost.id)
-                    .where(SocialHiringPost.triage_status == "pending")
-                    .order_by(
-                        SocialHiringPost.discovered_at.asc(),
-                        SocialHiringPost.id.asc(),
-                    )
-                ).all()
-            )
-            for pid in pending_ids:
-                if pid not in target_post_ids:
-                    target_post_ids.append(pid)
+        urn_by_post_id = await run_sync_step(persist)
+        duplicate_during_ingest = max(0, len(discovered) - len(urn_by_post_id))
+
+        async def target_ids():
+            for post_id in urn_by_post_id:
+                yield post_id
+            if not snapshot.get("include_pending", True):
+                return
+            cutoff, cursor = utc_now(), None
+            while page := await run_sync_step(self._pending_page, cutoff, cursor):
+                for _, post_id in page:
+                    if post_id not in urn_by_post_id:
+                        yield post_id
+                cursor = page[-1]
 
         total_leads_created = 0
         total_auto_promoted = 0
         triage_failures = 0
         last_triage_error: str | None = None
 
-        for post_id in target_post_ids:
+        async for post_id in target_ids():
             urn = urn_by_post_id.get(post_id)
             override_images = transient_images.get(urn) if urn else None
             try:
@@ -678,46 +764,29 @@ class SocialCaptureService:
                 total_leads_created += int(outcome.get("leads_created") or 0)
                 total_auto_promoted += int(outcome.get("auto_promoted_count") or 0)
             except Exception as exc:  # noqa: BLE001
+                await run_sync_step(self.db.rollback)
                 triage_failures += 1
                 last_triage_error = safe_llm_error_message(exc)
                 logger.warning(
                     "Triage failed for SocialHiringPost %s inside capture run %s: %s",
                     post_id,
-                    run.id,
+                    run_id,
                     type(exc).__name__,
                 )
 
-        run.queries_executed = int(stats.queries_executed)
-        run.cards_scanned = int(stats.cards_scanned)
-        run.skipped_promoted = int(stats.skipped_promoted)
-        run.skipped_duplicate = int(stats.skipped_duplicate) + duplicate_during_ingest
-        run.skipped_prefilter = int(stats.skipped_prefilter)
-        run.posts_ingested = len(persisted_posts)
-        run.leads_created = total_leads_created
-        run.auto_promoted_count = total_auto_promoted
-        run.status = "completed"
-        if triage_failures > 0:
-            run.error_message = (
-                f"{triage_failures} post(s) failed AI triage: {last_triage_error}"
-            )
-        run.completed_at = utc_now()
-        run.updated_at = utc_now()
-        self.db.commit()
-        self.db.refresh(run)
-
-        return {
-            "run_id": str(run.id),
-            "status": run.status,
-            "queries_executed": run.queries_executed,
-            "cards_scanned": run.cards_scanned,
-            "skipped_promoted": run.skipped_promoted,
-            "skipped_duplicate": run.skipped_duplicate,
-            "skipped_prefilter": run.skipped_prefilter,
-            "posts_ingested": run.posts_ingested,
-            "leads_created": run.leads_created,
-            "auto_promoted_count": run.auto_promoted_count,
-            "error": run.error_message,
-        }
+        return await run_sync_step(
+            self._finish_capture, run_id, "completed",
+            error=f"{triage_failures} post(s) failed AI triage: {last_triage_error}"
+            if triage_failures else None,
+            queries_executed=int(stats.queries_executed),
+            cards_scanned=int(stats.cards_scanned),
+            skipped_promoted=int(stats.skipped_promoted),
+            skipped_duplicate=int(stats.skipped_duplicate) + duplicate_during_ingest,
+            skipped_prefilter=int(stats.skipped_prefilter),
+            posts_ingested=len(urn_by_post_id),
+            leads_created=total_leads_created,
+            auto_promoted_count=total_auto_promoted,
+        )
 
 
 __all__ = [

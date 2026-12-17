@@ -19,6 +19,7 @@ from app.models import Company, Job
 from app.models.current_taxonomy import CurrentJobSkillAssignment, CurrentTaxonomyNodeRecord
 from app.models.manual_job import ManualJobEvidence
 from app.models.related_jobs_snapshot import JobRelatedJobsSnapshot
+from app.search.meilisearch_service import BatchedMeilisearchSyncBuffer
 from app.services import ai_enrichment_service as service_module
 from app.services.ai_enrichment_service import AIEnrichmentService
 
@@ -215,7 +216,14 @@ async def test_owned_phases_drain_repeated_cancellation_before_close(database, m
             hold()
 
     event.listen(engine, "before_cursor_execute", hold_sql)
-    pending = asyncio.create_task(service.enrich_job_id(identities["manual"]))
+    published = []
+    buffer = BatchedMeilisearchSyncBuffer(
+        batch_size=1, manages_own_session=True,
+        sync_fn=lambda _db, ids: published.append((list(ids), engine.pool.checkedout())),
+    )
+    pending = asyncio.create_task(service.enrich_job_id(
+        identities["manual"], meilisearch_sync_buffer=buffer,
+    ))
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         assert not expired.is_set() and threads == [threads[0]] and threads[0] != loop_thread
@@ -238,8 +246,10 @@ async def test_owned_phases_drain_repeated_cancellation_before_close(database, m
     assert len(service.insight_extractor.calls) == (0 if phase in {"load", "capture"} else 1)
     if phase in {"publication", "commit", "close"}:
         assert_published(factory, identities["manual"])
+        assert published == [([identities["manual"]], 0)]
     else:
         assert snapshot(engine) == before
+        assert published == []
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,13 @@ FROM caddy:2-alpine
 
 COPY --from=frontend-builder /app/dist /srv/www
 
+ARG APP_UID=1000
+ARG APP_GID=1000
+ENV XDG_CONFIG_HOME=/tmp/caddy-config \
+    XDG_DATA_HOME=/tmp/caddy-data
+RUN test "$APP_UID" -gt 0 && test "$APP_GID" -gt 0
+USER ${APP_UID}:${APP_GID}
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=10s --timeout=5s --retries=5 \

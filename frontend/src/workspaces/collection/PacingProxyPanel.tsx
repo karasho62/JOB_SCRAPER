@@ -70,8 +70,6 @@ interface PacingDraft {
   lightweight_page_mode: boolean;
 }
 
-type PacingStringField = Exclude<keyof PacingDraft, 'lightweight_page_mode'>;
-
 function toDraft(values: ScraperPacingSettingsUpdate): PacingDraft {
   return {
     interval_min_seconds: String(values.interval_min_seconds),
@@ -130,12 +128,23 @@ export function PacingProxyPanel() {
 
   const [activeGroup, setActiveGroup] = React.useState<string>('boards');
   const [sourceSearch, setSourceSearch] = React.useState<string>('');
-  const [drafts, setDrafts] = React.useState<Record<string, PacingDraft>>(() =>
-    buildInitialDrafts(sourceCatalog.sources),
-  );
-  const [browserBudgetDraft, setBrowserBudgetDraft] = React.useState<string>(
-    String(DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET),
-  );
+  // Keep only edited fields locally. Refetches can still refresh untouched settings.
+  const [edits, setEdits] = React.useState<Record<string, Partial<PacingDraft>>>({});
+  const [budgetOverride, setBrowserBudgetDraft] = React.useState<string | null>(null);
+  const browserBudgetDraft =
+    budgetOverride ??
+    String(pacingQuery.data?.global_browser_worker_budget ?? DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET);
+  const drafts = React.useMemo(() => {
+    const next = buildInitialDrafts(sourceCatalog.sources);
+    for (const item of pacingQuery.data?.items ?? []) {
+      next[item.source_site.trim().toLowerCase()] = toDraft(item);
+    }
+    for (const [key, fields] of Object.entries(edits)) {
+      next[key] = { ...(next[key] ?? toDraft(DEFAULT_PACING_VALUES)), ...fields };
+    }
+    return next;
+  }, [sourceCatalog.sources, pacingQuery.data, edits]);
+
   const [budgetFeedback, setBudgetFeedback] = React.useState<{
     kind: 'success' | 'error';
     text: string;
@@ -148,72 +157,31 @@ export function PacingProxyPanel() {
     Record<string, { kind: 'success' | 'error'; text: string }>
   >({});
 
-  // Seed default drafts for any newly discovered dynamic capability sources
-  React.useEffect(() => {
-    setDrafts((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const source of sourceCatalog.sources) {
-        if (!(source.key in next)) {
-          next[source.key] = toDraft(DEFAULT_PACING_VALUES);
-          changed = true;
+  // Each mutation captures the edits present at submission. A later edit on
+  // another card (or in a request still in flight) belongs to the next save.
+  const clearSubmittedEdits = (sources: string[]) => {
+    setEdits((current) => {
+      const next = { ...current };
+      for (const key of sources) {
+        const remaining = { ...current[key] };
+        for (const field of Object.keys(edits[key] ?? {}) as (keyof PacingDraft)[]) {
+          if (remaining[field] === edits[key][field]) delete remaining[field];
         }
-      }
-      return changed ? next : prev;
-    });
-  }, [sourceCatalog.sources]);
-
-  // Sync loaded pacing settings and global browser budget into editable drafts
-  React.useEffect(() => {
-    const data = pacingQuery.data;
-    if (!data) return;
-    if (typeof data.global_browser_worker_budget === 'number') {
-      setBrowserBudgetDraft(String(data.global_browser_worker_budget));
-    }
-    const items = data.items;
-    if (!items) return;
-    setDrafts((prev) => {
-      const next = { ...prev };
-      for (const item of items) {
-        const key = item.source_site.trim().toLowerCase();
-        if (key) {
-          next[key] = toDraft(item);
-        }
+        if (Object.keys(remaining).length) next[key] = remaining;
+        else delete next[key];
       }
       return next;
     });
-  }, [pacingQuery.data]);
-
-  const updateField = (
-    sourceSite: string,
-    field: PacingStringField,
-    value: string,
-  ) => {
-    setDrafts((prev) => ({
-      ...prev,
-      [sourceSite]: {
-        ...(prev[sourceSite] ?? toDraft(DEFAULT_PACING_VALUES)),
-        [field]: value,
-      },
-    }));
-    setSourceFeedback((prev) => {
-      if (!prev[sourceSite]) return prev;
-      const copy = { ...prev };
-      delete copy[sourceSite];
-      return copy;
-    });
   };
 
-  const updateLightweightMode = (
+  const updateField = <Field extends keyof PacingDraft>(
     sourceSite: string,
-    enabled: boolean,
+    field: Field,
+    value: PacingDraft[Field],
   ) => {
-    setDrafts((prev) => ({
+    setEdits((prev) => ({
       ...prev,
-      [sourceSite]: {
-        ...(prev[sourceSite] ?? toDraft(DEFAULT_PACING_VALUES)),
-        lightweight_page_mode: enabled,
-      },
+      [sourceSite]: { ...prev[sourceSite], [field]: value },
     }));
     setSourceFeedback((prev) => {
       if (!prev[sourceSite]) return prev;
@@ -244,7 +212,7 @@ export function PacingProxyPanel() {
       const saved = await updateBrowserBudgetMutation.mutateAsync({
         global_browser_worker_budget: parsed,
       });
-      setBrowserBudgetDraft(String(saved.global_browser_worker_budget));
+      setBrowserBudgetDraft((current) => current === budgetOverride ? null : current);
       setBudgetFeedback({
         kind: 'success',
         text: `Global Browser Worker Budget saved (${saved.global_browser_worker_budget} max concurrent browser workers).`,
@@ -443,7 +411,7 @@ export function PacingProxyPanel() {
     }
 
     try {
-      const saved = await updatePacingMutation.mutateAsync({
+      await updatePacingMutation.mutateAsync({
         sourceSite,
         payload: {
           interval_min_seconds: minInterval,
@@ -461,7 +429,7 @@ export function PacingProxyPanel() {
             : false,
         },
       });
-      setDrafts((prev) => ({ ...prev, [sourceSite]: toDraft(saved) }));
+      clearSubmittedEdits([sourceSite]);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: { kind: 'success', text: 'Pacing saved.' },
@@ -477,8 +445,8 @@ export function PacingProxyPanel() {
   const handleResetPacing = async (sourceSite: string) => {
     setSectionFeedback(null);
     try {
-      const reset = await resetPacingMutation.mutateAsync(sourceSite);
-      setDrafts((prev) => ({ ...prev, [sourceSite]: toDraft(reset) }));
+      await resetPacingMutation.mutateAsync(sourceSite);
+      clearSubmittedEdits([sourceSite]);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: { kind: 'success', text: 'Reset to defaults.' },
@@ -496,16 +464,7 @@ export function PacingProxyPanel() {
     setSourceFeedback({});
     try {
       const result = await applyAllPoliteMutation.mutateAsync();
-      setDrafts((prev) => {
-        const next = { ...prev };
-        for (const item of result.items ?? []) {
-          const key = item.source_site.trim().toLowerCase();
-          if (key) {
-            next[key] = toDraft(item);
-          }
-        }
-        return next;
-      });
+      clearSubmittedEdits(result.items.map((item) => item.source_site.trim().toLowerCase()));
       setSectionFeedback({
         kind: 'success',
         text: 'Polite anti-rate-limit preset applied.',
@@ -521,8 +480,8 @@ export function PacingProxyPanel() {
   const handleApplySourcePolitePreset = async (sourceSite: string) => {
     setSectionFeedback(null);
     try {
-      const updated = await applySourcePoliteMutation.mutateAsync(sourceSite);
-      setDrafts((prev) => ({ ...prev, [sourceSite]: toDraft(updated) }));
+      await applySourcePoliteMutation.mutateAsync(sourceSite);
+      clearSubmittedEdits([sourceSite]);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: {
@@ -543,16 +502,7 @@ export function PacingProxyPanel() {
     setSourceFeedback({});
     try {
       const result = await applyAllBalancedMutation.mutateAsync();
-      setDrafts((prev) => {
-        const next = { ...prev };
-        for (const item of result.items ?? []) {
-          const key = item.source_site.trim().toLowerCase();
-          if (key) {
-            next[key] = toDraft(item);
-          }
-        }
-        return next;
-      });
+      clearSubmittedEdits(result.items.map((item) => item.source_site.trim().toLowerCase()));
       setSectionFeedback({
         kind: 'success',
         text: 'Balanced throughput preset applied.',
@@ -568,8 +518,8 @@ export function PacingProxyPanel() {
   const handleApplySourceBalancedPreset = async (sourceSite: string) => {
     setSectionFeedback(null);
     try {
-      const updated = await applySourceBalancedMutation.mutateAsync(sourceSite);
-      setDrafts((prev) => ({ ...prev, [sourceSite]: toDraft(updated) }));
+      await applySourceBalancedMutation.mutateAsync(sourceSite);
+      clearSubmittedEdits([sourceSite]);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: {
@@ -1209,7 +1159,7 @@ export function PacingProxyPanel() {
                           aria-label={`${source.label} Lightweight Page Mode`}
                           checked={draft.lightweight_page_mode}
                           onCheckedChange={(checked) =>
-                            updateLightweightMode(source.value, checked)
+                            updateField(source.value, 'lightweight_page_mode', checked)
                           }
                         />
                       </div>

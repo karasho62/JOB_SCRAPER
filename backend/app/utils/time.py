@@ -6,6 +6,11 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def utc_now_naive() -> datetime:
+    """UTC wall time for existing TIMESTAMP WITHOUT TIME ZONE columns."""
+    return utc_now().replace(tzinfo=None)
+
+
 def as_utc(value: datetime) -> datetime:
     """Normalize database timestamps to timezone-aware UTC.
 

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, TypeAlias
+import hashlib
+import json
+from typing import Any, Literal, TypeAlias
 from uuid import UUID
 
 from pydantic import Field, field_validator, model_validator
@@ -18,7 +20,6 @@ from app.crawl_control.contracts import (
     SourceSite,
 )
 from app.crawl_modes import get_supported_crawl_modes
-from app.source_classifications.domain import payload_fingerprint
 
 
 DispatchPlanState: TypeAlias = Literal["prepared", "consumed", "expired"]
@@ -183,6 +184,43 @@ class DispatchPlanTargetV1(FrozenContract):
         return self
 
 
+def fingerprint_dispatch_targets(
+    targets: tuple[DispatchPlanTargetV1, ...], *, fields: dict[str, Any] | None = None,
+) -> str:
+    """Hash the canonical JSON array, optionally within a full plan object.
+
+    These values are already JSON primitives from model_dump(mode="json").
+    Keep exactly the sorted-key encoding of payload_fingerprint without
+    materializing another copy of every target and sibling at once.
+    """
+    digest = hashlib.sha256()
+    encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+    def write_targets() -> None:
+        digest.update(b"[")
+        for index, target in enumerate(targets):
+            if index:
+                digest.update(b",")
+            digest.update(encoder.encode(target.model_dump(mode="json")).encode("utf-8"))
+        digest.update(b"]")
+
+    if fields is None:
+        write_targets()
+    else:
+        digest.update(b"{")
+        for index, key in enumerate(sorted((*fields, "targets"))):
+            if index:
+                digest.update(b",")
+            digest.update(encoder.encode(key).encode("utf-8"))
+            digest.update(b":")
+            if key == "targets":
+                write_targets()
+            else:
+                digest.update(encoder.encode(fields[key]).encode("utf-8"))
+        digest.update(b"}")
+    return digest.hexdigest()
+
+
 def dispatch_plan_fingerprint(
     *,
     plan_id: UUID,
@@ -194,17 +232,17 @@ def dispatch_plan_fingerprint(
     prepared_at: datetime,
     expires_at: datetime,
 ) -> str:
-    return payload_fingerprint(
-        {
+    return fingerprint_dispatch_targets(
+        targets,
+        fields={
             "plan_id": str(plan_id),
             "content": content.model_dump(mode="json"),
             "readiness": readiness.model_dump(mode="json"),
-            "targets": [target.model_dump(mode="json") for target in targets],
             "confirmation_required": confirmation_required,
             "prepared_by": prepared_by,
             "prepared_at": prepared_at.isoformat(),
             "expires_at": expires_at.isoformat(),
-        }
+        },
     )
 
 

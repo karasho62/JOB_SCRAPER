@@ -7,7 +7,6 @@ from sqlalchemy import (
     case,
     column,
     func,
-    inspect as sa_inspect,
     literal,
     select,
     table,
@@ -16,7 +15,8 @@ from sqlalchemy import (
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.models import Company, Job
+from app.database import runtime_table_names
+from app.models import CanonicalEmployer, Company, Job
 from app.models.source_job_attributes import (
     EmploymentType,
     JobEmploymentType,
@@ -110,14 +110,8 @@ class JobSearchFacets:
     def __init__(self, db: Session):
         self.db = db
 
-    def _table_names(self) -> set[str]:
-        try:
-            bind = self.db.get_bind()
-            if bind is None:
-                return set()
-            return set(sa_inspect(bind).get_table_names())
-        except SQLAlchemyError:
-            return set()
+    def _table_names(self) -> frozenset[str]:
+        return runtime_table_names(self.db)
 
     def build(self, scope: JobSearchScopeSchema) -> JobSearchFacetsSchema:
         # Resolve effective salary currency ONCE across the full un-stripped scope
@@ -125,19 +119,7 @@ class JobSearchFacets:
         scope_currency = resolve_scope_effective_salary_currency(scope)
         effective_scope = _pin_scope_salary_currency(scope, scope_currency)
         common_scope = _scope_without_fields(effective_scope, _FACET_FIELDS)
-        has_common_predicates = any(
-            layer.text_expression.strip()
-            or any(
-                value not in (None, "", [])
-                for value in layer.structured_filters.model_dump().values()
-            )
-            for layer in common_scope.layers
-        )
-        counts = (
-            self._shared_facet_counts(effective_scope, common_scope)
-            if has_common_predicates
-            else {}
-        )
+        counts = self._shared_facet_counts(effective_scope, common_scope)
         return JobSearchFacetsSchema(
             sources=self._source_options(effective_scope, counts=counts.get("sources")),
             employment_types=self._employment_type_options(
@@ -160,164 +142,94 @@ class JobSearchFacets:
     def _shared_facet_counts(
         self, scope: JobSearchScopeSchema, common_scope: JobSearchScopeSchema
     ) -> dict[str, dict[str, int]]:
-        # One statement shares expensive common predicates; residual scopes
-        # preserve each dimension exclusion across every layer.
-        table_names = self._table_names()
-        has_canonical = (
-            "canonical_employers" in table_names
-            and getattr(Company, "canonical_employer_id", None) is not None
+        """Evaluate each active filter once and omit its flag in its own facet."""
+        has_canonical = CanonicalEmployer.__tablename__ in self._table_names()
+        base = build_lexical_job_id_query(self.db, common_scope).add_columns(
+            Job.source_site.label("source_site"),
+            func.coalesce(Job.country_code, "HK").label("country_code"),
         )
-        ce_tbl = table(
-            "canonical_employers",
-            column("id", SA_UUID(as_uuid=True)),
-            column("employer_kind"),
-            column("primary_industry_code"),
-        )
-
-        common = (
-            build_lexical_job_id_query(self.db, common_scope)
-            .order_by(None)
-            .statement.cte("facet_common_jobs")
-        )
-        common = common.prefix_with("MATERIALIZED", dialect="postgresql")
-        branches = []
-        for dimension, own_fields in _FACET_DIMENSIONS.items():
-            if dimension == "company_industries" and not has_canonical:
-                continue
-            layers = [
-                layer.model_copy(
-                    update={
-                        "text_expression": "",
-                        "structured_filters": layer.structured_filters.model_copy(
-                            update={
-                                name: None
-                                for name in type(layer.structured_filters).model_fields
-                                if name not in _FACET_FIELDS - own_fields
-                            }
-                        ),
-                    }
+        if has_canonical:
+            # Only scalar employer fields participate. All six counters use
+            # this one company join, independent of the number of filters.
+            base = (
+                base.join(Company, Company.id == Job.company_id)
+                .outerjoin(CanonicalEmployer, CanonicalEmployer.id == Company.canonical_employer_id)
+                .add_columns(
+                    func.coalesce(CanonicalEmployer.employer_kind, "direct").label("employer_kind"),
+                    CanonicalEmployer.primary_industry_code.label("industry_code"),
                 )
-                for layer in scope.layers
-            ]
-            residual = scope.model_copy(update={"layers": layers})
-            candidate = (
-                build_lexical_job_id_query(self.db, residual)
-                .join(common, common.c.job_id == Job.id)
-                .order_by(None)
-                .subquery()
             )
-            if dimension == "sources":
-                query = (
-                    self.db.query(
-                        literal(dimension).label("dimension"),
-                        Job.source_site.label("identity"),
-                        func.count(func.distinct(candidate.c.job_id)).label("count"),
-                    )
-                    .join(candidate, candidate.c.job_id == Job.id)
-                    .group_by(Job.source_site)
-                )
-            elif dimension == "employment_types":
-                query = (
-                    self.db.query(
-                        literal(dimension),
-                        JobEmploymentType.employment_type_code,
-                        func.count(func.distinct(candidate.c.job_id)),
-                    )
-                    .join(candidate, candidate.c.job_id == JobEmploymentType.job_id)
-                    .group_by(JobEmploymentType.employment_type_code)
-                )
+        else:
+            base = base.add_columns(literal("direct").label("employer_kind"))
+
+        active = []
+        for dimension, fields in _FACET_DIMENSIONS.items():
+            layers = []
+            for layer in scope.layers:
+                filters = layer.structured_filters
+                if not any(getattr(filters, name) not in (None, "", []) for name in fields):
+                    continue
+                isolated = filters.model_copy(update={
+                    name: None for name in type(filters).model_fields if name not in fields
+                })
+                layers.append(layer.model_copy(update={
+                    "text_expression": "", "structured_filters": isolated,
+                }))
+            if layers:
+                isolated_scope = scope.model_copy(update={"layers": layers})
+                predicate = build_lexical_job_id_query(self.db, isolated_scope).whereclause
+                base = base.add_columns(predicate.label(f"matches_{dimension}"))
+                active.append(dimension)
+
+        common = base.order_by(None).statement.cte("facet_common_jobs")
+        common = common.prefix_with("MATERIALIZED", dialect="postgresql")
+        columns = common.c
+        selections = {
+            "sources": columns.source_site,
+            "countries": columns.country_code,
+            "employer_kinds": columns.employer_kind,
+            "employment_types": JobEmploymentType.employment_type_code,
+            "source_classifications": JobSourceClassificationPathNode.source_classification_id,
+        }
+        if has_canonical:
+            selections["company_industries"] = columns.industry_code
+
+        branches = []
+        for dimension, identity in selections.items():
+            # Only multivalued dimensions can repeat a job.
+            count = (
+                func.count(func.distinct(columns.job_id))
+                if dimension in {"employment_types", "source_classifications"}
+                else func.count()
+            )
+            branch = (
+                select(literal(dimension), identity, count)
+                .select_from(common)
+                .where(*(
+                    columns[f"matches_{name}"].is_(True)
+                    for name in active if name != dimension
+                ))
+                .group_by(identity)
+            )
+            if dimension == "employment_types":
+                branch = branch.join(JobEmploymentType, JobEmploymentType.job_id == columns.job_id)
             elif dimension == "source_classifications":
-                query = (
-                    self.db.query(
-                        literal(dimension),
-                        JobSourceClassificationPathNode.source_classification_id,
-                        func.count(func.distinct(candidate.c.job_id)),
-                    )
-                    .join(
-                        JobSourceClassificationPath,
-                        JobSourceClassificationPath.id
-                        == JobSourceClassificationPathNode.path_id,
-                    )
-                    .join(
-                        candidate,
-                        candidate.c.job_id == JobSourceClassificationPath.job_id,
-                    )
-                    .group_by(JobSourceClassificationPathNode.source_classification_id)
-                )
-            elif dimension == "countries":
-                country_col = getattr(Job, "country_code", None)
-                country_expr = (
-                    func.coalesce(country_col, literal("HK"))
-                    if country_col is not None
-                    else case(
-                        (Job.source_site == "jobstreet_sg", literal("SG")),
-                        else_=literal("HK"),
-                    )
-                )
-                query = (
-                    self.db.query(
-                        literal(dimension),
-                        country_expr,
-                        func.count(func.distinct(candidate.c.job_id)),
-                    )
-                    .select_from(Job)
-                    .join(candidate, candidate.c.job_id == Job.id)
-                    .group_by(country_expr)
+                branch = branch.join(
+                    JobSourceClassificationPath,
+                    JobSourceClassificationPath.job_id == columns.job_id,
+                ).join(
+                    JobSourceClassificationPathNode,
+                    JobSourceClassificationPathNode.path_id == JobSourceClassificationPath.id,
                 )
             elif dimension == "company_industries":
-                # ADR-0012: exclude recruitment agencies so staffing industry never leaks onto client jobs.
-                query = (
-                    self.db.query(
-                        literal(dimension),
-                        ce_tbl.c.primary_industry_code,
-                        func.count(func.distinct(candidate.c.job_id)),
-                    )
-                    .select_from(Job)
-                    .join(candidate, candidate.c.job_id == Job.id)
-                    .join(Company, Company.id == Job.company_id)
-                    .join(ce_tbl, ce_tbl.c.id == Company.canonical_employer_id)
-                    .filter(
-                        ce_tbl.c.primary_industry_code.is_not(None),
-                        func.coalesce(ce_tbl.c.employer_kind, "direct") != "agency",
-                    )
-                    .group_by(ce_tbl.c.primary_industry_code)
-                )
-            else:  # employer_kinds
-                if has_canonical:
-                    kind_expr = case(
-                        (ce_tbl.c.employer_kind == "agency", literal("agency")),
-                        else_=literal("direct"),
-                    )
-                    query = (
-                        self.db.query(
-                            literal(dimension),
-                            kind_expr,
-                            func.count(func.distinct(candidate.c.job_id)),
-                        )
-                        .select_from(Job)
-                        .join(candidate, candidate.c.job_id == Job.id)
-                        .join(Company, Company.id == Job.company_id)
-                        .outerjoin(ce_tbl, ce_tbl.c.id == Company.canonical_employer_id)
-                        .group_by(kind_expr)
-                    )
-                else:
-                    query = (
-                        self.db.query(
-                            literal(dimension),
-                            literal("direct"),
-                            func.count(func.distinct(candidate.c.job_id)),
-                        )
-                        .select_from(Job)
-                        .join(candidate, candidate.c.job_id == Job.id)
-                    )
-            branches.append(query.statement)
-        counts: dict[str, dict[str, int]] = {
-            dimension: {} for dimension in _FACET_DIMENSIONS
-        }
-        if branches:
-            for dimension, identity, count in self.db.execute(union_all(*branches)):
-                if identity is not None:
-                    counts[dimension][str(identity)] = int(count or 0)
+                # Agencies cannot transfer their staffing industry to a client Job.
+                branch = branch.where(columns.employer_kind != "agency", identity.is_not(None))
+            branches.append(branch)
+
+        counts = {dimension: {} for dimension in _FACET_DIMENSIONS}
+        for dimension, identity, count in self.db.execute(union_all(*branches)):
+            if identity is not None:
+                counts[dimension][str(identity)] = int(count or 0)
         return counts
 
     def _candidate_job_ids(

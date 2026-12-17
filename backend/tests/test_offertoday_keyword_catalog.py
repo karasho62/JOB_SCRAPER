@@ -281,6 +281,9 @@ def test_completed_execution_updates_runtime_evidence_without_catalog_identity(
     catalog_db.add(entry)
     catalog_db.commit()
     run_at = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
+    catalog = OfferTodayKeywordCatalog(catalog_db)
+    authored = catalog.catalog_updated_at()
+    original_fingerprint = catalog.catalog_fingerprint()
 
     updated = OfferTodayKeywordCatalog(
         catalog_db
@@ -298,6 +301,17 @@ def test_completed_execution_updates_runtime_evidence_without_catalog_identity(
     assert entry.last_run_at == run_at
     assert entry.keyword == "Java"
     assert entry.enabled is True
+    assert catalog.catalog_updated_at() == authored
+    assert catalog.catalog_fingerprint() == original_fingerprint
+    assert not catalog.record_completed_execution_evidence(
+        classification_id="offertoday:118000", normalized_keyword="java",
+        newly_contributed_job_ids=99, duplicate_rate=0.1, run_at=run_at.replace(hour=11),
+    )
+    assert entry.last_new_job_ids == 12
+    entry.notes = "operator edit"
+    catalog_db.flush()
+    assert catalog.catalog_updated_at() > authored
+    assert catalog.catalog_fingerprint() != original_fingerprint
 
 
 def test_csv_round_trip_preserves_authored_rows(catalog_db):
@@ -325,3 +339,35 @@ def test_csv_round_trip_preserves_authored_rows(catalog_db):
     assert preview.valid
     assert [item["action"] for item in preview.diff] == ["unchanged"]
     assert preview.resulting_enabled_counts == {"offertoday:118000": 0}
+
+
+def test_snapshot_includes_empty_packs_and_historical_entries_but_only_runs_active_terms(catalog_db):
+    from app.source_classifications.domain import payload_fingerprint
+
+    active = _classification(catalog_db)
+    _classification(catalog_db, identity="offertoday:119000")
+    inactive = _classification(catalog_db, identity="offertoday:120000", active=False)
+    rows = [(active, "C++", True), (active, "Rust", False), (inactive, "分析", True)]
+    authored = []
+    for owner, word, enabled in rows:
+        authored.append(dict(
+            classification_id=owner.classification_id, keyword=word,
+            normalized_keyword=word.casefold(), enabled=enabled, notes="keep",
+        ))
+        catalog_db.add(OfferTodayKeywordEntry(
+            source_classification_id=owner.id, keyword=word, normalized_keyword=word.casefold(),
+            enabled=enabled, notes="keep", created_by="qa", updated_by="qa",
+        ))
+    catalog_db.commit()
+    catalog = OfferTodayKeywordCatalog(catalog_db)
+    snapshot = catalog.snapshot(include_evidence=True)
+    assert snapshot.enabled == {
+        "offertoday:118000": (("C++", "c++"),), "offertoday:119000": (),
+    }
+    expected = payload_fingerprint({
+        "active_top_level_classification_ids": ["offertoday:118000", "offertoday:119000"],
+        "entries": authored,
+    })
+    assert snapshot.fingerprint == expected == catalog.catalog_fingerprint(for_update=True)
+    assert snapshot.updated_at == catalog.catalog_updated_at()
+    assert [row["keyword"] for row in snapshot.items] == ["C++", "Rust", "分析"]

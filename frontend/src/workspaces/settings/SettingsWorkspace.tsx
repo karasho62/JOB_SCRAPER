@@ -54,7 +54,10 @@ export function SettingsWorkspace({
       </header>
 
       <Tabs value={section} onValueChange={handleSectionChange}>
-        <TabsList aria-label="Settings sections">
+        <TabsList
+          aria-label="Settings sections"
+          className="grid w-full auto-rows-fr grid-cols-2 items-stretch lg:inline-flex lg:w-fit"
+        >
           <TabsTrigger value="llm">LLM Providers</TabsTrigger>
           <TabsTrigger value="proxy">Proxy Policy</TabsTrigger>
           <TabsTrigger value="search">Search &amp; Orchestration</TabsTrigger>

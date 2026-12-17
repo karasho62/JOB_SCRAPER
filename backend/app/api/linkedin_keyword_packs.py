@@ -50,16 +50,16 @@ def _http_error(exc: LinkedInKeywordCatalogError) -> HTTPException:
 def list_linkedin_keyword_packs(
     db: Session = DB_SESSION,
 ) -> LinkedInKeywordPackListV1:
-    catalog = LinkedInKeywordCatalog(db)
+    snapshot = LinkedInKeywordCatalog(db).snapshot(include_evidence=True)
     items = tuple(
-        LinkedInKeywordEntryV1.model_validate(item) for item in catalog.list_entries()
+        LinkedInKeywordEntryV1.model_validate(item) for item in snapshot.items
     )
     enabled_counts = Counter(item.classification_id for item in items if item.enabled)
     return LinkedInKeywordPackListV1(
         items=items,
         enabled_counts=dict(sorted(enabled_counts.items())),
-        catalog_fingerprint=catalog.catalog_fingerprint(),
-        catalog_updated_at=catalog.catalog_updated_at(),
+        catalog_fingerprint=snapshot.fingerprint,
+        catalog_updated_at=snapshot.updated_at,
     )
 
 

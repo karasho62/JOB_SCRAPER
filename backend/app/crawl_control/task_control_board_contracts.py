@@ -59,6 +59,8 @@ class ListingWorkloadProjectionV1(FrozenContract):
     estimated_max_pages: int = Field(ge=1)
     run_page_cap: int = Field(ge=1)
     pages_requested: int = Field(ge=0)
+    page_attempts: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    pages_succeeded: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def validate_workload_math(self) -> ListingWorkloadProjectionV1:
@@ -204,6 +206,7 @@ class CrawlTaskIssueProjectionV1(FrozenContract):
 
 class ManualActionGuidanceProjectionV1(FrozenContract):
     source_site: SourceSite
+    retry_after_utc: datetime | None = None
     action_type: str | None = Field(default=None, max_length=100)
     classification: str | None = Field(default=None, max_length=100)
     stage: str | None = Field(default=None, max_length=100)
@@ -318,6 +321,9 @@ class TaskControlBoardProjectionV2(FrozenContract):
 
 class CrawlTaskDetailProjectionV1(FrozenContract):
     run: CrawlControlRunProjectionV1
+    latest_event_sequence: int | None = Field(default=None, ge=0)
+    prefect_flow_run_id: str | None = None
+    prefect_ui_url: str | None = None
     persisted_status: str = Field(min_length=1, max_length=64)
     operator_state: str | None = Field(default=None, max_length=100)
     queued_at: datetime

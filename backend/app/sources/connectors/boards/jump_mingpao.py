@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 import re
 from typing import Any
 from urllib.parse import urlencode
+from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -23,6 +26,7 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 JUMP_BASE_URL = "https://jump.mingpao.com"
 JUMP_SEARCH_URL = f"{JUMP_BASE_URL}/job/search/Jobs"
@@ -39,6 +43,9 @@ JUMP_HK_CATEGORIES: tuple[tuple[str, str, str | None], ...] = (
     ("government_public", "Government & Public Sector", "Officer"),
 )
 
+_JUMP_JOB_PATH_RE = re.compile(
+    r"/job/detail/(?:Jobs/)?(?:\d+/([A-Za-z0-9_-]{3,40})(?:/|$)|(\d+)(?:/|$))", re.I,
+)
 _JUMP_SEGMENT_CODE_RE = re.compile(
     r"/job/detail/Jobs/\d+/([A-Za-z0-9_-]{3,40})(?:/|$|\?)",
     re.IGNORECASE,
@@ -96,7 +103,7 @@ def parse_jump_mingpao_listing_html(
     seen_ids: set[str] = set()
 
     # 1. Structured JSON-LD JobPosting items if embedded on listing page.
-    for posting in extract_json_ld_job_postings(raw_html):
+    for posting in extract_json_ld_job_postings(soup):
         url = clean_text(posting.get("url")) or ""
         title = clean_text(posting.get("title")) or ""
         if not title:
@@ -249,6 +256,7 @@ def parse_jump_mingpao_listing_html(
         cards=cards,
         has_more=has_more,
         next_page=next_page_num if has_more else None,
+        observed_page=active_page,
     )
 
 
@@ -265,10 +273,13 @@ def parse_jump_mingpao_detail_html(
     )
     fallback_title = clean_text(card.get("title")) or ""
 
-    postings = extract_json_ld_job_postings(raw_html)
-    if postings:
+    posting = select_detail_posting(
+        raw_html, card=card, source_url=source_url,
+        url_pattern=_JUMP_JOB_PATH_RE,
+    )
+    if posting:
         detail = parse_json_ld_to_detail(
-            postings[0],
+            posting,
             fallback_id=fallback_id,
             fallback_url=source_url,
             fallback_title=fallback_title,
@@ -415,7 +426,9 @@ class JumpMingPaoConnector(BaseSourceConnector):
     source_site = "jump_mingpao"
 
     def __init__(self) -> None:
-        self._last_page_ids_by_target: dict[str, tuple[str, ...]] = {}
+        self._last_page: WeakKeyDictionary[
+            httpx.AsyncClient, tuple[str, int, tuple[str, ...]]
+        ] = WeakKeyDictionary()
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -464,81 +477,56 @@ class JumpMingPaoConnector(BaseSourceConnector):
         page_num = max(1, int(page))
         wait_selector = "a[href*='/job/detail/']"
 
-        url = self._build_listing_url(target, page_num)
-        raw_html, _final_url = await self.get_html(
-            client,
-            url,
-            browser_runner=browser_runner,
-            wait_selector=wait_selector,
-        )
-        result = parse_jump_mingpao_listing_html(
-            raw_html,
-            base_url=JUMP_BASE_URL,
-            page=page_num,
-            classification_id=classification_id,
-            classification_name=classification_name,
-        )
+        base_url = self._build_listing_url(target, 1)
+        click = getattr(browser_runner, "click_pagination_item", None)
 
-        target_cache = getattr(self, "_last_page_ids_by_target", None)
-        if target_cache is None:
-            target_cache = {}
-            self._last_page_ids_by_target = target_cache
-        target_key = f"{classification_id}:{str(target.get('search_term') or '').strip()}"
-
-        if page_num == 1:
-            if result.cards:
-                target_cache[target_key] = tuple(card.source_job_id for card in result.cards)
-            return result
-
-        current_ids = tuple(card.source_job_id for card in result.cards)
-        prev_ids = target_cache.get(target_key)
-        is_repeated = bool(
-            current_ids
-            and prev_ids
-            and (current_ids == prev_ids or current_ids[0] == prev_ids[0])
-        )
-        if (
-            is_repeated
-            and browser_runner is not None
-            and hasattr(browser_runner, "click_pagination_item")
-        ):
-            click_result = await browser_runner.click_pagination_item(
-                base_url=self._build_listing_url(target, 1),
+        async def click_page():
+            return await click(
+                base_url=base_url,
                 item_selectors=(
-                    ".pagination li a",
-                    ".pagination a",
-                    "a.next",
-                    "li.next a",
+                    ".pagination li a", ".pagination a", "a.next", "li.next a",
                     "a[aria-label*='Next']",
                 ),
                 target_page=page_num,
                 wait_selector=wait_selector,
             )
-            if click_result is not None:
-                result = parse_jump_mingpao_listing_html(
-                    click_result.html,
-                    base_url=JUMP_BASE_URL,
-                    page=page_num,
-                    classification_id=classification_id,
-                    classification_name=classification_name,
-                )
-                current_ids = tuple(card.source_job_id for card in result.cards)
-                is_repeated = bool(
-                    current_ids
-                    and prev_ids
-                    and (current_ids == prev_ids or current_ids[0] == prev_ids[0])
-                )
 
-        if is_repeated:
-            return ListingPageResult(
-                cards=result.cards,
-                has_more=False,
-                next_page=None,
-                total_count=result.total_count,
+        def parse(html: str) -> ListingPageResult:
+            return parse_jump_mingpao_listing_html(
+                html, base_url=JUMP_BASE_URL, page=page_num,
+                classification_id=classification_id, classification_name=classification_name,
             )
 
-        if current_ids:
-            target_cache[target_key] = current_ids
+        # After a confirmed JS-only fallback, a fresh direct URL can silently
+        # return page 1 again, even though the previous page was page 2.
+        can_continue = getattr(browser_runner, "can_continue_pagination", None)
+        clicked = None
+        if page_num > 1 and click and can_continue and can_continue(base_url, page_num):
+            clicked = await click_page()
+        if clicked is None:
+            raw_html, _ = await self.get_html(
+                client, self._build_listing_url(target, page_num),
+                browser_runner=browser_runner, wait_selector=wait_selector,
+            )
+        else:
+            raw_html = clicked.html
+        result = await run_worker_io(parse, raw_html)
+        target_key = f"{classification_id}:{base_url}"
+        previous = self._last_page.get(client)
+        # Retried requests and concurrent workers may share a target, not a cursor.
+        prev_ids = previous[2] if previous and previous[:2] == (target_key, page_num - 1) else None
+        current_ids = tuple(card.source_job_id for card in result.cards)
+        stale = result.observed_page is not None and result.observed_page < page_num
+        if page_num > 1 and clicked is None and click and (stale or current_ids == prev_ids):
+            clicked = await click_page()
+            if clicked is not None:
+                result = await run_worker_io(parse, clicked.html)
+                current_ids = tuple(card.source_job_id for card in result.cards)
+
+        result.require_page(self.source_site, page_num)
+        if current_ids and current_ids == prev_ids:
+            return replace(result, has_more=False, next_page=None)
+        self._last_page[client] = (target_key, page_num, current_ids)
         return result
 
     async def fetch_job_detail(
@@ -559,7 +547,8 @@ class JumpMingPaoConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector="h1, .job-description, script[type='application/ld+json']",
         )
-        return parse_jump_mingpao_detail_html(
+        return await run_worker_io(
+            parse_jump_mingpao_detail_html,
             raw_html,
             source_url=final_url or source_url,
             fallback_card=card,

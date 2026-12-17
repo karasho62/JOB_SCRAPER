@@ -684,6 +684,9 @@ def test_scraper_pacing_service_rejects_empty_source_and_recovers_integrity_erro
     )
     sqlite_db.add(seeded)
     sqlite_db.commit()
+    # Simulate a competing transaction. The row exists in the database but
+    # this session should not already hold an object with that primary key.
+    sqlite_db.expunge(seeded)
 
     recovered = service._get_or_create("jobsdb", None)
     assert recovered.source_site == "jobsdb"

@@ -147,7 +147,7 @@ Previously generated Job Intelligence whose supporting Job facts have since chan
 _Avoid_: Current enrichment, failed enrichment
 
 **Company Enrichment Run Limit**:
-The operator-requested maximum number of eligible Companies frozen into one Company-description run. It controls run scope, not execution concurrency.
+The maximum number of eligible employers the operator selects for one Company-description run. Each Canonical Employer counts once across its linked Source Companies. An unlinked Company counts individually. The run freezes the selected identities before processing begins.
 _Avoid_: Concurrency, page size, global maximum
 
 **Employment Type**:

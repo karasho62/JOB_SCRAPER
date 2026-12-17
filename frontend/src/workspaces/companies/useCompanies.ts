@@ -1,3 +1,4 @@
+import { fetchCurrentEnrichmentRun, resourceKeys } from '@/api/workspaceQueries';
 import { useEffect, useRef } from 'react';
 import {
   keepPreviousData,
@@ -29,13 +30,13 @@ export const DEFAULT_ENRICHMENT_POLL_INTERVAL_MS = 2500;
 
 export const companiesKeys = {
   all: ['companies'] as const,
-  lists: () => ['companies', 'list'] as const,
+  lists: resourceKeys.companyLists,
   list: (params: CompaniesDirectoryQueryParams) =>
-    ['companies', 'list', params] as const,
+    [...resourceKeys.companyLists(), params] as const,
   details: () => ['companies', 'detail'] as const,
   detail: (companyId: string) => ['companies', 'detail', companyId] as const,
   industries: () => ['companies', 'industries'] as const,
-  currentRun: () => ['companies', 'enrichment-run', 'current'] as const,
+  currentRun: resourceKeys.companyCurrentRun,
 };
 
 export function isActiveEnrichmentRun(
@@ -123,30 +124,6 @@ async function fetchCompanyIndustries(
       throw error;
     }
     return [...DEFAULT_INDUSTRY_CATALOG];
-  }
-}
-
-async function fetchCurrentEnrichmentRun(
-  signal?: AbortSignal,
-): Promise<CompanyEnrichmentRun | null> {
-  try {
-    const payload = (await apiFetchJson(
-      apiPath('/companies/enrichment-runs/current'),
-      { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-    )) as CompanyEnrichmentRun | null;
-    if (!payload || typeof payload !== 'object' || !payload.id) {
-      return null;
-    }
-    return payload;
-  } catch (error) {
-    const status =
-      error && typeof error === 'object' && 'status' in error
-        ? Number((error as { status?: unknown }).status)
-        : null;
-    if (status === 404) {
-      return null;
-    }
-    throw error;
   }
 }
 
@@ -454,6 +431,9 @@ export function useUpdateCompanyClassificationMutation(
         (previous) => (previous ? patchRecord(previous) : previous),
       );
 
+      // A classification change can move the employer between filtered pages.
+      void queryClient.invalidateQueries({ queryKey: companiesKeys.lists() });
+      void queryClient.invalidateQueries({ queryKey: ['jobs', 'filters-meta'] });
       void queryClient.invalidateQueries({ queryKey: ['jobs', 'search'] });
       void queryClient.invalidateQueries({ queryKey: ['jobs', 'detail'] });
       void queryClient.invalidateQueries({ queryKey: ['overview', 'facets'] });

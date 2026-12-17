@@ -1,3 +1,10 @@
+import {
+  fetchAiOverview,
+  fetchCurrentEnrichmentRun,
+  fetchLeadPage,
+  invalidateJobCatalog,
+  resourceKeys,
+} from '@/api/workspaceQueries';
 import * as React from 'react';
 import {
   keepPreviousData,
@@ -70,18 +77,17 @@ export function resolveAiPollInterval(
 
 export const aiLeadsKeys = {
   all: ['ai-leads'] as const,
-  overview: () => ['ai-leads', 'overview'] as const,
+  overview: resourceKeys.aiOverview,
   pendingFilters: () => ['ai-leads', 'pending-filters'] as const,
   jobRuns: () => ['ai-leads', 'job-runs'] as const,
   jobRunItems: (runId: string, status?: string) =>
     ['ai-leads', 'job-run-items', runId, status ?? 'all'] as const,
   capabilities: () => CAPABILITIES_QUERY_KEY,
-  companyCurrentRun: () => ['ai-leads', 'company-run', 'current'] as const,
+  companyCurrentRun: resourceKeys.companyCurrentRun,
   companyRunItems: (runId: string) =>
     ['ai-leads', 'company-run-items', runId] as const,
-  leads: (status: LeadStatus, page: number, pageSize: number) =>
-    ['ai-leads', 'leads', status, page, pageSize] as const,
-  leadsRoot: () => ['ai-leads', 'leads'] as const,
+  leads: resourceKeys.leads,
+  leadsRoot: resourceKeys.leadsRoot,
   leadProviders: () => ['ai-leads', 'lead-providers'] as const,
   socialBrowserSession: () => ['ai-leads', 'social-browser-session'] as const,
   socialCaptureConfig: () => ['ai-leads', 'social-capture-config'] as const,
@@ -132,12 +138,7 @@ export function useAiOverviewQuery(options?: {
 
   return useQuery<AiOverviewResponse>({
     queryKey: aiLeadsKeys.overview(),
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(
-        apiPath('/ai/overview?include_excluded_job_ids=false'),
-        { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as AiOverviewResponse;
-    },
+    queryFn: ({ signal }) => fetchAiOverview(signal),
     refetchInterval: (query) => {
       const activeCount = Number(query.state.data?.active_runs ?? 0);
       const isActive = activeCount > 0 || Boolean(options?.hasActiveRuns);
@@ -363,27 +364,7 @@ export function useCurrentCompanyRunQuery(options?: {
 
   return useQuery<CompanyEnrichmentRunRecord | null>({
     queryKey: aiLeadsKeys.companyCurrentRun(),
-    queryFn: async ({ signal }) => {
-      try {
-        const payload = (await apiFetchJson(
-          apiPath('/companies/enrichment-runs/current'),
-          { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-        )) as CompanyEnrichmentRunRecord | null;
-        if (!payload || typeof payload !== 'object' || !payload.id) {
-          return null;
-        }
-        return payload;
-      } catch (error) {
-        const status =
-          error && typeof error === 'object' && 'status' in error
-            ? Number((error as { status?: unknown }).status)
-            : null;
-        if (status === 404) {
-          return null;
-        }
-        throw error;
-      }
-    },
+    queryFn: ({ signal }) => fetchCurrentEnrichmentRun(signal),
     refetchInterval: (query) =>
       resolveAiPollInterval(
         isActiveCompanyRun(query.state.data),
@@ -475,32 +456,7 @@ export function useLeadsQuery(params: {
 
   return useQuery<LeadListResponse>({
     queryKey: aiLeadsKeys.leads(params.status, page, pageSize),
-    queryFn: async ({ signal }) => {
-      const searchParams = new URLSearchParams({
-        status: params.status,
-        page: String(page),
-        page_size: String(pageSize),
-      });
-      const payload = (await apiFetchJson(
-        apiPath(`/leads?${searchParams.toString()}`),
-        { signal },
-      )) as LeadListResponse | null;
-      return {
-        items: Array.isArray(payload?.items) ? payload.items : [],
-        total: typeof payload?.total === 'number' ? payload.total : 0,
-        page: typeof payload?.page === 'number' ? payload.page : page,
-        page_size:
-          typeof payload?.page_size === 'number' ? payload.page_size : pageSize,
-        counts_by_status: payload?.counts_by_status ?? {
-          pending_review: 0,
-          promoted: 0,
-          dismissed: 0,
-        },
-        auto_promote_high_confidence_leads: Boolean(
-          payload?.auto_promote_high_confidence_leads ?? false,
-        ),
-      };
-    },
+    queryFn: ({ signal }) => fetchLeadPage(params.status, page, pageSize, signal),
     placeholderData: keepPreviousData,
     retry: false,
   });
@@ -654,6 +610,7 @@ export function usePromoteLeadMutation() {
       )) as LeadPromoteResponse;
     },
     onSuccess: () => {
+      invalidateJobCatalog(queryClient);
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.leadsRoot() });
       void queryClient.invalidateQueries({
         queryKey: aiLeadsKeys.socialCaptureRuns(),

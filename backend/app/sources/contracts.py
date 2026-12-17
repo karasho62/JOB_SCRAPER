@@ -756,7 +756,7 @@ def build_generic_canonical_job(
         raw_data["source_classification_name"] = classification_name
     if spec is not None and spec.is_agency and spec.canonical_agency_name:
         raw_data["company_name"] = spec.canonical_agency_name
-        raw_data.setdefault("source_company_id", "agency")
+        raw_data["source_company_id"] = "agency"
         # ADR-0012: agency sources never overwrite company.industry with client sector.
         raw_data.pop("source_industry_label", None)
 

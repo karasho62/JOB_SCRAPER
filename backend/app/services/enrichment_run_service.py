@@ -6,9 +6,11 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Dict, Iterable, List, Optional, TypedDict
 
-from sqlalchemy import String, and_, case, cast, func, inspect as sa_inspect, or_, text, true
+from sqlalchemy import String, and_, case, cast, func, or_, text, true
 from sqlalchemy.orm import Session, aliased, defer
 
+from app.ai.llm_client import safe_llm_error_message
+from app.database import runtime_table_names
 from app.job_intelligence.enrichment_evidence import (
     JobEnrichmentEvidence,
     MANUAL_ORIGIN,
@@ -33,10 +35,12 @@ from app.search.meilisearch_service import (
 )
 from app.search.posted_date_filters import apply_posted_date_filters
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
-from app.utils.async_work import await_owned, run_sync_step
-from app.utils.time import utc_now
+from app.services.enrichment_dispatch import request_job_enrichment
+from app.utils.async_work import gather_workers, run_sync_step
+from app.utils.db_transactions import after_commit_once, release_implicit_read
+from app.utils.time import utc_now_naive
 from app.workers.event_types import INGEST_ITEM_SETTLED_EVENT_TYPE
-from app.workflows.prefect_runtime import PrefectOrchestrator
+from app.workflows.prefect_runtime import PREFECT_TERMINAL_STATES, PrefectOrchestrator
 
 ACTIVE_RUN_STATUSES = ("pending", "running", "stopping")
 TERMINAL_RUN_STATUSES = (
@@ -48,9 +52,7 @@ TERMINAL_RUN_STATUSES = (
 )
 RESERVED_RUN_STATUSES = ("waiting", *ACTIVE_RUN_STATUSES)
 ACTIVE_SLOT_LOCK_KEY = "job_scraper:enrichment_run:active_slot"
-TERMINAL_PREFECT_FLOW_STATES = frozenset(
-    {"CANCELLED", "CRASHED", "FAILED", "COMPLETED", "NOT_FOUND"}
-)
+TERMINAL_PREFECT_FLOW_STATES = PREFECT_TERMINAL_STATES | {"NOT_FOUND"}
 
 logger = logging.getLogger(__name__)
 
@@ -240,9 +242,7 @@ class EnrichmentRunService:
         self.prefect_orchestrator = prefect_orchestrator or PrefectOrchestrator()
 
     def _has_social_post_evidence_table(self) -> bool:
-        return sa_inspect(self.db.connection()).has_table(
-            SocialPostJobEvidence.__tablename__
-        )
+        return SocialPostJobEvidence.__tablename__ in runtime_table_names(self.db)
 
     def _query_corpus_jobs(self, *entities):
         # Evidence tables have at most one row per Job. Joining them preserves
@@ -378,7 +378,9 @@ class EnrichmentRunService:
     def reconcile_terminal_stopping_runs(self) -> int:
         """Settle orphaned 'stopping' runs whose Prefect flow run has already terminated."""
         try:
-            with self.db.begin_nested():
+            if not release_implicit_read(self.db):
+                return 0
+            with self.db.begin():
                 stopping_rows = (
                     self.db.query(EnrichmentRun.id, EnrichmentRun.prefect_flow_run_id)
                     .filter(EnrichmentRun.status == "stopping")
@@ -396,7 +398,12 @@ class EnrichmentRunService:
             try:
                 run = (
                     self.db.query(EnrichmentRun)
-                    .filter(EnrichmentRun.id == run_id)
+                    .filter(
+                        EnrichmentRun.id == run_id,
+                        EnrichmentRun.prefect_flow_run_id == flow_run_id,
+                        EnrichmentRun.status == "stopping",
+                    )
+                    .populate_existing()
                     .with_for_update()
                     .one_or_none()
                 )
@@ -415,17 +422,10 @@ class EnrichmentRunService:
         return settled
 
     def _require_active_slot(self) -> None:
+        # A remote status check must not hold the global scheduling lock.
+        self.reconcile_terminal_stopping_runs()
         self._acquire_active_slot_lock()
-        active_run = self.get_active_run()
-        if (
-            active_run is not None
-            and active_run.status == "stopping"
-            and self._is_prefect_flow_terminal(
-                getattr(active_run, "prefect_flow_run_id", None)
-            )
-        ):
-            self._finalize_stopping_run(active_run, error_message="Stopped by operator")
-            active_run = self.get_active_run()
+        active_run = self.get_active_run(include_job_ids=False)
         if active_run is not None:
             raise ActiveEnrichmentRunError(active_run.id)
 
@@ -803,7 +803,7 @@ class EnrichmentRunService:
         ):
             effective_status = "completed_with_exclusions"
         completed_at = (
-            utc_now() if effective_status == "completed_with_exclusions" else None
+            utc_now_naive() if effective_status == "completed_with_exclusions" else None
         )
         run = EnrichmentRun(
             source_type=source_type,
@@ -956,29 +956,10 @@ class EnrichmentRunService:
     def request_run_execution(
         self, run_id: str, *, source_service: str = "ai-api"
     ) -> bool:
-        """Trigger Prefect job enrichment one-way for a pending EnrichmentRun."""
-        _ = source_service
-        run = (
-            self.db.query(EnrichmentRun)
-            .filter(EnrichmentRun.id == run_id)
-            .with_for_update()
-            .one_or_none()
+        """Request a pending run, waiting for the outer commit on automatic promotion."""
+        return request_job_enrichment(
+            self.db, run_id, self.prefect_orchestrator.trigger_job_enrichment_flow,
         )
-        if run is None or run.status != "pending":
-            return False
-
-        if getattr(run, "prefect_flow_run_id", None):
-            return False
-
-        execution_mode = getattr(run, "execution_mode", "interactive") or "interactive"
-        trigger_result = self.prefect_orchestrator.trigger_job_enrichment_flow(
-            run.id,
-            execution_mode=execution_mode,
-        )
-        if trigger_result.flow_run_id and hasattr(run, "prefect_flow_run_id"):
-            run.prefect_flow_run_id = trigger_result.flow_run_id
-            self.db.flush()
-        return bool(trigger_result.triggered)
 
     def request_ready_pending_runs(
         self, *, source_service: str = "enrichment-worker"
@@ -1131,22 +1112,22 @@ class EnrichmentRunService:
             query = query.options(defer(EnrichmentRun.job_ids, raiseload=True))
         return query.first()
 
-    def claim_run(self, run_id: str) -> Optional[EnrichmentRun]:
-        run = (
-            self.db.query(EnrichmentRun)
-            .filter(EnrichmentRun.id == run_id)
-            .with_for_update()
-            .one_or_none()
-        )
+    def _claim_pending(self, run_id: str) -> Optional[EnrichmentRun]:
+        run = self._lock_run(run_id)
         if run is None or run.status != "pending":
             return None
 
-        now = utc_now()
         run.status = "running"
-        run.started_at = run.started_at or now
+        run.started_at = run.started_at or utc_now_naive()
         run.completed_at = None
         run.error_message = None
         run.current_job_title = None
+        return run
+
+    def claim_run(self, run_id: str) -> Optional[EnrichmentRun]:
+        run = self._claim_pending(run_id)
+        if run is None:
+            return None
         self.db.commit()
         self.db.refresh(run)
         return run
@@ -1223,6 +1204,7 @@ class EnrichmentRunService:
         """List items for a run, optionally filtered by item status."""
         query = (
             self.db.query(EnrichmentRunItem)
+            .populate_existing()
             .filter(EnrichmentRunItem.run_id == run_id)
             .order_by(
                 EnrichmentRunItem.position.asc(),
@@ -1310,7 +1292,7 @@ class EnrichmentRunService:
         self, run_id: str, error_message: str
     ) -> Optional[EnrichmentRun]:
         """Persist a terminal failure state for a run when orchestration aborts."""
-        run = self.get_run(run_id)
+        run = self._lock_run(run_id)
         if run is None:
             return None
         if run.status == "stopping":
@@ -1322,7 +1304,7 @@ class EnrichmentRunService:
         completed_items = 0
         failed_items = 0
         excluded_items = 0
-        timestamp = utc_now()
+        timestamp = utc_now_naive()
         latest_failure_timestamp = timestamp
         running_items = [item for item in items if item.status == "running"]
         pending_items = [item for item in items if item.status == "pending"]
@@ -1383,108 +1365,82 @@ class EnrichmentRunService:
         self.db.flush()
         return run
 
-    def cancel_run(self, run_id: str, error_message: str) -> Optional[EnrichmentRun]:
-        """Cancel an unclaimed run without converting its items into failed jobs."""
-        run = self.get_run(run_id)
-        if run is None:
-            return None
-
-        items = self.list_run_items(run_id)
-        timestamp = utc_now()
-        completed_items = 0
-        failed_items = 0
-        cancelled_items = 0
-        excluded_items = 0
-
-        for item in items:
-            if item.status == "completed":
-                completed_items += 1
-                continue
-            if item.status == "failed":
-                failed_items += 1
-                continue
-            if item.status == "excluded":
-                excluded_items += 1
-                continue
-
-            item.status = "cancelled"
-            item.error_message = error_message
-            if item.started_at is None:
-                item.started_at = timestamp
-            item.completed_at = timestamp
-            cancelled_items += 1
-
-        run.status = "cancelled"
-        run.pending_items = 0
-        run.completed_items = completed_items
-        run.failed_items = failed_items
-        run.cancelled_items = cancelled_items
-        run.excluded_items = excluded_items
-        if run.started_at is None:
-            run.started_at = timestamp
-        run.completed_at = timestamp
-        run.current_job_title = None
-        run.error_message = error_message
-        self._sync_linked_crawl_job_ai_metrics(run)
-        self.db.flush()
-        self.promote_next_ready_waiting_run()
-        self.db.flush()
-        return run
-
-    def request_stop(self, run_id: str) -> Optional[EnrichmentRun]:
-        run = (
+    def _lock_run(self, run_id: str) -> Optional[EnrichmentRun]:
+        return (
             self.db.query(EnrichmentRun)
             .filter(EnrichmentRun.id == run_id)
+            .populate_existing()
             .with_for_update()
             .one_or_none()
         )
+
+    def cancel_run(self, run_id: str, error_message: str) -> Optional[EnrichmentRun]:
+        """Cancel an unclaimed run without converting its items into failed jobs."""
+        run = self._lock_run(run_id)
         if run is None or run.status in TERMINAL_RUN_STATUSES:
             return run
-        flow_run_id = getattr(run, "prefect_flow_run_id", None)
-        if run.status in {"waiting", "pending"}:
-            if flow_run_id:
-                self.prefect_orchestrator.cancel_flow_run(
-                    flow_run_id,
-                    message="Stopped by operator",
+        return self._finalize_stopping_run(run, error_message=error_message)
+
+    def _stop_snapshot(self, run_id: str):
+        with self.db.begin():
+            return (
+                self.db.query(
+                    EnrichmentRun.status, EnrichmentRun.prefect_flow_run_id,
+                    EnrichmentRun.provider_batch_id,
                 )
-            return self.cancel_run(run.id, "Stopped by operator")
-        if run.status == "running":
-            execution_mode = (
-                getattr(run, "execution_mode", "interactive") or "interactive"
+                .filter(EnrichmentRun.id == run_id)
+                .one_or_none()
             )
-            provider_batch_id = getattr(run, "provider_batch_id", None)
-            if execution_mode == "batch" and provider_batch_id:
-                return self.cancel_run(run.id, "Stopped by operator")
-            run.status = "stopping"
-            run.stop_requested_at = utc_now()
-            run.error_message = (
-                "Stop requested by operator; in-flight items are finishing"
-            )
-            self.db.flush()
-            if flow_run_id and self._is_prefect_flow_terminal(flow_run_id):
-                return self._finalize_stopping_run(
-                    run, error_message="Stopped by operator"
-                )
-            return run
-        if run.status == "stopping":
-            if not flow_run_id or self._is_prefect_flow_terminal(flow_run_id):
-                return self._finalize_stopping_run(
-                    run, error_message="Stopped by operator"
-                )
-            cancelled_sent = self.prefect_orchestrator.cancel_flow_run(
-                flow_run_id,
-                message="Force-stopped by operator",
-            )
-            if not cancelled_sent:
-                state_type = self._get_prefect_flow_state_type(flow_run_id)
-                if state_type in TERMINAL_PREFECT_FLOW_STATES or state_type is None:
-                    return self._finalize_stopping_run(
-                        run, error_message="Stopped by operator"
+
+    def request_stop(self, run_id: str) -> Optional[EnrichmentRun]:
+        """Stop cooperatively first. Never free a worker on an ambiguous reply."""
+        snapshot = self._stop_snapshot(run_id) if release_implicit_read(self.db) else None
+        terminal = sent = False
+        if (
+            snapshot and snapshot.prefect_flow_run_id
+            and snapshot.status in ("running", "stopping") and not snapshot.provider_batch_id
+        ):
+            flow_id = snapshot.prefect_flow_run_id
+            terminal = self._is_prefect_flow_terminal(flow_id)
+            if not terminal and snapshot.status == "stopping" and self._stop_snapshot(run_id) == snapshot:
+                try:
+                    sent = self.prefect_orchestrator.cancel_flow_run(
+                        flow_id, message="Force-stopped by operator",
                     )
+                except Exception:
+                    logger.warning("Could not confirm Prefect cancellation for run %s", run_id)
+                if not sent:
+                    terminal = self._is_prefect_flow_terminal(flow_id)
+
+        run = self._lock_run(run_id)
+        if run is None or run.status in TERMINAL_RUN_STATUSES:
+            return run
+        flow_id = run.prefect_flow_run_id
+        if snapshot and (run.status, flow_id, run.provider_batch_id) != tuple(snapshot):
+            # Another stop, claim or replacement won the race during Prefect I/O.
+            return run
+        if run.status in {"waiting", "pending"}:
+            if flow_id:
+                orchestrator = self.prefect_orchestrator
+                after_commit_once(
+                    self.db, ("cancel", flow_id),
+                    lambda: orchestrator.cancel_flow_run(flow_id, message="Stopped by operator"),
+                )
+            return self._finalize_stopping_run(run)
+        if run.execution_mode == "batch" and run.provider_batch_id:
+            return self._finalize_stopping_run(run)
+        if run.status == "running":
+            run.status = "stopping"
+            run.stop_requested_at = utc_now_naive()
+            run.error_message = "Stop requested by operator; in-flight items are finishing"
+        elif run.status == "stopping":
             run.error_message = (
-                "Force stop requested by operator; terminating worker"
+                "Force stop requested by operator; terminating worker" if sent
+                else "Worker exit unconfirmed. Waiting for the worker or Prefect to confirm."
             )
-            self.db.flush()
+        if terminal:
+            return self._finalize_stopping_run(run)
+        self.db.flush()
         return run
 
     def _finalize_stopping_run(
@@ -1493,16 +1449,25 @@ class EnrichmentRunService:
         *,
         error_message: str = "Stopped by operator",
     ) -> EnrichmentRun:
-        items = self.list_run_items(run.id)
-        timestamp = utc_now()
-        for item in items:
-            if item.status not in {"pending", "running"}:
-                continue
-            item.status = "cancelled"
-            item.error_message = error_message
-            item.started_at = item.started_at or timestamp
-            item.completed_at = timestamp
-
+        timestamp = utc_now_naive()
+        self.db.flush()
+        (
+            self.db.query(EnrichmentRunItem)
+            .filter(
+                EnrichmentRunItem.run_id == run.id,
+                EnrichmentRunItem.status.in_(("pending", "running")),
+            )
+            .update(
+                {
+                    EnrichmentRunItem.status: "cancelled",
+                    EnrichmentRunItem.error_message: error_message,
+                    EnrichmentRunItem.started_at: func.coalesce(EnrichmentRunItem.started_at, timestamp),
+                    EnrichmentRunItem.completed_at: timestamp,
+                },
+                synchronize_session="fetch",
+            )
+        )
+        run.started_at = run.started_at or timestamp
         self.db.flush()
         counts = self._count_items_by_status(run.id)
         run.status = "cancelled"
@@ -1745,16 +1710,18 @@ class EnrichmentRunService:
         item_id: str,
         job_title: Optional[str],
     ) -> Optional[Dict[str, object]]:
-        timestamp = utc_now()
+        timestamp = utc_now_naive()
         run = (
             self.db.query(EnrichmentRun)
             .filter(EnrichmentRun.id == run_id)
+            .populate_existing()
             .with_for_update()
             .one()
         )
         item = (
             self.db.query(EnrichmentRunItem)
-            .filter(EnrichmentRunItem.id == item_id)
+            .filter(EnrichmentRunItem.id == item_id, EnrichmentRunItem.run_id == run_id)
+            .populate_existing()
             .with_for_update()
             .one()
         )
@@ -1789,16 +1756,18 @@ class EnrichmentRunService:
         *,
         defer_meilisearch_sync: bool = False,
     ) -> Optional[Dict[str, object]]:
-        timestamp = utc_now()
+        timestamp = utc_now_naive()
         run = (
             self.db.query(EnrichmentRun)
             .filter(EnrichmentRun.id == run_id)
+            .populate_existing()
             .with_for_update()
             .one()
         )
         item = (
             self.db.query(EnrichmentRunItem)
-            .filter(EnrichmentRunItem.id == item_id)
+            .filter(EnrichmentRunItem.id == item_id, EnrichmentRunItem.run_id == run_id)
+            .populate_existing()
             .with_for_update()
             .one()
         )
@@ -1854,16 +1823,18 @@ class EnrichmentRunService:
         item_id: str,
         reason: str,
     ) -> Optional[Dict[str, object]]:
-        timestamp = utc_now()
+        timestamp = utc_now_naive()
         run = (
             self.db.query(EnrichmentRun)
             .filter(EnrichmentRun.id == run_id)
+            .populate_existing()
             .with_for_update()
             .one()
         )
         item = (
             self.db.query(EnrichmentRunItem)
-            .filter(EnrichmentRunItem.id == item_id)
+            .filter(EnrichmentRunItem.id == item_id, EnrichmentRunItem.run_id == run_id)
+            .populate_existing()
             .with_for_update()
             .one()
         )
@@ -1892,8 +1863,7 @@ class EnrichmentRunService:
         return progress
 
     def _resolve_run_concurrency(self) -> int:
-        effective_settings = AIRuntimeSettingsService(self.db).get_effective_settings()
-        return max(1, int(effective_settings.ai_enrichment_run_concurrency or 1))
+        return AIRuntimeSettingsService(self.db).get_effective_concurrency("jobs")
 
     def _build_run_requested_payload(self, run: EnrichmentRun) -> dict[str, object]:
         return {
@@ -1908,13 +1878,16 @@ class EnrichmentRunService:
         }
 
     def _prepare_execution(self, run_id: str, *, claim: bool):
-        if claim and self.claim_run(run_id) is None:
-            run = self.get_run(run_id)
-            if run is None:
+        # The claim, frozen item order and runtime settings must agree before
+        # committing. A failed preparation cannot leave a run marked running.
+        run = self._claim_pending(run_id) if claim else self._lock_run(run_id)
+        if run is None or run.status != "running":
+            existing = run or self.get_run(run_id)
+            self.db.commit()
+            if existing is None:
                 raise ValueError(f"Enrichment run not found: {run_id}")
-            return run, None
+            return existing, None
 
-        run = self.db.query(EnrichmentRun).filter(EnrichmentRun.id == run_id).one()
         items = tuple(
             (item_id, job_id)
             for item_id, job_id in self.db.query(EnrichmentRunItem.id, EnrichmentRunItem.job_id)
@@ -1925,11 +1898,9 @@ class EnrichmentRunService:
             )
             .all()
         )
-        if not claim and run.status != "running":
-            return run, None
+        concurrency = min(self._resolve_run_concurrency(), len(items) or 1)
         self._sync_linked_crawl_job_ai_metrics(run)
         self.db.commit()
-        concurrency = min(self._resolve_run_concurrency(), len(items) or 1)
         return run, (items, concurrency)
 
     def _prepare_item_execution(self, run_id: str, item_id: str, job_id: uuid.UUID) -> bool:
@@ -1989,7 +1960,7 @@ class EnrichmentRunService:
 
         try:
             existing, context = await db_step(self._prepare_execution, run_id, claim=claim)
-        except asyncio.CancelledError:
+        except BaseException:
             await db_step(self.db.rollback)
             raise
         if context is None:
@@ -2042,11 +2013,12 @@ class EnrichmentRunService:
                             self._prepare_item_execution, run_id, item_id, job_id
                         ):
                             continue
+                        transient_failure = False
                         try:
                             if is_builtin_service:
                                 result = await service.enrich_job_id(
                                     job_id,
-                                    defer_meilisearch_sync=True,
+                                    meilisearch_sync_buffer=sync_buffer,
                                     llm_client=cached_llm_client,
                                     llm_runtime_status=cached_llm_runtime_status,
                                     reuse_identical_enrichment=True,
@@ -2056,15 +2028,17 @@ class EnrichmentRunService:
                         except Exception as exc:
                             if getattr(exc, "abort_run", False):
                                 raise
+                            # The raw message can inform local throttling only.
+                            transient_failure = _is_transient_enrichment_error({"error": exc})
                             result = {
                                 "job_id": str(job_id),
                                 "status": "error",
-                                "error": str(exc),
+                                "error": safe_llm_error_message(exc),
                             }
                         status = result.get("status")
                         if status == "success":
                             concurrency_controller.record_success()
-                        elif _is_transient_enrichment_error(result):
+                        elif transient_failure or _is_transient_enrichment_error(result):
                             concurrency_controller.record_transient_failure()
                         elif status != "excluded":
                             concurrency_controller.record_non_transient_failure()
@@ -2075,58 +2049,41 @@ class EnrichmentRunService:
                             result,
                             defer_meilisearch_sync=True,
                         )
-                    if result is not None and result.get("status") == "success":
-                        await run_sync_step(sync_buffer.add, job_id)
                 finally:
                     item_queue.task_done()
+                    # External providers return after publishing. A failed or
+                    # cancelled progress write cannot undo their committed job.
+                    if not is_builtin_service and result and result.get("status") == "success":
+                        await run_sync_step(sync_buffer.add, job_id)
 
-        workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
-        group = asyncio.gather(*workers)
         try:
-            try:
-                # Shield the group so parent cancellation does not cancel children
-                # twice and interrupt their asynchronous cleanup.
-                await asyncio.shield(group)
-            except BaseException:
-                for task in workers:
-                    if not task.done():
-                        task.cancel()
-                await await_owned(asyncio.gather(*workers, return_exceptions=True))
-                if not group.cancelled():
-                    group.exception()
-                raise
+            await gather_workers(*(worker() for _ in range(concurrency)))
+            return await db_step(self._finalize_execution, run_id)
         except asyncio.CancelledError:
             await db_step(self._handle_cancelled_execution, run_id)
-            if sync_buffer.pending_count > 0:
-                try:
-                    await run_sync_step(sync_buffer.flush)
-                except Exception:  # noqa: BLE001
-                    logger.debug(
-                        "Best-effort Meilisearch flush skipped on cancellation for run_id=%s",
-                        run_id,
-                    )
             raise
         except Exception as exc:
-            await db_step(self._fail_execution, run_id, str(exc))
+            await db_step(self._fail_execution, run_id, safe_llm_error_message(exc))
             raise
-
-        try:
-            finalized = await db_step(self._finalize_execution, run_id)
-        except asyncio.CancelledError:
-            await db_step(self._handle_cancelled_execution, run_id)
-            raise
-        if sync_buffer.pending_count > 0:
-            await run_sync_step(sync_buffer.flush)
-        return finalized
+        finally:
+            # All workers have drained, including any publication in flight.
+            if sync_buffer.pending_count:
+                await run_sync_step(sync_buffer.flush)
 
     def _finalize_execution(self, run_id: str) -> EnrichmentRun:
         self.db.expire_all()
-        run = self.db.query(EnrichmentRun).filter(EnrichmentRun.id == run_id).one()
+        run = (
+            self.db.query(EnrichmentRun)
+            .filter(EnrichmentRun.id == run_id)
+            .with_for_update()
+            .one()
+        )
         if run.status == "stopping":
             run = self._finalize_stopping_run(run)
             self.db.commit()
             return run
         if run.status in TERMINAL_RUN_STATUSES:
+            self.db.commit()
             return run
 
         counts = self._count_items_by_status(run_id)
@@ -2148,7 +2105,7 @@ class EnrichmentRunService:
         run.error_message = (
             None if failed_items == 0 else f"{failed_items} item(s) failed"
         )
-        run.completed_at = utc_now()
+        run.completed_at = utc_now_naive()
         self._sync_linked_crawl_job_ai_metrics(run)
         self.db.flush()
         self.promote_next_ready_waiting_run()

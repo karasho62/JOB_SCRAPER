@@ -1,3 +1,4 @@
+import { getSafeHttpUrl } from '@/lib/externalUrl';
 import {
   FALLBACK_SOURCE_CATALOG,
   buildSourceLabelMap,
@@ -833,15 +834,7 @@ export function extractErrorInfo(error: unknown): ApiErrorInfo {
 export function safeExternalUrl(raw: string | null | undefined): string | null {
   const trimmed = readString(raw);
   if (!trimmed) return null;
-  try {
-    const parsed = new URL(
-      /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`,
-    );
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
+  // Company websites can also be bare domains.
+  const bare = /^[\w.-]+\.[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i.test(trimmed);
+  return getSafeHttpUrl(bare ? 'https://' + trimmed : trimmed);
 }

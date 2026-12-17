@@ -41,6 +41,7 @@ import { MultiSourceLaunchDialog } from './MultiSourceLaunchDialog';
 import {
   extractErrorInfo,
   formatDateTime,
+  listingPageLimit,
   formatSourceLabel,
   formatStatusLabel,
   getStatusBadgeVariant,
@@ -580,7 +581,7 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
                       {run.listing_workload && (
                         <p className="text-xs text-ink-secondary">
                           Listing pages: {run.listing_workload.pages_requested} /{' '}
-                          {run.listing_workload.estimated_max_pages} (
+                          {listingPageLimit(run.listing_workload)} (
                           {run.listing_workload.query_target_count} targets)
                         </p>
                       )}

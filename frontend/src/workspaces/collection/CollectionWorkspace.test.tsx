@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,6 +16,7 @@ import {
   isBrowserBackedSource,
   resolvePrefectUrl,
   type ActiveSourceSite,
+  type ScraperPacingSettingsListResponse,
   type CollectionTab,
   type KeywordEntry,
   type MultiSourceLaunchDispatchRequestV1,
@@ -155,7 +156,7 @@ function makeBoard(
             pages_requested: 4,
             estimated_max_pages: 20,
             query_target_count: 2,
-            run_page_cap: 200,
+            run_page_cap: 12,
           },
           authority: {
             authority_kind: 'dispatch_plan',
@@ -261,10 +262,13 @@ function createApiMock(overrides?: {
   helperOnline?: boolean;
   reuseAvailable?: boolean;
   manualWorkerCount?: number;
+  retryAfter?: string;
   manualLightweightPageMode?: boolean;
   initialBrowserBudget?: number;
   activeBrowserWorkers?: number;
   queuedBrowserWorkers?: number;
+  unconfirmedRun?: boolean;
+  planExpiry?: string;
 }) {
   let browserOpened = false;
   let openedWorkerCount = 1;
@@ -620,6 +624,10 @@ function createApiMock(overrides?: {
         });
       }
 
+      if (url === '/api/automations/auto-1' && method === 'GET') {
+        return jsonResponse(makeAutomationDetail('Saved sweep'));
+      }
+
       // Automations review / create / lifecycle / delete
       if (url === '/api/automations/reviews' && method === 'POST') {
         const req = parsedBody as { configuration: { scope: { source_site: string } } };
@@ -883,7 +891,7 @@ function createApiMock(overrides?: {
             plan_id: `ms-plan-${spec.source_site}`,
             plan_fingerprint: `ms-fp-${spec.source_site}`,
             confirmation_token: `ms-token-${spec.source_site}`,
-            expires_at: '2026-11-29T08:00:00Z',
+            expires_at: overrides?.planExpiry ?? new Date(Date.now() + 900_000).toISOString(),
           };
         });
         const readyCount = rows.filter((r) => r.status === 'ready').length;
@@ -909,6 +917,15 @@ function createApiMock(overrides?: {
       ) {
         const req = parsedBody as MultiSourceLaunchDispatchRequestV1;
         const results = req.items.map((item) => {
+          if (overrides?.unconfirmedRun && item.source_site === 'linkedin') {
+            return {
+              source_site: item.source_site,
+              plan_id: item.plan_id,
+              status: 'unconfirmed',
+              crawl_job_id: 'run-1',
+              reason: 'Check this run before launching another one.',
+            };
+          }
           if (item.source_site === 'offertoday') {
             return {
               source_site: item.source_site,
@@ -936,6 +953,7 @@ function createApiMock(overrides?: {
         return jsonResponse(
           {
             dispatched_count: dispatchedCount,
+            unconfirmed_count: results.filter((row) => row.status === 'unconfirmed').length,
             skipped_count: skippedCount,
             failed_count: 0,
             results,
@@ -956,7 +974,7 @@ function createApiMock(overrides?: {
               confirmation_required: true,
               detail_target_count: 0,
               prepared_at: '2026-11-29T07:30:00Z',
-              expires_at: '2026-11-29T08:00:00Z',
+              expires_at: overrides?.planExpiry ?? new Date(Date.now() + 900_000).toISOString(),
               prepared_by: 'local-operator',
               readiness: {
                 status: 'ready',
@@ -1047,13 +1065,13 @@ function createApiMock(overrides?: {
                 source_site: 'linkedin',
                 crawl_phase: 'listing',
                 crawl_mode: 'headless',
-                status: 'completed',
-                persisted_status: 'completed',
+                status: overrides?.unconfirmedRun ? 'queued' : 'completed',
+                persisted_status: overrides?.unconfirmedRun ? 'queued' : 'completed',
                 updated_at: '2026-11-29T07:10:00Z',
                 queued_at: '2026-11-29T07:00:00Z',
                 dispatch_plan_id: 'dp-linkedin-001',
                 dispatch_plan_fingerprint: 'fp-sha256-linkedin-001',
-                prefect_flow_run_id: 'flow-run-abc-123',
+                prefect_flow_run_id: overrides?.unconfirmedRun ? null : 'flow-run-abc-123',
                 authority: {
                   authority_kind: 'dispatch_plan',
                   dispatch_plan_id: 'dp-linkedin-001',
@@ -1192,7 +1210,9 @@ function createApiMock(overrides?: {
       if (url === '/api/crawl-jobs/tasks/run-1' && method === 'GET') {
         return jsonResponse(
           {
-            persisted_status: 'completed',
+            persisted_status: overrides?.unconfirmedRun ? 'queued' : 'completed',
+            prefect_flow_run_id: overrides?.unconfirmedRun ? null : 'flow-run-abc-123',
+            latest_event_sequence: 1,
             queued_at: '2026-11-29T07:00:00Z',
             started_at: '2026-11-29T07:01:00Z',
             completed_at: '2026-11-29T07:10:00Z',
@@ -1203,7 +1223,7 @@ function createApiMock(overrides?: {
               source_site: 'linkedin',
               crawl_phase: 'listing',
               crawl_mode: 'headless',
-              status: 'completed',
+              status: overrides?.unconfirmedRun ? 'queued' : 'completed',
               trigger_kind: 'scheduled_automation',
               queued_at: '2026-11-29T07:00:00Z',
               updated_at: '2026-11-29T07:10:00Z',
@@ -1261,6 +1281,7 @@ function createApiMock(overrides?: {
             lightweight_page_mode: manualLightweightPageMode,
             manual_action_guidance: {
               source_site: 'jobsdb',
+              retry_after_utc: overrides?.retryAfter,
               message: 'Complete Cloudflare verification in Chrome window.',
               instructions: [
                 'Open the active browser window and clear verification.',
@@ -1274,7 +1295,10 @@ function createApiMock(overrides?: {
             },
             actions: [
               { action: 'cancel', enabled: true },
-              { action: 'resume_manual_action', enabled: true },
+              {
+                action: 'resume_manual_action', enabled: !overrides?.retryAfter,
+                reason_code: overrides?.retryAfter ? 'SOURCE_RETRY_AFTER' : null,
+              },
               { action: 'reset_browser_profile', enabled: true },
             ],
             run: {
@@ -1372,6 +1396,10 @@ function createApiMock(overrides?: {
         );
       }
 
+      if (overrides?.unconfirmedRun && url === '/api/crawl-jobs/run-1') {
+        return jsonResponse({ id: 'run-1', status: 'queued', prefect_flow_run_id: null });
+      }
+
       // Crawl job events
       if (url.startsWith('/api/crawl-jobs/run-failed-1/events')) {
         return jsonResponse({
@@ -1407,9 +1435,9 @@ function createApiMock(overrides?: {
               id: 10,
               crawl_job_id: 'run-1',
               sequence_no: 1,
-              event_type: 'crawl.completed',
+              event_type: overrides?.unconfirmedRun ? 'crawl.dispatch_unconfirmed' : 'crawl.completed',
               emitted_by: 'worker',
-              payload: { message: 'Completed cleanly' },
+              payload: { message: overrides?.unconfirmedRun ? 'Check submission' : 'Completed cleanly' },
               created_at: '2026-11-29T07:10:00Z',
             },
           ],
@@ -1779,10 +1807,50 @@ function createApiMock(overrides?: {
   return { fetchMock, calls };
 }
 
+function makeAutomationDetail(name: string) {
+  return {
+    snapshot: {
+      automation_id: 'auto-1',
+      lifecycle_state: 'active',
+      configuration: {
+        name,
+        description: '',
+        cron_expression: '0 4 * * *',
+        timezone: 'Asia/Hong_Kong',
+        scope: { source_site: 'jobsdb', mode: 'all', classification_ids: [] },
+        listing_settings: { crawl_mode: 'headless', page_depth: 5, run_page_cap: 15 },
+      },
+    },
+  };
+}
+
 class ResizeObserverMock {
   observe() {}
   unobserve() {}
   disconnect() {}
+}
+
+function holdFirstResponse(path: string) {
+  const { fetchMock, calls } = createApiMock();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  let held = false;
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await fetchMock(input, init);
+    if (!held && String(input) === path && init?.method === 'POST') {
+      held = true;
+      await pending;
+    }
+    return response;
+  });
+  return {
+    calls,
+    waitUntilHeld: () => waitFor(() => expect(held).toBe(true)),
+    finish: async (client: QueryClient) => {
+      await act(async () => { release(); });
+      await waitFor(() => expect(client.isMutating()).toBe(0));
+    },
+  };
 }
 
 describe('CollectionWorkspace', () => {
@@ -1854,6 +1922,8 @@ describe('CollectionWorkspace', () => {
 
     expect(await screen.findByText('Morning jobsdb sweep')).toBeInTheDocument();
 
+    expect(screen.getByText(/Listing pages: 4 \/ 12/)).toBeInTheDocument();
+
     // Switch source to LinkedIn
     await user.click(screen.getByRole('button', { name: /LinkedIn/i }));
     expect(
@@ -1917,6 +1987,172 @@ describe('CollectionWorkspace', () => {
         ),
       ).toBe(true);
     });
+  });
+
+  it('rejects fractional or excessive page and detail limits before preparation', async () => {
+    const { fetchMock, calls } = createApiMock();
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    renderCollectionWorkspace({ initialTab: 'automations' });
+    await screen.findByText('Morning jobsdb sweep');
+    await user.click(screen.getByRole('button', { name: 'Run Once' }));
+    const sheet = within(await screen.findByRole('dialog'));
+    const prepare = sheet.getByRole('button', { name: 'Prepare Plan' });
+    const depth = sheet.getByLabelText('Page Depth per Category');
+    const pages = sheet.getByLabelText('Run Page Cap');
+    fireEvent.change(depth, { target: { value: '1.5' } });
+    await user.click(prepare);
+    expect(sheet.getByRole('alert')).toHaveTextContent(/depth must be a positive whole number/i);
+    fireEvent.change(depth, { target: { value: '1' } });
+    for (const value of ['1.2', '1000000001']) {
+      fireEvent.change(pages, { target: { value } });
+      await user.click(prepare);
+      expect(sheet.getByRole('alert')).toHaveTextContent(/run page cap must be a whole number/i);
+    }
+    await user.selectOptions(sheet.getByLabelText('Crawl Phase'), 'detail');
+    const detail = sheet.getByLabelText('Detail Run Cap');
+    for (const value of ['1.2', '1000000001']) {
+      fireEvent.change(detail, { target: { value } });
+      await user.click(prepare);
+      expect(sheet.getByRole('alert')).toHaveTextContent(/detail run cap must be a whole number/i);
+    }
+    expect(calls.filter((call) => call.url === '/api/dispatch-plans')).toHaveLength(0);
+    fireEvent.change(detail, { target: { value: '27' } });
+    await user.click(prepare);
+    await sheet.findByText(/Dispatch Plan Prepared/);
+    expect(calls.find((call) => call.url === '/api/dispatch-plans')?.body).toMatchObject({
+      detail_settings: { limit: { kind: 'stop_after', detail_run_cap: 27 } },
+    });
+  });
+
+  it('detaches a pending plan when its draft changes and permits a fresh review', async () => {
+    const held = holdFirstResponse('/api/dispatch-plans');
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'automations' });
+    await screen.findByText('Morning jobsdb sweep');
+    await user.click(screen.getByRole('button', { name: 'Run Once' }));
+    const sheet = within(await screen.findByRole('dialog'));
+    const prepare = sheet.getByRole('button', { name: 'Prepare Plan' });
+    await user.click(prepare);
+    await held.waitUntilHeld();
+    fireEvent.change(sheet.getByLabelText('Run Page Cap'), { target: { value: '24' } });
+    await held.finish(queryClient);
+    expect(sheet.queryByText(/Dispatch Plan Prepared/)).not.toBeInTheDocument();
+    expect(sheet.getByRole('button', { name: 'Dispatch Run' })).toBeDisabled();
+    await user.click(prepare);
+    await sheet.findByText(/Dispatch Plan Prepared/);
+    expect(sheet.getByRole('button', { name: 'Dispatch Run' })).toBeEnabled();
+    expect(held.calls.filter((call) => call.url === '/api/dispatch-plans').at(-1)?.body)
+      .toMatchObject({ listing_settings: { run_page_cap: 24 } });
+  });
+
+  it('does not apply a late review to a reopened schedule', async () => {
+    const held = holdFirstResponse('/api/automations/reviews');
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'automations' });
+    await screen.findByText('Morning jobsdb sweep');
+    const open = screen.getByRole('button', { name: 'New Schedule' });
+    await user.click(open);
+    await user.type(screen.getByLabelText('Schedule Name'), 'Expired draft');
+    await user.click(screen.getByRole('button', { name: 'Review Schedule' }));
+    await held.waitUntilHeld();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await user.click(open);
+    await user.type(screen.getByLabelText('Schedule Name'), 'New draft');
+    await held.finish(queryClient);
+    expect(screen.queryByText(/Schedule Review Ready/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create Schedule' })).toBeDisabled();
+  });
+
+  it('does not authorize multi-source dispatch with an outdated selection', async () => {
+    const held = holdFirstResponse('/api/dispatch-plans/multi-source/preview');
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'automations' });
+    await screen.findByText('Morning jobsdb sweep');
+    await user.click(screen.getByRole('button', { name: 'Multi-Source Launch' }));
+    const panel = within(await screen.findByRole('dialog'));
+    await panel.findByText('120 pending');
+    await user.click(panel.getByRole('button', { name: /Select All Backlogged Sources/i }));
+    await user.click(panel.getByRole('button', { name: /Preview Launch Plans/i }));
+    await held.waitUntilHeld();
+    await user.click(panel.getByLabelText('Select JobsDB'));
+    await held.finish(queryClient);
+    expect(panel.queryByLabelText('Multi-Source Launch Preview Results')).not.toBeInTheDocument();
+    expect(panel.queryByRole('button', { name: /Dispatch Ready/i })).not.toBeInTheDocument();
+  });
+
+  async function openMultiSourcePreview(user: ReturnType<typeof userEvent.setup>) {
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'automations' });
+    await user.click(await screen.findByRole('button', { name: 'Multi-Source Launch' }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.click(await dialog.findByLabelText('Select JobsDB'));
+    await user.click(dialog.getByRole('button', { name: 'Preview Launch Plans' }));
+    await dialog.findByLabelText('Multi-Source Launch Preview Results');
+    return { queryClient, dialog, dispatch: dialog.getByRole('button', { name: 'Dispatch Ready Plans' }) };
+  }
+
+  it('keeps a pending launch and its receipt when dismissed and reopened', async () => {
+    const path = '/api/dispatch-plans/multi-source/dispatch';
+    const held = holdFirstResponse(path);
+    const user = userEvent.setup();
+    const { queryClient, dispatch } = await openMultiSourcePreview(user);
+    await user.click(dispatch);
+    await held.waitUntilHeld();
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'Multi-Source Launch' }));
+    const pending = within(await screen.findByRole('dialog'));
+    expect(pending.getByLabelText('Select JobsDB')).toBeChecked();
+    expect(pending.getByLabelText('Select JobsDB')).toBeDisabled();
+    expect(pending.getByRole('button', { name: 'Dispatch Ready Plans' })).toBeDisabled();
+    await user.click(pending.getByRole('button', { name: 'Hide' }));
+    await held.finish(queryClient);
+    await user.click(screen.getByRole('button', { name: 'Multi-Source Launch' }));
+    const summary = await screen.findByLabelText('Multi-Source Launch Dispatch Summary');
+    expect(within(summary).getByText('Dispatched: 1')).toBeInTheDocument();
+    expect(held.calls.filter((call) => call.url === path)).toHaveLength(1);
+  });
+
+  it('refreshes crawl state and requires a fresh preview after a lost launch response', async () => {
+    const user = userEvent.setup();
+    const { fetchMock, calls } = createApiMock();
+    const dispatchPath = '/api/dispatch-plans/multi-source/dispatch';
+    const summaryPath = '/api/dispatch-plans/multi-source/backlog-summary';
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const result = await fetchMock(input, init);
+      if (String(input) === dispatchPath) throw new TypeError('Network response lost');
+      return result;
+    });
+    const { dialog, dispatch } = await openMultiSourcePreview(user);
+    const reads = calls.filter((call) => call.url === summaryPath).length;
+    await user.click(dispatch);
+    await dialog.findByText(/Check Crawl Runs before preparing another batch/);
+    expect(dispatch).toBeDisabled();
+    expect(calls.filter((call) => call.url === dispatchPath)).toHaveLength(1);
+    expect(calls.filter((call) => call.url === summaryPath).length).toBeGreaterThan(reads);
+    await user.click(dialog.getByRole('button', { name: 'Preview Launch Plans' }));
+    expect(await dialog.findByRole('button', { name: 'Dispatch Ready Plans' })).toBeEnabled();
+  });
+
+  it('requires a new plan once a single-source or multi-source preview expires', async () => {
+    const options = { planExpiry: new Date(Date.now() - 60_000).toISOString() };
+    const { fetchMock, calls } = createApiMock(options);
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    const { dialog, dispatch } = await openMultiSourcePreview(user);
+    expect(dispatch).toBeDisabled();
+    expect(dialog.getByText(/A plan expired/)).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'Run Once' }));
+    const sheet = within(await screen.findByRole('dialog'));
+    const prepare = sheet.getByRole('button', { name: 'Prepare Plan' });
+    await user.click(prepare);
+    await sheet.findByText(/This plan expired/);
+    expect(sheet.getByRole('button', { name: 'Dispatch Run' })).toBeDisabled();
+    options.planExpiry = new Date(Date.now() + 900_000).toISOString();
+    await user.click(prepare);
+    await waitFor(() => expect(sheet.getByRole('button', { name: 'Dispatch Run' })).toBeEnabled());
+    expect(calls.filter((call) => call.url.endsWith('/dispatch'))).toHaveLength(0);
   });
 
   it('supports archived schedule restore and permanent delete review flow', async () => {
@@ -2078,6 +2314,169 @@ describe('CollectionWorkspace', () => {
     expect(resolvePrefectUrl(null, 'run-xyz')).toBe(
       'http://127.0.0.1:4200/runs/flow-run/run-xyz',
     );
+  });
+
+  it('keeps only the current keyword page mounted and searches across the entire pack', async () => {
+    const { fetchMock } = createApiMock({
+      initialOfferTodayKeywords: Array.from({ length: 61 }, (_, index) => ({
+        id: 'entry-' + index,
+        classification_id: 'offertoday:it',
+        classification_label: 'Information Technology',
+        keyword: 'Term ' + index,
+        normalized_keyword: 'term ' + index,
+        enabled: true,
+        notes: index === 60 ? 'last matching note' : '',
+        updated_at: '2026-11-28T09:00:00Z',
+      })),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    renderCollectionWorkspace({ initialTab: 'keywords' });
+    await screen.findByText('Term 0');
+    const table = within(screen.getByRole('table', { name: 'Keyword entries' }));
+    expect(table.getAllByRole('switch')).toHaveLength(30);
+    expect(table.queryByText('Term 60')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Next Keywords page' }));
+    expect(table.getByText('Term 30')).toBeVisible();
+    await user.selectOptions(screen.getByLabelText('Keywords page'), '3');
+    expect(table.getAllByRole('switch')).toHaveLength(1);
+    expect(table.getByText('Term 60')).toBeVisible();
+    const search = screen.getByLabelText('Search keywords');
+    fireEvent.change(search, { target: { value: 'matching note' } });
+    expect(screen.queryByLabelText('Keywords page')).not.toBeInTheDocument();
+    expect(table.getByText('Term 60')).toBeVisible();
+    await user.clear(search);
+    expect(table.getByText('Term 0')).toBeVisible();
+    await user.selectOptions(screen.getByLabelText('Keywords page'), '3');
+    await user.click(table.getByRole('button', { name: 'Delete Term 60' }));
+    await table.findByText('Term 30');
+    expect(screen.getByLabelText('Keywords page')).toHaveValue('2');
+  });
+
+  it('does not overwrite the selected add category after a filter change or a background refresh', async () => {
+    const { fetchMock, calls } = createApiMock();
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'keywords' });
+    await screen.findByText('cloud engineer');
+    await user.selectOptions(screen.getByLabelText('Filter keywords by classification'), 'offertoday:it');
+    await user.click(screen.getByRole('button', { name: 'Add Keyword' }));
+    const category = screen.getByLabelText('New keyword category');
+    expect(category).toHaveValue('offertoday:it');
+    await user.selectOptions(category, 'offertoday:finance');
+    await user.type(screen.getByLabelText('New keyword text'), 'bonds');
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['collection', 'keywords'] });
+    });
+    expect(category).toHaveValue('offertoday:finance');
+    await user.click(screen.getByRole('button', { name: 'Save Keyword' }));
+    await screen.findByText('Added keyword "bonds".');
+    expect(calls.find((call) => call.url.endsWith('/entries') && call.method === 'POST')?.body)
+      .toMatchObject({ classification_id: 'offertoday:finance', keyword: 'bonds' });
+  });
+
+  it.each(['edit', 'source'])('discards a late CSV preview after a draft %s change', async (change) => {
+    const held = holdFirstResponse('/api/offertoday-keyword-packs/csv/preview');
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'keywords' });
+    await screen.findByText('cloud engineer');
+    await user.click(screen.getByRole('button', { name: 'Bulk CSV' }));
+    const content = screen.getByLabelText('CSV Content');
+    fireEvent.change(content, { target: { value: 'first draft' } });
+    await user.click(screen.getByRole('button', { name: 'Preview CSV' }));
+    await held.waitUntilHeld();
+    if (change === 'source') {
+      await user.click(screen.getByRole('button', { name: 'LinkedIn' }));
+      await screen.findByText('platform engineer');
+      expect(screen.getByRole('button', { name: 'LinkedIn' })).toHaveFocus();
+      await user.click(screen.getByRole('button', { name: 'Bulk CSV' }));
+      expect(screen.getByLabelText('CSV Content')).toHaveValue('');
+    }
+    fireEvent.change(screen.getByLabelText('CSV Content'), { target: { value: 'second draft' } });
+    await held.finish(queryClient);
+    expect(screen.queryByRole('button', { name: 'Confirm CSV Import' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Preview CSV' }));
+    await screen.findByText('CSV Preview Result');
+    expect(screen.getByRole('button', { name: 'Confirm CSV Import' })).toBeEnabled();
+    const last = held.calls.filter((call) => call.url.endsWith('/csv/preview')).at(-1);
+    expect(last?.url).toContain(change === 'source' ? 'linkedin' : 'offertoday');
+    expect(last?.body).toMatchObject({ csv_content: 'second draft' });
+  });
+
+  it('shows the actual CSV changes and invalidates approval when the catalog changes', async () => {
+    const { fetchMock, calls } = createApiMock();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/csv/preview')) return fetchMock(input, init);
+      return jsonResponse({
+        valid: true, csv_hash: 'hash', confirmation_token: 'token',
+        diff: [
+          { row: 2, keyword: 'kept term', action: 'unchanged' },
+          { row: 3, keyword: 'retired term', action: 'disable', enabled: false },
+          ...Array.from({ length: 15 }, (_, index) => ({
+            row: index + 4, action: 'add', keyword: 'New term ' + index,
+            classification_id: 'offertoday:it', enabled: true,
+          })),
+        ],
+        errors: [], warnings: [{ row: 3, message: 'Last active term' }],
+        resulting_enabled_counts: {}, workload_impact: {},
+      });
+    });
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'keywords' });
+    await screen.findByText('cloud engineer');
+    await user.click(screen.getByRole('button', { name: 'Bulk CSV' }));
+    fireEvent.change(screen.getByLabelText('CSV Content'), { target: { value: 'sample' } });
+    await user.click(screen.getByRole('button', { name: 'Preview CSV' }));
+    await screen.findByText(/Changes detected: 16/);
+    expect(screen.getByText(/Unchanged: 1/)).toBeVisible();
+    expect(screen.getByText('retired term')).toBeVisible();
+    expect(screen.queryByText('kept term')).not.toBeInTheDocument();
+    expect(screen.getByText(/Last active term/)).toBeVisible();
+    expect(screen.getByText('disable')).toBeVisible();
+    expect(screen.queryByText('New term 14')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Next CSV review page' }));
+    expect(screen.getByText('New term 14')).toBeVisible();
+    const confirm = screen.getByRole('button', { name: 'Confirm CSV Import' });
+    expect(confirm).toBeEnabled();
+    act(() => {
+      queryClient.setQueryData(['collection', 'keywords', 'offertoday'], (old: Record<string, unknown>) => ({
+        ...old, catalog_fingerprint: 'new-version',
+      }));
+    });
+    await screen.findByText(/keyword pack changed/i);
+    expect(confirm).toBeDisabled();
+    expect(calls.some((call) => call.url.endsWith('/csv/confirm'))).toBe(false);
+  });
+
+  it('keeps pasted text over late file contents and blocks an expired CSV confirmation', async () => {
+    const { fetchMock } = createApiMock();
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/csv/preview')) return fetchMock(input, init);
+      return jsonResponse({
+        valid: true, csv_hash: 'hash', confirmation_token: 'token',
+        diff: [], errors: [], warnings: [], resulting_enabled_counts: {}, workload_impact: {},
+        expires_at: new Date(Date.now() - 60000).toISOString(),
+      });
+    });
+    const user = userEvent.setup();
+    renderCollectionWorkspace({ initialTab: 'keywords' });
+    await screen.findByText('cloud engineer');
+    await user.click(screen.getByRole('button', { name: 'Bulk CSV' }));
+    let finish!: (value: string) => void;
+    const pending = new Promise<string>((resolve) => { finish = resolve; });
+    const file = new File(['first'], 'old.csv', { type: 'text/csv' });
+    Object.defineProperty(file, 'text', { value: () => pending });
+    await user.upload(screen.getByLabelText('Upload keyword pack CSV'), file);
+    const preview = screen.getByRole('button', { name: 'Preview CSV' });
+    expect(preview).toBeDisabled();
+    const content = screen.getByLabelText('CSV Content');
+    fireEvent.change(content, { target: { value: 'pasted' } });
+    await act(async () => { finish('old file'); });
+    expect(content).toHaveValue('pasted');
+    expect(screen.queryByText('old.csv')).not.toBeInTheDocument();
+    await user.click(preview);
+    await screen.findByText(/preview expired/i);
+    expect(screen.getByRole('button', { name: 'Confirm CSV Import' })).toBeDisabled();
   });
 
   it('supports inline OfferToday & LinkedIn keyword toggle, add, edit, delete, and CSV preview/confirm', async () => {
@@ -2291,6 +2690,74 @@ describe('CollectionWorkspace', () => {
     expect(
       within(offertodayProxyCard).getAllByText('direct_or_static_only').length,
     ).toBeGreaterThanOrEqual(2);
+  });
+
+  it('preserves unsaved fields through a refresh and saves each source independently', async () => {
+    const { fetchMock } = createApiMock();
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'pacing' });
+    const min = await screen.findByLabelText('JobsDB Min Interval');
+    const max = screen.getByLabelText('JobsDB Max Interval');
+    const second = screen.getByLabelText('LinkedIn Min Interval');
+    const budget = screen.getByLabelText('Global Browser Worker Budget');
+    for (const [input, value] of [[min, '2'], [second, '1'], [budget, '7']] as const) {
+      await user.clear(input);
+      await user.type(input, value);
+    }
+    const refresh = (maximum: number) => {
+      act(() => {
+        queryClient.setQueryData<ScraperPacingSettingsListResponse>(
+          ['collection', 'scraper-pacing'],
+          (prev) => prev && ({
+            ...prev,
+            global_browser_worker_budget: 11,
+            items: prev.items.map((item) => ({
+              ...item,
+              interval_min_seconds: 3,
+              interval_max_seconds: maximum,
+            })),
+          }),
+        );
+      });
+    };
+    refresh(8);
+    await waitFor(() => expect(max).toHaveValue(8));
+    expect(min).toHaveValue(2);
+    expect(second).toHaveValue(1);
+    expect(budget).toHaveValue(7);
+    await user.click(screen.getByRole('button', { name: /Save JobsDB pacing/i }));
+    await screen.findByText('Pacing saved.');
+    refresh(9);
+    await waitFor(() => expect(max).toHaveValue(9));
+    expect(min).toHaveValue(3);
+    expect(second).toHaveValue(1);
+    expect(budget).toHaveValue(7);
+  });
+
+  it('refreshes a clean schedule but preserves a draft until the sheet closes', async () => {
+    const { fetchMock } = createApiMock();
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'automations' });
+    await user.click(await screen.findByRole('button', { name: /^Edit$/i }));
+    const name = await screen.findByDisplayValue('Saved sweep');
+    const refresh = (label: string) => {
+      act(() => {
+        queryClient.setQueryData(['collection', 'automation', 'auto-1'], makeAutomationDetail(label));
+      });
+    };
+    refresh('Updated sweep');
+    await waitFor(() => expect(name).toHaveValue('Updated sweep'));
+    await user.clear(name);
+    await user.type(name, 'Draft sweep');
+    refresh('External edit');
+    const dialog = within(screen.getByRole('dialog'));
+    await user.click(dialog.getByLabelText(/Schedule Name/i));
+    expect(name).toHaveValue('Draft sweep');
+    await user.click(dialog.getByRole('button', { name: /^Cancel$/i }));
+    await user.click(await screen.findByRole('button', { name: /^Edit$/i }));
+    await screen.findByDisplayValue('Saved sweep');
   });
 
   it('applies polite anti-rate-limit pacing presets for all sources and per source', async () => {
@@ -2959,7 +3426,7 @@ describe('CollectionWorkspace', () => {
       within(previewSection).getByText('Total Browser Slots Requested: 5'),
     ).toBeInTheDocument();
     expect(
-      within(previewSection).getByText(/queue elastically/i),
+      within(previewSection).getByText(/Extra workers will queue/i),
     ).toBeInTheDocument();
     expect(
       within(previewSection).getByText('Skipped: Active Run'),
@@ -3036,6 +3503,36 @@ describe('CollectionWorkspace', () => {
     });
     await user.click(inspectButtons[0]);
     expect(onTabChange).toHaveBeenCalledWith('runs');
+  });
+
+  it('keeps an unconfirmed launch inspectable and clears its warning when a worker takes over', async () => {
+    const options = { unconfirmedRun: true };
+    const { fetchMock, calls } = createApiMock(options);
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    const { unmount } = renderCollectionWorkspace({ initialTab: 'automations' });
+    await user.click(await screen.findByRole('button', { name: /Multi-Source Launch/i }));
+    const dialog = within(await screen.findByRole('dialog'));
+    await user.click(await dialog.findByLabelText('Select LinkedIn Jobs'));
+    await user.click(dialog.getByRole('button', { name: /Preview Launch Plans/i }));
+    await dialog.findByLabelText('Multi-Source Launch Preview Results');
+    await user.click(dialog.getByRole('button', { name: /Dispatch Ready Plans/i }));
+    const summary = within(await dialog.findByLabelText('Multi-Source Launch Dispatch Summary'));
+    expect(summary.getByText('Unconfirmed: 1')).toBeInTheDocument();
+    expect(summary.getByText('Dispatched: 0')).toBeInTheDocument();
+    expect(summary.getByText(/Check this run before/)).toBeInTheDocument();
+    expect(summary.getByRole('button', { name: /Inspect Run/i })).toBeEnabled();
+    unmount();
+
+    const { queryClient } = renderCollectionWorkspace({ initialTab: 'runs' });
+    expect(await screen.findByText(/Prefect has not confirmed this run/)).toBeInTheDocument();
+    expect(calls.some((call) => call.url === '/api/crawl-jobs/run-1')).toBe(false);
+    options.unconfirmedRun = false;
+    await queryClient.invalidateQueries();
+    await waitFor(() => {
+      expect(screen.queryByText(/Prefect has not confirmed this run/)).not.toBeInTheDocument();
+    });
+    expect(await screen.findByRole('link', { name: /Open in Prefect UI/i })).toBeInTheDocument();
   });
 
   it('displays Global Browser Worker Budget card, validates bounds, and updates budget via PUT', async () => {
@@ -3489,6 +3986,42 @@ describe('CollectionWorkspace', () => {
       'listing',
     );
     expect(backloggedBtn).toBeDisabled();
+  });
+
+  it('honors the source wait on both resume controls and rechecks it when a tab wakes', async () => {
+    const retryAt = Date.now() + 120_000;
+    const { fetchMock, calls } = createApiMock({
+      helperOnline: true, retryAfter: new Date(retryAt).toISOString(),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    await user.click(
+      await screen.findByRole('button', { name: /JobsDB.*Manual Action Required/i }),
+    );
+    await screen.findByText('Helper Connected');
+    const note = await screen.findByText(/The source requested a pause until/);
+    expect(note.querySelector('time')).toHaveAttribute('datetime', new Date(retryAt).toISOString());
+    const primary = screen.getByRole('button', { name: /^Resume Run$/ });
+    const strategy = screen.getByRole('button', { name: 'Resume with Strategy' });
+    const browser = screen.getByRole('button', { name: /Open Verification Browser/ });
+    for (const button of [primary, strategy, browser]) {
+      expect(button).toBeDisabled();
+      await user.click(button);
+    }
+    expect(screen.getByRole('button', { name: 'Cancel Run' })).toBeEnabled();
+    expect(calls.some(({ url }) => url.endsWith('/resume') || url.endsWith('/open-browser'))).toBe(false);
+
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(retryAt + 1);
+    try {
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      await waitFor(() => expect(primary).toBeEnabled());
+      expect(strategy).toBeEnabled();
+      expect(browser).toBeEnabled();
+      expect(note).not.toBeInTheDocument();
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('prevents duplicate Resume Run requests via synchronous in-flight lock per crawl_job_id', async () => {

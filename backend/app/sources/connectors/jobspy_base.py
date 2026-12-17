@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable, Mapping
-import math
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
+from app.sources.jobspy import jobspy_amount, jobspy_records, jobspy_text
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -36,26 +36,11 @@ HK_JOBSPY_VERTICALS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-def _is_nan(value: Any) -> bool:
-    return isinstance(value, float) and math.isnan(value)
-
-
-def _safe_str(value: Any) -> str | None:
-    if value is None or _is_nan(value):
-        return None
-    text = str(value).strip()
-    if not text or text.lower() in {"nan", "none", "nat"}:
-        return None
-    return text
-
-
 def _format_jobspy_salary(row: Mapping[str, Any]) -> str | None:
-    min_amount = row.get("min_amount")
-    max_amount = row.get("max_amount")
-    currency = _safe_str(row.get("currency")) or ""
-    interval = _safe_str(row.get("interval")) or ""
-    min_val = None if min_amount is None or _is_nan(min_amount) else min_amount
-    max_val = None if max_amount is None or _is_nan(max_amount) else max_amount
+    min_val = jobspy_amount(row.get("min_amount"))
+    max_val = jobspy_amount(row.get("max_amount"))
+    currency = jobspy_text(row.get("currency")) or ""
+    interval = jobspy_text(row.get("interval")) or ""
     if min_val is None and max_val is None:
         return None
     interval_map = {
@@ -69,28 +54,30 @@ def _format_jobspy_salary(row: Mapping[str, Any]) -> str | None:
     prefix = f"{currency} " if currency else ""
     suffix = f" {period}" if period else ""
     if min_val is not None and max_val is not None:
-        return clean_text(f"{prefix}{int(min_val):,} - {int(max_val):,}{suffix}")
+        return clean_text(f"{prefix}{min_val} - {max_val}{suffix}")
     val = min_val if min_val is not None else max_val
-    return clean_text(f"{prefix}{int(val):,}{suffix}")
+    return clean_text(f"{prefix}{val}{suffix}")
 
 
 def extract_jobspy_native_id(jobspy_site: str, row: Mapping[str, Any]) -> str:
-    raw_id = _safe_str(row.get("id"))
+    raw_id = jobspy_text(row.get("id"))
     if raw_id:
         cleaned = re.sub(r"^(?:in|gd|li|zr)-", "", raw_id, flags=re.IGNORECASE)
         if cleaned:
             return cleaned
-    job_url = _safe_str(row.get("job_url")) or ""
+    job_url = jobspy_text(row.get("job_url")) or jobspy_text(row.get("job_url_direct")) or ""
     if job_url:
-        parsed = urlsplit(job_url)
-        qs = parse_qs(parsed.query)
+        try:
+            qs = parse_qs(urlsplit(job_url).query)
+        except ValueError:
+            qs = {}
         for key in ("jk", "jl", "jobListingId", "id"):
             if key in qs and qs[key]:
                 return qs[key][0]
     return stable_slug_id(
         jobspy_site,
-        _safe_str(row.get("title")),
-        _safe_str(row.get("company")),
+        jobspy_text(row.get("title")),
+        jobspy_text(row.get("company")),
         job_url,
     )
 
@@ -133,7 +120,7 @@ class JobSpySourceConnector(BaseSourceConnector):
         offset: int,
         results_wanted: int,
         proxies: list[str] | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> list[Mapping[str, Any]]:
         if self._scrape_fn is not None:
             scrape_fn = self._scrape_fn
         else:
@@ -153,14 +140,23 @@ class JobSpySourceConnector(BaseSourceConnector):
         if resolved_proxies:
             kwargs["proxies"] = resolved_proxies
 
-        df = scrape_fn(**kwargs)
-        if df is None:
-            return []
-        if hasattr(df, "to_dict"):
-            return list(df.to_dict(orient="records"))
-        if isinstance(df, list):
-            return [dict(item) for item in df if isinstance(item, Mapping)]
-        return []
+        try:
+            result = scrape_fn(**kwargs)
+        except Exception as exc:
+            # Third-party exception text can include the complete proxy address
+            # or a signed URL. Keep only the category for operator diagnostics.
+            msg = str(exc).lower()
+            if any(token in msg for token in ("403", "429", "captcha", "cloudflare", "blocked")):
+                raise SourceBlockedError(
+                    f"{self.source_site} JobSpy request blocked",
+                    source_site=self.source_site,
+                    classification="waf_challenge",
+                    evidence={"error_type": type(exc).__name__},
+                ) from None
+            raise RuntimeError(
+                f"{self.source_site} JobSpy request failed ({type(exc).__name__})"
+            ) from None
+        return jobspy_records(result)
 
     def parse_jobspy_rows(
         self,
@@ -172,7 +168,7 @@ class JobSpySourceConnector(BaseSourceConnector):
         cards: list[ListingCard] = []
         seen_ids: set[str] = set()
         for row in rows:
-            title = clean_text(_safe_str(row.get("title")))
+            title = clean_text(jobspy_text(row.get("title")))
             if not title:
                 continue
             source_job_id = extract_jobspy_native_id(self.jobspy_site, row)
@@ -180,25 +176,25 @@ class JobSpySourceConnector(BaseSourceConnector):
                 continue
             seen_ids.add(source_job_id)
 
-            source_url = _safe_str(row.get("job_url")) or _safe_str(row.get("job_url_direct")) or ""
-            description = _safe_str(row.get("description"))
-            company_name = clean_text(_safe_str(row.get("company")))
-            location = clean_text(_safe_str(row.get("location"))) or "Hong Kong"
+            source_url = jobspy_text(row.get("job_url")) or jobspy_text(row.get("job_url_direct")) or ""
+            description = jobspy_text(row.get("description"))
+            company_name = clean_text(jobspy_text(row.get("company")))
+            location = clean_text(jobspy_text(row.get("location"))) or "Hong Kong"
             salary_range = _format_jobspy_salary(row)
-            employment_type = clean_text(_safe_str(row.get("job_type")))
-            posted_date = _safe_str(row.get("date_posted"))
+            employment_type = clean_text(jobspy_text(row.get("job_type")))
+            posted_date = jobspy_text(row.get("date_posted"))
             is_remote = row.get("is_remote")
             work_arrangement = "Remote" if is_remote is True else None
-            company_industry = clean_text(_safe_str(row.get("company_industry")))
+            company_industry = clean_text(jobspy_text(row.get("company_industry")))
 
             safe_raw: dict[str, Any] = {
                 "jobspy_site": self.jobspy_site,
-                "job_url_direct": _safe_str(row.get("job_url_direct")),
-                "company_url": _safe_str(row.get("company_url")),
-                "company_url_direct": _safe_str(row.get("company_url_direct")),
+                "job_url_direct": jobspy_text(row.get("job_url_direct")),
+                "company_url": jobspy_text(row.get("company_url")),
+                "company_url_direct": jobspy_text(row.get("company_url_direct")),
                 "is_remote": bool(is_remote) if isinstance(is_remote, bool) else None,
-                "job_level": _safe_str(row.get("job_level")),
-                "job_function": _safe_str(row.get("job_function")),
+                "job_level": jobspy_text(row.get("job_level")),
+                "job_function": jobspy_text(row.get("job_function")),
             }
             cards.append(
                 ListingCard(
@@ -250,33 +246,25 @@ class JobSpySourceConnector(BaseSourceConnector):
         elif self._proxies:
             proxies = list(self._proxies)
 
-        try:
-            rows = await asyncio.to_thread(
-                self._call_scrape_jobs,
+        def fetch_and_parse() -> ListingPageResult:
+            rows = self._call_scrape_jobs(
                 search_term=search_term,
                 offset=offset,
                 results_wanted=self.results_per_page,
                 proxies=proxies,
             )
-        except Exception as exc:  # noqa: BLE001
-            msg = str(exc).lower()
-            if any(token in msg for token in ("403", "429", "captcha", "cloudflare", "blocked")):
-                raise SourceBlockedError(
-                    f"{self.source_site} jobspy request blocked: {exc}",
-                    source_site=self.source_site,
-                    classification="waf_challenge",
-                    evidence={"error": str(exc)[:300]},
-                ) from exc
-            raise
+            cards = self.parse_jobspy_rows(
+                rows,
+                classification_id=classification_id,
+                classification_name=classification_name,
+            )
+            if rows and not cards:
+                raise ValueError(f"{self.source_site} JobSpy page contained no usable postings")
+            has_more = len(rows) >= self.results_per_page
+            return ListingPageResult(
+                cards=cards,
+                has_more=has_more,
+                next_page=(page + 1) if has_more else None,
+            )
 
-        cards = self.parse_jobspy_rows(
-            rows,
-            classification_id=classification_id,
-            classification_name=classification_name,
-        )
-        has_more = len(rows) >= self.results_per_page
-        return ListingPageResult(
-            cards=cards,
-            has_more=has_more,
-            next_page=(page + 1) if has_more else None,
-        )
+        return await run_worker_io(fetch_and_parse)

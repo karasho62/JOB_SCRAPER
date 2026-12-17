@@ -406,6 +406,10 @@ class CurrentSkillEnrichment:
 
         return [snapshot.skill_by_code[code].formatted for code in selected_codes]
 
+    def assignable_skill_codes(self) -> tuple[str, ...]:
+        """Validation only needs the active codes, without constructing a prompt."""
+        return tuple(self._get_taxonomy_snapshot().assignable_skill_codes)
+
     def build_skill_prompt(
         self,
         *,

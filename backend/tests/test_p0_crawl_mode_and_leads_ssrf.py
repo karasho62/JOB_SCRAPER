@@ -704,7 +704,7 @@ def live_post_page(monkeypatch):
 async def test_live_browser_rejects_disallowed_final_url_before_content(live_post_page):
     live_post_page.url = "http://127.0.0.1/admin"
     result = await fetch_public_post_via_live_browser(
-        "https://www.linkedin.com/posts/short", profile_path="/test"
+        "https://www.linkedin.com/posts/short"
     )
     assert result == (None, "disallowed_redirect_url")
     live_post_page.content.assert_not_called()
@@ -749,7 +749,7 @@ async def test_live_browser_checks_every_redirect_before_navigation(
 
     page.goto.side_effect = goto
 
-    parsed, reason = await fetch_public_post_via_live_browser(start_url, profile_path="/test")
+    parsed, reason = await fetch_public_post_via_live_browser(start_url)
     assert reason == error
     page.route.assert_awaited_once_with("**/*", page.route.await_args.args[1])
     page.unroute.assert_awaited_once_with(*page.route.await_args.args)

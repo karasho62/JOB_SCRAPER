@@ -14,6 +14,7 @@ from prefect import task
 from app.sources.offertoday.listing.models import (
     _MAX_BROWSER_CONTEXT_RESTARTS_PER_CONDITION,
     ENVELOPE_TERMINAL_POLICY_ID,
+    ListingConditionCheckpoint,
     ListingConditionOutcome,
     ListingGap,
     ListingObservationSink,
@@ -67,9 +68,7 @@ async def execute_listing_condition(
 ) -> ListingConditionOutcome:
     """Run the full pagination, retry, restart, and staging loop for one condition."""
     condition_ordered_job_count = len(run_state.ordered_job_ids)
-    condition_accepted_job_ids = set(run_state.accepted_job_ids)
-    condition_job_to_identity = dict(run_state.job_to_identity)
-    condition_staged_identity_values = set(run_state.staged_identity_values)
+    checkpoint = ListingConditionCheckpoint(run_state) if request_policy is not None else None
 
     page = 1
     pages_observed = 0
@@ -141,16 +140,19 @@ async def execute_listing_condition(
             ):
                 condition_stop_reason = "run_page_cap"
                 break
-            run_state.requests_started += 1
             record_page_start = getattr(observation_sink, "record_page_start", None)
             if callable(record_page_start):
-                await record_page_start(
+                admitted = await record_page_start(
                     condition=condition,
                     page=page,
                     attempt=attempt,
                     max_attempts=retry_policy.max_attempts_per_page,
                 )
 
+                if admitted is False:
+                    condition_stop_reason = "run_page_cap"
+                    break
+            run_state.requests_started += 1
             fetch_outcome = await fetch_listing_page_attempt(
                 transport=transport,
                 payload=request_spec.payload,
@@ -197,8 +199,7 @@ async def execute_listing_condition(
                         awaiting_empty_confirmation=awaiting_empty_confirmation,
                     ),
                 )
-                run_state.observations.append(observation)
-                await observation_sink.record_page_attempt(observation)
+                await run_state.record_attempt(observation_sink, observation)
                 if can_restart:
                     await restart_transport()
                     condition_restart_count += 1
@@ -271,8 +272,7 @@ async def execute_listing_condition(
                         else None
                     ),
                 )
-                run_state.observations.append(observation)
-                await observation_sink.record_page_attempt(observation)
+                await run_state.record_attempt(observation_sink, observation)
 
                 if classification.stop_batch:
                     condition_stop_reason = classification.kind.value
@@ -324,10 +324,7 @@ async def execute_listing_condition(
             )
             result_recommendation_mode = parsed_page.result_recommendation_mode
             if parsed_page.violation_observation is not None:
-                run_state.observations.append(parsed_page.violation_observation)
-                await observation_sink.record_page_attempt(
-                    parsed_page.violation_observation
-                )
+                await run_state.record_attempt(observation_sink, parsed_page.violation_observation)
                 condition_stop_reason = parsed_page.violation_stop_reason
                 condition_is_partial = parsed_page.violation_is_partial
                 break
@@ -482,8 +479,7 @@ async def execute_listing_condition(
                     else None
                 ),
             )
-            run_state.observations.append(observation)
-            await observation_sink.record_page_attempt(observation)
+            await run_state.record_attempt(observation_sink, observation)
             for job_ids, encrypted_job_ids, reason in reconciliation.page_deferrals:
                 await staging_sink.defer_identity_conflict(
                     job_ids=job_ids,
@@ -495,6 +491,8 @@ async def execute_listing_condition(
                 or reconciliation.page_conflicts
                 or evaluation.page_contract_violation
             ):
+                if checkpoint is not None:
+                    checkpoint.remember(reconciliation.page_rejected_job_ids)
                 run_state.deferred_job_ids.update(reconciliation.page_rejected_job_ids)
                 run_state.accepted_job_ids.difference_update(
                     reconciliation.page_rejected_job_ids
@@ -512,8 +510,12 @@ async def execute_listing_condition(
                             page=page,
                             rows=reconciliation.stage_rows,
                         )
-                run_state.job_to_identity = reconciliation.candidate_job_to_identity
-                run_state.accepted_job_ids = reconciliation.candidate_accepted_job_ids
+                if checkpoint is not None:
+                    checkpoint.remember(reconciliation.identity_updates)
+                    # Staging emits only values absent from staged_identity_values.
+                    checkpoint.staged.extend(reconciliation.stage_identity_values)
+                run_state.apply_identities(reconciliation.identity_updates)
+                run_state.accepted_job_ids.update(reconciliation.accepted_updates)
                 run_state.staged_identity_values.update(
                     reconciliation.stage_identity_values
                 )
@@ -586,17 +588,8 @@ async def execute_listing_condition(
         if page_delay > 0:
             await sleep(page_delay)
 
-    if (
-        not condition_is_complete
-        and not condition_is_partial
-        and request_policy is not None
-    ):
-        removed_job_ids = run_state.ordered_job_ids[condition_ordered_job_count:]
-        del run_state.ordered_job_ids[condition_ordered_job_count:]
-        run_state.ordered_job_id_set.difference_update(removed_job_ids)
-        run_state.accepted_job_ids = condition_accepted_job_ids
-        run_state.job_to_identity = condition_job_to_identity
-        run_state.staged_identity_values = condition_staged_identity_values
+    if not condition_is_complete and not condition_is_partial and checkpoint is not None:
+        checkpoint.rollback()
 
     if (
         (condition_is_complete or condition_is_partial)

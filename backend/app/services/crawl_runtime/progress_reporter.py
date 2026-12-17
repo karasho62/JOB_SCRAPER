@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from itertools import batched
 from typing import Any
 
+from app.crawl_cancellation import require_active_worker
 from app.crawl_control.detail_runtime import (
     DetailRuntimePlan,
     build_detail_runtime_plan,
 )
+from app.crawl_control.dispatch_plan_repository import DispatchPlanRepository
 from app.crawl_control.dispatch_plan_service import DispatchPlanService
+from app.models.crawl_job import CrawlJob
 from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository
 from app.repositories.crawl_job_repository import (
     _UNSET as CRAWL_JOB_REPOSITORY_UNSET,
@@ -26,17 +31,14 @@ def runtime_plan_status_counts(
     detail_runtime_plan: DetailRuntimePlan,
     detail_crawl_job_id,
 ) -> dict[str, int]:
-    authoritative_ids = tuple(
-        target.listing_ids[0] for target in detail_runtime_plan.targets
+    grouped = crawl_job_listing_repository.grouped_snapshot_statuses(
+        db, dispatch_plan_id=detail_runtime_plan.dispatch_plan_id,
+        detail_crawl_job_id=detail_crawl_job_id,
     )
-    rows_by_id = {
-        row.id: row
-        for row in crawl_job_listing_repository.list_by_ids(
-            db,
-            listing_ids=authoritative_ids,
-        )
-    }
-    current_owner = str(detail_crawl_job_id)
+    return _primary_status_counts(grouped)
+
+
+def _primary_status_counts(grouped: Iterable[tuple[str, bool | None, int]]) -> dict[str, int]:
     counts = {
         "completed": 0,
         "failed": 0,
@@ -45,20 +47,13 @@ def runtime_plan_status_counts(
         "identity_conflict": 0,
         "remaining": 0,
     }
-    for listing_id in authoritative_ids:
-        row = rows_by_id.get(listing_id)
-        if row is None:
-            continue
-        status = str(row.detail_status)
-        owner = (
-            str(row.last_detail_crawl_job_id)
-            if row.last_detail_crawl_job_id is not None
-            else None
-        )
-        if status in {"pending", "running", "manual_action_required"} or status == "failed" and owner != current_owner:
-            counts["remaining"] += 1
-        if owner == current_owner and status in counts and status != "remaining":
-            counts[status] += 1
+    for status, owned, total in grouped:
+        if status in {"pending", "running", "manual_action_required"} or (
+            status == "failed" and not owned
+        ):
+            counts["remaining"] += total
+        if owned and status in counts and status != "remaining":
+            counts[status] += total
     return counts
 
 
@@ -92,25 +87,13 @@ def count_live_future_eligible(
         source_listing_crawl_job_id = detail_runtime_plan.source_listing_crawl_job_id
         if detail_runtime_plan.source_site == "offertoday":
             detail_scope = "listing_batch"
-    rows = crawl_job_listing_repository.list_detail_candidates(
+    return crawl_job_listing_repository.count_future_detail_targets(
         db,
         source_site=detail_runtime_plan.source_site,
         source_listing_crawl_job_id=source_listing_crawl_job_id,
         detail_scope=detail_scope,
         category_ids=detail_runtime_plan.classification_ids,
-        statuses=None,
-        limit=None,
-    )
-    frozen_source_job_ids = {
-        target.source_job_id for target in detail_runtime_plan.targets
-    }
-    return len(
-        {
-            str(row.source_job_id).strip()
-            for row in rows
-            if str(row.source_job_id).strip()
-            and str(row.source_job_id).strip() not in frozen_source_job_ids
-        }
+        dispatch_plan_id=detail_runtime_plan.dispatch_plan_id,
     )
 
 
@@ -127,6 +110,28 @@ class CrawlProgressReporter:
         self.session_factory = session_factory
         self.crawl_job_repository = crawl_job_repository
         self.crawl_job_listing_repository = crawl_job_listing_repository
+        self._validated_progress_plan: tuple[tuple, DetailRuntimePlan] | None = None
+
+    def _progress_plan(
+        self, db, crawl_job: CrawlJob, source_site: str, version: tuple | None,
+    ) -> DetailRuntimePlan:
+        # The job row is locked and refreshed before this call. Only reuse an
+        # immutable projection within this runtime. Live status counts never cache.
+        cached = self._validated_progress_plan
+        if version is not None and cached is not None and cached[0] == version:
+            plan = cached[1]
+            if (
+                plan.crawl_job_id == crawl_job.id
+                and plan.dispatch_plan_id == crawl_job.dispatch_plan_id
+                and plan.dispatch_plan_fingerprint == crawl_job.dispatch_plan_fingerprint
+                and plan.source_site == crawl_job.source_site == source_site
+            ):
+                return plan
+        authority = DispatchPlanService(db).load_execution_authority(crawl_job.id)
+        assert authority is not None
+        plan = build_detail_runtime_plan(authority, expected_source_site=source_site)
+        self._validated_progress_plan = (version, plan) if version is not None else None
+        return plan
 
     def write_progress_event(
         self,
@@ -144,8 +149,12 @@ class CrawlProgressReporter:
                 event_type=event_type,
                 payload=dict(payload or {}),
                 emitted_by=emitted_by,
-                auto_commit=True,
+                worker_update=True,
+                auto_commit=False,
             )
+            # The caller only needs durability. Refreshing the ORM event
+            # would fetch and decode the full page a second time.
+            db.commit()
         finally:
             db.close()
 
@@ -161,6 +170,7 @@ class CrawlProgressReporter:
                 db,
                 crawl_job_id=crawl_job_id,
                 metrics_patch=dict(metrics_patch or {}),
+                worker_update=True,
                 auto_commit=False,
             )
             db.commit()
@@ -335,24 +345,41 @@ class CrawlProgressReporter:
         *,
         listings,
         detail_crawl_job_id,
+        locked_detail_job: CrawlJob | None = None,
     ) -> None:
         normalized_listings = tuple(listings)
-        listing_batches = {
-            (listing.crawl_job_id, listing.source_site)
-            for listing in normalized_listings
-        }
-        for crawl_job_id, source_site in listing_batches:
-            self.sync_listing_metrics(
-                db,
-                crawl_job_id=crawl_job_id,
-                source_site=source_site,
-                skipped_existing_delta=0,
+        for source_site in sorted({listing.source_site for listing in normalized_listings}):
+            self.sync_listing_batches(
+                db, source_site=source_site,
+                crawl_job_ids={
+                    row.crawl_job_id for row in normalized_listings if row.source_site == source_site
+                },
             )
-        for source_site in {listing.source_site for listing in normalized_listings}:
             self.sync_detail_run_metrics(
                 db,
                 detail_crawl_job_id=detail_crawl_job_id,
                 source_site=source_site,
+                locked_detail_job=locked_detail_job,
+            )
+
+    def sync_listing_batches(self, db, *, source_site: str, crawl_job_ids) -> None:
+        # Agree on the same lock order even if two workers see reversed siblings.
+        for ids in batched(sorted(set(crawl_job_ids), key=str), 500):
+            if len(ids) == 1:
+                self.sync_listing_metrics(
+                    db, crawl_job_id=ids[0], source_site=source_site, skipped_existing_delta=0,
+                )
+                continue
+            jobs = self.crawl_job_repository.lock_progress_rows(db, ids)
+            counts = self.crawl_job_listing_repository.count_listing_batches(
+                db, crawl_job_ids=ids, source_site=source_site,
+            )
+            self.crawl_job_repository.merge_listing_batch_metrics(
+                db, jobs=jobs,
+                patches={
+                    job.id: self._listing_patch(job, counts[job.id])
+                    for job in jobs
+                },
             )
 
     def sync_listing_metrics(
@@ -363,14 +390,39 @@ class CrawlProgressReporter:
         source_site: str,
         skipped_existing_delta: int,
         raw_job_ids_delta: int = 0,
+        page_progress: dict[str, Any] | None = None,
+        staging_page: bool = False,
     ) -> None:
+        crawl_job = self.crawl_job_repository.lock_progress_row(db, crawl_job_id)
+        if staging_page:
+            # Detail work still updates metrics of completed listing jobs.
+            # Only a fresh page needs an active listing owner.
+            require_active_worker(getattr(crawl_job, "status", None), crawl_job_id)
+            if getattr(crawl_job, "source_site", source_site) != source_site:
+                raise ValueError("Listing source differs from the current crawl job")
         counts = self.crawl_job_listing_repository.count_detail_statuses(
             db,
             source_site=source_site,
             source_listing_crawl_job_id=crawl_job_id,
         )
+        patch = self._listing_patch(crawl_job, counts, skipped_existing_delta, raw_job_ids_delta)
+        if page_progress is not None:
+            patch.update(
+                pages_processed=page_progress["pages_processed"],
+                listing_pages_requested=page_progress["pages_processed"],
+                job_ids_collected=page_progress["job_ids_collected"],
+                jobs_skipped_existing=page_progress["jobs_skipped_existing"],
+            )
+        self.crawl_job_repository.merge_locked_metrics(
+            db, crawl_job=crawl_job, metrics_patch=patch,
+        )
+
+    @staticmethod
+    def _listing_patch(
+        crawl_job: CrawlJob, counts: dict[str, int],
+        skipped_existing_delta: int = 0, raw_job_ids_delta: int = 0,
+    ) -> dict[str, Any]:
         listings_staged = sum(int(value or 0) for value in counts.values())
-        crawl_job = self.crawl_job_repository.get_crawl_job_by_id(db, crawl_job_id)
         existing_metrics = dict(getattr(crawl_job, "metrics", None) or {})
         skipped_existing_total = int(existing_metrics.get("jobs_skipped_existing") or 0) + int(
             skipped_existing_delta or 0
@@ -391,12 +443,7 @@ class CrawlProgressReporter:
         }
         if raw_job_ids_delta or "raw_job_ids_collected" in existing_metrics:
             metrics_patch["raw_job_ids_collected"] = raw_job_ids_total
-        self.crawl_job_repository.merge_metrics(
-            db,
-            crawl_job_id=crawl_job_id,
-            metrics_patch=metrics_patch,
-            auto_commit=False,
-        )
+        return metrics_patch
 
     def sync_detail_run_metrics(
         self,
@@ -404,6 +451,7 @@ class CrawlProgressReporter:
         *,
         detail_crawl_job_id,
         source_site: str,
+        locked_detail_job: CrawlJob | None = None,
         selected_rows: int | None = None,
         skipped_existing_rows: int | None = None,
         target_rows: int | None = None,
@@ -414,37 +462,31 @@ class CrawlProgressReporter:
         snapshot_remaining_target_count: int | None = None,
         live_future_eligible_target_count: int | None = None,
         snapshot_cutoff_at: str | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
+        """Persist and return the same live counts for the worker and the control board."""
         snapshot_status_counts: dict[str, int] | None = None
         snapshot_run_cap: int | None = None
-        get_crawl_job = getattr(
-            self.crawl_job_repository,
-            "get_crawl_job_by_id",
-            None,
+        crawl_job = locked_detail_job or self.crawl_job_repository.lock_progress_row(
+            db, detail_crawl_job_id,
         )
-        crawl_job = (
-            get_crawl_job(db, detail_crawl_job_id)
-            if callable(get_crawl_job)
-            else None
-        )
-        if (
-            crawl_job is not None
-            and getattr(crawl_job, "dispatch_plan_id", None) is not None
-        ):
-            authority = DispatchPlanService(db).load_execution_authority(crawl_job.id)
-            assert authority is not None
-            runtime_plan = build_detail_runtime_plan(
-                authority,
-                expected_source_site=source_site,
+        if getattr(crawl_job, "dispatch_plan_id", None) is not None:
+            snapshot = DispatchPlanRepository.detail_progress_snapshot(
+                db, plan_id=crawl_job.dispatch_plan_id, job_id=crawl_job.id,
+                fingerprint=crawl_job.dispatch_plan_fingerprint, source_site=crawl_job.source_site,
+            )
+            runtime_plan = self._progress_plan(
+                db, crawl_job, source_site, snapshot.version if snapshot else None,
             )
             snapshot_run_cap = runtime_plan.complete_run_cap
             if snapshot_target_count is None:
                 snapshot_target_count = runtime_plan.selected_target_count
-            snapshot_status_counts = runtime_plan_status_counts(
-                self.crawl_job_listing_repository,
-                db,
-                detail_runtime_plan=runtime_plan,
-                detail_crawl_job_id=detail_crawl_job_id,
+            snapshot_status_counts = (
+                _primary_status_counts(snapshot.primary_counts)
+                if snapshot is not None
+                else runtime_plan_status_counts(
+                    self.crawl_job_listing_repository, db, detail_runtime_plan=runtime_plan,
+                    detail_crawl_job_id=detail_crawl_job_id,
+                )
             )
             if snapshot_remaining_target_count is None:
                 snapshot_remaining_target_count = snapshot_status_counts["remaining"]
@@ -510,9 +552,7 @@ class CrawlProgressReporter:
             )
         if snapshot_run_cap is not None:
             metrics_patch["detail_run_cap"] = snapshot_run_cap
-        self.crawl_job_repository.merge_metrics(
-            db,
-            crawl_job_id=detail_crawl_job_id,
-            metrics_patch=metrics_patch,
-            auto_commit=False,
+        self.crawl_job_repository.merge_locked_metrics(
+            db, crawl_job=crawl_job, metrics_patch=metrics_patch,
         )
+        return metrics_patch

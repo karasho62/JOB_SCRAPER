@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -40,14 +43,23 @@ def _init_git_pair(tmp_path: Path, branch: str = "feat/platform-upgrade-2026") -
     (nas_repo / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
     (nas_repo / "docker-compose.nas.yml").write_text("services: {}\n", encoding="utf-8")
     (nas_repo / "app.txt").write_text("v1\n", encoding="utf-8")
+    versions = nas_repo / "backend" / "alembic" / "versions"
+    versions.mkdir(parents=True)
+    (versions / "0012_crawl_perf_indexes.py").write_text('revision = "0012_crawl_perf_indexes"\n')
 
     subprocess.run(["git", "-C", str(nas_repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(nas_repo), "commit", "-m", "initial"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(nas_repo), "push", "-u", "origin", branch], check=True, capture_output=True)
 
     # Untracked NAS-only runtime files (must not trigger dirty-tracked guard)
-    (nas_repo / ".env").write_text("DEBUG=false\n", encoding="utf-8")
-    (nas_repo / "deploy" / "nas" / "auth.caddy").write_text("basic_auth {\n\tfamily placeholder\n}\n", encoding="utf-8")
+    (nas_repo / ".env").write_text(
+        "POSTGRES_PASSWORD=synthetic-db-test\nMEILISEARCH_MASTER_KEY=synthetic-search-test-key\n"
+        "APP_SECRET_KEY=synthetic-app-test-key\n",
+        encoding="utf-8",
+    )
+    (nas_scripts_dir / "auth.caddy").write_text(
+        "basic_auth {\n\tfamily $2a$14$" + "a" * 53 + "\n}\n", encoding="utf-8"
+    )
     return origin, nas_repo
 
 
@@ -58,6 +70,7 @@ def _make_fake_bin(
     active_crawl: int = 0,
     manual_action: int = 0,
     active_prefect: bool = False,
+    active_social: int = 0,
     bad_port: bool = False,
     call_log: Path | None = None,
 ) -> Path:
@@ -74,7 +87,7 @@ cmd="$1"
 shift || true
 case "$cmd" in
   exec)
-    while [[ "$1" == -* ]]; do shift; done
+    while [[ "$1" == -* ]]; do if [[ "$1" == "-e" ]]; then shift; fi; shift; done
     container="$1"; shift
     sub="$1"; shift || true
     case "$sub" in
@@ -86,17 +99,22 @@ case "$cmd" in
           exit {restore_rc}
         fi
         cat >/dev/null
-        exit 0
+        exit "${{RESTORE_RC:-0}}"
         ;;
       psql)
-        query="$*"
+        query="${{!#}}"
         if [[ "$query" == *"alembic_version"* ]]; then
-          echo "0012_crawl_perf_indexes"
-        elif [[ "$query" == *"crawl_manual_action"* ]]; then
-          echo "crawl_jobs:{active_crawl}"
-          echo "crawl_manual_action:{manual_action}"
-          echo "enrichment_runs:0"
-          echo "company_enrichment_runs:0"
+          echo "${{REVISION:-0012_crawl_perf_indexes}}"
+        elif [[ "$query" == *"social_capture_runs"* ]]; then
+          if [[ -n "${{GUARD_QUERY:-}}" ]]; then printf '%s' "$query" > "$GUARD_QUERY"; fi
+          if [[ -e .became_busy ]]; then
+            echo "0|0|1|0|0|0"
+          else
+            echo "${{DB_COUNTS-{active_crawl}|{manual_action}|0|0|{active_social}|0}}"
+          fi
+          exit "${{CHECK_RC:-0}}"
+        elif [[ "$query" == *"ALTER DATABASE"* ]]; then
+          exit "${{SWAP_RC:-0}}"
         else
           echo "OK"
         fi
@@ -125,7 +143,34 @@ case "$cmd" in
     exit 0
     ;;
   compose)
+    prev=""
+    project_dir=""
     for arg in "$@"; do
+      if [[ "$prev" == "--project-directory" ]]; then project_dir="$arg"; fi
+      prev="$arg"
+      if [[ "$arg" == "build" ]]; then
+        [[ -n "$project_dir" && "$project_dir" != "$PWD" && -f "$project_dir/app.txt" ]]
+        [[ ! -e "$project_dir/.env" && ! -e "$project_dir/deploy/nas/auth.caddy" ]]
+        if [[ "${{LATE_JOB:-}}" == yes ]]; then touch .became_busy; fi
+        if [[ "${{DIRTY_BUILD:-}}" == yes ]]; then echo local-change > app.txt; fi
+        if [[ -n "${{BUILD_RC:-}}" ]]; then exit "$BUILD_RC"; fi
+        if [[ -n "${{BUILD_EVIDENCE:-}}" ]]; then
+          printf '%s|%s|%s' "$(cat app.txt)" "$(cat "$project_dir/app.txt")" "$project_dir" > "$BUILD_EVIDENCE"
+        fi
+      fi
+      if [[ "$arg" == "config" ]]; then
+        python3 - <<'STUB'
+import json
+from pathlib import Path
+env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines() if "=" in line)
+print(json.dumps(dict(services={{
+    "postgres-db": dict(environment=env),
+    "meilisearch": dict(environment=dict(MEILI_MASTER_KEY=env.get("MEILISEARCH_MASTER_KEY"))),
+    "backend-api": dict(environment=env),
+}})))
+STUB
+        exit 0
+      fi
       if [[ "$arg" == "ps" ]]; then
         echo "fake-container-id"
         exit 0
@@ -170,7 +215,8 @@ elif [[ "$url" == *":4200/api/health"* ]]; then
 elif [[ "$url" == *":4200/api/work_pools/filter"* ]]; then
   printf '[{{"name":"default","status":"READY"}},{{"name":"crawler","status":"READY"}}]'
 elif [[ "$url" == *":4200/api/flow_runs/filter"* ]]; then
-  printf '{prefect_runs}'
+  if [[ -n "${{PREFECT_RC:-}}" ]]; then exit "$PREFECT_RC"; fi
+  if [[ -n "${{PREFECT_PAYLOAD:-}}" ]]; then printf '%s' "$PREFECT_PAYLOAD"; else printf '{prefect_runs}'; fi
 else
   printf '{{}}'
 fi
@@ -314,6 +360,37 @@ def test_backup_rolling_retention_same_second_safety_and_corrupt_archive(tmp_pat
     assert list(daily_dir.glob(".*.tmp*")) == []
 
 
+def test_backup_preserves_referenced_dumps_until_they_are_replaced(tmp_path):
+    root = tmp_path / "safety backups"
+    bucket = root / "pre-deploy"
+    bucket.mkdir(parents=True)
+    verified, pending, restoring, stale = (
+        bucket / f"jobsdb-pre-deploy-{label}.dump"
+        for label in ("verified", "pending", "restore input", "expired")
+    )
+    for path in (verified, pending, restoring, stale):
+        path.write_bytes(b"recoverable")
+    state, in_progress = root / ".deploy-state", root / ".deploy-pending"
+    state.write_text(f"PRE_DEPLOY_DUMP={verified}\n")
+    in_progress.write_text(f"PRE_DEPLOY_DUMP={pending}\n")
+    command = ["bash", str(NAS_DIR / "backup.sh"), "--bucket", "pre-deploy",
+               "--keep", "1", "--backup-root", str(root)]
+    env = _env_with_bin(_make_fake_bin(tmp_path))
+    for _ in range(2):
+        result = subprocess.run(
+            command, env={**env, "NAS_PRESERVE_DUMP": str(restoring)},
+            capture_output=True, text=True, check=True,
+        )
+        new = Path(result.stdout.split("BACKUP_FILE=")[1].strip())
+        assert set(bucket.glob("*.dump")) == {verified, pending, restoring, new}
+        assert all(path.read_bytes() == b"recoverable" for path in (verified, pending, restoring))
+    state.write_text(f"PRE_DEPLOY_DUMP={pending}\n")
+    in_progress.unlink()
+    result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+    latest = Path(result.stdout.split("BACKUP_FILE=")[1].strip())
+    assert set(bucket.glob("*.dump")) == {pending, latest}
+
+
 def test_smoke_passes_on_healthy_stack_and_fails_on_non_loopback_port(tmp_path: Path) -> None:
     _, nas_repo = _init_git_pair(tmp_path)
     ok_bin = _make_fake_bin(tmp_path / "ok", bad_port=False)
@@ -379,6 +456,11 @@ def test_deploy_guards_relative_paths_dry_run_and_full_success(tmp_path: Path) -
     )
     assert res_busy.returncode == 2
     assert "crawl_jobs=2" in res_busy.stderr
+    head = subprocess.check_output(["git", "-C", str(nas_repo), "rev-parse", "HEAD"], text=True).strip()
+    assert f"NAS checkout: {head} (feat/platform-upgrade-2026)" in res_busy.stdout
+    assert "Last smoke-verified commit: unrecorded" in res_busy.stdout
+    assert "Requested branch: origin/feat/platform-upgrade-2026" in res_busy.stdout
+    assert "Fetching origin" not in res_busy.stdout
 
     # 3. Active Prefect flow must also abort with exit 2
     prefect_busy_bin = _make_fake_bin(tmp_path / "pbusy", active_prefect=True)
@@ -533,6 +615,403 @@ def test_rollback_oldest_of_three_pre_deploy_dumps_and_relative_paths(tmp_path: 
     assert oldest_dump.is_file(), "Safety backup must never prune the target pre-deploy dump!"
     assert len(list((backup_root / "pre-rollback").glob("jobsdb-pre-rollback-*.dump"))) == 1
     docker_calls = call_log.read_text(encoding="utf-8")
-    assert "DROP DATABASE IF EXISTS jobsdb;" in docker_calls
-    assert "CREATE DATABASE jobsdb OWNER admin;" in docker_calls
-    assert "pg_restore --exit-on-error" in docker_calls
+    assert "DROP DATABASE" not in docker_calls
+    assert "stop backend-api prefect-worker-default prefect-worker-crawler" in docker_calls
+    steps = [
+        "createdb -U admin -T template0 jobsdb_restore_",
+        "pg_restore --exit-on-error",
+        "stop backend-api",
+        "ALTER DATABASE jobsdb RENAME TO jobsdb_before_rollback_",
+        "RENAME TO jobsdb;",
+        "--exit-code-from db-migrate",
+        "python -m scripts.reindex_meilisearch --reset",
+        "--force-recreate backend-api",
+    ]
+    offsets = [docker_calls.index(step) for step in steps]
+    assert offsets == sorted(offsets)
+
+
+def _run_nas(
+    repo: Path,
+    bin_dir: Path,
+    *args: str,
+    script: str = "deploy",
+    **env: str,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / "deploy/nas" / f"{script}.sh"), "--backup-root", str(repo.parent / "backups"), *args],
+        cwd=repo,
+        env={**_env_with_bin(bin_dir), **env},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _new_remote_version(origin: Path, tmp_path: Path, path: str = "app.txt") -> None:
+    dev = tmp_path / "dev"
+    subprocess.run(["git", "clone", str(origin), str(dev)], check=True, capture_output=True)
+    (dev / path).parent.mkdir(parents=True, exist_ok=True)
+    (dev / path).write_text("v2\n")
+    for args in (
+        ["add", path],
+        ["-c", "user.email=dev@example.com", "-c", "user.name=dev", "commit", "-m", "bump"],
+        ["push", "origin", "HEAD"],
+    ):
+        subprocess.run(["git", "-C", str(dev), *args], check=True, capture_output=True)
+
+
+def test_guard_blocks_unknown_state_and_active_social_captures(tmp_path: Path) -> None:
+    _, repo = _init_git_pair(tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    for overrides in (
+        {"PREFECT_RC": "22"},
+        {"PREFECT_PAYLOAD": "not JSON"},
+        {"PREFECT_PAYLOAD": '{"detail":"invalid filter"}'},
+        {"DB_COUNTS": "0|0|0|0"},
+        {"DB_COUNTS": "0|0|0|0|0"},
+        {"DB_COUNTS": "0|0|0|0|0|?"},
+        {"DB_COUNTS": ""},
+        {"CHECK_RC": "1"},
+    ):
+        result = _run_nas(repo, fake, "--force", **overrides)
+        assert result.returncode == 2 and "Unable to verify" in result.stderr, result
+    busy = _make_fake_bin(tmp_path, call_log=log, active_social=1)
+    result = _run_nas(repo, busy)
+    assert result.returncode == 2 and "social_capture_runs=1" in result.stderr
+    assert "pg_dump" not in log.read_text()
+    assert " up " not in log.read_text()
+
+
+def test_deploy_preserves_verified_state_after_failure_retry_and_noop(tmp_path: Path) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    backups = tmp_path / "backups"
+    state = backups / ".deploy-state"
+    pending = backups / ".deploy-pending"
+    first = _run_nas(repo, fake)
+    assert first.returncode == 0, first.stderr
+    old = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    initial = state.read_text()
+    assert f"LAST_GOOD_COMMIT={old}" in initial
+    assert stat.S_IMODE(state.stat().st_mode) == 0o600
+    _new_remote_version(origin, tmp_path)
+    log.unlink()
+    evidence = tmp_path / "build_inputs"
+    late = _run_nas(repo, fake, LATE_JOB="yes", BUILD_EVIDENCE=str(evidence))
+    assert late.returncode == 2 and "enrichment_runs=1" in late.stderr
+    assert state.read_text() == initial and not pending.exists()
+    assert " up " not in log.read_text() and "pg_dump " not in log.read_text()
+    assert (repo / "app.txt").read_text() == "v1\n"
+    live, staged, source_dir = evidence.read_text().split("|")
+    assert (live, staged) == ("v1", "v2")
+    assert Path(source_dir).name == repo.name and not Path(source_dir).parent.exists()
+    (repo / ".became_busy").unlink()
+    marker = backups / ".deploy-image-build"
+    assert marker.is_file() and stat.S_IMODE(marker.stat().st_mode) == 0o600
+    no_build = _run_nas(repo, fake, "--no-build")
+    assert no_build.returncode == 1 and "previous build is unverified" in no_build.stderr
+    assert " up " not in log.read_text() and "pg_dump " not in log.read_text()
+    bad = _make_fake_bin(tmp_path / "unhealthy", bad_port=True, call_log=log)
+    failed = _run_nas(repo, bad)
+    assert failed.returncode == 1 and "smoke verification FAILED" in failed.stderr
+    recovery = pending.read_text()
+    assert f"PREV_COMMIT={old}" in recovery
+    assert stat.S_IMODE(pending.stat().st_mode) == 0o600
+    assert state.read_text() == initial
+    busy = _make_fake_bin(tmp_path / "blocked", active_prefect=True)
+    check = _run_nas(repo, busy, "--dry-run")
+    checked_out = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert check.returncode == 2 and checked_out != old
+    assert f"NAS checkout: {checked_out}" in check.stdout
+    assert f"Last smoke-verified commit: {old}" in check.stdout
+    assert "Unverified deployment: yes, unverified image build: yes" in check.stdout
+    assert state.read_text() == initial and pending.exists()
+    retry = _run_nas(repo, fake)
+    assert retry.returncode == 0 and not pending.exists() and not marker.exists(), retry.stderr
+    new = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert new != old
+    verified = state.read_text()
+    assert f"LAST_GOOD_COMMIT={new}" in verified and f"PREV_COMMIT={old}" in verified
+    assert log.read_text().count("pg_dump ") == 1
+    log.unlink()
+    noop = _run_nas(repo, fake)
+    assert noop.returncode == 0 and "Skipping backup and restart" in noop.stdout
+    assert "pg_dump" not in log.read_text() and " up " not in log.read_text()
+    assert state.read_text() == verified
+
+
+def test_nas_preflight_rejects_placeholders_without_echoing_values(tmp_path: Path) -> None:
+    _, repo = _init_git_pair(tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    env = repo / ".env"
+    good_env = env.read_text()
+    for key, default in (
+        ("POSTGRES_PASSWORD", "dev_password"),
+        ("MEILISEARCH_MASTER_KEY", "dev_meili_master_key_change_me"),
+        ("APP_SECRET_KEY", "  "),
+        ("APP_SECRET_KEY", "<replace-with-private-value>"),
+    ):
+        env.write_text(good_env + f"{key}={default}\n")
+        result = _run_nas(repo, fake)
+        assert result.returncode == 1 and key in result.stderr
+        assert "synthetic-" not in result.stderr + result.stdout
+        if default.strip():
+            assert default not in result.stderr + result.stdout
+    env.write_text(good_env)
+    (repo / "deploy/nas/auth.caddy").write_text((NAS_DIR / "auth.caddy.example").read_text())
+    result = _run_nas(repo, fake)
+    assert result.returncode == 1 and "bcrypt" in result.stderr
+    assert "pg_dump" not in log.read_text() and " up " not in log.read_text()
+
+
+def test_no_build_never_recreates_stateful_services_and_checks_schema(tmp_path: Path) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    _new_remote_version(origin, tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    deploy = _run_nas(repo, fake, "--no-build")
+    assert deploy.returncode == 0, deploy.stderr
+    ahead = _run_nas(repo, fake, "--no-build", script="rollback", REVISION="0099_future")
+    assert ahead.returncode == 1 and "ahead" in ahead.stderr
+    assert (repo / "app.txt").read_text() == "v2\n"
+    rollback = _run_nas(repo, fake, "--no-build", script="rollback")
+    assert rollback.returncode == 0, rollback.stderr
+    assert (repo / "app.txt").read_text() == "v1\n"
+    commands = [line.split(" up ", 1)[1] for line in log.read_text().splitlines() if " up " in line]
+    assert len(commands) == 6
+    for cmd in commands:
+        assert "--no-deps" in cmd and "--force-recreate" in cmd and "--no-build" in cmd
+        assert not {"postgres-db", "prefect-server", "meilisearch", "web-gateway"}.intersection(cmd.split())
+
+
+def test_no_build_refuses_stale_frontend_image(tmp_path: Path) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    _new_remote_version(origin, tmp_path, "frontend/src/main.ts")
+    fake = _make_fake_bin(tmp_path)
+    result = _run_nas(repo, fake, "--no-build")
+    assert result.returncode == 1 and "without --no-build" in result.stderr
+    assert not (repo / "frontend/src/main.ts").exists()
+
+
+@pytest.mark.parametrize("failure", ["RESTORE_RC", "REVISION", "SWAP_RC"])
+def test_failed_restore_preserves_live_db_and_original_stack(tmp_path: Path, failure: str) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    _new_remote_version(origin, tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    assert _run_nas(repo, fake).returncode == 0
+    state = tmp_path / "backups/.deploy-state"
+    before = state.read_text()
+    dump = next((state.parent / "pre-deploy").glob("*.dump"))
+    log.unlink()
+    result = _run_nas(
+        repo, fake, "--restore-db", str(dump), "--yes", script="rollback", **{failure: "88"}
+    )
+    assert result.returncode != 0
+    assert state.read_text() == before
+    assert (repo / "app.txt").read_text() == "v2\n"
+    calls = log.read_text()
+    assert "DROP DATABASE" not in calls and "reindex_meilisearch" not in calls
+    assert "dropdb -U admin --if-exists jobsdb_restore_" in calls
+    if failure == "SWAP_RC":
+        assert calls.index("stop backend-api") < calls.index("start backend-api")
+    else:
+        assert "stop backend-api" not in calls and "ALTER DATABASE" not in calls
+
+
+def test_non_root_images_exclude_host_state_and_bound_default_pools() -> None:
+    for image in ("backend/Dockerfile.dev", "backend/Dockerfile.worker", "backend/Dockerfile.crawler",
+                  "frontend/Dockerfile.dev", "frontend/Dockerfile.prod"):
+        stage = (REPO_ROOT / image).read_text().rsplit("\nFROM ", 1)[-1]
+        assert re.search(r"(?m)^USER (node|\$\{APP_UID\}:\$\{APP_GID\})$", stage)
+    for directory in ("frontend", "backend"):
+        ignores = (REPO_ROOT / directory / ".dockerignore").read_text().splitlines()
+        for pattern in (".env*", "*auth_state*.json", "*.dump", "*.db", "*.sqlite*"):
+            assert pattern in ignores
+            assert "**/" + pattern in ignores
+    config = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+    services = config["services"]
+    ceiling = 0
+    for name in ("backend-api", "prefect-worker-crawler", "prefect-worker-default"):
+        service = services[name]
+        env = service["environment"]
+        if name == "backend-api":
+            limit = env["UVICORN_WORKERS"]
+        else:
+            assert "--with-healthcheck" in service["command"][-1]
+            assert "/health" in service["healthcheck"]["test"][-1]
+            limit = service["command"][-1].split("--limit ")[-1]
+        processes = int(limit.split(":-")[1].rstrip("}"))
+        ceiling += processes * (int(env["DB_POOL_SIZE"]) + int(env["DB_MAX_OVERFLOW"]))
+    assert 0 < ceiling <= 70
+    assert services["prefect-worker-crawler"]["mem_limit"]
+
+
+def test_compose_overlay_resolves_real_mounts_and_rejects_missing_secrets(tmp_path: Path) -> None:
+    # Only the local Compose parser runs here. Keep all host secrets and Docker
+    # contexts out of both the working directory and test inputs.
+    docker = shutil.which("docker")
+    if not docker or subprocess.run([docker, "compose", "version"], capture_output=True).returncode:
+        pytest.skip("Docker Compose CLI is unavailable")
+    files = ("docker-compose.yml", "docker-compose.nas.yml")
+    for filename in files:
+        shutil.copy(REPO_ROOT / filename, tmp_path / filename)
+    env = {
+        "PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", str(tmp_path)),
+        "POSTGRES_PASSWORD": "synthetic-local-password",
+        "MEILISEARCH_MASTER_KEY": "synthetic-local-search",
+        "APP_SECRET_KEY": "synthetic-local-key",
+        "LINKEDIN_SOCIAL_BROWSER_CHANNEL": "synthetic",
+        "LINKEDIN_SOCIAL_BROWSER_USER_DATA_DIR": "/app/runtime/manual_actions/social",
+        "NAS_UID": "1432", "NAS_GID": "1499",
+        "LOG_LEVEL": "WARNING", "CORS_ORIGINS": "https://app.example.org",
+        **{f"FILTER_{kind}_L{level}_MIN_JOBS": str(20 + level)
+           for kind in ("SKILL", "JOB") for level in (1, 2, 3)},
+    }
+
+    def parse(values):
+        return subprocess.run(
+            [docker, "compose", "-f", files[0], "-f", files[1], "config", "--format", "json"],
+            cwd=tmp_path, env=values, capture_output=True, text=True, timeout=15,
+        )
+
+    for key in ("POSTGRES_PASSWORD", "MEILISEARCH_MASTER_KEY", "APP_SECRET_KEY"):
+        assert parse({**env, key: ""}).returncode
+    result = parse(env)
+    assert result.returncode == 0, result.stderr
+    # A clean archive uses another absolute directory but must build the
+    # exact image names that the live Compose project will start.
+    snapshot = tmp_path / "staged source" / tmp_path.name
+    snapshot.mkdir(parents=True)
+    for filename in files:
+        shutil.copy(tmp_path / filename, snapshot / filename)
+    # Keep all interpolation inputs outside of the archived build context.
+    inputs = tmp_path / "synthetic.env"
+    inputs.write_text("\n".join(
+        f"{key}={value}" for key, value in env.items() if key not in {"PATH", "HOME"}
+    ))
+    image_sets = []
+    for directory in (tmp_path, snapshot):
+        command = [docker, "compose", "--env-file", str(inputs),
+                   "--project-directory", str(directory),
+                   "-f", str(directory / files[0]), "-f", str(directory / files[1]), "config"]
+        environment = {key: env[key] for key in ("PATH", "HOME")}
+        names = subprocess.check_output(
+            [*command, "--images"], cwd=tmp_path, env=environment, text=True, timeout=15,
+        )
+        image_sets.append(set(names.split()))
+        config = json.loads(subprocess.check_output(
+            [*command, "--format", "json"], cwd=tmp_path, env=environment, text=True, timeout=15,
+        ))
+        assert config["name"] == json.loads(result.stdout)["name"]
+        for service in config["services"].values():
+            if "build" in service:
+                assert Path(service["build"]["context"]).is_relative_to(directory)
+    assert image_sets[0] and image_sets[0] == image_sets[1]
+    services = json.loads(result.stdout)["services"]
+    for name in ("db-migrate", "prefect-deploy", "backend-api", "prefect-worker-default", "prefect-worker-crawler"):
+        service = services[name]
+        assert service["build"]["args"] == {"APP_UID": "1432", "APP_GID": "1499"}
+        mounts = {v["target"]: v for v in service["volumes"]}
+        assert "/app" not in mounts
+        assert {"/app/app", "/app/scripts", "/app/alembic", "/app/alembic.ini"} <= mounts.keys()
+        assert {key for key, value in mounts.items() if not value.get("read_only")} == {
+            "/app/runtime", "/cache/huggingface"
+        }
+        if name != "db-migrate":
+            for key in env:
+                if key.startswith(("LINKEDIN_SOCIAL_", "FILTER_")):
+                    assert service["environment"][key] == env[key]
+    assert services["backend-api"]["environment"]["CORS_ORIGINS"] == env["CORS_ORIGINS"]
+    assert services["backend-api"]["environment"]["LOG_LEVEL"] == "WARNING"
+    assert services["web-gateway"]["build"]["args"]["APP_UID"] == "1432"
+
+
+@pytest.mark.parametrize("scenario", ["failed_build", "dirty_checkout"])
+def test_build_failure_or_concurrent_edit_keeps_live_checkout_and_backup(tmp_path, scenario):
+    origin, repo = _init_git_pair(tmp_path)
+    _new_remote_version(origin, tmp_path)
+    log = tmp_path / "commands"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    work = tmp_path / "temp space"
+    work.mkdir()
+    env = {"BUILD_RC": "17"} if scenario == "failed_build" else {"DIRTY_BUILD": "yes"}
+    result = _run_nas(repo, fake, TMPDIR=str(work), **env)
+    assert result.returncode != 0
+    if scenario == "dirty_checkout":
+        assert "checkout changed" in result.stderr
+        assert (repo / "app.txt").read_text() == "local-change\n"
+    else:
+        assert (repo / "app.txt").read_text() == "v1\n"
+    assert not (tmp_path / "backups/.deploy-pending").exists()
+    assert not list(work.glob("job-scraper-build.*"))
+    assert " up " not in log.read_text() and " stop " not in log.read_text()
+
+
+def test_rollback_aborts_before_checkout_when_new_job_starts_during_build(tmp_path):
+    origin, repo = _init_git_pair(tmp_path)
+    _new_remote_version(origin, tmp_path)
+    log = tmp_path / "commands"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    assert _run_nas(repo, fake).returncode == 0
+    state = tmp_path / "backups/.deploy-state"
+    previous = state.read_text()
+    evidence = tmp_path / "build-inputs"
+    log.unlink()
+    result = _run_nas(repo, fake, script="rollback", LATE_JOB="yes", BUILD_EVIDENCE=str(evidence))
+    assert result.returncode == 2
+    assert (repo / "app.txt").read_text() == "v2\n" and state.read_text() == previous
+    assert evidence.read_text().startswith("v2|v1|")
+    assert " up " not in log.read_text() and " stop " not in log.read_text()
+
+
+def test_postgres_task_guard_counts_queues_and_only_live_browser_leases(tmp_path):
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    url = os.environ.get("JOB_INTELLIGENCE_TEST_DATABASE_URL", "")
+    if not url:
+        pytest.skip("Requires PostgreSQL")
+    if not (make_url(url).database or "").endswith("_test"):
+        pytest.fail("Task guard requires an isolated *_test database")
+    _, repo = _init_git_pair(tmp_path)
+    query = tmp_path / "guard.sql"
+    result = _run_nas(
+        repo, _make_fake_bin(tmp_path), GUARD_QUERY=str(query), DB_COUNTS="0|0|0|0|0|1",
+    )
+    assert result.returncode == 2 and "browser_workers=1" in result.stderr
+    engine = create_engine(url)
+    try:
+        with engine.begin() as db:
+            for table in ("crawl_jobs", "enrichment_runs", "company_enrichment_runs", "social_capture_runs"):
+                db.exec_driver_sql(f"CREATE TEMP TABLE {table} (status text) ON COMMIT DROP")
+            db.exec_driver_sql(
+                "CREATE TEMP TABLE browser_worker_slot_leases (status text, expires_at timestamp) ON COMMIT DROP"
+            )
+            guard = query.read_text()
+            assert tuple(db.exec_driver_sql(guard).one()) == (0, 0, 0, 0, 0, 0)
+            db.exec_driver_sql(
+                "INSERT INTO crawl_jobs VALUES ('manual_action_required'), ('queued'), "
+                "('dispatching'), ('failed'), ('running'), ('cancelling')"
+            )
+            db.exec_driver_sql(
+                "INSERT INTO enrichment_runs VALUES ('stopping'), ('running'), ('failed'), ('pending'), ('waiting')"
+            )
+            db.exec_driver_sql(
+                "INSERT INTO company_enrichment_runs VALUES ('pending'), ('running'), ('completed')"
+            )
+            db.exec_driver_sql(
+                "INSERT INTO social_capture_runs VALUES ('queued'), ('running'), ('failed')"
+            )
+            db.exec_driver_sql(
+                "INSERT INTO browser_worker_slot_leases VALUES "
+                "('queued', 'infinity'), ('active', 'infinity'), ('active', '-infinity')"
+            )
+            assert tuple(db.exec_driver_sql(guard).one()) == (4, 1, 4, 2, 2, 2)
+    finally:
+        engine.dispose()

@@ -6,7 +6,7 @@ Handles company lookup, creation, and deduplication logic.
 
 import logging
 from typing import Optional, Dict, Any
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 from sqlalchemy.exc import IntegrityError
 
 from app.models.company import Company
@@ -87,14 +87,15 @@ class CompanyRepository:
             if auto_commit:
                 # A skip still acquired the row lock; release owned locks before
                 # returning instead of leaving later work waiting on this Session.
+                company_id = existing.id
                 db.commit()
-                db.refresh(existing)
                 if name_changed:
                     from app.search.meilisearch_service import (
                         sync_company_jobs_best_effort,
                     )
 
-                    sync_company_jobs_best_effort(db, existing.id)
+                    sync_company_jobs_best_effort(db, company_id)
+                db.refresh(existing)
             elif changed:
                 db.flush()
                 if name_changed:
@@ -118,6 +119,7 @@ class CompanyRepository:
     ) -> Optional[Company]:
         return (
             db.query(Company)
+            .options(undefer(Company.source_site), undefer(Company.source_company_id))
             .filter(
                 Company.source_site == source_site,
                 Company.source_company_id == source_company_id,
@@ -135,24 +137,16 @@ class CompanyRepository:
         source_site: str,
         source_company_id: str,
     ) -> Optional[Company]:
-        try:
-            return (
-                db.query(Company)
-                .filter(
-                    Company.source_site == normalize_source_site(source_site),
-                    Company.source_company_id == str(source_company_id).strip(),
-                    Company.is_deleted.is_(False),
-                )
-                .first()
+        return (
+            db.query(Company)
+            .options(undefer(Company.source_site), undefer(Company.source_company_id))
+            .filter(
+                Company.source_site == normalize_source_site(source_site),
+                Company.source_company_id == str(source_company_id).strip(),
+                Company.is_deleted.is_(False),
             )
-        except Exception as e:
-            logger.error(
-                "Error querying company by source key %s/%s: %s",
-                source_site,
-                source_company_id,
-                e,
-            )
-            return None
+            .first()
+        )
 
     def get_or_create_company(
         self, db: Session, company_data: Dict[str, Any], auto_commit: bool = True
@@ -218,15 +212,11 @@ class CompanyRepository:
         Returns:
             Company instance or None if not found
         """
-        try:
-            return (
-                db.query(Company)
-                .filter(Company.company_id == company_id, Company.is_deleted.is_(False))
-                .first()
-            )
-        except Exception as e:
-            logger.error(f"Error querying company by company_id {company_id}: {e}")
-            return None
+        return (
+            db.query(Company)
+            .filter(Company.company_id == company_id, Company.is_deleted.is_(False))
+            .first()
+        )
 
     def get_company_by_name(self, db: Session, name: str) -> Optional[Company]:
         """
@@ -239,15 +229,11 @@ class CompanyRepository:
         Returns:
             Company instance or None if not found
         """
-        try:
-            return (
-                db.query(Company)
-                .filter(Company.name == name, Company.is_deleted.is_(False))
-                .first()
-            )
-        except Exception as e:
-            logger.error(f"Error querying company by name {name}: {e}")
-            return None
+        return (
+            db.query(Company)
+            .filter(Company.name == name, Company.is_deleted.is_(False))
+            .first()
+        )
 
     def create_company(
         self, db: Session, company_data: Dict[str, Any], auto_commit: bool = True
@@ -283,9 +269,9 @@ class CompanyRepository:
             resolve_or_create_canonical_employer(db, company, auto_commit=False)
             if auto_commit:
                 db.commit()
+                db.refresh(company)
             else:
                 db.flush()
-            db.refresh(company)
             return company
         except IntegrityError as e:
             if auto_commit:

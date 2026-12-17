@@ -557,7 +557,7 @@ def test_jobsdb_detail_pool_stop_all_graceful_save_and_revert(monkeypatch) -> No
             def mark_detail_running(self, **_kwargs):
                 return None
 
-            def mark_detail_completed(self, *, listing_ids, **_kwargs):
+            def transition_detail_completed(self, _db, *, listing_ids, **_kwargs):
                 completed_listing_ids.append(list(listing_ids))
 
             def mark_detail_outcome(self, *, listing_ids, status, **_kwargs):
@@ -587,6 +587,7 @@ def test_jobsdb_detail_pool_stop_all_graceful_save_and_revert(monkeypatch) -> No
 
         def fake_persist(*, source_site, source_job_id, canonical, **_kwargs):
             saved_job_ids.append(source_job_id)
+            _kwargs["publication"].complete(None, f"db-{source_job_id}")
             return f"db-{source_job_id}"
 
         monkeypatch.setattr(jobsdb_crawl, "_detail_scraper_context", fake_detail_context)
@@ -881,7 +882,7 @@ def test_ctgoodjobs_detail_pool_launches_isolated_workers_for_slots_2_and_3(
             def mark_detail_running(self, **_kwargs):
                 return None
 
-            def mark_detail_completed(self, **_kwargs):
+            def transition_detail_completed(self, _db, **_kwargs):
                 return None
 
             def mark_detail_outcome(self, **_kwargs):
@@ -914,6 +915,7 @@ def test_ctgoodjobs_detail_pool_launches_isolated_workers_for_slots_2_and_3(
 
         async def fake_persist_ct(*, canonical_job, **_kwargs):
             saved_jobs.append(canonical_job["source_job_id"])
+            _kwargs["publication"].complete(None, f"db-{canonical_job['source_job_id']}")
             return f"db-{canonical_job['source_job_id']}"
 
         monkeypatch.setattr(ct_crawl, "_build_ctgoodjobs_worker_scraper", fake_build_worker)

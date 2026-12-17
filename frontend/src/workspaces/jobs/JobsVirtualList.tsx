@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { stripHtmlToSnippet } from './jobDescription';
 import {
   tableFeatures,
   useTable,
@@ -24,10 +25,10 @@ import {
   formatShortDate,
   formatSourceLabel,
   getAlternateSources,
+  jobPageSummary,
   getJobSkillChips,
   resolveJobCountry,
   resolveJobSourceKey,
-  stripHtmlToSnippet,
 } from './jobsModel';
 import type { JobListItem, RequestErrorInfo } from './types';
 
@@ -111,6 +112,13 @@ export function JobsVirtualList({
   });
 
   const rows = table.getRowModel().rows;
+  const snippets = React.useMemo(
+    () => new Map(jobs.map((job) => [
+      job.id,
+      job.ai_summary?.trim() || stripHtmlToSnippet(job.description),
+    ])),
+    [jobs],
+  );
 
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: rows.length,
@@ -154,8 +162,7 @@ export function JobsVirtualList({
           positioned: false,
         }));
 
-  const rangeStart = total === 0 ? 0 : (page - 1) * pageSize + 1;
-  const rangeEnd = Math.min(page * pageSize, total);
+  const { label, pageCount } = jobPageSummary(jobs, total, page, pageSize, totalPages);
 
   if (error && jobs.length === 0) {
     return (
@@ -221,16 +228,12 @@ export function JobsVirtualList({
   return (
     <section
       aria-label="Job results"
-      className="flex min-h-[420px] min-w-0 flex-col rounded-lg border border-border-subtle bg-surface-1 lg:w-[410px] lg:shrink-0 xl:w-[440px]"
+      className="flex min-h-[420px] min-w-0 flex-col rounded-lg border border-border-subtle bg-surface-1 lg:flex-1 xl:w-[440px] xl:flex-none"
     >
       {/* Result count header */}
       <div className="flex items-center justify-between gap-2 border-b border-border-subtle px-3.5 py-2.5 text-xs text-ink-secondary">
         <span>
-          {total > 0
-            ? `Showing ${rangeStart}–${rangeEnd} of ${total.toLocaleString('en-US')} jobs`
-            : isLoading
-              ? 'Loading jobs...'
-              : '0 jobs'}
+          {isLoading && !total ? 'Loading jobs...' : label}
         </span>
         {isFetching && !isLoading && (
           <span className="text-brand">Updating...</span>
@@ -303,8 +306,7 @@ export function JobsVirtualList({
               const salary = formatJobSalary(job);
               const alternates = getAlternateSources(job);
               const skillChips = getJobSkillChips(job).slice(0, 3);
-              const summaryText =
-                job.ai_summary?.trim() || stripHtmlToSnippet(job.description);
+              const summaryText = snippets.get(job.id);
               const posted = formatShortDate(job.posted_date);
 
               return (
@@ -339,7 +341,7 @@ export function JobsVirtualList({
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <div className="line-clamp-1 text-sm font-semibold text-ink-primary">
+                        <div className="line-clamp-2 text-sm font-semibold text-ink-primary [overflow-wrap:anywhere] sm:line-clamp-1">
                           {job.title}
                         </div>
                         <div className="mt-0.5 truncate text-xs text-ink-secondary">
@@ -397,7 +399,7 @@ export function JobsVirtualList({
                     </div>
 
                     {summaryText && (
-                      <p className="m-0 line-clamp-2 text-xs leading-relaxed text-ink-secondary">
+                      <p className="m-0 line-clamp-2 text-xs leading-relaxed text-ink-secondary [overflow-wrap:anywhere]">
                         {summaryText}
                       </p>
                     )}
@@ -435,12 +437,12 @@ export function JobsVirtualList({
           Prev
         </Button>
         <span>
-          Page {page} of {Math.max(1, totalPages)}
+          Page {page} of {pageCount}
         </span>
         <Button
           variant="ghost"
           size="sm"
-          disabled={page >= Math.max(1, totalPages) || isLoading}
+          disabled={page >= pageCount || isLoading}
           onClick={() => onPageChange(page + 1)}
           className="h-7 min-h-7 px-2 text-xs"
         >

@@ -9,7 +9,13 @@ import app.models  # noqa: F401  # Register every ORM table on Base.metadata.
 from app.database import Base, engine
 from app.job_intelligence.source_attributes import reconcile_employment_type_registry
 
+from app.models.canonical_employer import CanonicalEmployer, CompanyIndustry
+from app.models.company import Company
+
 ALEMBIC_VERSION_TABLE = "alembic_version"
+
+# Partial schemas must include the referenced employers and their industry codes.
+COMPANY_TABLES = (CompanyIndustry.__table__, CanonicalEmployer.__table__, Company.__table__)
 
 
 class DatabaseBootstrapError(RuntimeError):

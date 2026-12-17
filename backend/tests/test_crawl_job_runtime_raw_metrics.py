@@ -20,7 +20,13 @@ class _FakeCrawlJobRepository:
     def __init__(self) -> None:
         self.metrics_patch = None
 
-    def merge_metrics(self, _db, *, metrics_patch, **_kwargs) -> None:
+    def get_active_listing_trigger(self, db, crawl_job_id, *, source_site):
+        return self.get_crawl_job_by_id(db, crawl_job_id).trigger_type
+
+    def lock_progress_row(self, db, crawl_job_id):
+        return self.get_crawl_job_by_id(db, crawl_job_id)
+
+    def merge_locked_metrics(self, _db, *, metrics_patch, **_kwargs) -> None:
         self.metrics_patch = dict(metrics_patch)
 
     def get_crawl_job_by_id(self, *_args, **_kwargs):
@@ -28,6 +34,9 @@ class _FakeCrawlJobRepository:
 
 
 class _FakeListingRepository:
+    def acquire_staging_lock(self, *_args, **_kwargs):
+        return None
+
     def list_existing_source_job_ids(self, *_args, **_kwargs):
         return set()
 
@@ -37,13 +46,13 @@ class _FakeListingRepository:
     def get_max_listing_rank_for_crawl_job(self, *_args, **_kwargs):
         return 0
 
-    def upsert_listing(self, _db, **_kwargs):
-        return SimpleNamespace(), "created"
+    def upsert_listing_page(self, _db, *, cards, **_kwargs):
+        return SimpleNamespace(created_source_ids={card["source_job_id"] for card in cards})
 
 
 class _FakeJobRepository:
-    def list_existing_jobs_by_source_ids(self, *_args, **_kwargs):
-        return {}
+    def published_source_ids(self, *_args, **_kwargs):
+        return set()
 
 
 def test_stage_listing_batch_tracks_raw_and_distinct_job_ids_separately() -> None:

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.orm import Session
 
 from app.models.source_classification import SourceClassification
@@ -95,6 +97,60 @@ class SourceClassificationRegistry:
         )
         return self.synchronize(catalog.source_site, observations, complete=complete)
 
+    def _locked_rows(
+        self, source_site: str, identities: set[str] | None,
+    ) -> dict[str, SourceClassification]:
+        if identities is not None and not identities:
+            return {}
+        statement = select(SourceClassification).where(SourceClassification.source_site == source_site)
+        if identities is not None:
+            statement = statement.where(SourceClassification.classification_id.in_(sorted(identities)))
+        rows = self.db.scalars(
+            statement.order_by(SourceClassification.classification_id)
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        return {row.classification_id: row for row in rows}
+
+    def _create_missing(
+        self,
+        source_site: str,
+        observations: Sequence[ObservedSourceClassification],
+        existing: dict[str, SourceClassification],
+        now: datetime,
+    ) -> set[str]:
+        missing = {item.classification_id: item for item in observations if item.classification_id not in existing}
+        if not missing:
+            return set()
+        values = [
+            {
+                "source_site": source_site, "classification_id": item.classification_id,
+                "native_id": item.native_id, "label": item.label, "depth": item.depth,
+                "is_top_level": item.depth == 0, "is_active": True,
+                "query_metadata": dict(item.query_metadata),
+                "first_observed_at": now, "last_observed_at": now,
+            }
+            for item in (missing[key] for key in sorted(missing))
+        ]
+        if self.db.get_bind().dialect.name == "postgresql":
+            # Two workers can discover the same path before either INSERT.
+            # Acquire new identities in a consistent order and read the winner
+            # after the conflict, without rolling back the containing Job.
+            statement = postgres_insert(SourceClassification).on_conflict_do_nothing(
+                index_elements=["source_site", "classification_id"]
+            ).returning(SourceClassification)
+            rows = self.db.scalars(statement, values).all()
+        else:
+            rows = [SourceClassification(**value) for value in values]
+            self.db.add_all(rows)
+            self.db.flush()
+        created = {row.classification_id: row for row in rows}
+        existing.update(created)
+        conflicts = missing.keys() - created.keys()
+        if conflicts:
+            existing.update(self._locked_rows(source_site, conflicts))
+        return set(created)
+
     def synchronize(
         self,
         source_site: str,
@@ -104,39 +160,19 @@ class SourceClassificationRegistry:
     ) -> SourceClassificationSyncResult:
         observations = tuple(observed_classifications)
         self._validate(source_site, observations)
+        # Only a complete catalog may retire unobserved entries. A crawl
+        # observes one or more paths and never needs the rest of the catalog.
+        self.db.flush()
+        observed_ids = {item.classification_id for item in observations}
+        existing = self._locked_rows(source_site, None if complete else observed_ids)
+        created_identities = self._create_missing(source_site, observations, existing, utc_now())
         now = utc_now()
-        existing = {
-            row.classification_id: row
-            for row in self.db.scalars(
-                select(SourceClassification).where(
-                    SourceClassification.source_site == source_site
-                )
-            )
-        }
-        created = updated = reactivated = 0
-        created_identities: set[str] = set()
+        updated = reactivated = 0
 
-        for item in sorted(observations, key=lambda value: value.depth):
-            row = existing.get(item.classification_id)
-            if row is None:
-                query_metadata = dict(item.query_metadata)
-                row = SourceClassification(
-                    source_site=source_site,
-                    classification_id=item.classification_id,
-                    native_id=item.native_id,
-                    label=item.label,
-                    depth=item.depth,
-                    is_top_level=item.depth == 0,
-                    is_active=True,
-                    query_metadata=query_metadata,
-                    first_observed_at=now,
-                    last_observed_at=now,
-                )
-                self.db.add(row)
-                existing[item.classification_id] = row
-                created_identities.add(item.classification_id)
-                created += 1
+        for item in observations:
+            if item.classification_id in created_identities:
                 continue
+            row = existing[item.classification_id]
             query_metadata = dict(item.query_metadata)
             if not complete:
                 query_metadata = {
@@ -176,7 +212,6 @@ class SourceClassificationRegistry:
 
         inactivated = 0
         if complete:
-            observed_ids = {item.classification_id for item in observations}
             for row in existing.values():
                 if (
                     (row.is_top_level or source_site == "offertoday")
@@ -189,7 +224,7 @@ class SourceClassificationRegistry:
         return SourceClassificationSyncResult(
             source_site=source_site,
             observed_count=len(observations),
-            created_count=created,
+            created_count=len(created_identities),
             updated_count=updated,
             reactivated_count=reactivated,
             inactivated_count=inactivated,
@@ -204,6 +239,18 @@ class SourceClassificationRegistry:
     ) -> SourceClassificationSyncResult:
         del job_id
         return self.synchronize(source_site, captured_path, complete=False)
+
+    def observe_paths(
+        self, job_id: object, source_site: str, paths: Iterable[Sequence[ObservedSourceClassification]],
+    ) -> None:
+        """Validate each path before sharing its common ancestors across this Job."""
+        merged = {}
+        for path in paths:
+            self._validate(source_site, path)
+            for node in path:
+                merged[node.classification_id] = node
+        if merged:
+            self.observe_path(job_id, source_site, tuple(merged.values()))
 
     def list_top_level(
         self,

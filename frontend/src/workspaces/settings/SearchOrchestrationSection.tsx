@@ -1,3 +1,4 @@
+import { getSafeHttpUrl } from '@/lib/externalUrl';
 import {
   AlertCircle,
   ExternalLink,
@@ -58,8 +59,9 @@ export function SearchOrchestrationSection() {
   const caps = capabilitiesQuery.data;
   const search = caps?.search;
   const orchestration = caps?.orchestration ?? caps?.scheduler;
-  const prefectUiUrl =
-    caps?.orchestration?.ui_url ?? caps?.scheduler?.ui_url ?? null;
+  const prefectUiUrl = getSafeHttpUrl(
+    caps?.orchestration?.ui_url ?? caps?.scheduler?.ui_url,
+  );
   const prefectApiUrl =
     caps?.orchestration?.api_url ?? caps?.scheduler?.api_url ?? null;
   const defaultPool = caps?.crawl_workers?.default;

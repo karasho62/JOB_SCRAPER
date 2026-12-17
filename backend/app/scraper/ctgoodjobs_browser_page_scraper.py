@@ -10,8 +10,12 @@ from typing import Any
 
 from app.config import settings
 from app.crawl_modes import resolve_crawl_mode
-from app.manual_actions.live_browser_registry import get_live_browser_registry
+from app.utils.async_work import await_owned
+from app.manual_actions.browser_tabs import has_other_open_tab, sync_source_tab
+from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.access_block import classify_public_access_evidence
+from app.scraper.browser_wait import wait_for_page
 from app.scraper.browser_launch import launch_persistent_context_with_fallback
 from app.scraper.browser_lightweight import (
     install_sync_lightweight_routes,
@@ -122,6 +126,7 @@ class CTGoodJobsBrowserPageScraper:
         self._sync_browser = None
         self._sync_context = None
         self._sync_page = None
+        self._owns_cdp_tab = False
         self._last_page_title: str | None = None
         self._last_page_url: str | None = None
         self._last_response_status: int | None = None
@@ -137,10 +142,14 @@ class CTGoodJobsBrowserPageScraper:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctgoodjobs-browser")
             loop = asyncio.get_running_loop()
             try:
-                await loop.run_in_executor(self._executor, self._start_sync_runtime)
-            except Exception as exc:
-                await self._cleanup_failed_startup(loop)
-                if self.resume_strategy == RESUME_STRATEGY_FRESH_PROFILE:
+                await await_owned(loop.run_in_executor(self._executor, self._start_sync_runtime))
+            except BaseException as exc:
+                # Stop on the owning executor, even if cancellation raced with launch.
+                try:
+                    await self.__aexit__(type(exc), exc, exc.__traceback__)
+                except Exception:
+                    logger.warning("Failed to clean up browser startup", exc_info=True)
+                if isinstance(exc, Exception) and self.resume_strategy == RESUME_STRATEGY_FRESH_PROFILE:
                     if self.crawl_mode == "headed":
                         self._raise_if_headed_display_unavailable(exc)
                     self._raise_if_profile_in_use(exc)
@@ -151,7 +160,7 @@ class CTGoodJobsBrowserPageScraper:
         if self._executor is not None:
             loop = asyncio.get_running_loop()
             try:
-                await loop.run_in_executor(self._executor, self._stop_sync_runtime)
+                await await_owned(loop.run_in_executor(self._executor, self._stop_sync_runtime))
             finally:
                 self._executor.shutdown(wait=True)
                 self._executor = None
@@ -172,7 +181,8 @@ class CTGoodJobsBrowserPageScraper:
                     )
                 ):
                     try:
-                        delete_owned_profile(
+                        await run_worker_io(
+                            delete_owned_profile,
                             self._resolved_user_data_dir,
                             profile_scope=self._profile_scope,
                             browser_channel=self.browser_channel,
@@ -381,7 +391,7 @@ class CTGoodJobsBrowserPageScraper:
         raise AssertionError("unreachable")
 
     async def _fetch_page_content(self, url: str) -> str:
-        self.cancellation_token.raise_if_cancelled()
+        await run_worker_io(self.cancellation_token.raise_if_cancelled)
         if self.page_content_fetcher is not None:
             self._last_response_status = None
             self._last_page_title = None
@@ -392,9 +402,9 @@ class CTGoodJobsBrowserPageScraper:
             self._last_response_status = None
             self._last_page_title = None
             self._last_page_url = url
-            return await asyncio.to_thread(fetcher, url)
+            return await run_worker_io(fetcher, url)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, fetcher, url)
+        return await await_owned(loop.run_in_executor(self._executor, fetcher, url))
 
     def _start_sync_runtime(self) -> None:
         if self._runtime_started:
@@ -477,7 +487,7 @@ class CTGoodJobsBrowserPageScraper:
 
     def _attach_to_live_browser(self) -> None:
         session = get_live_browser_registry().get(str(self._resolve_user_data_dir()))
-        if session is None or int(session.debug_port or 0) <= 0:
+        if not is_live_browser_session(session):
             raise self._build_reuse_open_browser_unavailable_error(
                 message="No reusable browser session is available for this automation profile. Open the manual browser again or choose Fresh Profile."
             )
@@ -537,7 +547,7 @@ class CTGoodJobsBrowserPageScraper:
             )
 
         self._sync_context.set_default_navigation_timeout(self.navigation_timeout_ms)
-        self._sync_page = self._sync_context.pages[0] if self._sync_context.pages else self._sync_context.new_page()
+        self._sync_page, self._owns_cdp_tab = sync_source_tab(self._sync_context, CTGOODJOBS_BASE_URL)
         self._wait_for_timeout_with_cancellation(1500)
         logger.info(
             "manual_action_attach_success",
@@ -552,11 +562,13 @@ class CTGoodJobsBrowserPageScraper:
         )
 
     def _stop_sync_runtime(self) -> None:
-        if self._sync_browser is None and self._sync_context is not None:
-            self._sync_context.close()
-        if self._sync_playwright is not None:
-            self._sync_playwright.stop()
+        # Only close the temporary work tab in a borrowed browser.
+        context = self._sync_context if self._sync_browser is None else None
+        borrowed = self._sync_context if self._owns_cdp_tab else None
+        page = self._sync_page
+        playwright = self._sync_playwright
         self._sync_page = None
+        self._owns_cdp_tab = False
         self._sync_context = None
         self._sync_browser = None
         self._sync_playwright = None
@@ -566,14 +578,14 @@ class CTGoodJobsBrowserPageScraper:
         self._last_response_status = None
         self._proxy_lease = None
 
-    async def _cleanup_failed_startup(self, loop) -> None:
-        if self._executor is None:
-            return
         try:
-            await loop.run_in_executor(self._executor, self._stop_sync_runtime)
+            if context is not None:
+                context.close()
+            elif borrowed is not None and page is not None and has_other_open_tab(borrowed, page):
+                page.close()
         finally:
-            self._executor.shutdown(wait=True)
-            self._executor = None
+            if playwright is not None:
+                playwright.stop()
 
     async def _reset_runtime_for_retry(self) -> None:
         if (
@@ -585,7 +597,7 @@ class CTGoodJobsBrowserPageScraper:
             return
 
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._executor, self._stop_sync_runtime)
+        await await_owned(loop.run_in_executor(self._executor, self._stop_sync_runtime))
 
     def _build_reuse_open_browser_unavailable_error(self, *, message: str) -> ManualActionRequiredError:
         return ManualActionRequiredError(
@@ -664,25 +676,13 @@ class CTGoodJobsBrowserPageScraper:
         timeout_ms: int = 3000,
         poll_interval_ms: int = 100,
     ) -> None:
-        remaining_ms = max(int(timeout_ms), 0)
-        step_ms = max(int(poll_interval_ms), 25)
-        while remaining_ms > 0:
-            self.cancellation_token.raise_if_cancelled()
-            if self._is_page_ready_sync():
-                return
-            slice_ms = min(remaining_ms, step_ms)
-            self._sync_page.wait_for_timeout(slice_ms)
-            remaining_ms -= slice_ms
-        self.cancellation_token.raise_if_cancelled()
+        wait_for_page(
+            self._sync_page, self.cancellation_token, timeout_ms,
+            ready=self._is_page_ready_sync, poll_interval_ms=poll_interval_ms,
+        )
 
     def _wait_for_timeout_with_cancellation(self, timeout_ms: int) -> None:
-        remaining_ms = max(int(timeout_ms), 0)
-        while remaining_ms > 0:
-            self.cancellation_token.raise_if_cancelled()
-            slice_ms = min(remaining_ms, 1000)
-            self._sync_page.wait_for_timeout(slice_ms)
-            remaining_ms -= slice_ms
-        self.cancellation_token.raise_if_cancelled()
+        wait_for_page(self._sync_page, self.cancellation_token, timeout_ms)
 
     def _looks_like_interstitial(self, html: str) -> bool:
         return looks_like_interstitial_html(html) or self._response_indicates_cloudflare_challenge(html)

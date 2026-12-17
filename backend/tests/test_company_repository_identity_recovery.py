@@ -24,7 +24,7 @@ from app.models.company import Company
 from app.models.job import Job
 from app.repositories.company_repository import CompanyRepository
 from app.repositories.job_repository import JobRepository
-from tests.db_test_helpers import bootstrap_database
+from tests.db_test_helpers import COMPANY_TABLES, bootstrap_database
 
 
 @pytest.fixture()
@@ -39,11 +39,11 @@ def company_identity_engine(request):
     if full_schema:
         bootstrap_database(db_engine=engine)
     else:
-        Base.metadata.create_all(engine, tables=[Company.__table__])
+        Base.metadata.create_all(engine, tables=COMPANY_TABLES)
     try:
         yield engine
     finally:
-        Base.metadata.drop_all(engine, tables=None if full_schema else [Company.__table__])
+        Base.metadata.drop_all(engine, tables=None if full_schema else COMPANY_TABLES)
         engine.dispose()
 
 
@@ -366,7 +366,10 @@ def test_caller_owned_source_update_holds_company_lock_until_outer_settlement(
     company_identity_engine, changed, settle,
 ):
     engine = company_identity_engine
-    identity = _seed(engine)
+    # Seed through the repository so the first update is a genuine no-op,
+    # including the canonical employer link populated at creation.
+    with sessionmaker(engine)() as seed:
+        identity = CompanyRepository().upsert_company(seed, _data())[0].id
     ready = Event()
     contender_pids = []
 
@@ -415,7 +418,10 @@ def test_caller_owned_source_update_holds_company_lock_until_outer_settlement(
 
 def test_owned_skip_releases_company_lock_before_return(company_identity_engine):
     engine = company_identity_engine
-    identity = _seed(engine)
+    # Seed through the repository so the first update is a genuine no-op,
+    # including the canonical employer link populated at creation.
+    with sessionmaker(engine)() as seed:
+        identity = CompanyRepository().upsert_company(seed, _data())[0].id
     with sessionmaker(engine)() as db:
         _result, action = CompanyRepository().upsert_company(db, _data())
         assert action == "skipped"
@@ -553,3 +559,163 @@ def test_current_source_company_update_flows_through_job_and_public_reads(compan
         assert rows[0]["company_ai_description"] == "Current generated Company facts"
         assert rows[0]["original_job_url"] == source_url
     assert _snapshot(engine) == before
+
+
+@pytest.mark.parametrize("by_source_company", [True, False])
+@pytest.mark.parametrize("override", ["both", "kind", "industry"])
+def test_late_crawler_classification_respects_current_operator_choices(
+    company_identity_engine, by_source_company, override,
+):
+    from app.models.canonical_employer import CanonicalEmployer, CompanyIndustry
+    from app.services.canonical_employer_service import update_employer_classification
+
+    factory = sessionmaker(company_identity_engine, autoflush=False)
+    with factory.begin() as db:
+        db.add(CompanyIndustry(code="qa", name_en="QA", name_zh_hk="QA", level=1, sort_order=1))
+        source, _ = CompanyRepository().upsert_company(db, _data(), auto_commit=False)
+        company_id, employer_id = source.id, source.canonical_employer_id
+
+    with factory.begin() as crawler:
+        retained = crawler.get(CanonicalEmployer, employer_id)
+        assert not retained.industry_override_by_operator
+        assert not retained.employer_kind_override_by_operator
+        requested = {}
+        if override in {"both", "kind"}:
+            requested["employer_kind"] = "direct"
+        if override in {"both", "industry"}:
+            # Explicit clearing is an operator choice, even when the code was already empty.
+            requested["primary_industry_code"] = None
+        with factory.begin() as operator:
+            update_employer_classification(
+                operator, company_id_or_canonical_id=employer_id, **requested,
+                operator_override=True, auto_commit=False, trigger_search_sync=False,
+            )
+        employer, _ = update_employer_classification(
+            crawler, company_id_or_canonical_id=company_id if by_source_company else employer_id,
+            employer_kind="agency", primary_industry_code="qa",
+            operator_override=False, auto_commit=False, trigger_search_sync=False,
+        )
+        assert employer is retained
+
+    with factory() as db:
+        current = db.get(CanonicalEmployer, employer_id)
+        assert current.employer_kind == ("agency" if override == "industry" else "direct")
+        assert current.primary_industry_code == ("qa" if override == "kind" else None)
+        assert current.employer_kind_override_by_operator is (override != "industry")
+        assert current.industry_override_by_operator is (override != "kind")
+
+
+def test_company_name_and_classification_sync_release_connection_before_network(
+    company_identity_engine, monkeypatch,
+):
+    from app.services.canonical_employer_service import update_employer_classification
+
+    engine = company_identity_engine
+    factory = sessionmaker(engine, expire_on_commit=True, autoflush=False)
+    syncs = []
+
+    def sync(db, company_id):
+        syncs.append((company_id, db.in_transaction(), engine.pool.checkedout()))
+
+    monkeypatch.setattr("app.search.meilisearch_service.sync_company_jobs_best_effort", sync)
+    with factory.begin() as db:
+        original, _ = CompanyRepository().upsert_company(db, _data(), auto_commit=False)
+        original_id, canonical_id = original.id, original.canonical_employer_id
+        sibling = Company(
+            **_data(source="jobsdb", native="sibling", compat="sibling"),
+            canonical_employer_id=canonical_id,
+        )
+        db.add(sibling)
+        db.flush()
+        sibling_id = sibling.id
+
+    with factory() as db:
+        renamed, action = CompanyRepository().upsert_company(db, _data(name="Renamed"))
+        assert action == "updated" and renamed.name == "Renamed"
+        assert syncs == [(original_id, False, 0)]
+        updated, _ = update_employer_classification(
+            db, company_id_or_canonical_id=canonical_id, employer_kind="agency",
+        )
+        assert updated.employer_kind == "agency"
+        assert set(syncs[1:]) == {(original_id, False, 0), (sibling_id, False, 0)}
+
+
+def test_concurrent_source_companies_link_one_employer_without_rewriting_winner(
+    company_identity_engine,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.models.canonical_employer import CanonicalEmployer
+
+    sessions = sessionmaker(company_identity_engine, autoflush=False)
+    writers = 6
+    before_link = Barrier(writers, timeout=10)
+    statements = []
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.startswith("INSERT INTO canonical_employers"):
+            statements.append(statement)
+            before_link.wait()
+
+    def ingest(index):
+        with sessions.begin() as db:
+            company, status = CompanyRepository().upsert_company(
+                db, _data(native=str(index), compat=str(index), name="Acme Limited"),
+                auto_commit=False,
+            )
+            assert status == "created"
+            assert company.canonical_employer is db.get(
+                CanonicalEmployer, company.canonical_employer_id,
+            )
+            return company.canonical_employer_id
+
+    event.listen(company_identity_engine, "before_cursor_execute", capture)
+    try:
+        with ThreadPoolExecutor(max_workers=writers) as pool:
+            employer_ids = list(pool.map(ingest, range(writers)))
+    finally:
+        event.remove(company_identity_engine, "before_cursor_execute", capture)
+    assert len(set(employer_ids)) == 1
+    assert len(statements) == writers
+    assert all("ON CONFLICT (normalized_key) DO NOTHING" in sql for sql in statements)
+    with sessions() as db:
+        assert db.query(CanonicalEmployer).count() == 1
+        assert db.query(Company).filter_by(canonical_employer_id=employer_ids[0]).count() == writers
+
+
+def test_failed_search_lookup_after_commit_preserves_employer_edit_and_session(
+    company_identity_engine, caplog,
+):
+    from app.services.canonical_employer_service import update_employer_classification
+
+    engine = company_identity_engine
+    factory = sessionmaker(engine, autoflush=False)
+    with factory.begin() as db:
+        company, _ = CompanyRepository().upsert_company(db, _data(), auto_commit=False)
+        canonical_id = company.canonical_employer_id
+
+    with factory() as db:
+        armed = []
+
+        @event.listens_for(db, "after_commit")
+        def after_write(_db):
+            armed.append(True)
+
+        def fail_read(_conn, _cur, statement, parameters, _context, _many):
+            if armed and "FROM companies" in statement and "LIMIT" in statement:
+                armed.clear()
+                return "SELECT 1 / 0 /* private index diagnostic */", {}
+            return statement, parameters
+
+        event.listen(engine, "before_cursor_execute", fail_read, retval=True)
+        try:
+            updated, _ = update_employer_classification(
+                db, company_id_or_canonical_id=canonical_id, employer_kind="agency",
+            )
+            assert updated.employer_kind == "agency"
+            assert db.scalar(text("SELECT 1")) == 1
+            assert "Cannot enumerate companies" in caplog.text
+            assert "private index diagnostic" not in caplog.text
+        finally:
+            event.remove(engine, "before_cursor_execute", fail_read)

@@ -42,7 +42,7 @@ from app.services.source_category_registry import get_source_category_registry
 from app.utils.time import utc_now
 
 BASE_PROGRESS_CONTEXT_EVENT_TYPES = (
-    PROGRESS_CONTEXT_EVENT_TYPES - DETAIL_PROGRESS_EVENT_TYPES
+    PROGRESS_CONTEXT_EVENT_TYPES - DETAIL_PROGRESS_EVENT_TYPES - {"crawl.page_processed"}
 )
 
 _EXPLICIT_CLASSIFICATION_TO_ISSUE_CLASS: dict[str, str] = {
@@ -86,8 +86,33 @@ def preload_crawl_job_dispatch_plans(
         )
 
 
+def _loaded_phase(crawl_job: Any) -> str | None:
+    """Use the frozen plan without triggering per-job lazy loads."""
+    loaded = getattr(crawl_job, "__dict__", {})
+    phase = getattr(loaded.get("dispatch_plan"), "crawl_phase", None)
+    if phase is not None:
+        return phase
+    payload = loaded.get("request_payload")
+    return payload.get("crawl_phase") if isinstance(payload, dict) else None
+
+
+def _saved_listing_summary(job: Any) -> dict[str, int] | None:
+    metrics = job.metrics
+    summary = metrics.get("listing_request_summary") if isinstance(metrics, dict) else None
+    if not isinstance(summary, dict):
+        return None
+    keys = ("pages_succeeded", "pages_requested", "page_attempts")
+    if not all(type(summary.get(key)) is int for key in keys):
+        return None
+    if not 0 <= summary["pages_succeeded"] <= summary["pages_requested"] <= summary["page_attempts"]:
+        return None
+    return summary
+
+
 def _needs_detail_attempt_events(crawl_job: Any, latest_event: Any) -> bool:
     if str(getattr(crawl_job, "source_site", "") or "").strip().lower() != "offertoday":
+        return False
+    if _loaded_phase(crawl_job) == "listing":
         return False
     event_payload = (
         latest_event.payload
@@ -117,6 +142,38 @@ def list_snapshot_context_events_by_job(
     crawl_job_ids = [job.id for job in crawl_jobs]
     if not crawl_job_ids:
         return {}
+    # No raw page history is needed for the timer, recovery or issue state.
+    # Current workers commit page counts with staging. Only older jobs need
+    # a grouped fallback, including events that lack a page number.
+    listing_jobs = [
+        job for job in crawl_jobs
+        if hasattr(job, "_sa_instance_state") and _loaded_phase(job) in (None, "listing")
+    ]
+    saved = {
+        job.id: _saved_listing_summary(job) for job in listing_jobs
+        if job.source_site == "offertoday"
+    }
+    missing = [
+        job.id for job in listing_jobs if job.id in saved
+        and (job.status in ACTIVE_CRAWL_JOB_STATUSES or saved[job.id] is None)
+    ]
+    counts = repository.listing_request_summaries(db, missing) if missing else {}
+    fallback_ids = []
+    for job in listing_jobs:
+        metrics = job.metrics if isinstance(job.metrics, dict) else {}
+        requested = metrics.get("listing_pages_requested")
+        if (
+            not (type(requested) is int and requested > 0)
+            and not (counts.get(job.id) or saved.get(job.id))
+            and job.id in latest_events_by_job
+        ):
+            fallback_ids.append(job.id)
+    fallback = repository.processed_page_counts(db, fallback_ids) if fallback_ids else {}
+    for job in listing_jobs:
+        summary = counts.get(job.id) or saved.get(job.id)
+        if job.id in fallback:
+            summary = {"pages_requested": fallback[job.id]}
+        set_committed_value(job, "listing_request_summary", summary)
     events_by_job = repository.list_events_by_job_ids(
         db,
         crawl_job_ids=crawl_job_ids,
@@ -582,6 +639,9 @@ def build_crawl_task_snapshot_with_control_run(
     db: Session | None = None,
 ) -> tuple[dict[str, Any], Any]:
     active_settings = default_settings if settings_obj is None else settings_obj
+    # The log tail includes operator acknowledgements even when progress is
+    # derived from an earlier event. Capture its real cursor before filtering.
+    latest_event_sequence = getattr(latest_event, "sequence_no", 0) or 0
     if getattr(latest_event, "event_type", None) == FAILED_ATTENTION_DISMISSED_EVENT_TYPE:
         latest_event = _latest_event_of_types(
             events,
@@ -800,6 +860,7 @@ def build_crawl_task_snapshot_with_control_run(
     snapshot = {
         "crawl_job_id": str(crawl_job.id),
         "persisted_status": crawl_job.status,
+        "latest_event_sequence": latest_event_sequence,
         "status": status,
         "operator_state": operator_state,
         "metric_scope": metric_scope,

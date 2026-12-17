@@ -702,6 +702,7 @@ def test_offertoday_detail_pipeline_uses_batched_buffer_when_provided(
 ) -> None:
     flushed: list[list[UUID]] = []
     direct_sync_calls: list[UUID] = []
+    published_identities = []
 
     monkeypatch.setattr(
         "app.services.offertoday_detail_pipeline.sync_job_id_best_effort",
@@ -733,14 +734,16 @@ def test_offertoday_detail_pipeline_uses_batched_buffer_when_provided(
     pipeline = OfferTodayDetailPipeline(
         session_factory=stage8_db_factory,
         crawl_runtime=SimpleNamespace(
-            transition_detail_completed=lambda *_a, **_k: None,
+            transition_detail_completed=lambda *_a, **kw: published_identities.append(kw["published_identity"]),
             record_detail_persisted=lambda *_a, **_k: None,
         ),
         company_repository=SimpleNamespace(
             upsert_company=lambda *_a, **_k: (SimpleNamespace(id=uuid4()), "created")
         ),
         job_repository=SimpleNamespace(
-            upsert_source_job=lambda *_a, **_k: (SimpleNamespace(id=job_uuid), "created")
+            upsert_source_job=lambda *_a, **_k: (
+                SimpleNamespace(id=job_uuid, source_site="offertoday", source_job_id="ot-1"), "created",
+            )
         ),
         meilisearch_sync_buffer=sync_buffer,
     )
@@ -765,6 +768,7 @@ def test_offertoday_detail_pipeline_uses_batched_buffer_when_provided(
         canonical_job=canonical,
     )
     assert res.outcome.value == "success"
+    assert published_identities == [("offertoday", "ot-1")]
     # Direct per-item sync was bypassed in favor of batch buffer
     assert direct_sync_calls == []
     assert sync_buffer.pending_count == 1
@@ -924,8 +928,9 @@ def test_jobsdb_run_detail_phase_flushes_batched_meilisearch_buffer_on_manual_ac
     monkeypatch.setattr(jobsdb_crawl, "BatchedMeilisearchSyncBuffer", _make_buffer)
     persist_sync_flags: list[bool] = []
 
-    def _fake_persist(*, source_site, source_job_id, canonical, sync_meilisearch=True):
+    def _fake_persist(*, source_site, source_job_id, canonical, publication, sync_meilisearch=True):
         persist_sync_flags.append(sync_meilisearch)
+        publication.complete(None, job1_id)
         return job1_id
 
     monkeypatch.setattr(jobsdb_crawl, "_persist_seek_detail_job", _fake_persist)
@@ -985,7 +990,7 @@ def test_jobsdb_run_detail_phase_flushes_batched_meilisearch_buffer_on_manual_ac
         def mark_detail_running(self, **_k):
             return None
 
-        def mark_detail_completed(self, **_k):
+        def transition_detail_completed(self, _db, **_k):
             return None
 
         def mark_detail_manual_action_required(self, **_k):

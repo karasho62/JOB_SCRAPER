@@ -1,25 +1,160 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import asyncio
 import argparse
-import json
-import sys
+import asyncio
+from collections import Counter
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+import json
 from pathlib import Path
+import sys
+from tempfile import SpooledTemporaryFile
+from typing import BinaryIO
+from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from app.database import SessionLocal
-from app.scraper.manual_action import (
-    RESUME_STRATEGY_FRESH_PROFILE,
-    ManualActionRequiredError,
-)
+from app.scraper.browser_worker_budget import get_browser_worker_budget_coordinator
+from app.scraper.manual_action import RESUME_STRATEGY_FRESH_PROFILE
 from app.scraper.offertoday_browser_detail_scraper import OfferTodayBrowserDetailScraper
-from app.scraper.offertoday_pacing import pause_before_detail_request
-from app.services.offertoday_job_repair_service import OfferTodayJobRepairService
-from app.sources.offertoday.detail_identity import OfferTodayIdentityError
-from app.sources.offertoday.response_policy import OfferTodayResponseKind
+from app.services.detail_pacing import DetailPacingController
+from app.services.offertoday_job_repair_service import (
+    OfferTodayJobRepairService,
+    OfferTodayRepairResult,
+    OfferTodayRepairTarget,
+)
+from app.services.scraper_pacing_settings_service import ScraperPacingSettingsService
+from app.sources.offertoday.detail_identity import (
+    OfferTodayDetailFetchResult,
+    OfferTodayDetailIdentity,
+    OfferTodayIdentityError,
+)
+from app.sources.offertoday.response_policy import OfferTodayResponseClassification, OfferTodayResponseKind
+from app.utils.async_work import run_sync_step
+
+
+@dataclass(frozen=True, slots=True)
+class _Request:
+    job_id: UUID
+    identity: OfferTodayDetailIdentity
+    listing_id: UUID
+    listing_updated_at: datetime
+
+
+def _prepare(limit: int | None, live: bool):
+    with SessionLocal() as db:
+        service = OfferTodayJobRepairService(db)
+        targets = service.list_repair_targets(limit=limit)
+        requests = []
+        if live:
+            for job in service.current_jobs(targets):
+                try:
+                    canonical, _ = service.cached_snapshot(job)
+                    if canonical.source_attribute_evidence is not None and str(canonical.description or "").strip():
+                        continue
+                    listing = service.get_latest_listing(job.source_job_id)
+                    identity = service.resolve_detail_identity(job, listing)
+                except OfferTodayIdentityError:
+                    # Recheck and count conflicts in the final transaction.
+                    continue
+                requests.append(_Request(job.id, identity, listing.id, listing.updated_at))
+        pacing = ScraperPacingSettingsService(db).resolve("offertoday") if requests else None
+        return targets, requests, pacing
+
+
+def _store(stream: BinaryIO, result: OfferTodayDetailFetchResult | str) -> int:
+    # Retain the CLI's all-or-nothing semantics without holding one transaction
+    # or all raw browser payloads in memory for an unlimited repair run.
+    offset = stream.tell()
+    value = result if isinstance(result, str) else asdict(result)
+    stream.write(json.dumps(value, ensure_ascii=False).encode() + b"\n")
+    return offset
+
+
+def _load(stream: BinaryIO, offset: int) -> OfferTodayDetailFetchResult | str:
+    stream.seek(offset)
+    value = json.loads(stream.readline())
+    if isinstance(value, str):
+        return value
+    value["identity"] = OfferTodayDetailIdentity(**value["identity"])
+    details = value["classification"]
+    details["kind"] = OfferTodayResponseKind(details["kind"])
+    value["classification"] = OfferTodayResponseClassification(**details)
+    return OfferTodayDetailFetchResult(**value)
+
+
+def _count(counts: Counter, stage: str, result: OfferTodayRepairResult) -> None:
+    counts[stage + "_repaired_descriptions"] += int(result.description_repaired)
+    counts["reassigned_companies"] += int(result.company_reassigned)
+    counts["attached_listings"] += int(result.listing_attached)
+    if result.action in ("created", "updated"):
+        counts[f"{stage}_{result.action}_jobs"] += 1
+
+
+def _apply(
+    targets: list[OfferTodayRepairTarget],
+    fetched: dict[UUID, tuple[_Request, int]],
+    stream: BinaryIO,
+    blocked_id: str | None,
+    execute: bool,
+) -> dict[str, int | str | None]:
+    counts = Counter(scanned_jobs=len(targets), skipped_changed_jobs=len(targets))
+    with SessionLocal() as db:
+        service = OfferTodayJobRepairService(db)
+        for job in service.current_jobs(targets, lock=True):
+            staged = fetched.get(job.id)
+            try:
+                if staged is not None:
+                    request, offset = staged
+                    listing = service.get_latest_listing(job.source_job_id)
+                    if (listing is None or listing.id != request.listing_id
+                            or listing.updated_at != request.listing_updated_at
+                            or service.resolve_detail_identity(job, listing) != request.identity):
+                        continue
+                cached = service.repair_job(job)
+            except OfferTodayIdentityError:
+                counts["identity_conflicts"] += 1
+                counts["skipped_changed_jobs"] -= 1
+                counts["remaining_missing_descriptions"] += 1
+                continue
+            counts["skipped_changed_jobs"] -= 1
+            _count(counts, "cached", cached)
+            if staged is not None and service.is_degraded_job(job):
+                detail = _load(stream, offset)
+                if isinstance(detail, str):
+                    listing.detail_status = "failed"
+                    listing.detail_error_message = detail
+                    listing.detail_completed_at = datetime.now(UTC)
+                    counts["live_fetch_failed"] += 1
+                else:
+                    result = service.repair_job_with_detail_result(job, detail)
+                    kind = detail.classification.kind
+                    if kind is OfferTodayResponseKind.SUCCESS:
+                        _count(counts, "live", result)
+                    elif kind is OfferTodayResponseKind.TERMINAL_UNAVAILABLE:
+                        counts["live_terminal_unavailable"] += 1
+                    elif kind is not OfferTodayResponseKind.IP_BLOCKED:
+                        counts["live_fetch_failed"] += 1
+            counts["remaining_missing_descriptions"] += int(service.is_degraded_job(job))
+
+        if execute:
+            db.commit()
+        else:
+            db.rollback()
+
+    summary = {key: counts[key] for key in (
+        "scanned_jobs", "reassigned_companies", "attached_listings", "live_fetch_failed",
+        "live_terminal_unavailable", "remaining_missing_descriptions", "skipped_changed_jobs",
+        "identity_conflicts",
+    )}
+    for field in ("repaired_descriptions", "updated_jobs", "created_jobs"):
+        summary["cached_" + field] = counts["cached_" + field]
+        summary["live_" + field] = counts["live_" + field]
+        summary[field] = counts["cached_" + field] + counts["live_" + field]
+    return {**summary, "live_ip_blocked": int(blocked_id is not None),
+            "live_ip_blocked_job_id": blocked_id, "committed": int(execute)}
 
 
 async def repair_jobs(
@@ -31,133 +166,46 @@ async def repair_jobs(
     headed: bool = False,
     resume_strategy: str = RESUME_STRATEGY_FRESH_PROFILE,
     manual_verification_timeout_seconds: int = 180,
-) -> dict[str, int]:
-    db = SessionLocal()
-    try:
-        service = OfferTodayJobRepairService(db)
-        jobs = service.iter_repair_candidates(limit=limit)
-
-        cached_repaired_descriptions = 0
-        live_repaired_descriptions = 0
-        reassigned_companies = 0
-        attached_listings = 0
-        cached_updated_jobs = 0
-        cached_created_jobs = 0
-        live_updated_jobs = 0
-        live_created_jobs = 0
-        live_fetch_failed = 0
-        live_terminal_unavailable = 0
-        live_ip_blocked = False
-        live_ip_blocked_job_id = None
-
-        for job in jobs:
-            result = service.repair_job(job)
-            if result.description_repaired:
-                cached_repaired_descriptions += 1
-            if result.company_reassigned:
-                reassigned_companies += 1
-            if result.listing_attached:
-                attached_listings += 1
-            if result.action == "updated":
-                cached_updated_jobs += 1
-            elif result.action == "created":
-                cached_created_jobs += 1
-
-        if live_fetch_missing:
-            live_candidates = [job for job in jobs if service.is_degraded_job(job)]
-            if live_candidates:
-                async with OfferTodayBrowserDetailScraper(
+) -> dict[str, int | str | None]:
+    if limit is not None and limit < 0:
+        raise ValueError("Repair limit cannot be negative")
+    targets, requests, pacing = await run_sync_step(_prepare, limit, live_fetch_missing)
+    blocked_id = None
+    fetched = {}
+    with SpooledTemporaryFile(max_size=4 * 1024 * 1024) as stream:
+        if requests:
+            budget = get_browser_worker_budget_coordinator()
+            controller = DetailPacingController(
+                config=pacing, cancellation_owner=None, persist_attempt_count=lambda _count: None,
+            )
+            async with (
+                budget.acquire_slot(source_site="offertoday", crawl_job_id=f"repair-{uuid4()}"),
+                OfferTodayBrowserDetailScraper(
                     request_payload={"resume_strategy": resume_strategy},
                     auth_state_path=auth_state_path,
                     headed=headed,
                     manual_verification_timeout_seconds=manual_verification_timeout_seconds,
-                ) as scraper:
-                    for job in live_candidates:
-                        listing = service.get_latest_listing(job.source_job_id)
-                        try:
-                            identity = service.resolve_detail_identity(
-                                job,
-                                listing,
-                            )
-                            await pause_before_detail_request()
-                            detail_result = await scraper.fetch_job_detail(
-                                identity.job_id,
-                                encrypted_job_id=identity.encrypted_job_id,
-                                encrypted_job_id_source=(
-                                    identity.encrypted_job_id_source
-                                ),
-                            )
-                        except OfferTodayIdentityError as exc:
-                            live_fetch_failed += 1
-                            if listing is not None:
-                                listing.detail_status = "failed"
-                                listing.detail_error_message = str(exc)
-                                listing.detail_completed_at = datetime.now(UTC)
-                            continue
-
-                        result = service.repair_job_with_detail_result(
-                            job, detail_result
+                ) as scraper,
+            ):
+                for request in requests:
+                    identity = request.identity
+                    await controller.before_attempt()
+                    try:
+                        result = await scraper.fetch_job_detail(
+                            identity.job_id,
+                            encrypted_job_id=identity.encrypted_job_id,
+                            encrypted_job_id_source=identity.encrypted_job_id_source,
                         )
-                        classification = detail_result.classification
-                        if classification.kind is OfferTodayResponseKind.IP_BLOCKED:
-                            live_ip_blocked = True
-                            live_ip_blocked_job_id = detail_result.identity.job_id
-                            break
-                        if (
-                            classification.kind
-                            is OfferTodayResponseKind.TERMINAL_UNAVAILABLE
-                        ):
-                            live_terminal_unavailable += 1
-                            continue
-                        if classification.kind is not OfferTodayResponseKind.SUCCESS:
-                            live_fetch_failed += 1
-                            if classification.stop_batch:
-                                break
-                            continue
-                        if result.description_repaired:
-                            live_repaired_descriptions += 1
-                        if result.company_reassigned:
-                            reassigned_companies += 1
-                        if result.listing_attached:
-                            attached_listings += 1
-                        if result.action == "updated":
-                            live_updated_jobs += 1
-                        elif result.action == "created":
-                            live_created_jobs += 1
-
-        remaining_missing = len([job for job in jobs if service.is_degraded_job(job)])
-
-        if execute:
-            db.commit()
-        else:
-            db.rollback()
-
-        return {
-            "scanned_jobs": len(jobs),
-            "cached_repaired_descriptions": cached_repaired_descriptions,
-            "live_repaired_descriptions": live_repaired_descriptions,
-            "repaired_descriptions": cached_repaired_descriptions
-            + live_repaired_descriptions,
-            "reassigned_companies": reassigned_companies,
-            "attached_listings": attached_listings,
-            "cached_updated_jobs": cached_updated_jobs,
-            "cached_created_jobs": cached_created_jobs,
-            "live_updated_jobs": live_updated_jobs,
-            "live_created_jobs": live_created_jobs,
-            "updated_jobs": cached_updated_jobs + live_updated_jobs,
-            "created_jobs": cached_created_jobs + live_created_jobs,
-            "live_fetch_failed": live_fetch_failed,
-            "live_terminal_unavailable": live_terminal_unavailable,
-            "live_ip_blocked": int(live_ip_blocked),
-            "live_ip_blocked_job_id": live_ip_blocked_job_id,
-            "remaining_missing_descriptions": remaining_missing,
-            "committed": int(execute),
-        }
-    except ManualActionRequiredError:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+                    except OfferTodayIdentityError as exc:
+                        fetched[request.job_id] = request, await run_sync_step(_store, stream, str(exc))
+                        continue
+                    fetched[request.job_id] = request, await run_sync_step(_store, stream, result)
+                    if result.classification.kind is OfferTodayResponseKind.IP_BLOCKED:
+                        blocked_id = identity.job_id
+                        break
+                    if result.classification.stop_batch:
+                        break
+        return await run_sync_step(_apply, targets, fetched, stream, blocked_id, execute)
 
 
 def main() -> None:

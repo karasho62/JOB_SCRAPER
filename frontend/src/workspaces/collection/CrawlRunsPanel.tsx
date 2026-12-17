@@ -1,4 +1,6 @@
+import { useCrawlRunInspector } from './useCrawlRunInspector';
 import * as React from 'react';
+import { useDeadline } from './useDeadline';
 import {
   AlertCircle,
   AlertTriangle,
@@ -25,8 +27,12 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
   NativeSelect,
+  Sheet,
+  SheetContent,
+  SheetTitle,
   TechnicalDetails,
 } from '@/components/ui';
+import { useMediaQuery } from '@/lib/useMediaQuery';
 import { groupSources, useSourceCatalog } from '@/lib/sourceCatalog';
 import {
   MANUAL_ACTION_HELPER_COMMANDS,
@@ -34,6 +40,7 @@ import {
   extractFailedAttentionState,
   extractPrefectLinkInfo,
   formatDateTime,
+  listingPageLimit,
   formatSourceLabel,
   formatStatusLabel,
   getStatusBadgeVariant,
@@ -46,9 +53,7 @@ import {
   useCancelCrawlJobMutation,
   useCheckBrowserReuseStatusMutation,
   useCloseProfileWindowsMutation,
-  useCrawlJobEventsQuery,
   useCrawlJobMetaQuery,
-  useCrawlTaskDetailQuery,
   useCrawlTasksQuery,
   useDismissFailedAttentionMutation,
   useManualActionHelperHealthQuery,
@@ -56,6 +61,37 @@ import {
   useResetBrowserProfileMutation,
   useResumeCrawlJobMutation,
 } from './useCollectionQueries';
+
+function ListingWorkload({
+  workload,
+}: {
+  workload: NonNullable<CrawlTaskListItem['listing_workload']>;
+}) {
+  const { page_attempts: attempts, pages_succeeded: succeeded } = workload;
+  const limit = listingPageLimit(workload);
+  const metrics = [
+    ['Pages Requested', `${workload.pages_requested} / ${limit}`],
+    ...(attempts != null && succeeded != null
+      ? [
+          ['Successful Pages', succeeded],
+          ['Retries', Math.max(0, attempts - workload.pages_requested)],
+          ['Total Attempts', attempts],
+        ]
+      : []),
+    ['Query Targets', workload.query_target_count],
+    ['Page Depth Cap', workload.page_depth],
+  ];
+  return (
+    <dl aria-label="Listing workload" className="grid grid-cols-3 gap-2">
+      {metrics.map(([label, value]) => (
+        <div key={label} className="flex flex-col justify-between rounded-md border border-border-subtle bg-surface-0/70 p-2 sm:p-3">
+          <dt className="text-[11px] text-ink-muted">{label}</dt>
+          <dd className="mt-0.5 text-base font-semibold tabular-nums text-ink-primary">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
 export interface CrawlRunsPanelProps {
   focusedRunId?: string | null;
@@ -79,6 +115,43 @@ function findActionEnabled(
   return found ? found.enabled : null;
 }
 
+function RunInspector({
+  compact, open, onDismiss, restoreFocus, children,
+}: {
+  compact: boolean;
+  open: boolean;
+  onDismiss: () => void;
+  restoreFocus: React.RefObject<HTMLButtonElement | null>;
+  children: React.ReactNode;
+}) {
+  if (!compact) {
+    return (
+      <div className="flex min-w-0 flex-col gap-4 rounded-lg border border-border-subtle bg-surface-1 p-5 [overflow-wrap:anywhere] lg:col-span-7">
+        {children}
+      </div>
+    );
+  }
+  return (
+    <Sheet open={open} onOpenChange={(next) => { if (!next) onDismiss(); }}>
+      <SheetContent
+        aria-describedby={undefined}
+        className="gap-3 px-0 pb-0 pt-5"
+        onCloseAutoFocus={(event) => {
+          if (restoreFocus.current?.isConnected) {
+            event.preventDefault();
+            restoreFocus.current.focus({ preventScroll: true });
+          }
+        }}
+      >
+        <SheetTitle className="px-4 pr-14 text-sm">Crawl run details</SheetTitle>
+        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-4 pb-6 [overflow-wrap:anywhere]">
+          {children}
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
 export function CrawlRunsPanel({
   focusedRunId = null,
   onClearFocusedRun,
@@ -92,9 +165,10 @@ export function CrawlRunsPanel({
   const [statusFilter, setStatusFilter] = React.useState<string>('all');
   const [timeRange, setTimeRange] = React.useState<string>('all');
   const [page, setPage] = React.useState<number>(1);
-  const [selectedRunId, setSelectedRunId] = React.useState<string | null>(
-    focusedRunId,
-  );
+  const compact = useMediaQuery('(width < 64rem)');
+  const lastTrigger = React.useRef<HTMLButtonElement | null>(null);
+  const [chosenRunId, setSelectedRunId] = React.useState<string | null>(focusedRunId);
+  const activeRun = React.useRef<string | null>(focusedRunId);
   const [manualRecoveryOpen, setManualRecoveryOpen] = React.useState(true);
   const [resumeStrategy, setResumeStrategy] =
     React.useState<ResumeStrategy>('fresh_profile');
@@ -120,11 +194,6 @@ export function CrawlRunsPanel({
     }
   }, [focusedRunId]);
 
-  React.useEffect(() => {
-    setHelperFeedback(null);
-    setCopiedCommand(null);
-  }, [selectedRunId]);
-
   const tasksQuery = useCrawlTasksQuery({
     page,
     pageSize: PAGE_SIZE,
@@ -140,44 +209,55 @@ export function CrawlRunsPanel({
   const totalTasks = tasksQuery.data?.data.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalTasks / PAGE_SIZE));
 
-  // Auto-select first run when none is selected
+  // A compact list has no background inspector or event polling. On wide
+  // screens keep the first run visible until the operator chooses another.
+  const [initialRunId, setInitialRunId] = React.useState<string | null>(null);
+  const initialCandidate = !compact && !tasksQuery.isPlaceholderData
+    ? tasks[0]?.crawl_job_id ?? null
+    : null;
   React.useEffect(() => {
-    if (!selectedRunId && tasks.length > 0) {
-      setSelectedRunId(tasks[0].crawl_job_id);
+    if (!initialRunId && initialCandidate && !chosenRunId) {
+      setInitialRunId(initialCandidate);
     }
-  }, [selectedRunId, tasks]);
+  }, [initialRunId, initialCandidate, chosenRunId]);
+  const selectedRunId = chosenRunId ?? (compact ? null : initialRunId ?? initialCandidate);
+
+  const clearSelection = () => {
+    setSelectedRunId(null);
+    setInitialRunId(null);
+    if (focusedRunId) onClearFocusedRun?.();
+  };
+
+  React.useLayoutEffect(() => {
+    activeRun.current = selectedRunId;
+    setHelperFeedback(null);
+    setActionError(null);
+    setActionFeedback(null);
+    setCopiedCommand(null);
+    setResumeStrategy('fresh_profile');
+    setManualRecoveryOpen(true);
+  }, [selectedRunId]);
 
   const selectedTaskFromList = React.useMemo(
     () => tasks.find((item) => item.crawl_job_id === selectedRunId) ?? null,
     [tasks, selectedRunId],
   );
 
-  const isSelectedListActive = isActiveOrCancellingStatus(
-    selectedTaskFromList?.status ?? selectedTaskFromList?.persisted_status,
-  );
-
-  const detailQuery = useCrawlTaskDetailQuery(
+  const { detailQuery, eventsQuery, detail } = useCrawlRunInspector(
     selectedRunId,
-    isSelectedListActive,
+    tasksQuery.isPlaceholderData ? null : selectedTaskFromList,
   );
-  const detail = detailQuery.data?.data ?? null;
-
-  const isSelectedActive = isActiveOrCancellingStatus(
-    detail?.run.status ??
-      selectedTaskFromList?.status ??
-      selectedTaskFromList?.persisted_status,
-  );
-
-  const eventsQuery = useCrawlJobEventsQuery(selectedRunId, isSelectedActive);
   const preliminaryPrefect = extractPrefectLinkInfo(
     selectedTaskFromList,
     detail,
     null,
   );
 
-  // Only fetch /api/crawl-jobs/{id} if Prefect link info is not already present
+  // Older task projections omit this field. A present null means no receipt yet.
   const needsJobMetaFallback = Boolean(
     selectedRunId &&
+      !detailQuery.isPending &&
+      detailQuery.data?.data.prefect_flow_run_id === undefined &&
       !preliminaryPrefect.prefectFlowRunId &&
       !preliminaryPrefect.prefectUiUrl,
   );
@@ -194,7 +274,7 @@ export function CrawlRunsPanel({
   const prefectInfo = extractPrefectLinkInfo(
     selectedTaskFromList,
     detail,
-    jobMetaQuery.data,
+    needsJobMetaFallback ? jobMetaQuery.data : null,
   );
 
   const effectiveStatus = (
@@ -216,6 +296,7 @@ export function CrawlRunsPanel({
     ? helperHealthQuery.data.data
     : null;
 
+  const workload = detail?.run.listing_workload ?? selectedTaskFromList?.listing_workload;
   const effectiveSource =
     detail?.run.source_site ?? selectedTaskFromList?.source_site ?? '';
   const effectivePhase =
@@ -237,6 +318,10 @@ export function CrawlRunsPanel({
     detailQuery.data?.requestId ?? tasksQuery.data?.requestId ?? null;
 
   const events = eventsQuery.data?.events ?? [];
+  const submissionUnconfirmed =
+    effectiveStatus === 'queued' &&
+    !prefectInfo.prefectFlowRunId &&
+    events.some((event) => event.event_type === 'crawl.dispatch_unconfirmed');
   const failedAttentionState = extractFailedAttentionState(
     events,
     detail?.failure_event_sequence ??
@@ -278,9 +363,18 @@ export function CrawlRunsPanel({
       effectiveStatus === 'running' ||
       effectiveStatus === 'manual_action_required');
 
-  const canResume =
-    findActionEnabled(detail?.actions, 'resume_manual_action') ??
-    effectiveStatus === 'manual_action_required';
+  const resumeAction = detail?.actions?.find(
+    (action) => action.action === 'resume_manual_action',
+  );
+  const retryAfter = isManualActionRequired ? manualGuidance?.retry_after_utc : null;
+  const deadline = Date.parse(retryAfter ?? '');
+  const { expired: retryReady, hasExpired: retryReadyNow } = useDeadline(
+    Number.isFinite(deadline) ? deadline : -Infinity,
+  );
+  const canResume = isManualActionRequired && (
+    (resumeAction?.enabled ?? true) ||
+    (resumeAction?.reason_code === 'SOURCE_RETRY_AFTER' && Number.isFinite(deadline))
+  );
 
   const canResetProfile =
     findActionEnabled(detail?.actions, 'reset_browser_profile') ??
@@ -304,6 +398,9 @@ export function CrawlRunsPanel({
     resetProfileMutation.isPending ||
     dismissFailedMutation.isPending;
 
+  const resumeDisabled =
+    !canResume || !retryReady || !detail || isMutating || isSelectedResumeInFlight ||
+    !availableStrategies.includes(resumeStrategy);
   const isHelperMutating =
     openBrowserMutation.isPending ||
     reuseStatusMutation.isPending ||
@@ -317,15 +414,18 @@ export function CrawlRunsPanel({
     setActionFeedback(null);
     try {
       await fn();
-      setActionFeedback(label);
+      if (activeRun.current === selectedRunId) setActionFeedback(label);
     } catch (error) {
-      setActionError(extractErrorInfo(error));
+      if (activeRun.current === selectedRunId) setActionError(extractErrorInfo(error));
     }
   };
 
   const handleResumeRun = async () => {
     const targetRunId = selectedRunId;
-    if (!targetRunId || resumingRunIdsRef.current.has(targetRunId)) {
+    if (
+      !targetRunId || resumeDisabled || !retryReadyNow() ||
+      resumingRunIdsRef.current.has(targetRunId)
+    ) {
       return;
     }
     resumingRunIdsRef.current.add(targetRunId);
@@ -351,7 +451,7 @@ export function CrawlRunsPanel({
   ) => {
     try {
       await navigator.clipboard?.writeText?.(command);
-      setCopiedCommand(target);
+      if (activeRun.current === selectedRunId) setCopiedCommand(target);
     } catch {
       // Clipboard API may be blocked in non-secure contexts
     }
@@ -363,12 +463,13 @@ export function CrawlRunsPanel({
       : crawlJobId;
 
   const handleOpenVerificationBrowser = async () => {
-    if (!selectedRunId) return;
+    if (!selectedRunId || !retryReadyNow()) return;
     setHelperFeedback(null);
     try {
       const opened = await openBrowserMutation.mutateAsync(
         buildHelperRequest(selectedRunId),
       );
+      if (activeRun.current !== selectedRunId) return;
       if (availableStrategies.includes('reuse_open_browser')) {
         setResumeStrategy('reuse_open_browser');
       }
@@ -383,6 +484,7 @@ export function CrawlRunsPanel({
             : 'Verification browser opened — complete verification in the browser window, then click Resume.',
       });
     } catch (error) {
+      if (activeRun.current !== selectedRunId) return;
       setHelperFeedback({
         kind: 'error',
         text: extractErrorInfo(error).message,
@@ -397,6 +499,7 @@ export function CrawlRunsPanel({
       const status = await reuseStatusMutation.mutateAsync(
         buildHelperRequest(selectedRunId),
       );
+      if (activeRun.current !== selectedRunId) return;
       const requestedWorkers = status.requested_workers ?? recoveryWorkerCount;
       if (status.available) {
         if (availableStrategies.includes('reuse_open_browser')) {
@@ -431,6 +534,7 @@ export function CrawlRunsPanel({
         });
       }
     } catch (error) {
+      if (activeRun.current !== selectedRunId) return;
       setHelperFeedback({
         kind: 'error',
         text: extractErrorInfo(error).message,
@@ -445,6 +549,7 @@ export function CrawlRunsPanel({
       const result = await closeWindowsMutation.mutateAsync(
         buildHelperRequest(selectedRunId),
       );
+      if (activeRun.current !== selectedRunId) return;
       if (availableStrategies.includes('fresh_profile')) {
         setResumeStrategy('fresh_profile');
       }
@@ -456,6 +561,7 @@ export function CrawlRunsPanel({
             : 'No open automation browser windows matched this profile — ready for Fresh Browser Profile.',
       });
     } catch (error) {
+      if (activeRun.current !== selectedRunId) return;
       setHelperFeedback({
         kind: 'error',
         text: extractErrorInfo(error).message,
@@ -463,19 +569,70 @@ export function CrawlRunsPanel({
     }
   };
 
-  const listError = tasksQuery.error ? extractErrorInfo(tasksQuery.error) : null;
+  const requestError = detailQuery.error ?? eventsQuery.error ?? tasksQuery.error;
+  const visibleError = actionError ?? (requestError ? extractErrorInfo(requestError) : null);
+  const feedback = (
+    <>
+      {/* Quiet Health Error Alert */}
+      {visibleError && (
+        <div
+          role="alert"
+          className="flex flex-col gap-2 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3.5 text-sm text-status-danger"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{visibleError.message}</span>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setActionError(null);
+                if (detailQuery.isError) void detailQuery.refetch();
+                if (eventsQuery.isError) void eventsQuery.refetch();
+                if (tasksQuery.isError || (!detailQuery.isError && !eventsQuery.isError)) {
+                  void tasksQuery.refetch();
+                }
+              }}
+            >
+              Retry
+            </Button>
+          </div>
+          {visibleError.requestId && (
+            <TechnicalDetails label="Technical Details">
+              <span className="font-mono text-[11px]">
+                Request ID: {visibleError.requestId}
+              </span>
+            </TechnicalDetails>
+          )}
+        </div>
+      )}
+
+      {actionFeedback && (
+        <div
+          role="status"
+          className="flex items-center gap-2 rounded-md border border-status-success/35 bg-status-success/10 px-3 py-2 text-xs text-status-success"
+        >
+          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{actionFeedback}</span>
+        </div>
+      )}
+    </>
+  );
 
   return (
     <div className="flex flex-col gap-4">
       {/* Filter Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="w-52">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:flex sm:flex-wrap sm:justify-between sm:gap-3">
+        <div className="contents sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+          <div className="min-w-0 sm:w-52">
             <NativeSelect
               aria-label="Filter runs by source"
               value={sourceFilter}
               onChange={(e) => {
                 setSourceFilter(e.target.value);
+                clearSelection();
                 setPage(1);
               }}
             >
@@ -491,12 +648,13 @@ export function CrawlRunsPanel({
               ))}
             </NativeSelect>
           </div>
-          <div className="w-44">
+          <div className="min-w-0 sm:w-52">
             <NativeSelect
               aria-label="Filter runs by status"
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value);
+                clearSelection();
                 setPage(1);
               }}
             >
@@ -512,12 +670,13 @@ export function CrawlRunsPanel({
               <option value="cancelled">Cancelled</option>
             </NativeSelect>
           </div>
-          <div className="w-36">
+          <div className="min-w-0 sm:w-36">
             <NativeSelect
               aria-label="Filter runs by time range"
               value={timeRange}
               onChange={(e) => {
                 setTimeRange(e.target.value);
+                clearSelection();
                 setPage(1);
               }}
             >
@@ -533,6 +692,7 @@ export function CrawlRunsPanel({
           variant="ghost"
           size="sm"
           aria-label="Refresh crawl runs"
+          className="col-start-2 row-start-1 justify-self-end"
           onClick={() => {
             void tasksQuery.refetch();
             if (selectedRunId) {
@@ -550,52 +710,12 @@ export function CrawlRunsPanel({
         </Button>
       </div>
 
-      {/* Quiet Health Error Alert */}
-      {(listError || actionError) && (
-        <div
-          role="alert"
-          className="flex flex-col gap-2 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3.5 text-sm text-status-danger"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{(listError ?? actionError)?.message}</span>
-            </div>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setActionError(null);
-                void tasksQuery.refetch();
-              }}
-            >
-              Retry
-            </Button>
-          </div>
-          {(listError ?? actionError)?.requestId && (
-            <TechnicalDetails label="Technical Details">
-              <span className="font-mono text-[11px]">
-                Request ID: {(listError ?? actionError)?.requestId}
-              </span>
-            </TechnicalDetails>
-          )}
-        </div>
-      )}
-
-      {actionFeedback && (
-        <div
-          role="status"
-          className="flex items-center gap-2 rounded-md border border-status-success/35 bg-status-success/10 px-3 py-2 text-xs text-status-success"
-        >
-          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{actionFeedback}</span>
-        </div>
-      )}
+      {(!compact || !selectedRunId) && feedback}
 
       {/* Split Master-Detail Layout */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Run List */}
-        <div className="flex flex-col gap-3 lg:col-span-5">
+        <div className="flex min-w-0 flex-col gap-3 lg:col-span-5">
           {tasksQuery.isLoading && tasks.length === 0 ? (
             <div className="flex items-center gap-2 rounded-lg border border-border-subtle bg-surface-1 p-6 text-sm text-ink-secondary">
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -615,7 +735,10 @@ export function CrawlRunsPanel({
                     key={task.crawl_job_id}
                     type="button"
                     aria-current={isSelected ? 'true' : undefined}
-                    onClick={() => {
+                    aria-haspopup={compact ? 'dialog' : undefined}
+                    disabled={tasksQuery.isPlaceholderData}
+                    onClick={(event) => {
+                      lastTrigger.current = event.currentTarget;
                       setSelectedRunId(task.crawl_job_id);
                       setActionFeedback(null);
                       setActionError(null);
@@ -629,9 +752,9 @@ export function CrawlRunsPanel({
                         : 'hover:bg-surface-2/50'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-sm font-semibold text-ink-primary">
+                        <span className="text-sm [overflow-wrap:anywhere] font-semibold text-ink-primary">
                           {formatSourceLabel(task.source_site, sourceCatalog)}
                         </span>
                         <Badge variant="outline">
@@ -648,7 +771,7 @@ export function CrawlRunsPanel({
                         {formatStatusLabel(task.status)}
                       </Badge>
                     </div>
-                    <div className="flex items-center justify-between gap-2 text-xs text-ink-secondary">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary">
                       <span>
                         {task.category_name ||
                           formatStatusLabel(task.crawl_mode ?? 'headless')}
@@ -658,7 +781,7 @@ export function CrawlRunsPanel({
                       </span>
                     </div>
                     {(task.latest_issue_text || task.error) && (
-                      <p className="line-clamp-1 text-xs text-status-warning">
+                      <p className="line-clamp-1 break-all text-xs text-status-warning">
                         {task.latest_issue_text || task.error}
                       </p>
                     )}
@@ -669,7 +792,7 @@ export function CrawlRunsPanel({
           )}
 
           {totalPages > 1 && (
-            <div className="flex items-center justify-between text-xs text-ink-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-secondary">
               <span>
                 Page {page} of {totalPages} ({totalTasks} runs)
               </span>
@@ -678,7 +801,7 @@ export function CrawlRunsPanel({
                   size="sm"
                   variant="secondary"
                   disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  onClick={() => { clearSelection(); setPage((p) => Math.max(1, p - 1)); }}
                 >
                   <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
                   Prev
@@ -687,7 +810,7 @@ export function CrawlRunsPanel({
                   size="sm"
                   variant="secondary"
                   disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  onClick={() => { clearSelection(); setPage((p) => Math.min(totalPages, p + 1)); }}
                 >
                   Next
                   <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -698,7 +821,13 @@ export function CrawlRunsPanel({
         </div>
 
         {/* Selected Run Inspector */}
-        <div className="flex flex-col gap-4 rounded-lg border border-border-subtle bg-surface-1 p-5 lg:col-span-7">
+        <RunInspector
+          compact={compact}
+          open={Boolean(selectedRunId)}
+          onDismiss={clearSelection}
+          restoreFocus={lastTrigger}
+        >
+          {compact && feedback}
           {!selectedRunId ? (
             <div className="py-10 text-center text-sm text-ink-secondary">
               Select a crawl run to inspect its progress, actions, and events.
@@ -774,6 +903,16 @@ export function CrawlRunsPanel({
                 )}
               </div>
 
+              {submissionUnconfirmed && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-md border border-status-warning/35 bg-status-warning/10 p-3 text-sm text-ink-primary"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" aria-hidden="true" />
+                  Prefect has not confirmed this run. It may still start. Check its status before launching another run.
+                </div>
+              )}
+
               {/* Frozen Dispatch Plan Hint for Active Runs */}
               {isFrozenPlanActiveRun && (
                 <div
@@ -808,6 +947,15 @@ export function CrawlRunsPanel({
                 </div>
               )}
 
+              {!retryReady && retryAfter && (
+                <p role="status" className="break-words text-xs text-status-warning">
+                  The source requested a pause until{' '}
+                  <time dateTime={retryAfter} className="font-semibold">
+                    {new Date(deadline).toLocaleString(undefined, { timeZoneName: 'short' })}
+                  </time>. You can resume the run after that time.
+                </p>
+              )}
+
               {/* Operator Actions */}
               <div className="flex flex-wrap items-center gap-2">
                 {(canCancel || effectiveStatus === 'cancelling') && (
@@ -835,7 +983,7 @@ export function CrawlRunsPanel({
                   <Button
                     size="sm"
                     variant="primary"
-                    disabled={isMutating || isSelectedResumeInFlight}
+                    disabled={resumeDisabled}
                     onClick={() => void handleResumeRun()}
                   >
                     <Play className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1070,7 +1218,7 @@ export function CrawlRunsPanel({
                         <Button
                           size="sm"
                           variant="secondary"
-                          disabled={!helperOnline || isHelperMutating}
+                          disabled={!retryReady || !helperOnline || isHelperMutating}
                           title={
                             helperOnline
                               ? 'Open a visible desktop browser right on the blocked URL'
@@ -1207,19 +1355,8 @@ export function CrawlRunsPanel({
                       <Button
                         size="sm"
                         variant="primary"
-                        disabled={
-                          isMutating ||
-                          !canResume ||
-                          availableStrategies.length === 0
-                        }
-                        onClick={() =>
-                          void runAction('Run resume requested.', () =>
-                            resumeMutation.mutateAsync({
-                              crawlJobId: selectedRunId,
-                              strategy: resumeStrategy,
-                            }),
-                          )
-                        }
+                        disabled={resumeDisabled}
+                        onClick={() => void handleResumeRun()}
                       >
                         Resume with Strategy
                       </Button>
@@ -1257,45 +1394,7 @@ export function CrawlRunsPanel({
                 )}
 
               {/* Workload & Progress Metrics */}
-              {(detail?.run.listing_workload ??
-                selectedTaskFromList?.listing_workload) && (
-                <div className="grid grid-cols-3 gap-2.5">
-                  {(() => {
-                    const wl =
-                      detail?.run.listing_workload ??
-                      selectedTaskFromList?.listing_workload;
-                    if (!wl) return null;
-                    return (
-                      <>
-                        <div className="rounded-md border border-border-subtle bg-surface-0/70 p-3">
-                          <div className="text-[11px] text-ink-muted">
-                            Pages Requested
-                          </div>
-                          <div className="mt-0.5 text-base font-semibold text-ink-primary">
-                            {wl.pages_requested} / {wl.estimated_max_pages}
-                          </div>
-                        </div>
-                        <div className="rounded-md border border-border-subtle bg-surface-0/70 p-3">
-                          <div className="text-[11px] text-ink-muted">
-                            Query Targets
-                          </div>
-                          <div className="mt-0.5 text-base font-semibold text-ink-primary">
-                            {wl.query_target_count}
-                          </div>
-                        </div>
-                        <div className="rounded-md border border-border-subtle bg-surface-0/70 p-3">
-                          <div className="text-[11px] text-ink-muted">
-                            Page Depth Cap
-                          </div>
-                          <div className="mt-0.5 text-base font-semibold text-ink-primary">
-                            {wl.page_depth}
-                          </div>
-                        </div>
-                      </>
-                    );
-                  })()}
-                </div>
-              )}
+              {workload && <ListingWorkload workload={workload} />}
 
               {(detail?.run.detail_snapshot ??
                 selectedTaskFromList?.detail_snapshot) && (
@@ -1360,6 +1459,8 @@ export function CrawlRunsPanel({
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     <span>Loading events…</span>
                   </div>
+                ) : eventsQuery.isError && !events.length ? (
+                  <p className="text-xs text-status-danger">Unable to load run events.</p>
                 ) : events.length === 0 ? (
                   <p className="text-xs text-ink-muted">
                     No events recorded yet.
@@ -1367,20 +1468,28 @@ export function CrawlRunsPanel({
                 ) : (
                   <div className="max-h-56 divide-y divide-border-subtle overflow-y-auto rounded-md border border-border-subtle bg-surface-0/60">
                     {events.map((event) => {
-                      const summaryText =
-                        (typeof event.payload?.message === 'string' &&
-                          event.payload.message) ||
-                        (typeof event.payload?.error === 'string' &&
-                          event.payload.error) ||
-                        null;
+                      const payload = event.payload;
+                      const pageAttempt = event.event_type === 'crawl.listing_page_attempt' &&
+                        typeof payload?.page === 'number' && typeof payload.attempt === 'number';
+                      const label = pageAttempt
+                        ? `Page ${payload.page} · Attempt ${payload.attempt}`
+                        : event.event_type;
+                      const summaryText = pageAttempt && typeof payload.classification === 'string'
+                        ? [
+                            formatStatusLabel(payload.classification),
+                            typeof payload.api_code === 'number' ? `API ${payload.api_code}` : null,
+                          ].filter(Boolean).join(' · ')
+                        : (typeof payload?.message === 'string' && payload.message) ||
+                          (typeof payload?.error === 'string' && payload.error) ||
+                          null;
                       return (
                         <div
                           key={event.id}
-                          className="flex flex-col gap-0.5 px-3 py-2 text-xs"
+                          className="flex flex-col gap-0.5 px-3 py-2 text-xs [overflow-wrap:anywhere]"
                         >
-                          <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                             <span className="font-medium text-ink-primary">
-                              #{event.sequence_no} · {event.event_type}
+                              #{event.sequence_no} · {label}
                             </span>
                             <span className="text-[11px] text-ink-muted">
                               {formatDateTime(event.created_at)}
@@ -1454,7 +1563,7 @@ export function CrawlRunsPanel({
               </TechnicalDetails>
             </>
           )}
-        </div>
+        </RunInspector>
       </div>
     </div>
   );

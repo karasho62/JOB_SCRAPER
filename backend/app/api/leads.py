@@ -18,7 +18,11 @@ from app.leads.capture_service import (
     SocialCaptureError,
     SocialCaptureService,
 )
-from app.leads.cdp_session import probe_linkedin_social_browser_status
+from app.leads.cdp_session import (
+    find_linkedin_social_live_session,
+    probe_linkedin_social_browser_status,
+    resolve_linkedin_social_browser_profile_path,
+)
 from app.leads.discovery import (
     DiscoveredSocialPost,
     SerperBraveSerpProvider,
@@ -31,7 +35,7 @@ from app.leads.triage_service import (
     SocialHiringTriageService,
     linkedin_hiring_posts_triage_flow,
 )
-from app.manual_actions.live_browser_registry import get_live_browser_registry
+from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
 from app.models.canonical_employer import CanonicalEmployer
 from app.models.company import Company
 from app.models.job import Job
@@ -60,7 +64,6 @@ from app.schemas.leads import (
 )
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.job_detail_read_service import compose_current_job_detail
-from app.sources.linkedin.request import resolve_linkedin_browser_profile_path
 from app.utils.async_work import run_sync_step
 from app.utils.time import utc_now
 from app.workflows.prefect_runtime import (
@@ -153,15 +156,12 @@ def _discovery_provider_status() -> dict[str, Any]:
         str(settings.linkedin_posts_discovery_provider or "serper").strip().lower()
         or "serper"
     )
-    profile_path = resolve_linkedin_browser_profile_path()
+    profile_path = resolve_linkedin_social_browser_profile_path()
     live_session = (
-        get_live_browser_registry().get(profile_path) if profile_path else None
+        find_linkedin_social_live_session(get_live_browser_registry(), profile_path)
+        if profile_path else None
     )
-    live_browser_available = bool(
-        live_session is not None
-        and str(getattr(live_session, "status", "")).lower() == "live"
-        and int(getattr(live_session, "debug_port", 0) or 0) > 0
-    )
+    live_browser_available = is_live_browser_session(live_session)
     return {
         "configured_providers": configured_providers,
         "default_provider": default_provider,

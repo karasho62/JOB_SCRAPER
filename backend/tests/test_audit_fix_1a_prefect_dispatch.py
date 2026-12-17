@@ -563,6 +563,7 @@ def test_cancel_and_resume_fallback_on_prefect_abort_or_immediate_cancelled() ->
                 prepared_by="operator@example.com",
             )
             flow_id = "22222222-3333-4444-5555-666666666666"
+            owner_reads = iter([(404, {}), (200, {"state_type": "FAILED"})])
             client, recorded = _mock_prefect_client(
                 {
                     ("GET", "/api/deployments/name/crawl-dispatch-flow/crawl-dispatch"): (
@@ -573,6 +574,7 @@ def test_cancel_and_resume_fallback_on_prefect_abort_or_immediate_cancelled() ->
                         201,
                         {"id": "33333333-4444-5555-6666-777777777777"},
                     ),
+                    ("GET", f"/api/flow_runs/{flow_id}"): lambda _: next(owner_reads),
                     ("POST", f"/api/flow_runs/{flow_id}/resume"): (
                         200,
                         {"status": "ABORT"},
@@ -617,7 +619,7 @@ def test_cancel_and_resume_fallback_on_prefect_abort_or_immediate_cancelled() ->
             )
             db.commit()
 
-            # Resume sees ABORT -> falls back to trigger_crawl_flow with resume suffix
+            # ABORT followed by confirmed FAILED permits a replacement with the resume suffix.
             resumed = service.resume_crawl_job(
                 db, crawl_job_id=dispatched.crawl_job.id, requested_by="operator"
             )

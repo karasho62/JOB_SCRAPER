@@ -52,12 +52,12 @@ export function CollectionWorkspace({
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 px-4 py-5 sm:px-6">
+    <div className="mx-auto flex w-full max-w-7xl flex-col gap-3 sm:gap-5 sm:px-6 sm:py-5">
       <header className="flex flex-col gap-1">
         <h1 className="text-xl font-semibold tracking-tight text-ink-primary">
           Collection
         </h1>
-        <p className="text-sm text-ink-secondary">
+        <p className="hidden text-sm text-ink-secondary sm:block">
           Manage crawl schedules, live runs, keyword packs, and source pacing
           across all configured job boards, ecosystems, and recruitment
           agencies.
@@ -65,20 +65,20 @@ export function CollectionWorkspace({
       </header>
 
       <Tabs value={activeTab} onValueChange={handleTabChange}>
-        <TabsList aria-label="Collection Sections" className="w-fit flex-wrap">
-          <TabsTrigger value="automations" className="gap-1.5">
+        <TabsList aria-label="Collection Sections" className="grid w-full grid-cols-2 sm:flex sm:w-fit sm:flex-wrap">
+          <TabsTrigger value="automations" className="gap-1.5 px-1 sm:px-3 max-[400px]:[&_svg]:hidden">
             <CalendarClock className="h-4 w-4" aria-hidden="true" />
             <span>Automations</span>
           </TabsTrigger>
-          <TabsTrigger value="runs" className="gap-1.5">
+          <TabsTrigger value="runs" className="gap-1.5 px-1 sm:px-3 max-[400px]:[&_svg]:hidden">
             <Activity className="h-4 w-4" aria-hidden="true" />
             <span>Crawl Runs</span>
           </TabsTrigger>
-          <TabsTrigger value="keywords" className="gap-1.5">
+          <TabsTrigger value="keywords" className="gap-1.5 px-1 sm:px-3 max-[400px]:[&_svg]:hidden">
             <KeyRound className="h-4 w-4" aria-hidden="true" />
             <span>Keywords</span>
           </TabsTrigger>
-          <TabsTrigger value="pacing" className="gap-1.5">
+          <TabsTrigger value="pacing" className="gap-1.5 px-1 sm:px-3 max-[400px]:[&_svg]:hidden">
             <Gauge className="h-4 w-4" aria-hidden="true" />
             <span>Pacing &amp; Proxy</span>
           </TabsTrigger>

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import random
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -15,7 +14,10 @@ from weakref import WeakKeyDictionary
 import httpx
 
 from app.config import settings
+from app.manual_actions.browser_tabs import linkedin_tab
 from app.scraper.access_block import PublicAccessEvidence
+from app.scraper.http_clients import OwnedHttpClient, request_clients
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.manual_action import (
     derive_source_browser_profile_path,
     resolve_manual_action_cdp_connect_host,
@@ -43,6 +45,8 @@ from app.sources.linkedin.parsers import (
     parse_linkedin_detail_html,
     parse_linkedin_search_cards,
 )
+from app.sources.jobspy import jobspy_amount, jobspy_records, jobspy_text
+from app.sources.linkedin.retry import request_retry_window
 from app.utils.source_identity import strip_source_prefix
 
 logger = logging.getLogger(__name__)
@@ -311,15 +315,6 @@ def resolve_linkedin_browser_profile_path() -> str | None:
     return str(derived_path.with_name("linkedin-browser-profile"))
 
 
-_CDP_INTERNAL_TAB_PREFIXES: tuple[str, ...] = (
-    "about:",
-    "chrome://",
-    "edge://",
-    "devtools://",
-    "chrome-extension://",
-    "extension://",
-)
-
 _LIVE_BROWSER_PROFILE_LOCKS: WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
 ] = WeakKeyDictionary()
@@ -339,48 +334,6 @@ def _get_live_browser_profile_lock(profile_path: str) -> asyncio.Lock:
     return lock
 
 
-def _select_reusable_cdp_page(context: Any) -> Any | None:
-    """Pick an existing open tab in a CDP browser context (mirroring JobsDB reuse)."""
-    raw_pages = list(getattr(context, "pages", ()) or ())
-    open_pages = [
-        p
-        for p in raw_pages
-        if not (callable(getattr(p, "is_closed", None)) and p.is_closed())
-    ]
-    if not open_pages:
-        return None
-    linkedin_page = next(
-        (
-            p
-            for p in open_pages
-            if "linkedin.com" in str(getattr(p, "url", "") or "").lower()
-        ),
-        None,
-    )
-    if linkedin_page is not None:
-        return linkedin_page
-    web_page = next(
-        (
-            p
-            for p in open_pages
-            if str(getattr(p, "url", "") or "").startswith(("http://", "https://"))
-        ),
-        None,
-    )
-    if web_page is not None:
-        return web_page
-    return next(
-        (
-            p
-            for p in open_pages
-            if not str(getattr(p, "url", "") or "").startswith(
-                _CDP_INTERNAL_TAB_PREFIXES
-            )
-        ),
-        None,
-    )
-
-
 async def fetch_linkedin_html_via_live_browser(
     url: str,
     *,
@@ -397,17 +350,11 @@ async def fetch_linkedin_html_via_live_browser(
     and popup flicker), and never harvests cookies or attempts CAPTCHA/authwall bypasses.
     """
 
-    from app.manual_actions.live_browser_registry import get_live_browser_registry
+    from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
 
     resolved_profile = profile_path or resolve_linkedin_browser_profile_path()
     if not resolved_profile:
         raise RuntimeError("reuse_open_browser_unavailable: missing LinkedIn browser profile path")
-    session = get_live_browser_registry().get(resolved_profile)
-    if session is None or int(getattr(session, "debug_port", 0) or 0) <= 0:
-        raise RuntimeError(
-            "reuse_open_browser_unavailable: no live LinkedIn verification browser session"
-        )
-
     request_params = dict(params or {})
     if "start" in request_params:
         request_params["start"] = clamp_linkedin_start_offset(
@@ -421,7 +368,16 @@ async def fetch_linkedin_html_via_live_browser(
     from playwright.async_api import async_playwright
 
     profile_lock = _get_live_browser_profile_lock(resolved_profile)
+    window = request_retry_window()
     async with profile_lock:
+        # Read the live session only after waiting. The operator may close or
+        # replace the browser while another page is active or during a backoff.
+        await window.wait()
+        session = await run_worker_io(lambda: get_live_browser_registry().get(resolved_profile))
+        if not is_live_browser_session(session):
+            raise RuntimeError(
+                "reuse_open_browser_unavailable: no live LinkedIn verification browser session"
+            )
         async with async_playwright() as pw:
             try:
                 browser = await pw.chromium.connect_over_cdp(
@@ -438,7 +394,7 @@ async def fetch_linkedin_html_via_live_browser(
                     "reuse_open_browser_unavailable: attached browser has no open context"
                 )
 
-            reused_page = _select_reusable_cdp_page(context)
+            reused_page = linkedin_tab(context, "jobs")
             created_new_page = reused_page is None
             page = reused_page if reused_page is not None else await context.new_page()
             try:
@@ -448,6 +404,8 @@ async def fetch_linkedin_html_via_live_browser(
                     timeout=timeout_ms,
                 )
                 status_code = response.status if response is not None else 200
+                headers = getattr(response, "headers", {}) or {}
+                window.observe(headers.get("retry-after"))
                 final_url = page.url or full_url
                 html = await page.content()
             finally:
@@ -471,6 +429,10 @@ async def fetch_linkedin_html_via_live_browser(
             attempts=1,
             quarantined_leases=(),
         )
+
+    if not 200 <= status_code < 300:
+        # Do not merge an HTTP error page with the listing as a successful job.
+        httpx.Response(status_code, request=httpx.Request("GET", final_url)).raise_for_status()
 
     return LinkedInFetchResult(
         url=final_url,
@@ -531,20 +493,29 @@ async def fetch_linkedin_guest_html(
         {**DEFAULT_LINKEDIN_HEADERS, **dict(headers or {})}
     )
 
+    window = request_retry_window()
+    clients = request_clients()
     for attempt in range(1, attempts_limit + 1):
+        await window.wait()
         lease = await runtime.acquire_lease()
+        # A sibling may have received Retry-After while this worker waited for its lease.
+        await window.wait()
         client_kwargs = runtime.build_httpx_client_kwargs(lease)
         if client_factory is not None:
             client = client_factory(client_kwargs)
         else:
-            client = httpx.AsyncClient(
+            client = await clients.create(
                 timeout=timeout_s,
                 follow_redirects=True,
                 **client_kwargs,
             )
 
         try:
-            async with client:
+            async with OwnedHttpClient(client):
+                # A sibling can receive a rate-limit response during TLS setup.
+                if hasattr(client, "event_hooks"):
+                    window.watch(client)
+                await window.wait()
                 response = await client.get(
                     url,
                     params=request_params or None,
@@ -555,6 +526,9 @@ async def fetch_linkedin_guest_html(
             if attempt >= attempts_limit:
                 raise
             continue
+
+        if not hasattr(client, "event_hooks"):
+            window.observe(response.headers.get("retry-after"))
 
         evidence = classify_linkedin_guest_response(
             response.status_code,
@@ -590,12 +564,8 @@ async def fetch_linkedin_guest_html(
                 lease.redacted_proxy_url if lease is not None else "direct",
             )
             if attempt < attempts_limit:
-                if lease is None and client_factory is None:
-                    retry_after_raw = str(response.headers.get("retry-after") or "").strip()
-                    backoff_s = min(2.0 * attempt + random.uniform(0.5, 1.5), 15.0)
-                    if retry_after_raw.isdigit():
-                        backoff_s = max(1.0, min(float(int(retry_after_raw)), 30.0))
-                    await asyncio.sleep(backoff_s)
+                if not window.remaining() and client_factory is None:
+                    window.defer(min(2.0 * attempt + random.uniform(0.5, 1.5), 15.0))
                 continue
             raise LinkedInAccessBlockedError(
                 evidence,
@@ -621,6 +591,8 @@ async def fetch_linkedin_guest_html(
             status_code=response.status_code,
         )
         if response.status_code >= 500 and attempt < attempts_limit:
+            if not window.remaining() and client_factory is None:
+                window.defer(min(2.0 * attempt + random.uniform(0.5, 1.5), 15.0))
             continue
         response.raise_for_status()
 
@@ -666,7 +638,9 @@ async def fetch_linkedin_search_page(
         client_factory=client_factory,
         max_attempts=max_attempts,
     )
-    cards = parse_linkedin_search_cards(fetch_result.html, country_code=resolved_country)
+    cards = await run_worker_io(
+        parse_linkedin_search_cards, fetch_result.html, country_code=resolved_country,
+    )
     if function_code:
         normalized_fn = strip_source_prefix(function_code, "linkedin").lower()
         for card in cards:
@@ -693,9 +667,9 @@ async def fetch_linkedin_job_detail(
         client_factory=client_factory,
         max_attempts=max_attempts,
     )
-    parsed = parse_linkedin_detail_html(
-        fetch_result.html,
-        source_job_id=source_job_id,
+    parsed = await run_worker_io(
+        parse_linkedin_detail_html, fetch_result.html,
+        source_job_id=source_job_id, response_url=fetch_result.url,
         country_code=resolved_country,
     )
     return parsed, fetch_result
@@ -703,14 +677,14 @@ async def fetch_linkedin_job_detail(
 
 def _extract_jobspy_numeric_id(row: Mapping[str, Any]) -> str | None:
     for key in ("id", "job_id", "source_job_id"):
-        raw = row.get(key)
+        raw = jobspy_text(row.get(key))
         if raw is None:
             continue
-        text = str(raw).strip().removeprefix("li-")
+        text = raw.removeprefix("li-")
         text = strip_source_prefix(text, "linkedin")
         if text.isdigit():
             return text
-    job_url = str(row.get("job_url") or row.get("job_url_direct") or "")
+    job_url = jobspy_text(row.get("job_url")) or jobspy_text(row.get("job_url_direct")) or ""
     match = re.search(r"/jobs/view/(?:[^/?#]*-)?(\d+)", job_url)
     if match:
         return match.group(1)
@@ -718,23 +692,11 @@ def _extract_jobspy_numeric_id(row: Mapping[str, Any]) -> str | None:
 
 
 def _extract_jobspy_company_slug(row: Mapping[str, Any]) -> str | None:
-    company_url = str(row.get("company_url") or "").strip()
+    company_url = jobspy_text(row.get("company_url")) or ""
     match = re.search(r"/company/([^/?#]+)", company_url, re.IGNORECASE)
     if match:
         return match.group(1).strip().strip("/").lower() or None
     return None
-
-
-def _clean_jobspy_scalar(value: Any) -> Any:
-    if value is None:
-        return None
-    # Handle pandas NaN without requiring pandas at import time.
-    if isinstance(value, float) and math.isnan(value):
-        return None
-    if isinstance(value, str):
-        cleaned = value.strip()
-        return cleaned or None
-    return value
 
 
 async def fetch_linkedin_jobs_via_jobspy(
@@ -785,20 +747,19 @@ async def fetch_linkedin_jobs_via_jobspy(
         kwargs["proxies"] = [lease.proxy_url]
 
     try:
-        raw_result = scrape_fn(**kwargs)
-    except Exception:
+        raw_result = await run_worker_io(scrape_fn, **kwargs)
+    except Exception as exc:
         await runtime.report_network_failure(stage="listing_page", lease=lease)
-        raise
+        raise RuntimeError(f"LinkedIn JobSpy request failed ({type(exc).__name__})") from None
 
     await runtime.report_success(stage="listing_page", lease=lease)
+    return await run_worker_io(_normalize_jobspy_result, raw_result, resolved_country, function_code)
 
-    if hasattr(raw_result, "to_dict"):
-        records = list(raw_result.to_dict(orient="records"))
-    elif isinstance(raw_result, Sequence) and not isinstance(raw_result, (str, bytes)):
-        records = [dict(item) for item in raw_result if isinstance(item, Mapping)]
-    else:
-        records = []
 
+def _normalize_jobspy_result(
+    raw_result: Any, resolved_country: str, function_code: str | None,
+) -> list[dict[str, Any]]:
+    records = jobspy_records(raw_result)
     normalized_fn = (
         strip_source_prefix(function_code, "linkedin").lower()
         if function_code
@@ -807,26 +768,29 @@ async def fetch_linkedin_jobs_via_jobspy(
     normalized_jobs: list[dict[str, Any]] = []
     for row in records:
         source_job_id = _extract_jobspy_numeric_id(row)
-        if not source_job_id:
+        title = jobspy_text(row.get("title"))
+        if not source_job_id or not title:
             continue
 
-        min_amount = _clean_jobspy_scalar(row.get("min_amount"))
-        max_amount = _clean_jobspy_scalar(row.get("max_amount"))
-        currency = _clean_jobspy_scalar(row.get("currency"))
-        interval = _clean_jobspy_scalar(row.get("interval"))
-        salary_range = _clean_jobspy_scalar(row.get("salary_range"))
+        min_amount = jobspy_amount(row.get("min_amount"))
+        max_amount = jobspy_amount(row.get("max_amount"))
+        currency = jobspy_text(row.get("currency"))
+        interval = jobspy_text(row.get("interval"))
+        salary_range = jobspy_text(row.get("salary_range"))
         if salary_range is None and (min_amount is not None or max_amount is not None):
             prefix = f"{currency} " if currency else ""
             interval_suffix = f"/{interval}" if interval else ""
             if min_amount is not None and max_amount is not None:
                 salary_range = (
-                    f"{prefix}{int(float(min_amount)):,} - {int(float(max_amount)):,}{interval_suffix}"
+                    f"{prefix}{min_amount} - {max_amount}{interval_suffix}"
                 )
             else:
                 bound = min_amount if min_amount is not None else max_amount
-                salary_range = f"{prefix}{int(float(bound)):,}{interval_suffix}"
+                salary_range = f"{prefix}{bound}{interval_suffix}"
 
-        raw_job_fn = _clean_jobspy_scalar(row.get("job_function"))
+        raw_job_fn = row.get("job_function")
+        if not isinstance(raw_job_fn, list):
+            raw_job_fn = jobspy_text(raw_job_fn)
         job_functions: list[str] = []
         if isinstance(raw_job_fn, str):
             job_functions = [
@@ -835,20 +799,18 @@ async def fetch_linkedin_jobs_via_jobspy(
                 if part.strip()
             ]
         elif isinstance(raw_job_fn, list):
-            job_functions = [str(item).strip() for item in raw_job_fn if str(item).strip()]
+            job_functions = [text for item in raw_job_fn if (text := jobspy_text(item))]
         if not job_functions and normalized_fn:
             job_functions = [normalized_fn]
 
         is_remote = row.get("is_remote")
-        workplace_type = _clean_jobspy_scalar(row.get("workplace_type"))
+        workplace_type = jobspy_text(row.get("workplace_type"))
         if workplace_type is None and is_remote is True:
             workplace_type = "Remote"
 
-        posted_raw = _clean_jobspy_scalar(row.get("date_posted"))
-        posted_date = (
-            posted_raw.isoformat()
-            if hasattr(posted_raw, "isoformat")
-            else (str(posted_raw) if posted_raw is not None else None)
+        posted_raw = row.get("date_posted")
+        posted_date = jobspy_text(
+            posted_raw.isoformat() if hasattr(posted_raw, "isoformat") else posted_raw
         )
         canonical_url = f"{LINKEDIN_JOB_VIEW_BASE_URL}/{source_job_id}"
 
@@ -858,21 +820,23 @@ async def fetch_linkedin_jobs_via_jobspy(
                 "source_job_id": source_job_id,
                 "source_url": canonical_url,
                 "canonical_job_url": canonical_url,
-                "title": _clean_jobspy_scalar(row.get("title")) or "",
-                "company_name": _clean_jobspy_scalar(row.get("company")),
+                "title": title,
+                "company_name": jobspy_text(row.get("company")),
                 "company_slug": _extract_jobspy_company_slug(row),
-                "location": _clean_jobspy_scalar(row.get("location")),
+                "location": jobspy_text(row.get("location")),
                 "country_code": resolved_country,
                 "posted_date": posted_date,
                 "salary_range": salary_range,
-                "description": _clean_jobspy_scalar(row.get("description")),
-                "employment_type": _clean_jobspy_scalar(row.get("job_type")),
+                "description": jobspy_text(row.get("description")),
+                "employment_type": jobspy_text(row.get("job_type")),
                 "job_functions": job_functions,
                 "workplace_type": workplace_type,
-                "source_industry_label": _clean_jobspy_scalar(
+                "source_industry_label": jobspy_text(
                     row.get("company_industry")
                 ),
             }
         )
 
+    if records and not normalized_jobs:
+        raise ValueError("LinkedIn JobSpy page contained no usable postings")
     return normalized_jobs

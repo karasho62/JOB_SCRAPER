@@ -981,3 +981,64 @@ def test_dispatch_handles_duplicate_consumed_and_missing_plan_ids(
         "dispatched",
     ]
 
+
+
+def test_parallel_submission_keeps_input_order_and_isolates_missing_and_lost_receipts(
+    multi_source_client, monkeypatch,
+):
+    from threading import Barrier
+
+    sites = ("jobsdb", "ctgoodjobs", "linkedin", "jobstreet_sg")
+    factory = multi_source_client.app.state.session_factory
+    with factory.begin() as db:
+        for site in sites:
+            _seed_listing_row(
+                db, crawl_job_id=uuid4(), source_site=site, source_job_id=f"{site}-dispatch",
+            )
+    preview = multi_source_client.post(
+        "/api/dispatch-plans/multi-source/preview",
+        json={"phase": "detail", "sources": [{"source_site": site} for site in sites]},
+    )
+    assert preview.status_code == 200
+    previews = {row["source_site"]: row for row in preview.json()["rows"]}
+    items = [{
+        "source_site": site, "plan_id": previews[site]["plan_id"],
+        "confirmation_token": previews[site]["confirmation_token"],
+        "expected_plan_fingerprint": previews[site]["plan_fingerprint"],
+    } for site in sites]
+
+    started = Barrier(len(sites), timeout=5)
+
+    def submit(job_id, plan_id, *, source_site, **kwargs):
+        assert isinstance(job_id, UUID) and str(plan_id) == previews[source_site]["plan_id"]
+        # No submission can return until all of its siblings are in flight.
+        started.wait()
+        if source_site == "jobsdb":
+            return PrefectTriggerResult(
+                triggered=False, reason="deployment_not_found", submission_attempted=False,
+            )
+        if source_site == "ctgoodjobs":
+            raise TimeoutError("lost response")
+        return PrefectTriggerResult(triggered=True, flow_run_id=f"flow-{source_site}")
+
+    monkeypatch.setattr(multi_source_client.app.state.prefect_recorder, "trigger_crawl_flow", submit)
+    response = multi_source_client.post("/api/dispatch-plans/multi-source/dispatch", json={"items": items})
+    assert response.status_code == 202
+    data = response.json()
+    assert (data["dispatched_count"], data["failed_count"], data["unconfirmed_count"]) == (2, 1, 1)
+    assert [row["source_site"] for row in data["results"]] == list(sites)
+    assert [row["status"] for row in data["results"]] == ["failed", "unconfirmed", "dispatched", "dispatched"]
+    with factory() as db:
+        for row in data["results"]:
+            site = row["source_site"]
+            job = db.get(CrawlJob, UUID(row["crawl_job_id"]))
+            assert str(job.dispatch_plan_id) == row["plan_id"]
+            listing = db.query(CrawlJobListing).filter_by(source_site=site).one()
+            if row["status"] == "failed":
+                assert row["reason"] and job.status == "failed" and listing.detail_status == "pending"
+            else:
+                assert job.status == "queued" and listing.detail_status == "running"
+                if row["status"] == "unconfirmed":
+                    assert row["reason"] and job.prefect_flow_run_id is None
+                else:
+                    assert job.prefect_flow_run_id == f"flow-{site}" and row["reason"] is None

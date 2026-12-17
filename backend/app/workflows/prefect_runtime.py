@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -29,6 +30,7 @@ LINKEDIN_POSTS_TRIAGE_DEPLOYMENT_NAME = (
 LINKEDIN_SOCIAL_CAPTURE_DEPLOYMENT_NAME = (
     "linkedin-social-capture-flow/linkedin-social-capture"
 )
+PREFECT_TERMINAL_STATES = frozenset({"CANCELLED", "CRASHED", "COMPLETED", "FAILED"})
 DEFAULT_WORK_POOL = "default"
 CRAWLER_WORK_POOL = "crawler"
 BROWSER_WORKERS_CONCURRENCY_LIMIT_NAME = "browser-workers"
@@ -49,6 +51,16 @@ class PrefectTriggerResult:
     work_pool: str | None = None
     prefect_ui_url: str | None = None
     reason: str | None = None
+    # Only a failed lookup proves that no run was submitted. An interrupted
+    # create request can already have been accepted by Prefect.
+    submission_attempted: bool | None = None
+
+
+def _prefect_identifier(payload: Any) -> str | None:
+    value = payload.get("id") if isinstance(payload, dict) else None
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value.strip()):
+        return value.strip()
+    return None
 
 
 def build_prefect_flow_run_url(
@@ -120,6 +132,55 @@ class PrefectOrchestrator:
         if self._http_client is None:
             client.close()
 
+    def _create_flow_run(
+        self, client: httpx.Client, deployment_id: str, body: dict[str, Any], *, verify_crawl: bool,
+    ) -> str | None:
+        """Recover a lost crawl receipt with one read, never a second creation."""
+        try:
+            response = client.post(
+                f"{self.api_url}/deployments/{deployment_id}/create_flow_run", json=body,
+            )
+            response.raise_for_status()
+            run = response.json()
+        except (httpx.HTTPError, ValueError, RuntimeError, OSError):
+            if not verify_crawl:
+                raise
+            run = None
+        if not verify_crawl:
+            return _prefect_identifier(run)
+
+        key = body["idempotency_key"]
+
+        def matches(record: Any, *, strict: bool) -> str | None:
+            identifier = _prefect_identifier(record)
+            if not identifier:
+                return None
+            # A direct response may contain only the new run ID. A separate
+            # lookup must prove the deployment, attempt, job and plan together.
+            for field, expected in (("deployment_id", deployment_id), ("idempotency_key", key)):
+                if (strict or field in record) and record.get(field) != expected:
+                    return None
+            if strict or "parameters" in record:
+                params = record.get("parameters")
+                if not isinstance(params, dict) or any(
+                    params.get(name) != value for name, value in body["parameters"].items()
+                ):
+                    return None
+            return identifier
+
+        identifier = matches(run, strict=False)
+        if identifier:
+            return identifier
+        lookup = client.post(
+            f"{self.api_url}/flow_runs/filter",
+            json={"flow_runs": {"idempotency_key": {"any_": [key]}}, "limit": 2},
+        )
+        lookup.raise_for_status()
+        candidates = lookup.json()
+        if not isinstance(candidates, list) or len(candidates) != 1:
+            return None
+        return matches(candidates[0], strict=True)
+
     def _trigger_deployment(
         self,
         *,
@@ -143,10 +204,13 @@ class PrefectOrchestrator:
                 deployment_name=deployment_name,
                 work_pool=work_pool,
                 reason="prefect_api_url_unconfigured",
+                submission_attempted=False,
             )
 
-        client = self._client()
+        client = None
+        submission_attempted = False
         try:
+            client = self._client()
             lookup = client.get(f"{self.api_url}/deployments/name/{deployment_name}")
             if lookup.status_code == 404:
                 logger.warning(
@@ -158,15 +222,17 @@ class PrefectOrchestrator:
                     deployment_name=deployment_name,
                     work_pool=work_pool,
                     reason="deployment_not_found",
+                    submission_attempted=False,
                 )
             lookup.raise_for_status()
-            deployment_id = lookup.json().get("id")
+            deployment_id = _prefect_identifier(lookup.json())
             if not deployment_id:
                 return PrefectTriggerResult(
                     triggered=False,
                     deployment_name=deployment_name,
                     work_pool=work_pool,
                     reason="deployment_id_missing",
+                    submission_attempted=False,
                 )
 
             body: dict[str, Any] = {
@@ -178,12 +244,11 @@ class PrefectOrchestrator:
             if idempotency_key:
                 body["idempotency_key"] = idempotency_key
 
-            create_resp = client.post(
-                f"{self.api_url}/deployments/{deployment_id}/create_flow_run",
-                json=body,
+            submission_attempted = True
+            flow_run_id = self._create_flow_run(
+                client, deployment_id, body,
+                verify_crawl=deployment_name == CRAWL_DEPLOYMENT_NAME and bool(idempotency_key),
             )
-            create_resp.raise_for_status()
-            flow_run_id = str(create_resp.json().get("id") or "").strip() or None
             return PrefectTriggerResult(
                 triggered=flow_run_id is not None,
                 flow_run_id=flow_run_id,
@@ -194,8 +259,9 @@ class PrefectOrchestrator:
                     ui_base_url=self.ui_base_url,
                 ),
                 reason=None if flow_run_id else "flow_run_id_missing",
+                submission_attempted=True,
             )
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError, RuntimeError, OSError) as exc:
             logger.warning(
                 "Prefect one-way trigger failed for deployment=%s: %s",
                 deployment_name,
@@ -206,9 +272,11 @@ class PrefectOrchestrator:
                 deployment_name=deployment_name,
                 work_pool=work_pool,
                 reason=f"prefect_unreachable:{type(exc).__name__}",
+                submission_attempted=submission_attempted,
             )
         finally:
-            self._close_if_owned(client)
+            if client is not None:
+                self._close_if_owned(client)
 
     def trigger_crawl_flow(
         self,
@@ -354,9 +422,15 @@ class PrefectOrchestrator:
         message: str = "Cancelled by FastAPI control plane.",
     ) -> bool:
         """Request cancellation of a Prefect flow run one-way."""
+        return self.request_flow_cancellation(flow_run_id, message=message) == "CANCELLING"
+
+    def request_flow_cancellation(
+        self, flow_run_id: str | UUID | None, *, message: str,
+    ) -> str | None:
+        """Return the accepted state. A refusal or timeout does not confirm a stop."""
         normalized_id = str(flow_run_id or "").strip()
         if not normalized_id or not self.enabled or not self.api_url:
-            return False
+            return None
 
         client = self._client()
         try:
@@ -371,10 +445,12 @@ class PrefectOrchestrator:
                     "force": False,
                 },
             )
+            if response.status_code == 404:
+                return "NOT_FOUND"
             response.raise_for_status()
             payload = response.json() if response.content else {}
             if not isinstance(payload, dict):
-                return False
+                return None
             accepted = str(payload.get("status") or "").upper() == "ACCEPT"
             state = payload.get("state")
             state_type = (
@@ -382,16 +458,40 @@ class PrefectOrchestrator:
                 if isinstance(state, dict)
                 else ""
             )
-            return accepted and state_type == "CANCELLING"
+            return state_type if accepted and state_type else None
         except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             logger.warning(
                 "Prefect cancel_flow_run failed for flow_run_id=%s: %s",
                 normalized_id,
                 exc,
             )
-            return False
+            return None
         finally:
             self._close_if_owned(client)
+
+    @staticmethod
+    def confirmed_flow_state(run: Any, flow_run_id: str) -> str | None:
+        """A stale or mismatched response cannot authorize replacement or cleanup."""
+        if not isinstance(run, dict):
+            return None
+        if run.get("id") is not None and str(run["id"]) != flow_run_id:
+            return None
+        state = run.get("state")
+        if state is not None and not isinstance(state, dict):
+            return None
+        outer = str(run.get("state_type") or "").strip().upper()
+        inner = str((state or {}).get("type") or "").strip().upper()
+        if outer and inner and outer != inner:
+            return None
+        return outer or inner or None
+
+    @staticmethod
+    def same_flow_snapshot(run: dict[str, Any], latest: Any) -> bool:
+        """Compare the owner and state, ignoring estimates that change on every read."""
+        return isinstance(latest, dict) and all(
+            latest.get(key) == run.get(key)
+            for key in ("id", "state_id", "state_type", "start_time", "work_pool_name", "state")
+        )
 
     def get_flow_run_state_type(
         self,
@@ -409,12 +509,7 @@ class PrefectOrchestrator:
                 return "NOT_FOUND"
             response.raise_for_status()
             payload = response.json() if response.content else {}
-            if not isinstance(payload, dict):
-                return None
-            state_type = str(payload.get("state_type") or "").strip().upper()
-            if not state_type and isinstance(payload.get("state"), dict):
-                state_type = str(payload["state"].get("type") or "").strip().upper()
-            return state_type or None
+            return self.confirmed_flow_state(payload, normalized_id)
         except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             logger.debug(
                 "Prefect get_flow_run_state_type failed for flow_run_id=%s: %s",
@@ -486,101 +581,94 @@ class PrefectOrchestrator:
             return parsed.replace(tzinfo=UTC)
         return parsed.astimezone(UTC)
 
-    def _can_resume_existing_flow_run(
-        self,
-        client: httpx.Client,
-        flow_run_id: str,
-    ) -> bool:
-        """Detect orphaned in-process pauses after a crawler worker restart.
-
-        Prefect 3 `pause_flow_run()` blocks inside the worker subprocess
-        (`pause_reschedule=False`). If the worker container was restarted or
-        recreated while paused, Prefect still shows `PAUSED`, and calling
-        `/resume` would flip the dead run to `RUNNING` forever. When no ONLINE
-        worker in the flow run's work pool existed at or before `start_time`,
-        we mark the zombie run `CRASHED` and return False so the caller
-        triggers a fresh flow run on a live worker.
-        """
-        try:
-            run_resp = client.get(f"{self.api_url}/flow_runs/{flow_run_id}")
-            if run_resp.status_code != 200 or not run_resp.content:
-                return True
-            flow_run = run_resp.json()
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError):
-            return True
-
-        if not isinstance(flow_run, dict):
-            return True
-
-        state_type = str(flow_run.get("state_type") or "").strip().upper()
-        if state_type and state_type != "PAUSED":
-            return False
-
-        state = flow_run.get("state") if isinstance(flow_run.get("state"), dict) else {}
-        state_details = (
-            state.get("state_details")
-            if isinstance(state.get("state_details"), dict)
-            else {}
-        )
-        if bool(state_details.get("pause_reschedule")):
-            return True
-
-        work_pool_name = str(flow_run.get("work_pool_name") or "").strip()
-        start_time = self._parse_prefect_timestamp(flow_run.get("start_time"))
-        if not work_pool_name or start_time is None:
-            return True
-
-        try:
-            workers_resp = client.post(
-                f"{self.api_url}/work_pools/{work_pool_name}/workers/filter",
-                json={},
-            )
-            if workers_resp.status_code != 200 or not workers_resp.content:
-                return True
-            workers = workers_resp.json()
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError):
-            return True
-
+    @classmethod
+    def worker_pool_replaced(cls, workers: Any, start_time: datetime) -> bool | None:
+        """True only for a healthy replacement pool with no possible surviving owner."""
         if not isinstance(workers, list):
-            return True
-
-        skew_grace = timedelta(seconds=60)
-        has_surviving_worker = False
+            return None
+        cutoff = start_time + timedelta(seconds=60)
+        replacement = False
         for worker in workers:
-            if not isinstance(worker, dict):
+            if not isinstance(worker, dict) or not worker.get("status"):
+                return None
+            status = str(worker["status"]).strip().upper()
+            if status == "OFFLINE":
                 continue
-            if str(worker.get("status") or "").strip().upper() != "ONLINE":
-                continue
-            created_at = self._parse_prefect_timestamp(worker.get("created"))
-            if created_at is None or created_at <= start_time + skew_grace:
-                has_surviving_worker = True
-                break
+            if status != "ONLINE":
+                return None
+            created = cls._parse_prefect_timestamp(worker.get("created"))
+            if created is None:
+                return None
+            if created <= cutoff:
+                return False
+            replacement = True
+        return True if replacement else None
 
-        if has_surviving_worker:
-            return True
+    @staticmethod
+    def accepted_crash(outcome: Any) -> bool:
+        if not isinstance(outcome, dict) or outcome.get("status") != "ACCEPT":
+            return False
+        state = outcome.get("state")
+        return state is None or (isinstance(state, dict) and state.get("type") == "CRASHED")
 
-        logger.warning(
-            "Prefect paused flow_run_id=%s in pool=%s is orphaned after worker restart "
-            "(start_time=%s); marking Crashed and falling back to fresh dispatch",
-            flow_run_id,
-            work_pool_name,
-            start_time.isoformat(),
-        )
-        try:
-            client.post(
-                f"{self.api_url}/flow_runs/{flow_run_id}/set_state",
-                json={
-                    "state": {
-                        "type": "CRASHED",
-                        "name": "Crashed",
-                        "message": "Orphaned in-process pause after crawler worker restart",
-                    },
-                    "force": True,
+    def _resume_target(
+        self, client: httpx.Client, flow_run_id: str,
+    ) -> Literal["resume", "replace", "missing", "unknown"]:
+        """A paused in-process run must still have a live process to receive /resume."""
+        url = f"{self.api_url}/flow_runs/{flow_run_id}"
+        response = client.get(url)
+        if response.status_code == 404:
+            # Some older gateways expose the resume endpoint without a read route.
+            return "missing"
+        response.raise_for_status()
+        run = response.json()
+        if not isinstance(run, dict):
+            return "unknown"
+        state = run.get("state") or {}
+        if not isinstance(state, dict):
+            return "unknown"
+        current = self.confirmed_flow_state(run, flow_run_id)
+        if current in PREFECT_TERMINAL_STATES:
+            return "replace"
+        if current != "PAUSED":
+            return "unknown"
+
+        details = state.get("state_details") or {}
+        if not isinstance(details, dict):
+            return "unknown"
+        if details.get("pause_reschedule"):
+            return "resume"
+        pool = str(run.get("work_pool_name") or "").strip()
+        start_time = self._parse_prefect_timestamp(run.get("start_time"))
+        if not pool or start_time is None:
+            return "resume"
+        workers = client.post(f"{self.api_url}/work_pools/{pool}/workers/filter", json={})
+        workers.raise_for_status()
+        replaced = self.worker_pool_replaced(workers.json(), start_time)
+        if replaced is None:
+            return "unknown"
+        if not replaced:
+            return "resume"
+
+        # The owner may have resumed during the inventory read. Do not force
+        # a transition or start another worker if Prefect rejects it.
+        latest = client.get(url)
+        latest.raise_for_status()
+        if not self.same_flow_snapshot(run, latest.json()):
+            return "unknown"
+        result = client.post(
+            f"{url}/set_state",
+            json={
+                "state": {
+                    "type": "CRASHED",
+                    "name": "Crashed",
+                    "message": "Orphaned in-process pause after crawler worker restart",
                 },
-            )
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError):
-            pass
-        return False
+                "force": False,
+            },
+        )
+        result.raise_for_status()
+        return "replace" if self.accepted_crash(result.json()) else "unknown"
 
     def resume_crawl_flow_run(
         self,
@@ -588,32 +676,60 @@ class PrefectOrchestrator:
         *,
         run_input: dict[str, Any] | None = None,
     ) -> bool:
-        """Resume a paused Prefect crawl flow run one-way."""
+        """Compatibility API for callers only interested in an accepted resume."""
+        return self.request_crawl_resume(flow_run_id, run_input=run_input) is True
+
+    def request_crawl_resume(
+        self,
+        flow_run_id: str | UUID | None,
+        *,
+        run_input: dict[str, Any] | None = None,
+    ) -> bool | None:
+        """True resumes in place, False permits replacement, None requires a retry."""
         normalized_id = str(flow_run_id or "").strip()
         if not normalized_id or not self.enabled or not self.api_url:
             return False
 
         client = self._client()
         try:
-            if not self._can_resume_existing_flow_run(client, normalized_id):
+            target = self._resume_target(client, normalized_id)
+            if target == "unknown":
+                return None
+            if target == "replace":
                 return False
             response = client.post(
                 f"{self.api_url}/flow_runs/{normalized_id}/resume",
                 json={"run_input": run_input or {}},
             )
+            if response.status_code == 404 and target == "missing":
+                return False
             response.raise_for_status()
-            payload = response.json() if response.content else {}
-            return (
-                isinstance(payload, dict)
-                and str(payload.get("status") or "").upper() == "ACCEPT"
-            )
+            payload = response.json()
+            if not isinstance(payload, dict):
+                return None
+            result = str(payload.get("status") or "").strip().upper()
+            if result == "ACCEPT":
+                state = payload.get("state")
+                if state is None:
+                    return True
+                if isinstance(state, dict) and state.get("type") in {"RUNNING", "SCHEDULED"}:
+                    return True
+                return None
+            if result in {"ABORT", "REJECT"}:
+                # ABORT can mean the original run already resumed. A rejected
+                # input can leave it paused. Neither confirms a dead owner.
+                latest = client.get(f"{self.api_url}/flow_runs/{normalized_id}")
+                if latest.status_code == 404:
+                    return None
+                latest.raise_for_status()
+                if self.confirmed_flow_state(latest.json(), normalized_id) in PREFECT_TERMINAL_STATES:
+                    return False
+            return None
         except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
             logger.warning(
-                "Prefect resume_crawl_flow_run failed for flow_run_id=%s: %s",
-                normalized_id,
-                exc,
+                "Prefect resume unconfirmed for flow_run_id=%s: %s", normalized_id, exc,
             )
-            return False
+            return None
         finally:
             self._close_if_owned(client)
 

@@ -608,18 +608,22 @@ export function formatJobSalary(
   const rawMin = typeof job.salary_min === 'number' ? job.salary_min : null;
   const rawMax = typeof job.salary_max === 'number' ? job.salary_max : null;
 
-  const minVal = normMin ?? rawMin;
-  const maxVal = normMax ?? rawMax;
+  // Never combine monthly and raw (possibly annual or hourly) bounds.
+  const monthly = normMin !== null || normMax !== null;
+  const minVal = monthly ? normMin : rawMin;
+  const maxVal = monthly ? normMax : rawMax;
 
   if (minVal !== null || maxVal !== null) {
     const rangeText =
-      minVal !== null && maxVal !== null && minVal !== maxVal
-        ? `${formatCompactMoney(minVal)}–${formatCompactMoney(maxVal)}`
-        : minVal !== null
-          ? `${formatCompactMoney(minVal)}+`
-          : `Up to ${formatCompactMoney(maxVal as number)}`;
+      minVal !== null && minVal === maxVal
+        ? formatCompactMoney(minVal)
+        : minVal !== null && maxVal !== null
+          ? `${formatCompactMoney(minVal)}–${formatCompactMoney(maxVal)}`
+          : minVal !== null
+            ? `${formatCompactMoney(minVal)}+`
+            : `Up to ${formatCompactMoney(maxVal as number)}`;
     const prefix = currency ? `${currency} ` : '';
-    const suffix = normMin !== null || normMax !== null || inferred ? '/mo' : '';
+    const suffix = monthly ? '/mo' : '';
     return {
       text: `${prefix}${rangeText}${suffix}`,
       currency,
@@ -628,9 +632,10 @@ export function formatJobSalary(
     };
   }
 
-  if (job.salary_range && job.salary_range.trim()) {
+  const rawSalary = job.salary_range?.trim();
+  if (rawSalary && !/^(?:n\/?a|none|null|-{1,2}|—)$/i.test(rawSalary)) {
     return {
-      text: job.salary_range.trim(),
+      text: rawSalary,
       currency,
       inferred,
       inferredBadge: inferred && currency ? `~${currency}` : inferred ? '~inferred' : null,
@@ -718,18 +723,7 @@ export function isManualEditableJob(job: JobListItem | JobDetailRecord): boolean
   );
 }
 
-export function getSafeHttpUrl(raw?: string | null): string | null {
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.toString();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+export { getSafeHttpUrl } from '@/lib/externalUrl';
 
 export function formatExperienceRange(
   minYears?: number | null,
@@ -754,14 +748,6 @@ export function formatShortDate(raw?: string | null): string | null {
     month: 'short',
     day: 'numeric',
   });
-}
-
-export function stripHtmlToSnippet(raw?: string | null): string {
-  if (!raw) return '';
-  return raw
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
 }
 
 export function resolveIndustryFilterLabel(
@@ -1151,4 +1137,32 @@ export function extractRequestError(
       : null;
 
   return { message, requestId, status, code };
+}
+
+
+/** The API total counts source postings, including folded alternates. */
+export function jobPageSummary(
+  jobs: JobListItem[],
+  total: number,
+  page: number,
+  pageSize: number,
+  totalPages: number,
+) {
+  if (!total) return { label: '0 jobs', pageCount: 1 };
+  const represented = new Set<string>();
+  for (const job of jobs) {
+    if (job.job_id) represented.add(job.job_id);
+    for (const alt of job.alternate_sources ?? []) {
+      if (alt.job_id) represented.add(alt.job_id);
+    }
+  }
+  const pageCount = page === 1 && represented.size === total ? 1 : Math.max(1, totalPages);
+  const formattedTotal = total.toLocaleString('en-US');
+  if (represented.size > jobs.length || jobs.length < Math.min(pageSize, total - (page - 1) * pageSize)) {
+    const cards = jobs.length === 1 ? '1 card' : jobs.length + ' cards';
+    return { label: cards + ' on this page · ' + formattedTotal + ' source postings', pageCount };
+  }
+  const start = (page - 1) * pageSize + 1;
+  const end = Math.min(page * pageSize, total);
+  return { label: 'Showing ' + start + '–' + end + ' of ' + formattedTotal + ' jobs', pageCount };
 }

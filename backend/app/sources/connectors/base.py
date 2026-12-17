@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 import hashlib
 import html as html_lib
+from html.parser import HTMLParser
 import json
 import re
 from typing import Any, TYPE_CHECKING
@@ -16,6 +17,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.scraper.access_block import classify_public_access_evidence
+from app.scraper.isolated_worker_pool import run_worker_io
 
 if TYPE_CHECKING:
     from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
@@ -137,6 +139,14 @@ class ListingPageResult:
     has_more: bool = False
     next_page: int | None = None
     total_count: int | None = None
+    # Only set when the page itself identifies its position, never from the URL we sent.
+    observed_page: int | None = None
+
+    def require_page(self, source_site: str, requested: int) -> None:
+        if self.observed_page is not None and self.observed_page != requested:
+            raise ValueError(
+                f"{source_site} returned page {self.observed_page} when page {requested} was requested"
+            )
 
 
 @dataclass(frozen=True)
@@ -178,6 +188,16 @@ class JobDetailData:
         if self.source_industry_label:
             payload["source_industry_label"] = self.source_industry_label
         return payload
+
+
+def require_job_rows(payload: Any, field: str, source_site: str) -> list[Mapping[str, Any]]:
+    """Only an explicit empty array can signal an empty API page."""
+    if not isinstance(payload, Mapping) or payload.get("success") is False:
+        raise ValueError(f"{source_site} returned an unsuccessful listing response")
+    rows = payload.get(field)
+    if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+        raise ValueError(f"{source_site} returned an invalid {field} array")
+    return rows
 
 
 def clean_text(value: Any) -> str | None:
@@ -253,10 +273,9 @@ def detect_waf_or_block(
             evidence={"title": title, "http_status": status_code},
         )
 
-    if status_code in {403, 429, 503} and (
-        any(marker in lower_snippet for marker in _WAF_BODY_MARKERS)
-        or len(body or "") < 25000
-    ):
+    # A long error document is still a server refusal. Never pass it to a
+    # browser connector as an empty (or stale) successful jobs page.
+    if status_code in {403, 429, 503}:
         evidence = classify_public_access_evidence(
             status_code=status_code,
             final_url=url,
@@ -289,40 +308,84 @@ def detect_waf_or_block(
     return None
 
 
-def _collect_json_ld_objects(node: Any, out: list[dict[str, Any]]) -> None:
+def _job_postings(
+    node: Any, *, in_list: bool = False,
+) -> Iterator[tuple[dict[str, Any], bool]]:
     if isinstance(node, list):
         for item in node:
-            _collect_json_ld_objects(item, out)
+            yield from _job_postings(item, in_list=in_list)
     elif isinstance(node, dict):
         node_type = node.get("@type")
         types = node_type if isinstance(node_type, list) else [node_type]
         if any(str(t or "").strip().lower() == "jobposting" for t in types):
-            out.append(node)
-        if "@graph" in node:
-            _collect_json_ld_objects(node["@graph"], out)
-        if "itemListElement" in node:
-            _collect_json_ld_objects(node["itemListElement"], out)
-        if "item" in node:
-            _collect_json_ld_objects(node["item"], out)
+            yield node, in_list
+        for key in ("@graph", "mainEntity", "itemListElement", "item"):
+            if key in node:
+                yield from _job_postings(
+                    node[key], in_list=in_list or key in ("itemListElement", "item"),
+                )
 
 
-def extract_json_ld_job_postings(raw_html: str) -> list[dict[str, Any]]:
-    """Extract all schema.org JobPosting dicts from JSON-LD <script> tags."""
-    if not raw_html or "ld+json" not in raw_html.lower():
-        return []
-    soup = BeautifulSoup(raw_html, "html.parser")
-    postings: list[dict[str, Any]] = []
-    for script in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
-        raw_text = script.string or script.get_text() or ""
-        raw_text = raw_text.strip()
-        if not raw_text:
-            continue
+_LD_TYPE = re.compile(r"ld\+json", re.I)
+
+
+class _JsonScripts(HTMLParser):
+    """Read script text without constructing an HTML tree for the rest of the page."""
+
+    def __init__(self, script_id: str | None = None):
+        super().__init__()
+        self.script_id = script_id
+        self.values: list[str] = []
+        self._parts: list[str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "script":
+            return
+        attributes = dict(attrs)
+        if self.script_id:
+            if not self.values and attributes.get("id") == self.script_id:
+                self._parts = []
+        elif _LD_TYPE.search(attributes.get("type") or ""):
+            self._parts = []
+
+    def handle_data(self, data):
+        if self._parts is not None:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._parts is not None:
+            self.values.append("".join(self._parts))
+            self._parts = None
+
+    def read(self, html: str) -> list[str]:
+        self.feed(html)
+        self.close()
+        return self.values
+
+
+def iter_json_ld_job_postings(
+    raw_html: str | BeautifulSoup, *, strict: bool = True,
+) -> Iterator[tuple[dict[str, Any], bool]]:
+    """Reuse a connector's DOM, or only collect scripts until fallback HTML is needed."""
+    if isinstance(raw_html, BeautifulSoup):
+        scripts = raw_html.find_all("script", attrs={"type": _LD_TYPE})
+        texts = [script.string or script.get_text() or "" for script in scripts]
+    elif raw_html and _LD_TYPE.search(raw_html):
+        texts = _JsonScripts().read(raw_html)
+    else:
+        return
+    for raw_text in texts:
         try:
-            parsed = json.loads(raw_text)
-        except json.JSONDecodeError:
+            parsed = json.loads(raw_text.strip(), strict=strict)
+        except (ValueError, RecursionError):
             continue
-        _collect_json_ld_objects(parsed, postings)
-    return postings
+        yield from _job_postings(parsed)
+
+
+def extract_json_ld_job_postings(
+    raw_html: str | BeautifulSoup, *, strict: bool = True,
+) -> list[dict[str, Any]]:
+    return [job for job, _ in iter_json_ld_job_postings(raw_html, strict=strict)]
 
 
 def format_json_ld_salary(base_salary: Any) -> str | None:
@@ -400,7 +463,7 @@ def parse_json_ld_to_detail(
 
     return JobDetailData(
         source_job_id=ident or fallback_id,
-        source_url=clean_text(posting.get("url")) or fallback_url,
+        source_url=normalize_url(clean_text(posting.get("url")), fallback_url),
         title=clean_text(posting.get("title")) or fallback_title,
         description=html_to_text(str(posting.get("description") or "")),
         company_name=company_name,
@@ -414,36 +477,25 @@ def parse_json_ld_to_detail(
     )
 
 
-def extract_next_data(raw_html: str) -> dict[str, Any] | None:
-    if not raw_html or "__NEXT_DATA__" not in raw_html:
+def _script_json(raw_html: str, script_id: str) -> Any:
+    if not raw_html or script_id not in raw_html:
         return None
-    soup = BeautifulSoup(raw_html, "html.parser")
-    tag = soup.find("script", id="__NEXT_DATA__")
-    if tag is None:
-        return None
-    raw = (tag.string or tag.get_text() or "").strip()
-    if not raw:
+    values = _JsonScripts(script_id).read(raw_html)
+    if not values:
         return None
     try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
+        return json.loads(values[0].strip())
+    except (ValueError, RecursionError):
         return None
+
+
+def extract_next_data(raw_html: str) -> dict[str, Any] | None:
+    data = _script_json(raw_html, "__NEXT_DATA__")
+    return data if isinstance(data, dict) else None
 
 
 def extract_nuxt_data(raw_html: str) -> Any:
-    if not raw_html:
-        return None
-    soup = BeautifulSoup(raw_html, "html.parser")
-    tag = soup.find("script", id="__NUXT_DATA__")
-    if tag is not None:
-        raw = (tag.string or tag.get_text() or "").strip()
-        if raw:
-            try:
-                return json.loads(raw)
-            except json.JSONDecodeError:
-                pass
-    return None
+    return _script_json(raw_html, "__NUXT_DATA__")
 
 
 def extract_main_description(soup: BeautifulSoup, selectors: tuple[str, ...] = ()) -> str | None:
@@ -605,7 +657,7 @@ class BaseSourceConnector(ABC):
         if blocked is not None:
             raise blocked
         response.raise_for_status()
-        return response.json()
+        return await run_worker_io(response.json)
 
     async def smoke_target(
         self,

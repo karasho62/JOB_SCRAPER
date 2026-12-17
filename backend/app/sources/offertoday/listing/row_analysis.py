@@ -322,8 +322,9 @@ class PageReconciliationResult:
     supplemental_page_issues: list[ListingIdentityIssue]
     supplemental_page_conflicts: list[ListingIdentityConflict]
     page_deferrals: list[tuple[tuple[str, ...], tuple[str, ...], str]]
-    candidate_job_to_identity: dict[str, OfferTodayDetailIdentity]
-    candidate_accepted_job_ids: set[str]
+    identity_updates: dict[str, OfferTodayDetailIdentity]
+    accepted_updates: set[str]
+    candidate_accepted_job_count: int
     page_rejected_job_ids: set[str]
     page_pairs: list[OfferTodayIdentityPair]
     stage_rows: list[dict[str, Any]]
@@ -360,9 +361,9 @@ def reconcile_page_rows(
     page_conflict_keys: set[tuple[tuple[str, ...], tuple[str, ...], str]] = set()
     page_deferrals: list[tuple[tuple[str, ...], tuple[str, ...], str]] = []
     page_deferral_keys: set[tuple[tuple[str, ...], tuple[str, ...], str]] = set()
-    candidate_job_to_identity = dict(run_state.job_to_identity)
+    identity_updates: dict[str, OfferTodayDetailIdentity] = {}
     page_identities_by_job: dict[str, list[OfferTodayDetailIdentity]] = {}
-    candidate_accepted_job_ids = set(run_state.accepted_job_ids)
+    accepted_updates: set[str] = set()
     page_rejected_job_ids: set[str] = set()
     supplemental_identities_by_job: dict[str, list[OfferTodayDetailIdentity]] = {}
 
@@ -440,7 +441,7 @@ def reconcile_page_rows(
     supplemental_conflict_reason_by_job: dict[str, str] = {}
     for job_id, identities in supplemental_identities_by_job.items():
         route_ids = {identity.encrypted_job_id for identity in identities}
-        current_identity = candidate_job_to_identity.get(job_id)
+        current_identity = run_state.job_to_identity.get(job_id)
         if current_identity is not None:
             route_ids.add(current_identity.encrypted_job_id)
         route_ids.update(
@@ -453,24 +454,25 @@ def reconcile_page_rows(
                 "supplemental_job_id_to_multiple_encrypted_ids"
             )
 
+    # Supplemental evidence is checked against every observed route on the
+    # current page, including a fallback superseded by an explicit identity.
+    observed_routes: dict[str, set[str]] = {}
+    if supplemental_identities_by_job:
+        for result_job_id, result_identities in page_identities_by_job.items():
+            for result_identity in result_identities:
+                observed_routes.setdefault(result_identity.encrypted_job_id, set()).add(
+                    result_job_id
+                )
     supplemental_route_to_jobs: dict[str, set[str]] = {}
     for job_id, identities in supplemental_identities_by_job.items():
         for identity in identities:
             supplemental_route_to_jobs.setdefault(
                 identity.encrypted_job_id, set()
             ).add(job_id)
-            if any(
-                result_job_id != job_id
-                and result_identity.encrypted_job_id == identity.encrypted_job_id
-                for result_job_id in (
-                    candidate_job_to_identity.keys() | page_identities_by_job.keys()
-                )
-                for result_identity in (
-                    [candidate_job_to_identity[result_job_id]]
-                    if result_job_id in candidate_job_to_identity
-                    else []
-                )
-                + page_identities_by_job.get(result_job_id, [])
+            route = identity.encrypted_job_id
+            owner = run_state.job_by_route.get(route)
+            if (owner is not None and owner != job_id) or any(
+                other != job_id for other in observed_routes.get(route, ())
             ):
                 supplemental_conflicted_job_ids.add(job_id)
                 supplemental_conflict_reason_by_job[job_id] = (
@@ -514,7 +516,7 @@ def reconcile_page_rows(
         page_identities = page_identities_by_job.get(job_id)
         if not page_identities:
             continue
-        current = candidate_job_to_identity.get(job_id)
+        current = run_state.job_to_identity.get(job_id)
         authority_inputs = tuple(
             ([current] if current is not None else []) + page_identities
         )
@@ -530,25 +532,28 @@ def reconcile_page_rows(
             )
             page_rejected_job_ids.add(job_id)
             continue
-        candidate_job_to_identity[job_id] = (
+        identity_updates[job_id] = (
             authority_index.authoritative_identity_by_job[job_id]
         )
         if (
             job_id in result_page_job_ids
             and job_id not in run_state.deferred_job_ids
         ):
-            candidate_accepted_job_ids.add(job_id)
+            accepted_updates.add(job_id)
 
-    candidate_authority_index = build_offertoday_identity_authority_index(
-        tuple(candidate_job_to_identity.values())
-    )
-    for encrypted_job_id, job_ids in sorted(
-        candidate_authority_index.route_to_job_ids.items()
-    ):
+    # Prior accepted routes are unique. Only a changed route can introduce a
+    # collision. Account for the old owner moving away in this same batch.
+    changed_routes: dict[str, set[str]] = {}
+    for job_id, identity in identity_updates.items():
+        changed_routes.setdefault(identity.encrypted_job_id, set()).add(job_id)
+    for encrypted_job_id, job_ids in sorted(changed_routes.items()):
+        owner = run_state.job_by_route.get(encrypted_job_id)
+        if owner is not None and owner not in identity_updates:
+            job_ids.add(owner)
         if len(job_ids) > 1:
             add_conflict(
                 ListingIdentityConflict(
-                    job_ids=job_ids,
+                    job_ids=tuple(sorted(job_ids)),
                     encrypted_job_ids=(encrypted_job_id,),
                     reason="one_encrypted_id_to_multiple_job_ids",
                 )
@@ -557,7 +562,7 @@ def reconcile_page_rows(
     for conflict in page_conflicts:
         for conflicted_job_id in conflict.job_ids:
             page_rejected_job_ids.add(conflicted_job_id)
-            candidate_accepted_job_ids.discard(conflicted_job_id)
+            accepted_updates.discard(conflicted_job_id)
 
     page_pairs = [
         OfferTodayIdentityPair(
@@ -567,7 +572,7 @@ def reconcile_page_rows(
         )
         for job_id in page_ordered_job_ids
         if job_id not in page_rejected_job_ids
-        and (identity := candidate_job_to_identity.get(job_id)) is not None
+        and (identity := identity_updates.get(job_id)) is not None
     ]
 
     stage_rows: list[dict[str, Any]] = []
@@ -633,8 +638,12 @@ def reconcile_page_rows(
         supplemental_page_issues=supplemental_page_issues,
         supplemental_page_conflicts=supplemental_page_conflicts,
         page_deferrals=page_deferrals,
-        candidate_job_to_identity=candidate_job_to_identity,
-        candidate_accepted_job_ids=candidate_accepted_job_ids,
+        identity_updates=identity_updates,
+        accepted_updates=accepted_updates,
+        candidate_accepted_job_count=(
+            len(run_state.accepted_job_ids)
+            + len(accepted_updates - run_state.accepted_job_ids)
+        ),
         page_rejected_job_ids=page_rejected_job_ids,
         page_pairs=page_pairs,
         stage_rows=stage_rows,

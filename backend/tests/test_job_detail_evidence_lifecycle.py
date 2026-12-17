@@ -9,11 +9,10 @@ from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
 from app.api import jobs as jobs_api
 from app.api.internal_recommendations import get_similar_jobs_internal
-from app.database import Base, get_db
+from app.database import Base, build_application_session_factory, get_db
 from app.job_intelligence.source_attributes import (
     reconcile_employment_type_registry,
     SourceJobAttributes,
@@ -48,7 +47,7 @@ def evidence_client():
     Base.metadata.create_all(engine)
     with engine.begin() as connection:
         reconcile_employment_type_registry(connection, allow_unknown_codes=False)
-    factory = sessionmaker(bind=engine)
+    factory = build_application_session_factory(engine, autoflush=True)
     with factory() as db:
         identities = seed_evidence_state(db)
         db.commit()
@@ -295,7 +294,8 @@ def test_retrieval_modes_share_saved_analysis_evidence(evidence_client, mode):
             request
         )
         assert response.result_kind == ("exhaustive" if mode == "lexical" else "ranked")
-        assert response.total == (3 if mode == "lexical" else 5)
+        # All five records match on title, company or description (ADR 0006).
+        assert response.total == 5
         assert len(response.jobs) == response.total
         if mode != "lexical":
             assert response.result_limit == 1000
@@ -634,10 +634,6 @@ def test_malformed_expiry_metadata_keeps_public_detail_and_csv_readable(
         assert evidence_snapshot(db) == before
 
 
-def _persist_similarity_vectors(_factory, _ids):
-    return None
-
-
 def test_manual_types_survive_actual_ai_ranked_public_response(evidence_client):
     client, factory, ids = evidence_client
     with factory() as db:
@@ -661,17 +657,18 @@ def test_manual_types_survive_actual_ai_ranked_public_response(evidence_client):
         assert evidence_snapshot(db) == before
 
 
-def test_manual_types_survive_actual_pgvector_similarity_public_response(
-    evidence_client,
-):
+def test_manual_types_survive_lexical_similarity_public_response(evidence_client):
     client, factory, ids = evidence_client
-    _persist_similarity_vectors(factory, ids)
     with factory() as db:
         before = evidence_snapshot(db)
     response = client.get(f"/api/jobs/{ids['stale']}/similar")
     assert response.status_code == 200
     assert response.json()["result_source"] == "similarity"
-    recommendation = response.json()["recommendations"][0]
+    matches = response.json()["recommendations"]
+    assert [row["combined_score"] for row in matches] == sorted(
+        (row["combined_score"] for row in matches), reverse=True,
+    )
+    recommendation, = [row for row in matches if row["id"] == ids["manual"]]
     assert recommendation["id"] == ids["manual"]
     assert recommendation["origin"] == "manual_entry"
     assert [item["code"] for item in recommendation["employment_types"]] == [

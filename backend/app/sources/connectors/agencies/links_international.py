@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     ConnectorCategory,
@@ -19,7 +20,6 @@ from app.sources.connectors.base import (
     ListingPageResult,
     clean_text,
     detect_waf_or_block,
-    extract_json_ld_job_postings,
     extract_main_description,
     format_json_ld_location,
     format_json_ld_salary,
@@ -27,6 +27,7 @@ from app.sources.connectors.base import (
     normalize_url,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 LINKS_BASE_URL = "https://jobs.linksinternational.com"
 LINKS_HOME_URL = f"{LINKS_BASE_URL}/"
@@ -204,7 +205,7 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         if cached:
             return cached
         home_html, _ = await self.get_html(client, LINKS_HOME_URL)
-        token = _extract_csrf_token(home_html) or ""
+        token = await run_worker_io(_extract_csrf_token, home_html) or ""
         if token:
             self._csrf_tokens[client] = token
         return token
@@ -369,10 +370,11 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         if blocked is not None:
             raise blocked
         response.raise_for_status()
-        data = response.json()
+        data = await run_worker_io(response.json)
         if not isinstance(data, Mapping):
             return ListingPageResult(cards=[], has_more=False)
-        return self.parse_listing_response(
+        return await run_worker_io(
+            self.parse_listing_response,
             data,
             page=page_num,
             target_native_id=native_id,
@@ -392,8 +394,10 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         ).strip()
         fallback_title = clean_text(card.get("title")) or ""
 
-        postings = extract_json_ld_job_postings(raw_html)
-        ld = postings[0] if postings else {}
+        posting = select_detail_posting(
+            soup, card=card, source_url=fallback_url,
+        )
+        ld = posting or {}
 
         meta_table: dict[str, str] = {}
         consultant_email: str | None = None
@@ -548,4 +552,4 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
             browser_runner=browser_runner,
         )
         enriched_card = {**dict(card), "source_url": final_url or url}
-        return self.parse_detail_html(raw_html, card=enriched_card)
+        return await run_worker_io(self.parse_detail_html, raw_html, card=enriched_card)

@@ -11,6 +11,7 @@ from typing import Any, Protocol
 
 from sqlalchemy.exc import IntegrityError
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.job_intelligence.source_attributes import (
     SourceJobAttributeEvidence,
     SourceJobAttributes,
@@ -159,7 +160,8 @@ class OfferTodayDetailPipeline:
         classification: OfferTodayResponseClassification | None = None
 
         for attempt in range(1, self.max_attempts + 1):
-            self._transition_running(
+            await run_worker_io(
+                self._transition_running,
                 listing_ids=target.listing_ids,
                 detail_crawl_job_id=detail_crawl_job_id,
             )
@@ -179,7 +181,8 @@ class OfferTodayDetailPipeline:
             except (OfferTodayTransportError, TimeoutError, ConnectionError) as exc:
                 transport_error = exc
             except Exception as exc:
-                self._transition_outcome(
+                await run_worker_io(
+                    self._transition_outcome,
                     target=target,
                     detail_crawl_job_id=detail_crawl_job_id,
                     detail_status="failed",
@@ -257,7 +260,8 @@ class OfferTodayDetailPipeline:
                 and attempt < self.max_attempts
             )
             try:
-                self._record_attempt(
+                await run_worker_io(
+                    self._record_attempt,
                     detail_crawl_job_id=detail_crawl_job_id,
                     target=target,
                     attempt=attempt,
@@ -323,7 +327,8 @@ class OfferTodayDetailPipeline:
                     detail_status = "failed"
                     outcome = OfferTodayResponseKind.PERSIST_FAILURE
                     error_message = f"attempt_event_failure:{type(exc).__name__}"
-                self._transition_outcome(
+                await run_worker_io(
+                    self._transition_outcome,
                     target=target,
                     detail_crawl_job_id=detail_crawl_job_id,
                     detail_status=detail_status,
@@ -350,7 +355,8 @@ class OfferTodayDetailPipeline:
             raise RuntimeError("OfferToday detail pipeline made no fetch attempt")
         if classification.kind is not OfferTodayResponseKind.SUCCESS:
             detail_status = self._detail_status_for(classification.kind)
-            self._transition_outcome(
+            await run_worker_io(
+                self._transition_outcome,
                 target=target,
                 detail_crawl_job_id=detail_crawl_job_id,
                 detail_status=detail_status,
@@ -371,7 +377,8 @@ class OfferTodayDetailPipeline:
             raise RuntimeError(
                 "Successful OfferToday detail classification has no canonical payload"
             )
-        return self._persist_success(
+        return await run_worker_io(
+            self._persist_success,
             target=target,
             detail_crawl_job_id=detail_crawl_job_id,
             detail_payload=persisted_detail_payload,
@@ -539,6 +546,7 @@ class OfferTodayDetailPipeline:
                     SourceJobAttributeEvidence.from_payload(
                         canonical_job.source_attribute_evidence
                     ),
+                    load_view=False,
                 )
                 self.crawl_runtime.transition_detail_completed(
                     db,
@@ -546,6 +554,7 @@ class OfferTodayDetailPipeline:
                     detail_crawl_job_id=detail_crawl_job_id,
                     detail_payload=detail_payload,
                     published_job_id=published_job_id,
+                    published_identity=(published_job.source_site, published_job.source_job_id),
                 )
                 self.crawl_runtime.record_detail_persisted(
                     db,
@@ -560,6 +569,9 @@ class OfferTodayDetailPipeline:
                 db.commit()
             if self.meilisearch_sync_buffer is None:
                 sync_job_id_best_effort(db, published_job_id)
+        except CrawlCancellationRequested:
+            db.rollback()
+            raise
         except Exception as exc:
             db.rollback()
             error_message = self._persistence_failure_message(exc)

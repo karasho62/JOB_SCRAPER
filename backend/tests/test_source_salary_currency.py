@@ -37,6 +37,8 @@ def canonical(source: str = "jobsdb") -> dict:
         "raw_data": {"company_id": f"{source}-co-1", "advertiser": {"id": f"{source}-co-1"}},
         "source_attribute_evidence": {
             "source_site": source,
+            "work_arrangements": [],
+            "working_day_labels": [],
             "classification_paths": [
                 {
                     "source_order": 0,
@@ -44,7 +46,8 @@ def canonical(source: str = "jobsdb") -> dict:
                     "primary_basis": "source_declared",
                     "provenance": {
                         "source_site": source,
-                        "capture_stage": "detail",
+                        "method": f"{source}-detail-payload",
+                        "evidence_refs": [{"capture_stage": "detail"}],
                         "captured_at": captured_at,
                     },
                     "nodes": [
@@ -62,10 +65,11 @@ def canonical(source: str = "jobsdb") -> dict:
                 {
                     "source_order": 0,
                     "raw_label": "Full-time",
-                    "employment_type_code": "full_time",
+                    "mapped_type_code": "full_time",
                     "provenance": {
                         "source_site": source,
-                        "capture_stage": "detail",
+                        "method": f"{source}-detail-payload",
+                        "evidence_refs": [{"capture_stage": "detail"}],
                         "captured_at": captured_at,
                     },
                 }
@@ -148,10 +152,15 @@ def scope(filters=None):
 @pytest.mark.parametrize("label,expected", [LABELS[0], LABELS[4], LABELS[7], LABELS[12], LABELS[14]])
 def test_source_ingest_public_reads_csv_and_hkd_windows_agree(database, broker, source, label, expected):
     job_id = ingest(database, broker, label=label, source=source)
+    # ADR 0007 keeps the native marker empty while monthly filters use the HK projection.
+    inferred = label == "$30,000 - $40,000"
+    effective_currency = "HKD" if inferred else expected[2]
     with database[1]() as db:
         job = db.get(Job, job_id)
         assert (job.salary_min, job.salary_max, job.salary_currency) == expected
         assert job.salary_range == label
+        assert job.effective_salary_currency == effective_currency
+        assert job.currency_inferred is inferred
     with client_for(database[1]) as client:
         detail = client.get(f"/api/jobs/{job_id}")
         assert detail.status_code == 200, detail.text
@@ -165,7 +174,7 @@ def test_source_ingest_public_reads_csv_and_hkd_windows_agree(database, broker, 
         assert row["salary_currency"] == (expected[2] or "")
         assert row["salary_range"] == (label or "")
         filters = {"salary_min": 30000, "salary_max": 40000}
-        matched = int(expected[2] == "HKD")
+        matched = int(effective_currency == "HKD")
         for result in (client.post("/api/jobs/search", json=scope(filters)),
                        client.get("/api/jobs/search", params=filters)):
             assert result.status_code == 200, result.text

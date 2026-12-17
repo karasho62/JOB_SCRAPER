@@ -7,6 +7,8 @@ from typing import Any, cast
 from sqlalchemy import desc, func, select
 
 from app.config import settings
+from app.workflows.prefect_runtime import build_prefect_flow_run_url
+from app.scraper.retry_after import manual_retry_deadline
 from app.models.crawl_job import CrawlJob
 from app.models.schedule import ScrapeSchedule
 from app.crawl_control.contracts import (
@@ -128,12 +130,15 @@ def _listing_workload(
     normalized: Mapping[str, Any],
 ) -> ListingWorkloadProjectionV1:
     target_count = resolved_scope.query_target_count
+    summary = getattr(crawl_job, "listing_request_summary", None) or {}
     return ListingWorkloadProjectionV1(
         query_target_count=target_count,
         page_depth=settings.page_depth,
         estimated_max_pages=target_count * settings.page_depth,
         run_page_cap=settings.run_page_cap,
         pages_requested=_pages_requested(crawl_job, normalized),
+        page_attempts=summary.get("page_attempts"),
+        pages_succeeded=summary.get("pages_succeeded"),
     )
 
 
@@ -519,6 +524,7 @@ def _manual_action_guidance(
         worker_count = 1
     return ManualActionGuidanceProjectionV1(
         source_site=source_site,
+        retry_after_utc=manual_retry_deadline(raw),
         action_type=(
             str(raw.get("action_type"))[:100] if raw.get("action_type") else None
         ),
@@ -569,6 +575,10 @@ def _run_actions(
         and resolved_manual is not None
         and resolved_manual.resume_supported
     )
+    server_wait = bool(
+        resume_enabled and resolved_manual.retry_after_utc
+        and resolved_manual.retry_after_utc > utc_now()
+    )
     return (
         BoardActionV1(action="view_task", enabled=True),
         BoardActionV1(action="view_logs", enabled=True),
@@ -579,8 +589,11 @@ def _run_actions(
         ),
         BoardActionV1(
             action="resume_manual_action",
-            enabled=resume_enabled,
-            reason_code=None if resume_enabled else "MANUAL_RESUME_UNAVAILABLE",
+            enabled=resume_enabled and not server_wait,
+            reason_code=(
+                "SOURCE_RETRY_AFTER" if server_wait
+                else None if resume_enabled else "MANUAL_RESUME_UNAVAILABLE"
+            ),
         ),
         BoardActionV1(
             action="reset_browser_profile",
@@ -671,8 +684,12 @@ def build_crawl_task_detail_projection(
         else build_crawl_control_run_projection(crawl_job, normalized=normalized)
     )
     guidance = _manual_action_guidance(normalized)
+    flow_run_id = getattr(crawl_job, "prefect_flow_run_id", None)
     return CrawlTaskDetailProjectionV1(
         run=run,
+        latest_event_sequence=normalized.get("latest_event_sequence"),
+        prefect_flow_run_id=flow_run_id,
+        prefect_ui_url=build_prefect_flow_run_url(flow_run_id),
         persisted_status=str(normalized.get("persisted_status") or crawl_job.status),
         operator_state=(
             str(normalized.get("operator_state"))[:100]

@@ -1,8 +1,7 @@
-from datetime import datetime
-
 from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, Float, Integer, String, text
 
 from app.database import Base
+from app.utils.time import utc_now_naive
 
 
 class ScraperPacingSettings(Base):
@@ -79,7 +78,7 @@ class ScraperPacingSettings(Base):
     )
     updated_at = Column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=utc_now_naive,
+        onupdate=utc_now_naive,
         nullable=False,
     )

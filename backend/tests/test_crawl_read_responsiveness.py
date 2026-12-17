@@ -65,6 +65,7 @@ def seed_crawl_reads(db):
             confirmation_token=preparation.confirmation_token,
             expected_plan_fingerprint=preparation.plan.plan_fingerprint,
         )
+        job.prefect_flow_run_id = f"run-{index + 1}"
         job.queued_at = job.created_at = queued
         job.started_at = queued + timedelta(seconds=1)
         job.completed_at = job.updated_at = queued + timedelta(seconds=2)
@@ -270,6 +271,9 @@ def test_crawl_read_contracts_and_empty_filters(client, database):
     assert "request_payload" not in detail and "request_payload" not in detail["run"]
     job = client.get(f"/api/crawl-jobs/{TASK_ID}").json()
     assert job["id"] == TASK_ID and job["status"] == "completed"
+    assert first["items"][0]["latest_event_sequence"] == detail["latest_event_sequence"] == 6
+    assert detail["prefect_flow_run_id"] == job["prefect_flow_run_id"] == "run-12"
+    assert detail["prefect_ui_url"] == job["prefect_ui_url"]
     assert job["crawl_phase"] == "listing" and job["crawl_mode"] == "headless"
     events = client.get(f"/api/crawl-jobs/{TASK_ID}/events?limit=2").json()
     assert events["total"] == 6
@@ -288,6 +292,68 @@ def test_crawl_read_contracts_and_empty_filters(client, database):
     ).json() == {"batches": []}
     with database() as db:
         assert crawl_read_state(db) == before
+
+
+def test_task_snapshot_does_not_materialize_page_history(database, monkeypatch):
+    from app.api.crawl_jobs import list_crawl_tasks
+
+    current, legacy = UUID(int=12), UUID(int=11)
+    with database() as db:
+        db.get(CrawlJob, current).metrics = {"listing_pages_requested": 7, "pages_processed": 7}
+        for job_id in (current, legacy):
+            for sequence, page in enumerate((
+                {"category_id": 1, "current_page": 1},
+                {"category_id": 1, "current_page": 1},  # replay
+                {"category_id": 2, "current_page": 1},
+                {"category_id": "2", "current_page": 1},
+                {"current_page": 2},
+                {"category_id": None, "current_page": 2},
+                {"category_id": 1},
+                {"category_id": 1, "current_page": None},
+                {"category_id": 1},
+            ), start=7):
+                db.add(CrawlJobEvent(
+                    crawl_job_id=job_id, sequence_no=sequence, event_type="crawl.page_processed",
+                    payload={**page, "published_ids": ["private"] * 100},
+                ))
+            db.add(CrawlJobEvent(
+                crawl_job_id=job_id, sequence_no=16, event_type="crawl.completed", payload={},
+            ))
+        db.flush()
+        db.expunge_all()
+
+        loaded_pages = []
+        counted = []
+        original = CrawlJobRepository.processed_page_counts
+
+        def grouped_counts(session, job_ids):
+            counted.append(list(job_ids))
+            return original(session, job_ids)
+
+        monkeypatch.setattr(CrawlJobRepository, "processed_page_counts", staticmethod(grouped_counts))
+
+        @event.listens_for(db, "loaded_as_persistent")
+        def track_pages(_session, instance):
+            if isinstance(instance, CrawlJobEvent) and instance.event_type == "crawl.page_processed":
+                loaded_pages.append(instance.sequence_no)
+
+        result = list_crawl_tasks(page=1, page_size=2, time_range="all", db=db)
+        assert [row.listing_workload.pages_requested for row in result.items] == [7, 7]
+        assert [row.latest_event_sequence for row in result.items] == [16, 16]
+        assert counted == [[legacy]]
+        assert loaded_pages == []
+        assert not db.dirty
+        assert not db.new
+
+
+def test_latest_event_lookup_keeps_input_order_and_skips_missing_jobs(database):
+    with database() as db:
+        first, second = UUID(int=11), UUID(int=1)
+        result = CrawlJobRepository().list_latest_events_for_jobs(
+            db, crawl_job_ids=[first, UUID(MISSING_ID), second, first],
+        )
+        assert list(result) == [first, second]
+        assert [ev.sequence_no for ev in result.values()] == [6, 6]
 
 
 def test_recent_and_status_crawl_reads_are_stable_under_timestamp_ties(database):
@@ -459,7 +525,7 @@ def test_crawl_missing_reads_keep_their_existing_error_shape(client, suffix):
 
 @pytest.mark.parametrize(
     "suffix",
-    ["tasks?page=0", "listing-batches?limit=0", f"{TASK_ID}/events?limit=1001"],
+    ["tasks?page=0", "listing-batches?limit=0", f"{TASK_ID}/events?limit=1001", f"{TASK_ID}/events?view=unknown"],
 )
 def test_crawl_invalid_query_keeps_validation_shape(client, suffix):
     response = client.get(f"/api/crawl-jobs/{suffix}")

@@ -8,9 +8,9 @@ import logging
 from datetime import UTC, datetime
 import json
 from typing import Optional, Dict, Any, List
-from sqlalchemy import null
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, null, or_, select
+from sqlalchemy.orm import Session, load_only, undefer
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from uuid import UUID
 
 from app.models.job import Job
@@ -21,6 +21,10 @@ from app.utils.salary_currency import (
     resolve_effective_salary_and_monthly,
 )
 from app.utils.source_identity import normalize_source_site
+from app.sources.offertoday.completeness import (
+    PublishedListingEvidence, has_required_detail_fields, identity_fields,
+)
+from app.utils.sql_patterns import PYTHON_WHITESPACE
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +37,44 @@ _LEGACY_SOURCE_ATTRIBUTE_FIELDS = frozenset(
         "source_subclassification_name",
     }
 )
+
+
+_SALARY_INPUTS = frozenset({
+    "salary_range", "salary_min", "salary_max", "salary_currency", "salary_period", "country_code",
+})
+_SALARY_OUTPUTS = frozenset({
+    "effective_salary_currency", "currency_inferred", "normalized_monthly_salary_min",
+    "normalized_monthly_salary_max",
+})
+
+
+def _project_salary(data: dict[str, Any], existing: Job | None = None) -> None:
+    """Fill derived fields for both inserts and partial source updates."""
+    if _SALARY_INPUTS.isdisjoint(data) or _SALARY_OUTPUTS.issubset(data):
+        return
+
+    def value(key: str):
+        return data[key] if key in data else getattr(existing, key, None)
+
+    # A new label may change the pay period. A bounds-only correction retains
+    # the saved period, while an explicit null allows detection from the label.
+    period = value("salary_period")
+    if "salary_period" not in data and "salary_range" in data and (
+        existing is None or data["salary_range"] != existing.salary_range
+    ):
+        period = None
+    projection = resolve_effective_salary_and_monthly(
+        salary_label=value("salary_range"),
+        salary_min=value("salary_min"),
+        salary_max=value("salary_max"),
+        salary_currency=value("salary_currency"),
+        salary_period=period,
+        country_code=value("country_code"),
+        source_site=data["source_site"],
+    )
+    data["salary_period"] = projection.salary_period
+    for key in _SALARY_OUTPUTS:
+        data.setdefault(key, getattr(projection, key))
 
 
 class JobRepository:
@@ -98,6 +140,7 @@ class JobRepository:
 
             changed = False
             if not skip_existing:
+                _project_salary(normalized_data, existing)
                 previous_document = EmbeddingDocumentBuilder().build_for_job(existing)
                 for key, value in normalized_data.items():
                     if not hasattr(existing, key) or key in {"id", "created_at"}:
@@ -144,15 +187,11 @@ class JobRepository:
         Returns:
             Set of existing job_ids
         """
-        try:
-            results = db.query(Job.job_id).filter(
-                Job.job_id.in_(job_ids),
-                Job.is_deleted.is_(False),
-            ).all()
-            return {row.job_id for row in results}
-        except Exception as e:
-            logger.error(f"Error querying existing job_ids: {e}")
-            return set()
+        results = db.query(Job.job_id).filter(
+            Job.job_id.in_(job_ids),
+            Job.is_deleted.is_(False),
+        ).all()
+        return {row.job_id for row in results}
 
     def get_job_by_job_id(self, db: Session, job_id: str) -> Optional[Job]:
         """
@@ -165,15 +204,11 @@ class JobRepository:
         Returns:
             Job instance or None if not found
         """
-        try:
-            return (
-                db.query(Job)
-                .filter(Job.job_id == job_id, Job.is_deleted.is_(False))
-                .first()
-            )
-        except Exception as e:
-            logger.error(f"Error querying job by job_id {job_id}: {e}")
-            return None
+        return (
+            db.query(Job)
+            .filter(Job.job_id == job_id, Job.is_deleted.is_(False))
+            .first()
+        )
 
     def _get_job_by_source_key_for_update(
         self,
@@ -184,6 +219,7 @@ class JobRepository:
     ) -> Optional[Job]:
         return (
             db.query(Job)
+            .options(undefer(Job.source_site), undefer(Job.source_job_id))
             .filter(
                 Job.source_site == source_site,
                 Job.source_job_id == source_job_id,
@@ -201,24 +237,66 @@ class JobRepository:
         source_site: str,
         source_job_id: str,
     ) -> Optional[Job]:
-        try:
-            return (
-                db.query(Job)
-                .filter(
-                    Job.source_site == normalize_source_site(source_site),
-                    Job.source_job_id == str(source_job_id).strip(),
+        return (
+            db.query(Job)
+            .options(undefer(Job.source_site), undefer(Job.source_job_id))
+            .filter(
+                Job.source_site == normalize_source_site(source_site),
+                Job.source_job_id == str(source_job_id).strip(),
+                Job.is_deleted.is_(False),
+            )
+            .first()
+        )
+
+    def published_source_ids(
+        self, db: Session, *, source_site: str, source_job_ids: List[str]
+    ) -> set[str]:
+        """Membership-only lookup for crawlers, without hydrating raw job payloads."""
+        site = normalize_source_site(source_site)
+        ids = list(dict.fromkeys(str(key).strip() for key in source_job_ids if str(key).strip()))
+        published: set[str] = set()
+        for offset in range(0, len(ids), 500):
+            published.update(db.scalars(
+                select(Job.source_job_id).where(
+                    Job.source_site == site,
+                    Job.source_job_id.in_(ids[offset:offset + 500]),
                     Job.is_deleted.is_(False),
                 )
-                .first()
+            ))
+        return published
+
+    def offertoday_listing_evidence(
+        self, db: Session, source_job_ids: list[str],
+    ) -> dict[str, PublishedListingEvidence]:
+        """Return published identity and completeness without loading full Job objects."""
+        if not source_job_ids:
+            return {}
+        has_text = func.trim(Job.description, PYTHON_WHITESPACE) != ""
+        if db.get_bind().dialect.name == "postgresql":
+            # Most descriptions are long and have text in the first line.
+            # Only scan the whole field if its prefix really is blank.
+            has_text = or_(func.btrim(func.left(Job.description, 64), PYTHON_WHITESPACE) != "", has_text)
+        results = {}
+        ids = list(dict.fromkeys(source_job_ids))
+        for offset in range(0, len(ids), 500):
+            query = (
+                select(Job.source_job_id, Job.title, Job.company_id, Job.raw_data, has_text)
+                .where(
+                    Job.source_site == "offertoday",
+                    Job.source_job_id.in_(ids[offset:offset + 500]),
+                    Job.is_deleted.is_(False),
+                )
+                .execution_options(yield_per=16)
             )
-        except Exception as e:
-            logger.error(
-                "Error querying job by source key %s/%s: %s",
-                source_site,
-                source_job_id,
-                e,
-            )
-            return None
+            with db.execute(query) as rows:
+                for key, title, company, raw, description_present in rows:
+                    results[key.strip()] = PublishedListingEvidence(
+                        identity=identity_fields(raw),
+                        complete=has_required_detail_fields(
+                            key, title, company, description_present=description_present,
+                        ),
+                    )
+        return results
 
     def list_existing_jobs_by_source_ids(
         self,
@@ -226,32 +304,46 @@ class JobRepository:
         *,
         source_site: str,
         source_job_ids: List[str],
-        raise_on_error: bool = False,
+        for_reconciliation: bool = False,
+        raise_on_error: bool = True,
     ) -> dict[str, Job]:
-        normalized_source_site = normalize_source_site(source_site)
-        normalized_source_job_ids = [str(source_job_id).strip() for source_job_id in source_job_ids if str(source_job_id).strip()]
-        if not normalized_source_job_ids:
+        site = normalize_source_site(source_site)
+        ids = list(dict.fromkeys(str(key).strip() for key in source_job_ids if str(key).strip()))
+        if not ids:
             return {}
 
-        try:
-            rows = (
-                db.query(Job)
-                .filter(
-                    Job.source_site == normalized_source_site,
-                    Job.source_job_id.in_(normalized_source_job_ids),
-                    Job.is_deleted.is_(False),
+        def load() -> dict[str, Job]:
+            results: dict[str, Job] = {}
+            if for_reconciliation:
+                columns = [Job.id, Job.source_job_id, Job.source_site]
+                if db.get_bind().dialect.name != "postgresql":
+                    columns.append(Job.raw_data)
+                projection = (load_only(*columns),)
+            else:
+                projection = (undefer(Job.source_job_id), undefer(Job.source_site))
+            for offset in range(0, len(ids), 500):
+                rows = (
+                    db.query(Job)
+                    .options(*projection)
+                    .filter(
+                        Job.source_site == site,
+                        Job.source_job_id.in_(ids[offset:offset + 500]),
+                        Job.is_deleted.is_(False),
+                    )
+                    .all()
                 )
-                .all()
-            )
-            return {str(job.source_job_id).strip(): job for job in rows if str(job.source_job_id).strip()}
-        except Exception as e:
-            logger.error(
-                "Error querying jobs by source ids for source_site=%s: %s",
-                normalized_source_site,
-                e,
-            )
-            if raise_on_error:
-                raise
+                results.update((row.source_job_id.strip(), row) for row in rows)
+            return results
+
+        if raise_on_error:
+            return load()
+        # Explicit best-effort reads must not poison the surrounding transaction.
+        with_savepoint = db.begin_nested()
+        try:
+            with with_savepoint:
+                return load()
+        except SQLAlchemyError:
+            logger.exception("Source ID lookup failed for %s", site)
             return {}
 
     def create_job(
@@ -285,38 +377,9 @@ class JobRepository:
             )
             or "HK"
         )
+        job_data = {**job_data, "country_code": resolved_country, "source_site": source_site}
+        _project_salary(job_data)
         raw_salary_currency = job_data.get("salary_currency")
-        if (
-            "effective_salary_currency" not in job_data
-            and "normalized_monthly_salary_min" not in job_data
-            and "normalized_monthly_salary_max" not in job_data
-            and (
-                job_data.get("salary_min") is not None
-                or job_data.get("salary_max") is not None
-                or raw_salary_currency is not None
-                or job_data.get("salary_range") is not None
-            )
-        ):
-            projection = resolve_effective_salary_and_monthly(
-                salary_label=job_data.get("salary_range"),
-                salary_min=job_data.get("salary_min"),
-                salary_max=job_data.get("salary_max"),
-                salary_currency=raw_salary_currency,
-                salary_period=job_data.get("salary_period"),
-                country_code=resolved_country,
-                source_site=source_site,
-            )
-            salary_period = job_data.get("salary_period") or projection.salary_period
-            effective_salary_currency = projection.effective_salary_currency
-            currency_inferred = projection.currency_inferred
-            normalized_monthly_salary_min = projection.normalized_monthly_salary_min
-            normalized_monthly_salary_max = projection.normalized_monthly_salary_max
-        else:
-            salary_period = job_data.get("salary_period")
-            effective_salary_currency = job_data.get("effective_salary_currency")
-            currency_inferred = bool(job_data.get("currency_inferred", False))
-            normalized_monthly_salary_min = job_data.get("normalized_monthly_salary_min")
-            normalized_monthly_salary_max = job_data.get("normalized_monthly_salary_max")
         try:
             job = Job(
                 job_id=job_data.get("job_id"),
@@ -336,11 +399,11 @@ class JobRepository:
                     raw_salary_currency if raw_salary_currency is not None else null()
                 ),
                 country_code=resolved_country,
-                salary_period=salary_period,
-                effective_salary_currency=effective_salary_currency,
-                currency_inferred=currency_inferred,
-                normalized_monthly_salary_min=normalized_monthly_salary_min,
-                normalized_monthly_salary_max=normalized_monthly_salary_max,
+                salary_period=job_data.get("salary_period"),
+                effective_salary_currency=job_data.get("effective_salary_currency"),
+                currency_inferred=bool(job_data.get("currency_inferred")),
+                normalized_monthly_salary_min=job_data.get("normalized_monthly_salary_min"),
+                normalized_monthly_salary_max=job_data.get("normalized_monthly_salary_max"),
                 location=job_data.get("location"),
                 ai_summary=job_data.get("ai_summary"),
                 posted_date=job_data.get("posted_date"),
@@ -351,9 +414,9 @@ class JobRepository:
             JobDescriptionProjection(db).sync(job)
             if auto_commit:
                 db.commit()
+                db.refresh(job)
             else:
                 db.flush()
-            db.refresh(job)
             logger.debug(f"Created job: {job.title} (id: {job.job_id})")
             return job
         except IntegrityError as e:

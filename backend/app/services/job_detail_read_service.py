@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime
+from uuid import UUID
 import weakref
 from typing import Any
 
-from sqlalchemy import func, inspect as sa_inspect, select
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, joinedload, undefer
+from sqlalchemy import JSON, and_, func, inspect as sa_inspect, literal, or_, select
+from sqlalchemy.orm import Session, aliased, contains_eager, undefer
 
+from app.utils.company_descriptions import effective_company_description
+from app.database import runtime_table_names
 from app.job_intelligence.read_state import resolve_job_intelligence_state
 from app.job_intelligence.product_read_model import JobIntelligenceProductReadModel
 from app.models.company import Company
@@ -23,9 +26,7 @@ from app.models.source_job_attributes import (
 from app.schemas.job import JobDetailSchema, JobSchema
 from app.services.canonical_employer_service import (
     fold_suspected_cross_source_duplicates,
-    normalize_employer_name,
 )
-from app.utils.job_urls import build_job_url
 from app.utils.salary_currency import (
     SOURCE_DEFAULT_COUNTRY,
     resolve_effective_salary_and_monthly,
@@ -64,6 +65,8 @@ def _has_table_cached(db: Session, table_name: str) -> bool:
     except Exception:  # noqa: BLE001
         raw_bind = getattr(db, "bind", None)
     engine = getattr(raw_bind, "engine", raw_bind) if raw_bind is not None else None
+    if getattr(getattr(engine, "dialect", None), "name", None) == "postgresql":
+        return table_name in runtime_table_names(db)
     if engine is not None:
         try:
             with _TABLE_EXISTS_CACHE_LOCK:
@@ -84,8 +87,50 @@ def _has_table_cached(db: Session, table_name: str) -> bool:
     return exists
 
 
+def _alternate_source_rows(db: Session):
+    """Return bounded, narrow cross-source candidates from the detail snapshot."""
+    sibling = aliased(Job)
+    owner = aliased(Company)
+    same_employer = or_(
+        owner.canonical_employer_id == Company.canonical_employer_id,
+        and_(
+            Company.canonical_employer_id.is_(None),
+            owner.canonical_employer_id.is_(None),
+            func.lower(func.trim(owner.name)) == func.lower(func.trim(Company.name)),
+        ),
+    )
+    candidates = (
+        select(
+            sibling.id, sibling.job_id, sibling.source_site, sibling.title,
+            sibling.country_code, sibling.posted_date, owner.name.label("company_name"),
+        )
+        .select_from(sibling)
+        .join(owner, owner.id == sibling.company_id)
+        .where(
+            same_employer,
+            owner.is_deleted.is_(False),
+            sibling.is_deleted.is_(False),
+            sibling.source_site != Job.source_site,
+            sibling.country_code == Job.country_code,
+        )
+        .order_by(
+            (sibling.title == Job.title).desc(),
+            sibling.posted_date.desc().nullslast(), sibling.created_at.desc(), sibling.id,
+        )
+        .limit(_ALTERNATE_SOURCES_CANDIDATE_LIMIT)
+        .correlate(Job, Company)
+        .subquery()
+    )
+    if db.get_bind().dialect.name == "sqlite":
+        fields = [value for col in candidates.c for value in (col.name, col)]
+        aggregate = func.json_group_array(func.json_object(*fields), type_=JSON)
+    else:
+        aggregate = func.json_agg(candidates.table_valued(), type_=JSON)
+    return select(aggregate).select_from(candidates).scalar_subquery()
+
+
 def _find_alternate_sources_for_job(
-    db: Session,
+    rows: list[dict] | None,
     *,
     job: Job,
     company: Company | None,
@@ -93,195 +138,59 @@ def _find_alternate_sources_for_job(
     country_code: str,
     canonical_employer_id,
 ) -> list[dict]:
-    """Find suspected cross-source duplicate siblings for a Job Detail view (bounded)."""
-    if not job.title or company is None:
+    if not rows or not job.title or company is None:
         return []
-    try:
-        sibling_company_ids: list = []
-        if canonical_employer_id is not None:
-            sibling_company_ids = list(
-                db.scalars(
-                    select(Company.id).where(
-                        Company.canonical_employer_id == canonical_employer_id,
-                        Company.is_deleted.is_(False),
-                    )
-                ).all()
-            )
-        else:
-            normalized_name = normalize_employer_name(company.name)
-            if not normalized_name:
-                return []
-            raw_lower = str(company.name or "").strip().lower()
-            sibling_company_ids = list(
-                db.scalars(
-                    select(Company.id)
-                    .where(
-                        Company.is_deleted.is_(False),
-                        func.lower(func.trim(Company.name)) == raw_lower,
-                    )
-                    .limit(50)
-                ).all()
-            )
-        if not sibling_company_ids:
-            return []
-
-        stmt = (
-            select(
-                Job.id,
-                Job.job_id,
-                Job.source_site,
-                Job.title,
-                Job.country_code,
-                Job.posted_date,
-                Company.name,
-                Company.canonical_employer_id,
-            )
-            .join(Company, Company.id == Job.company_id)
-            .where(
-                Job.company_id.in_(sibling_company_ids),
-                Job.id != job.id,
-                Job.is_deleted.is_(False),
-                Job.source_site != source_site,
-                Job.country_code == country_code,
-            )
-            .order_by(
-                Job.posted_date.desc(),
-                Job.created_at.desc(),
-                Job.id.asc(),
-            )
-            .limit(_ALTERNATE_SOURCES_CANDIDATE_LIMIT)
-        )
-        sibling_rows = db.execute(stmt).all()
-        if not sibling_rows:
-            return []
-
-        candidates = [
-            {
-                "id": job.id,
-                "job_id": job.job_id,
-                "source_site": source_site,
-                "title": job.title,
-                "country_code": country_code,
-                "company_name": company.name,
-                "canonical_employer_id": canonical_employer_id,
-                "original_job_url": job.original_job_url
-                or build_job_url(source_site, job.job_id),
-                "posted_date": job.posted_date.isoformat()
-                if job.posted_date is not None
-                else None,
-            }
-        ]
-        for (
-            sib_id,
-            sib_job_id,
-            sib_source,
-            sib_title,
-            sib_country,
-            sib_posted,
-            sib_company_name,
-            sib_ce_id,
-        ) in sibling_rows:
-            normalized_sib_source = str(sib_source or "jobsdb").strip().lower()
-            candidates.append(
-                {
-                    "id": sib_id,
-                    "job_id": sib_job_id,
-                    "source_site": normalized_sib_source,
-                    "title": sib_title,
-                    "country_code": str(sib_country or country_code).strip().upper(),
-                    "company_name": sib_company_name,
-                    "canonical_employer_id": sib_ce_id,
-                    "original_job_url": build_job_url(normalized_sib_source, sib_job_id),
-                    "posted_date": sib_posted.isoformat()
-                    if sib_posted is not None
-                    else None,
-                }
-            )
-
-        folded = fold_suspected_cross_source_duplicates(candidates)
-        for entry in folded:
-            if entry.get("id") == job.id or str(entry.get("id")) == str(job.id):
-                return list(entry.get("alternate_sources") or [])
-        return []
-    except SQLAlchemyError:
-        return []
+    primary = {
+        "id": job.id,
+        "job_id": job.job_id,
+        "source_site": source_site,
+        "title": job.title,
+        "country_code": country_code,
+        "company_name": company.name,
+        "canonical_employer_id": canonical_employer_id,
+    }
+    for row in rows:
+        row["id"] = UUID(str(row["id"]))
+        row["canonical_employer_id"] = canonical_employer_id
+        if row["posted_date"]:
+            row["posted_date"] = datetime.fromisoformat(row["posted_date"]).isoformat()
+    primary_match = fold_suspected_cross_source_duplicates([primary, *rows])[0]
+    return primary_match["alternate_sources"]
 
 
 def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
-    """Compose Job Detail without touching retired governed ORM relationships."""
+    """Read facts, saved input markers and alternate sources in one snapshot."""
     has_social = _has_table_cached(db, SocialPostJobEvidence.__tablename__)
     has_canonical_employers = _has_table_cached(db, "canonical_employers")
-    company_load = (
-        joinedload(Job.company).joinedload(Company.canonical_employer)
-        if has_canonical_employers
-        else joinedload(Job.company)
-    )
+    company_load = contains_eager(Job.company)
+    if has_canonical_employers:
+        company_load = company_load.joinedload(Company.canonical_employer)
 
-    # Read facts and their saved/current input markers from one database snapshot.
-    # Source success writes a marker even when its Related Jobs selection is empty.
-    if has_social:
-        (
-            job,
-            saved_source_hash,
-            attribute_hash,
-            saved_manual_hash,
-            manual_hash,
-            social_post_evidence,
-        ) = db.execute(
-            select(
-                Job,
-                JobRelatedJobsSnapshot.source_evidence_hash,
-                JobSourceAttributeProjection.evidence_hash,
-                ManualJobEvidence.enriched_evidence_hash,
-                ManualJobEvidence.evidence_hash,
-                SocialPostJobEvidence,
-            )
-            .outerjoin(
-                JobRelatedJobsSnapshot, JobRelatedJobsSnapshot.source_job_id == Job.id
-            )
-            .outerjoin(
-                JobSourceAttributeProjection,
-                JobSourceAttributeProjection.job_id == Job.id,
-            )
-            .outerjoin(ManualJobEvidence, ManualJobEvidence.job_id == Job.id)
-            .outerjoin(SocialPostJobEvidence, SocialPostJobEvidence.job_id == Job.id)
-            .where(Job.id == job.id)
-            .options(
-                company_load,
-                undefer(Job.source_site),
-                undefer(Job.source_job_id),
-            )
-            .execution_options(populate_existing=True)
-        ).one()
-    else:
-        job, saved_source_hash, attribute_hash, saved_manual_hash, manual_hash = (
-            db.execute(
-                select(
-                    Job,
-                    JobRelatedJobsSnapshot.source_evidence_hash,
-                    JobSourceAttributeProjection.evidence_hash,
-                    ManualJobEvidence.enriched_evidence_hash,
-                    ManualJobEvidence.evidence_hash,
-                )
-                .outerjoin(
-                    JobRelatedJobsSnapshot,
-                    JobRelatedJobsSnapshot.source_job_id == Job.id,
-                )
-                .outerjoin(
-                    JobSourceAttributeProjection,
-                    JobSourceAttributeProjection.job_id == Job.id,
-                )
-                .outerjoin(ManualJobEvidence, ManualJobEvidence.job_id == Job.id)
-                .where(Job.id == job.id)
-                .options(
-                    company_load,
-                    undefer(Job.source_site),
-                    undefer(Job.source_job_id),
-                )
-                .execution_options(populate_existing=True)
-            ).one()
+    statement = (
+        select(
+            Job,
+            JobRelatedJobsSnapshot.source_evidence_hash,
+            JobSourceAttributeProjection.evidence_hash,
+            ManualJobEvidence.enriched_evidence_hash,
+            ManualJobEvidence.evidence_hash,
+            SocialPostJobEvidence if has_social else literal(None),
+            _alternate_source_rows(db),
         )
-        social_post_evidence = None
+        .select_from(Job)
+        .outerjoin(Company, Company.id == Job.company_id)
+        .outerjoin(JobRelatedJobsSnapshot, JobRelatedJobsSnapshot.source_job_id == Job.id)
+        .outerjoin(JobSourceAttributeProjection, JobSourceAttributeProjection.job_id == Job.id)
+        .outerjoin(ManualJobEvidence, ManualJobEvidence.job_id == Job.id)
+        .where(Job.id == job.id)
+        .options(company_load, undefer(Job.source_site), undefer(Job.source_job_id))
+        .execution_options(populate_existing=True)
+    )
+    if has_social:
+        statement = statement.outerjoin(SocialPostJobEvidence, SocialPostJobEvidence.job_id == Job.id)
+    (
+        job, saved_source_hash, attribute_hash, saved_manual_hash, manual_hash,
+        social_post_evidence, alternate_rows,
+    ) = db.execute(statement).one()
 
     state = resolve_job_intelligence_state(
         job,
@@ -379,7 +288,7 @@ def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
         normalized_monthly_salary_max = salary_projection.normalized_monthly_salary_max
     salary_period = persisted_period or salary_projection.salary_period
     alternate_sources = _find_alternate_sources_for_job(
-        db,
+        alternate_rows,
         job=job,
         company=company,
         source_site=source_site,
@@ -412,9 +321,7 @@ def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
             "normalized_monthly_salary_min": normalized_monthly_salary_min,
             "normalized_monthly_salary_max": normalized_monthly_salary_max,
             "company_name": company.name if company is not None else None,
-            "company_ai_description": (
-                company.ai_description if company is not None else None
-            ),
+            "company_ai_description": effective_company_description(company),
             "company_website": (company.website if company is not None else None),
             "canonical_employer_id": canonical_employer_id,
             "employer_kind": employer_kind,

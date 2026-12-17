@@ -16,7 +16,9 @@ from sqlalchemy.orm import deferred, relationship
 from datetime import datetime, UTC
 import json
 from typing import Any, Optional
+from app.utils.company_descriptions import effective_company_description
 from app.database import Base
+from app.utils.time import utc_now_naive
 from app.utils.source_identity import derive_source_job_id, normalize_source_site
 from app.utils.job_urls import resolve_original_job_url
 import uuid
@@ -119,8 +121,8 @@ class Job(Base):
     raw_data = Column(JSON, nullable=True)
     posted_date = Column(DateTime, nullable=True)
     is_deleted = Column(Boolean, default=False, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive, index=True)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     # Relationships
     company = relationship("Company", back_populates="jobs")
@@ -183,7 +185,7 @@ class Job(Base):
 
     @property
     def company_ai_description(self) -> Optional[str]:
-        return self.company.ai_description if self.company else None
+        return effective_company_description(self.company)
 
     def _raw_data_mapping(self) -> Optional[dict[str, Any]]:
         value: Any = self.raw_data

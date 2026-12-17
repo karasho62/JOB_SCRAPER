@@ -11,10 +11,9 @@ from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
 from app.api import companies as companies_api
-from app.database import Base, get_db
+from app.database import Base, build_application_session_factory, get_db
 from app.models import Company
 from app.utils.company_descriptions import has_company_description
 from tests.db_test_helpers import bootstrap_database
@@ -74,7 +73,7 @@ def company_engine():
 
 @pytest.fixture()
 def company_context(company_engine):
-    db = sessionmaker(bind=company_engine, expire_on_commit=False)()
+    db = build_application_session_factory(company_engine, autoflush=True, expire_on_commit=False)()
     rows = seed(db)
     app = FastAPI()
     app.include_router(companies_api.router, prefix="/api")
@@ -109,7 +108,7 @@ def test_company_name_query_is_literal_and_keeps_status_pages_and_identity(compa
         assert body["page"] == page and body["page_size"] == 2
         assert [item["id"] for item in body["items"]] == [str(row.id) for row in expected[(page - 1) * 2:page * 2]]
         assert [item["name"] for item in body["items"]] == [row.name for row in expected[(page - 1) * 2:page * 2]]
-    assert len(before) == 44 and snapshot(db) == before
+    assert set(before) == set(Base.metadata.tables) and snapshot(db) == before
 
 
 @pytest.mark.parametrize("status", ["pending", "ready", "all"])

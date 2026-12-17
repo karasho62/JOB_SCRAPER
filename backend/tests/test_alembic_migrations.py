@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+from uuid import uuid4
 
 import pytest
 from alembic.script import ScriptDirectory
@@ -19,6 +20,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 import app.models  # noqa: F401
 from alembic import command
@@ -34,7 +36,7 @@ from scripts.migrate_db import (
 )
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 
-HEAD_REVISION = "0012_crawl_perf_indexes"
+HEAD_REVISION = "0015_listing_page_progress"
 assert len(HEAD_REVISION) <= 32  # alembic_version.version_num is VARCHAR(32) on PostgreSQL
 
 RETIRED_UPGRADE_INDEX_NAMES = (
@@ -109,6 +111,8 @@ def test_initial_migration_offline_sql_covers_all_44_tables_extensions_and_index
 
     assert "CREATE EXTENSION IF NOT EXISTS vector" in upgrade_sql
     assert "CREATE EXTENSION IF NOT EXISTS pg_trgm" in upgrade_sql
+    assert "ix_crawl_job_listings_job_source_rank" in upgrade_sql
+    assert "ix_crawl_job_listings_job_status_source" in upgrade_sql
     for table_name in Base.metadata.tables:
         assert f"CREATE TABLE {table_name}" in upgrade_sql
     for index_name in RETIRED_UPGRADE_INDEX_NAMES:
@@ -121,6 +125,7 @@ def test_initial_migration_offline_sql_covers_all_44_tables_extensions_and_index
     )
     command.downgrade(downgrade_cfg, f"{HEAD_REVISION}:base", sql=True)
     downgrade_sql = downgrade_buffer.getvalue()
+    assert "DROP INDEX IF EXISTS ix_crawl_job_listings_job_source_rank" in downgrade_sql
     for table_name in Base.metadata.tables:
         assert f"DROP TABLE {table_name}" in downgrade_sql
 
@@ -294,4 +299,105 @@ def test_disposable_postgres_migrate_fresh_and_legacy_stamp() -> None:
         with engine.begin() as connection:
             connection.execute(text("DROP SCHEMA public CASCADE"))
             connection.execute(text("CREATE SCHEMA public"))
+        engine.dispose()
+
+
+def test_upgrade_0012_preserves_historical_items_and_waits_for_captures():
+    from app.models.canonical_employer import CanonicalEmployer
+    from app.models.company import Company
+    from app.models.company_enrichment_run import CompanyEnrichmentRun, CompanyEnrichmentRunItem
+    from app.models.social_hiring import SocialCaptureRun
+
+    url = os.getenv("SCHEMA_BOOTSTRAP_POSTGRES_TEST_URL") or os.getenv(
+        "JOB_INTELLIGENCE_TEST_DATABASE_URL"
+    )
+    if not url:
+        pytest.skip("No disposable *_test PostgreSQL URL is configured")
+    if not (make_url(url).database or "").endswith("_test"):
+        raise RuntimeError("Migration lifecycle requires a *_test database")
+
+    engine = create_engine(url)
+    assert not inspect(engine).get_table_names(), "Expected an empty migration database"
+    previous = "0012_crawl_perf_indexes"
+    employer = uuid4()
+    companies = [uuid4(), uuid4()]
+    run_id = str(uuid4())
+    captures = [uuid4(), uuid4()]
+    try:
+        migrate_database(db_engine=engine)
+        with engine.connect() as connection:
+            command.downgrade(build_alembic_config(connection=connection), previous)
+        assert _read_versions(engine) == [previous]
+        index_name = "ix_crawl_job_listings_job_source_rank"
+        assert not inspect(engine).has_index("crawl_job_listings", index_name)
+        assert inspect(engine).has_index("crawl_job_listings", "ix_crawl_job_listings_job_status")
+        assert not inspect(engine).has_index("crawl_job_listings", "ix_crawl_job_listings_job_status_source")
+        old_items = Table("company_enrichment_run_items", MetaData(), autoload_with=engine)
+        assert "canonical_employer_id" not in old_items.c
+
+        with engine.begin() as conn:
+            conn.execute(CanonicalEmployer.__table__.insert(), {
+                "id": employer, "canonical_name": "Example Ltd", "normalized_key": "example",
+            })
+            for source, identity in zip(("jobsdb", "ctgoodjobs"), companies, strict=True):
+                conn.execute(Company.__table__.insert(), {
+                    "id": identity, "company_id": str(identity), "source_site": source,
+                    "source_company_id": str(identity), "canonical_employer_id": employer,
+                    "name": "Example Ltd",
+                })
+            conn.execute(CompanyEnrichmentRun.__table__.insert(), {
+                "id": run_id, "execution_mode": "batch", "provider_batch_id": "old-batch",
+                "requested_limit": 2, "total_items": 2, "pending_items": 2,
+            })
+            for pos, identity in enumerate(companies):
+                conn.execute(old_items.insert().values(
+                    id=str(uuid4()), run_id=run_id, position=pos, company_id=identity,
+                    status="pending", created_at=text("CURRENT_TIMESTAMP"),
+                ))
+            conn.execute(SocialCaptureRun.__table__.insert(), [
+                {"id": captures[0], "status": "running"}, {"id": captures[1], "status": "queued"},
+            ])
+
+        with pytest.raises(RuntimeError, match="Multiple social captures"):
+            migrate_database(db_engine=engine)
+        assert _read_versions(engine) == [previous]
+        index_name = "ix_crawl_job_listings_job_source_rank"
+        assert not inspect(engine).has_index("crawl_job_listings", index_name)
+        assert inspect(engine).has_index("crawl_job_listings", "ix_crawl_job_listings_job_status")
+        assert not inspect(engine).has_index("crawl_job_listings", "ix_crawl_job_listings_job_status_source")
+        with engine.begin() as conn:
+            assert conn.scalar(text("SELECT count(*) FROM social_capture_runs")) == 2
+            conn.execute(text("UPDATE social_capture_runs SET status='completed' WHERE status='running'"))
+
+        migrate_database(db_engine=engine)
+        migrate_database(db_engine=engine)
+        assert _read_versions(engine) == [HEAD_REVISION]
+        indexes = {i["name"]: i["column_names"] for i in inspect(engine).get_indexes("crawl_job_listings")}
+        assert indexes[index_name] == ["crawl_job_id", "source_site", "listing_rank"]
+        assert indexes["ix_crawl_job_listings_job_status_source"] == [
+            "crawl_job_id", "detail_status", "source_site",
+        ]
+        assert "ix_crawl_job_listings_job_status" not in indexes
+        with engine.begin() as conn:
+            assert conn.scalar(text("SELECT provider_batch_id FROM company_enrichment_runs")) == "old-batch"
+            rows = conn.execute(text(
+                "SELECT company_id, canonical_employer_id FROM company_enrichment_run_items ORDER BY position"
+            )).all()
+            assert rows == [(identity, None) for identity in companies]
+            with pytest.raises(IntegrityError, match="uq_social_capture_runs_active"), conn.begin_nested():
+                conn.execute(SocialCaptureRun.__table__.insert().values(status="running"))
+            for position, identity in enumerate(companies):
+                stmt = CompanyEnrichmentRunItem.__table__.insert().values(
+                    run_id=run_id, position=position + 2, company_id=identity,
+                    canonical_employer_id=employer,
+                )
+                if position == 0:
+                    conn.execute(stmt)
+                else:
+                    with pytest.raises(IntegrityError, match="uq_company_enrichment_run_employer"), conn.begin_nested():
+                        conn.execute(stmt)
+    finally:
+        with engine.begin() as conn:
+            conn.execute(text("DROP SCHEMA public CASCADE"))
+            conn.execute(text("CREATE SCHEMA public"))
         engine.dispose()

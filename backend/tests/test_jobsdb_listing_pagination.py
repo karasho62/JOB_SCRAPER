@@ -336,3 +336,74 @@ async def test_jobsdb_executor_records_pagination_inconsistency_as_failed(
         "JobsDB listing pagination inconsistent: "
         "total_count=3914 total_pages=123 pages_scraped=3"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("browser", [False, True])
+async def test_missing_resumed_page_after_total_shrinks_is_terminal(browser):
+    from contextlib import nullcontext
+
+    calls, saved = [], []
+
+    class Local(CategoryListScraper):
+        def _open_listing_client(self):
+            return nullcontext(SimpleNamespace(fetch_category_page=True) if browser else None)
+
+        async def fetch_page(self, _category, page=1, client=None):
+            calls.append(page)
+            return {"totalCount": 32, "data": []}
+
+    async def stage(**kwargs):
+        saved.append((kwargs["page"], kwargs["total_pages"], kwargs["jobs"]))
+
+    scraper = Local(sleep=_no_sleep)
+    scraper.reuse_first_page = True
+    result = await scraper.scrape_category(
+        1200, max_pages=4, start_page=3, completed_pages=frozenset({1, 2}), page_sink=stage,
+    )
+    assert calls == [3] and saved == [(3, 3, [])]
+    assert result["pages_scraped"] == 1 and result["total_count"] == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [
+    {}, None, {"data": [], "totalCount": -1}, {"totalCount": 0},
+    {"data": [{"id": "hidden"}], "totalCount": 0}, {"data": [{"id": "  "}], "totalCount": 3},
+    {"data": [None], "totalCount": 1}, {"data": "blocked", "totalCount": 2},
+])
+async def test_malformed_listing_does_not_close_category_or_stage_invalid_cards(payload):
+    from contextlib import nullcontext
+
+    class Local(CategoryListScraper):
+        def _open_listing_client(self):
+            return nullcontext(None)
+
+        async def fetch_page(self, *args, **kwargs):
+            return payload
+
+    async def stage(**_kwargs):
+        pytest.fail("Malformed response cannot create a completed checkpoint")
+
+    with pytest.raises(ValueError, match="Invalid listing response on page 1"):
+        await Local(sleep=_no_sleep).scrape_category(1200, max_pages=2, page_sink=stage)
+
+
+@pytest.mark.asyncio
+async def test_browser_empty_interior_page_does_not_hide_missing_results():
+    from contextlib import nullcontext
+
+    saved = []
+
+    class Local(CategoryListScraper):
+        def _open_listing_client(self):
+            return nullcontext(SimpleNamespace(fetch_category_page=True))
+
+        async def fetch_page(self, _category, page=1, client=None):
+            return {"totalCount": 96, "data": [{"id": "valid"}] if page == 1 else [], "hasNextPage": True}
+
+    async def stage(*, page, **_kwargs):
+        saved.append(page)
+
+    with pytest.raises(JobsDBListingPaginationInconsistentError):
+        await Local(sleep=_no_sleep).scrape_category(1200, max_pages=3, page_sink=stage)
+    assert saved == [1]

@@ -9,12 +9,12 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
+from tests.db_test_helpers import COMPANY_TABLES
 from app.database import Base
 from app.job_intelligence.source_attributes import (
     SourceJobAttributes,
     reconcile_employment_type_registry,
 )
-from app.models.company import Company
 from app.models.job import Job
 from app.models.source_classification import SourceClassification
 from app.models.source_job_attributes import (
@@ -135,7 +135,7 @@ def source_attribute_engine():
     with engine.begin() as connection:
         connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     tables = (
-        Company.__table__,
+        *COMPANY_TABLES,
         Job.__table__,
         SourceClassification.__table__,
         *SOURCE_JOB_ATTRIBUTE_TABLES,

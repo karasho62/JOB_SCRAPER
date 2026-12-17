@@ -546,10 +546,13 @@ def test_source_snapshot_reads_require_current_description_not_just_attributes(
             db.get(JobRelatedJobsSnapshot, identity).source_evidence_hash
             == snapshot_hash
         )
-        assert RelatedJobsService(db).recommend_for_job(identity) == {
-            "result_source": "similarity",
-            "recommendations": [],
-        }
+        fallback = RelatedJobsService(db).recommend_for_job(identity)
+        assert fallback["result_source"] == "similarity"
+        # Stale AI explanations are excluded. The same title can still be
+        # independently recommended by the current lexical fallback.
+        match, = fallback["recommendations"]
+        assert match["id"] == target and match["combined_score"] > 0
+        assert not match.get("reason")
     assert len(extractor.inputs) == 1
 
 
@@ -762,7 +765,7 @@ def test_source_capture_and_snapshot_read_refresh_preloaded_facts_and_projection
                 {
                     "source_site": "jobsdb",
                     "source_job_id": "source-ai-job",
-                    "title": "Current Source Role",
+                    "title": "Current Platform Role",
                     "description": "Operate Kubernetes clusters",
                 },
                 auto_commit=False,
@@ -774,7 +777,7 @@ def test_source_capture_and_snapshot_read_refresh_preloaded_facts_and_projection
         assert preloaded.title == "Source Platform Engineer"
         assert projection.evidence_hash == prior_hash
         assert asyncio.run(service.enrich_job(preloaded, db))["status"] == "success"
-        assert extractor.inputs[0]["title"] == "Current Source Role"
+        assert extractor.inputs[0]["title"] == "Current Platform Role"
         assert extractor.inputs[0]["description"] == "Operate Kubernetes clusters"
         captured = (
             JobEnrichmentEvidence(db)
@@ -800,7 +803,7 @@ def test_source_capture_and_snapshot_read_refresh_preloaded_facts_and_projection
                 auto_commit=False,
             )
             writer.commit()
-        assert preloaded.title == "Current Source Role"
+        assert preloaded.title == "Current Platform Role"
         detail = compose_current_job_detail(db, preloaded)
         assert detail.title == "Newer title"
         assert detail.job_intelligence_freshness == "stale"

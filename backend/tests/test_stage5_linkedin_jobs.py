@@ -1451,3 +1451,106 @@ async def test_linkedin_listing_resume_skips_published_and_prior_cards(
     assert res["jobs_skipped"] == 2
     assert len(fetched_detail_urls) == 1
     assert fetched_detail_urls[0].endswith("/9002")
+
+
+def test_job_upsert_reprojects_changed_salary_and_batch_lookup_uses_one_query(stage5_db):
+    engine, factory = stage5_db
+    repo = JobRepository()
+    with factory() as db:
+        company = Company(
+            company_id="jobsdb-company", source_site="jobsdb",
+            source_company_id="company", name="Example",
+        )
+        db.add(company)
+        db.flush()
+        key = {"source_site": "jobsdb", "source_job_id": "1"}
+        for i in range(5):
+            job, action = repo.upsert_source_job(
+                db,
+                {
+                    **key,
+                    "source_job_id": str(i),
+                    "job_id": str(i),
+                    "title": f"Role {i}",
+                    "company_id": company.id,
+                    "salary_range": "$600,000 per year",
+                    "salary_min": 600000,
+                    "salary_max": 600000,
+                },
+                auto_commit=False,
+            )
+            assert action == "created"
+            assert job.normalized_monthly_salary_min == 50000
+            assert job.effective_salary_currency == "HKD"
+        db.commit()
+
+        def update(**partial):
+            job, action = repo.upsert_source_job(db, {**key, **partial}, auto_commit=False)
+            assert action == "updated"
+            return job
+
+        job = update(salary_max=720000)
+        assert job.normalized_monthly_salary_min == 50000
+        assert job.normalized_monthly_salary_max == 60000
+        job = update(salary_range="$6,000 per month", salary_min=6000, salary_max=6000)
+        assert job.salary_period == "monthly"
+        assert job.normalized_monthly_salary_max == 6000
+        job = update(country_code="SG")
+        assert job.effective_salary_currency == "SGD" and job.currency_inferred
+        job = update(salary_currency="USD", salary_period="hourly")
+        assert job.effective_salary_currency == "USD" and not job.currency_inferred
+        assert job.normalized_monthly_salary_min is job.normalized_monthly_salary_max is None
+        job = update(salary_range=None, salary_min=None, salary_max=None, salary_currency=None)
+        assert job.effective_salary_currency is None
+        assert job.salary_period is None
+        db.commit()
+    statements = []
+
+    def observe(_conn, _cursor, sql, *_args):
+        statements.append(sql.lower())
+
+    with factory() as db:
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            ids = ["0", "1", "2", "3", "4", "2", " 1 ", "absent"]
+            rows = repo.list_existing_jobs_by_source_ids(db, source_site="jobsdb", source_job_ids=ids)
+            assert set(rows) == {str(i) for i in range(5)}
+            assert all(row.source_site == "jobsdb" and row.source_job_id == key for key, row in rows.items())
+            assert len(statements) == 1
+            statements.clear()
+            assert repo.published_source_ids(db, source_site="jobsdb", source_job_ids=ids) == set(rows)
+            assert len(statements) == 1 and "raw_data" not in statements[0]
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+
+
+def test_repository_lookups_do_not_treat_query_failures_as_missing(stage5_db, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    _, factory = stage5_db
+    jobs, companies = JobRepository(), CompanyRepository()
+    with factory() as db:
+        def fail(*_args):
+            raise OperationalError("SELECT", {}, RuntimeError("read failed"))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(db, "query", fail)
+            for lookup in [
+                lambda: jobs.get_existing_job_ids(db, ["job"]),
+                lambda: jobs.get_job_by_job_id(db, "job"),
+                lambda: jobs.get_job_by_source_key(db, source_site="jobsdb", source_job_id="job"),
+                lambda: jobs.list_existing_jobs_by_source_ids(
+                    db, source_site="jobsdb", source_job_ids=["job"],
+                ),
+                lambda: companies.get_company_by_source_key(
+                    db, source_site="jobsdb", source_company_id="company",
+                ),
+                lambda: companies.get_company_by_company_id(db, "company"),
+                lambda: companies.get_company_by_name(db, "Example"),
+            ]:
+                with pytest.raises(OperationalError, match="read failed"):
+                    lookup()
+            assert jobs.list_existing_jobs_by_source_ids(
+                db, source_site="jobsdb", source_job_ids=["job"], raise_on_error=False,
+            ) == {}
+        assert db.query(Job).count() == 0

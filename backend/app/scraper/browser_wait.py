@@ -1,0 +1,33 @@
+"""Cooperative waits on the Playwright thread that owns the page."""
+
+from collections.abc import Callable
+from typing import Any
+
+
+def wait_for_page(
+    page: Any,
+    cancellation_token: Any,
+    timeout_ms: int,
+    *,
+    ready: Callable[[], bool] | None = None,
+    poll_interval_ms: int = 100,
+) -> None:
+    """Poll the DOM frequently without hitting the database on every frame."""
+    remaining = max(int(timeout_ms), 0)
+    check_interval = 500 if ready is not None else 1000
+    step = max(25, int(poll_interval_ms)) if ready is not None else check_interval
+    until_check = 0
+    stopped = getattr(cancellation_token, "is_cancelled", None)
+    while remaining > 0:
+        if until_check <= 0 or (callable(stopped) and stopped()):
+            cancellation_token.raise_if_cancelled()
+            until_check = check_interval
+        if ready is not None and ready():
+            if until_check < check_interval:
+                cancellation_token.raise_if_cancelled()
+            return
+        delay = min(remaining, step, until_check)
+        page.wait_for_timeout(delay)
+        remaining -= delay
+        until_check -= delay
+    cancellation_token.raise_if_cancelled()

@@ -11,6 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
+from tests.db_test_helpers import COMPANY_TABLES
 from app.api import companies as companies_api
 from app.api.companies import (
     CompanyEnrichmentRunRequest,
@@ -18,6 +19,7 @@ from app.api.companies import (
     create_company_enrichment_run,
 )
 from app.models import Company
+from app.models.app_runtime_settings import AppRuntimeSettings
 from app.models.company_enrichment_run import (
     CompanyEnrichmentRun,
     CompanyEnrichmentRunItem,
@@ -79,7 +81,9 @@ def company_run_db():
     if not (make_url(database_url).database or "").endswith("_test"):
         pytest.fail("Company run tests require a dedicated *_test database")
     engine = create_engine(database_url)
-    Company.__table__.create(engine)
+    for table in COMPANY_TABLES:
+        table.create(engine)
+    AppRuntimeSettings.__table__.create(engine)
     CompanyEnrichmentRun.__table__.create(engine)
     CompanyEnrichmentRunItem.__table__.create(engine)
     db = sessionmaker(bind=engine)()
@@ -89,7 +93,9 @@ def company_run_db():
         db.close()
         CompanyEnrichmentRunItem.__table__.drop(engine)
         CompanyEnrichmentRun.__table__.drop(engine)
-        Company.__table__.drop(engine)
+        AppRuntimeSettings.__table__.drop(engine)
+        for table in reversed(COMPANY_TABLES):
+            table.drop(engine)
         engine.dispose()
 
 
@@ -246,7 +252,7 @@ async def test_active_company_run_keeps_its_persisted_search_mode(monkeypatch):
         def __init__(self, _db):
             pass
 
-        def get_active_run(self):
+        def lock_active_slot_for_dispatch(self):
             return active_run
 
     monkeypatch.setattr(companies_api, "ensure_profile_runtime_ready", lambda _scope: None)
@@ -267,7 +273,7 @@ async def test_company_run_rejects_unavailable_requested_search(monkeypatch):
         def __init__(self, _db):
             pass
 
-        def get_active_run(self):
+        def lock_active_slot_for_dispatch(self):
             return None
 
     class StubSettingsService:
@@ -328,7 +334,7 @@ async def test_company_run_dispatches_to_prefect_one_way(monkeypatch):
         def __init__(self, _db):
             pass
 
-        def get_active_run(self):
+        def lock_active_slot_for_dispatch(self):
             return None
 
         def create_pending_run(self, **_kwargs):
@@ -544,3 +550,132 @@ def test_retry_preserves_failed_company_ids_mode_limit_and_web_search(company_ru
     assert retry.web_search_enabled is True
     assert [item.company_id for item in retry.items] == [first.id]
     assert second.id not in [item.company_id for item in retry.items]
+
+
+def test_company_progress_is_owned_idempotent_and_requires_only_one_final_recount(
+    company_run_db, monkeypatch
+):
+    db = company_run_db
+    for number in range(4):
+        _stored_company(
+            db, identity=f"company-{number}", row_id=str(uuid.uuid4()),
+            created_at=datetime(2026, 7, 1),
+        )
+    db.commit()
+    service = CompanyEnrichmentRunService(db)
+    key = service.create_pending_run(requested_limit=4).id
+    db.commit()
+    _, context = service._prepare_execution(key)
+    a, b, c, d = context.items
+    recounts = []
+    count = service._count_items_by_status
+
+    def recount(run_id):
+        recounts.append(run_id)
+        return count(run_id)
+
+    monkeypatch.setattr(service, "_count_items_by_status", recount)
+
+    def start(item):
+        return service._update_item_started(key, item.id, context.names[item.company_id])
+
+    def finish(item, error=None):
+        service._update_item_finished(
+            key, item.id, error_message=error, company_names_by_id=context.names,
+        )
+
+    assert start(a) and start(b)
+    assert not start(a)
+    finish(c, "premature")
+    finish(b)
+    finish(b, "late failure")
+    assert not start(b)
+    run = service.get_run(key)
+    assert (run.pending_items, run.completed_items, run.failed_items) == (2, 1, 0)
+    assert run.current_company_name == context.names[a.company_id]
+    finish(a, "failed")
+    assert start(c) and start(d)
+    finish(c)
+    finish(d)
+    assert not recounts
+    result = service._finalize_execution(key)
+    assert result.status == "completed_with_failures"
+    assert result.current_company_name is None
+    assert (result.pending_items, result.completed_items, result.failed_items) == (0, 3, 1)
+    assert recounts == [key]
+
+
+def test_stale_company_progress_and_failure_do_not_reopen_or_rewrite_a_terminal_run(company_run_db):
+    db = company_run_db
+    _stored_company(db, identity="finished", row_id=str(uuid.uuid4()), created_at=datetime(2026, 1, 1))
+    service = CompanyEnrichmentRunService(db)
+    key = service.create_pending_run(requested_limit=1).id
+    db.commit()
+    _, context = service._prepare_execution(key)
+    item = context.items[0]
+    assert service._update_item_started(key, item.id, "finished")
+    stale = service.get_run(key)
+    assert stale.status == "running"
+
+    with sessionmaker(bind=db.get_bind())() as other:
+        writer = CompanyEnrichmentRunService(other)
+        writer._update_item_finished(key, item.id, error_message=None, company_names_by_id={})
+        completed = writer._finalize_execution(key)
+
+    result = service.mark_run_failed(key, "late error")
+    assert result.status == "completed" and result.error_message is None
+    db.commit()
+    service._update_item_finished(key, item.id, error_message="duplicate", company_names_by_id={})
+    assert not service._update_item_started(key, item.id, "unrelated")
+    final = service._finalize_execution(key)
+    assert final.completed_at == completed.completed_at
+    assert final.completed_items == 1 and final.failed_items == 0
+    assert service.list_run_items(key)[0].status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_company_claim_rolls_back_unprepared_inputs_before_any_provider_request(
+    company_run_db, monkeypatch
+):
+    db = company_run_db
+    _stored_company(db, identity="pending", row_id=str(uuid.uuid4()), created_at=datetime(2026, 1, 1))
+    service = CompanyEnrichmentRunService(db)
+    key = service.create_pending_run(requested_limit=1).id
+    db.commit()
+
+    def unavailable():
+        raise RuntimeError("could not load settings")
+
+    monkeypatch.setattr(service, "_resolve_run_concurrency", unavailable)
+    with pytest.raises(RuntimeError, match="could not load settings"):
+        await service.execute_run(key)
+    assert not db.in_transaction()
+    with sessionmaker(bind=db.get_bind())() as other:
+        pending = other.get(CompanyEnrichmentRun, key)
+        assert pending.status == "pending" and pending.started_at is None
+        assert CompanyEnrichmentRunService(other).claim_run(key) is not None
+
+
+def test_company_run_utc_wall_times_do_not_depend_on_database_timezone(company_run_db):
+    from sqlalchemy import event
+
+    db = company_run_db
+    _stored_company(db, identity="zone", row_id=str(uuid.uuid4()), created_at=datetime(2026, 1, 1))
+    service = CompanyEnrichmentRunService(db)
+    key = service.create_pending_run(requested_limit=1).id
+    db.commit()
+
+    @event.listens_for(db, "after_begin")
+    def select_local_zone(session, transaction, connection):
+        connection.exec_driver_sql("SET LOCAL TIME ZONE 'Asia/Hong_Kong'")
+
+    before = datetime.now(timezone.utc).replace(tzinfo=None)
+    _, context = service._prepare_execution(key)
+    item = context.items[0]
+    assert service._update_item_started(key, item.id, "zone")
+    service._update_item_finished(key, item.id, error_message=None, company_names_by_id={})
+    service._finalize_execution(key)
+    run = service.get_run(key)
+    persisted = run.items[0]
+    after = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert before <= run.started_at <= persisted.started_at <= persisted.completed_at <= run.completed_at <= after

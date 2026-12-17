@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import timedelta
 from io import StringIO
+from pathlib import Path
 import re
 from typing import Any
 from unittest.mock import AsyncMock
@@ -191,7 +192,7 @@ def test_declarative_source_spec_registry_invariants():
     assert build_job_url("michael_page", "michael_page:999") == "https://www.michaelpage.com.hk/job-detail/999"
 
 
-def test_alembic_0010_offline_sql_and_online_sqlite_roundtrip():
+def test_alembic_0010_offline_sql_and_online_sqlite_roundtrip(request):
     cfg = Config("alembic.ini")
     buf = StringIO()
     cfg.attributes["configure_logger"] = False
@@ -212,6 +213,7 @@ def test_alembic_0010_offline_sql_and_online_sqlite_roundtrip():
 
     # Verify online SQLite upgrade allows new generic source slugs cleanly
     engine = create_engine("sqlite:///:memory:")
+    request.addfinalizer(engine.dispose)
     meta = MetaData()
     Table(
         "source_classifications",
@@ -229,7 +231,6 @@ def test_alembic_0010_offline_sql_and_online_sqlite_roundtrip():
         from alembic.runtime.migration import MigrationContext
         from alembic.operations import Operations
         import importlib.util
-        from pathlib import Path
 
         mig_path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0010_source_site_slug_checks.py"
         spec = importlib.util.spec_from_file_location("mig_0010", mig_path)
@@ -497,6 +498,7 @@ def test_generic_flow_listing_and_feed_hydrated_detail(stage9_session_factory):
         generic_source_crawl_flow.fn(
             source_site="hkstp",
             crawl_phase="detail",
+            client_factory=lambda: pytest.fail("A feed-complete item should not initialize HTTP"),
             crawl_job_id=crawl_job_id,
             session_factory=stage9_session_factory,
             connector=connector,
@@ -520,6 +522,8 @@ def test_generic_flow_listing_and_feed_hydrated_detail(stage9_session_factory):
         assert job.effective_salary_currency == "HKD"
         listing = db.query(CrawlJobListing).filter(CrawlJobListing.source_site == "hkstp").one()
         assert listing.detail_status == "completed"
+        assert listing.detail_attempts == 1
+        assert listing.detail_started_at <= listing.detail_completed_at
     finally:
         db.close()
 
@@ -812,8 +816,15 @@ def test_review_fixes_capabilities_enrichment_multi_source_caps_and_backlog_snap
         worker_index=2,
         browser_profile_path="/tmp/test-profiles/robert-walters-browser-profile",
     )
-    assert runner_w1._resolve_profile_dir() != runner_w2._resolve_profile_dir()
-    assert runner_w2._resolve_profile_dir().endswith("-w2")
+    try:
+        paths = [Path(runner._resolve_profile_dir()) for runner in (runner_w1, runner_w2)]
+        assert paths[0] != paths[1]
+        assert paths[1].name.endswith("-w2")
+        assert all(path.is_dir() for path in paths)
+    finally:
+        asyncio.run(runner_w1.close())
+        asyncio.run(runner_w2.close())
+    assert all(not path.exists() for path in paths)
 
 
 def test_browser_runner_cdp_attach_resolves_configured_host_and_reuses_open_tab(
@@ -1564,10 +1575,17 @@ async def test_cancellation_during_browser_rotation_closes_both_clients_and_runn
             ]
         ),
     )
-    items = [{"listing_id": str(uuid4()), "source_job_id": str(i), "payload": {}} for i in range(3)]
-    monkeypatch.setattr(
-        "app.workflows.generic_source_flows._load_detail_backlog_items", lambda *a, **kw: items
-    )
+    job_id = uuid4()
+    ids = [uuid4() for _ in range(3)]
+    with stage9_session_factory.begin() as db:
+        db.add(CrawlJob(id=job_id, source_site=source, request_payload={}, status="running", trigger_type="manual"))
+        db.add_all([
+            CrawlJobListing(
+                id=identity, crawl_job_id=job_id, source_site=source, source_job_id=str(index),
+                source_url=f"https://example.test/{index}", listing_payload={}, listing_rank=index + 1,
+            )
+            for index, identity in enumerate(ids)
+        ])
     clients = []
 
     def make_client():
@@ -1592,6 +1610,7 @@ async def test_cancellation_during_browser_rotation_closes_both_clients_and_runn
         await generic_source_crawl_flow.fn(
             source_site=source,
             crawl_phase="detail",
+            crawl_job_id=str(job_id),
             session_factory=stage9_session_factory,
             connector=connector,
             proxy_runtime=runtime,
@@ -1601,3 +1620,765 @@ async def test_cancellation_during_browser_rotation_closes_both_clients_and_runn
         )
     assert len(clients) == 2 and all(client.is_closed for client in clients)
     assert [event for event, _ in recorded_browsers] == ["open", "close", "open", "close"]
+    with stage9_session_factory() as db:
+        assert [db.get(CrawlJobListing, identity).detail_status for identity in ids] == ["failed", "failed", "pending"]
+
+
+@pytest.mark.parametrize("source", ["hkstp", "linkedin"])
+@pytest.mark.parametrize("action", ["progress_failure", "new_pages", "different_source", "resume"])
+async def test_listing_and_progress_use_one_commit_per_page(stage9_session_factory, monkeypatch, source, action):
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
+
+    from app.workflows import linkedin_flows
+
+    factory = stage9_session_factory
+    engine = factory.kw["bind"]
+    key = uuid4()
+    with factory.begin() as db:
+        db.add(CrawlJob(
+            id=key, source_site="ctgoodjobs" if action == "different_source" else source,
+            request_payload={"crawl_phase": "listing"}, status="running", trigger_type="manual",
+        ))
+        if action == "resume":
+            db.add(CrawlJobListing(
+                crawl_job_id=key, source_site=source, source_job_id="old",
+                source_url="https://example.org/old", listing_payload={}, listing_rank=51, listing_page=1,
+            ))
+
+    def cards(page):
+        if page == 3:
+            return []
+        return [
+            dict(source_job_id=str(10 * page + i), source_url=f"https://example.org/{page}/{i}", title="QA")
+            for i in range(3)
+        ]
+
+    class Connector(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            return ListingPageResult(cards=[ListingCard(**item) for item in cards(page)], has_more=True)
+
+    async def search(*, start, **_kwargs):
+        return {"cards": cards(start // 25 + 1)}
+
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_search_page_task", SimpleNamespace(fn=search))
+    monkeypatch.setattr(linkedin_flows, "_ingest_and_queue_search",
+                        lambda card, **_kw: {"action": "created", "job_id": card["source_job_id"]})
+
+    async def run():
+        kwargs = dict(crawl_job_id=str(key), max_pages=3, run_page_cap=3, session_factory=factory, sync_meilisearch=False)
+        if action == "resume":
+            kwargs["resume_context"] = {"target_index": 0, "page": 2, "start_offset": 25}
+        if source == "linkedin":
+            return await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+                **kwargs, query_targets=[{"function_code": "it"}], fetch_details=False,
+                listing_concurrency=1, enforce_pacing=False,
+            )
+        return await generic_source_crawl_flow.fn(
+            **kwargs, source_site=source, connector=Connector(), concurrency=1, enable_pacing=False,
+        )
+
+    commits = []
+
+    def fail_progress(conn, cursor, sql, *_):
+        if action == "progress_failure" and sql.startswith("UPDATE crawl_jobs SET") and "metrics" in sql:
+            raise RuntimeError("progress update lost")
+
+    def committed(conn):
+        commits.append(1)
+
+    event.listen(engine, "before_cursor_execute", fail_progress)
+    event.listen(engine, "commit", committed)
+    try:
+        if action in {"progress_failure", "different_source"}:
+            with pytest.raises((RuntimeError, ValueError), match="progress update lost|[Ss]ource"):
+                await run()
+        else:
+            result = await run()
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_progress)
+        event.remove(engine, "commit", committed)
+    with factory() as db:
+        rows = db.query(CrawlJobListing).filter_by(crawl_job_id=key).order_by(CrawlJobListing.listing_rank).all()
+        job = db.get(CrawlJob, key)
+        if action in {"progress_failure", "different_source"}:
+            assert not rows and not job.metrics and not commits
+            return
+        expected_pages = 2 if action == "resume" else 3
+        expected_ranks = [51, 52, 53, 54] if action == "resume" else list(range(1, 7))
+        assert len(commits) == expected_pages == result["pages_fetched"] == job.metrics["pages_processed"]
+        assert result["listings_staged"] == job.metrics["listings_staged"] == len(rows)
+        assert job.metrics["job_ids_collected"] == result["cards_seen"]
+        assert [row.listing_rank for row in rows] == expected_ranks
+
+
+async def test_generic_page_batch_preserves_detail_and_deduplicates_with_one_insert(
+    stage9_session_factory,
+):
+    from sqlalchemy import event
+
+    engine = stage9_session_factory.kw["bind"]
+    key = uuid4()
+    with stage9_session_factory.begin() as db:
+        db.add(CrawlJob(id=key, source_site="hkstp", request_payload={}, status="running", trigger_type="manual"))
+        db.add(CrawlJobListing(
+            crawl_job_id=key, source_site="hkstp", source_job_id="1",
+            source_url="https://example.test/1", listing_payload={"title": "Old"},
+            detail_status="completed", detail_attempts=2,
+        ))
+
+    writes = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def track(conn, cursor, sql, params, ctx, many):
+        if "INSERT INTO crawl_job_listings" in sql:
+            writes.append(sql)
+
+    class Connector(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, *args, **kwargs):
+            return ListingPageResult(
+                cards=[
+                    ListingCard(source_job_id=str(i), source_url=f"https://example.test/{i}", title="New")
+                    for i in [*range(50), 1]
+                ],
+                has_more=False,
+            )
+
+    result = await generic_source_crawl_flow.fn(
+        source_site="hkstp", connector=Connector(), session_factory=stage9_session_factory,
+        crawl_job_id=str(key), enable_pacing=False, sync_meilisearch=False,
+    )
+    assert result["cards_seen"] == 51 and result["listings_staged"] == 50
+    assert len(writes) == 1
+    with stage9_session_factory() as db:
+        row = db.query(CrawlJobListing).filter_by(source_job_id="1").one()
+        assert row.listing_payload["title"] == "New" and row.listing_rank == 51
+        assert (row.detail_status, row.detail_attempts) == ("completed", 2)
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_generic_failure_and_manual_pause_join_open_sibling_browsers(
+    stage9_session_factory, recorded_browsers, blocked
+):
+    started = asyncio.Event()
+    released = asyncio.Event()
+
+    class Connector(_FakeAgencyConnector):
+        async def fetch_listing_page(self, client, target, *args, **kwargs):
+            if target["native_id"] == "a":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    released.set()
+            await started.wait()
+            if blocked:
+                raise SourceBlockedError("unavailable", source_site="robert_walters")
+            raise RuntimeError("unavailable")
+
+    with pytest.raises(ManualActionRequiredError if blocked else RuntimeError, match="unavailable"):
+        await asyncio.wait_for(generic_source_crawl_flow.fn(
+            source_site="robert_walters", connector=Connector(), concurrency=2,
+            query_targets=[{"native_id": "a"}, {"native_id": "b"}],
+            session_factory=stage9_session_factory, enable_pacing=False, sync_meilisearch=False,
+            resume_context={"resume_strategy": "fresh_profile", "browser_profile_path": "/tmp/operator"},
+        ), timeout=5)
+    assert released.is_set()
+    assert len(recorded_browsers) == 4
+    opened = {runner for state, runner in recorded_browsers if state == "open"}
+    assert opened == {runner for state, runner in recorded_browsers if state == "close"}
+    assert all(runner.browser_profile_path is None for runner in opened)
+
+
+async def test_linkedin_strict_frozen_detail_membership_and_resume(
+    stage9_session_factory, monkeypatch,
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from app.crawl_control.detail_runtime import (
+        DetailRuntimePlan, DetailRuntimeTarget, detail_row_eligibility_fingerprint,
+        detail_row_runtime_identity_fingerprint,
+    )
+    from app.crawl_control.errors import DispatchPlanStaleError
+    from app.workflows import linkedin_flows
+    from app.workflows.crawl_flows import _build_linkedin_metrics
+
+    run_id = uuid4()
+    ids = [uuid4() for _ in range(3)]
+    with stage9_session_factory.begin() as db:
+        db.add(CrawlJob(id=run_id, source_site="linkedin", request_payload={}, status="running", trigger_type="manual"))
+        rows = []
+        for lid, jid in zip(ids, ["1234", "1234", "9000"], strict=True):
+            batch_id = uuid4()
+            db.add(CrawlJob(id=batch_id, source_site="linkedin", request_payload={}, status="completed", trigger_type="manual"))
+            row = CrawlJobListing(
+                id=lid, crawl_job_id=batch_id, source_site="linkedin", source_job_id=jid,
+                source_url=f"https://www.linkedin.com/jobs/view/{jid}",
+                listing_payload={"source_job_id": jid, "country_code": "SG"},
+            )
+            db.add(row)
+            rows.append(row)
+        db.flush()
+        db.expire_all()
+        target = DetailRuntimeTarget(
+            source_job_id="1234", selection_order=1, listing_ids=tuple(ids[:2]),
+            eligibility_statuses=("pending", "pending"),
+            eligibility_fingerprints=tuple(detail_row_eligibility_fingerprint(row) for row in rows[:2]),
+            runtime_identity_fingerprints=tuple(detail_row_runtime_identity_fingerprint(row) for row in rows[:2]),
+        )
+    plan = DetailRuntimePlan(
+        crawl_job_id=run_id, dispatch_plan_id=uuid4(), dispatch_plan_fingerprint="a" * 64,
+        source_site="linkedin", crawl_mode="headless", backlog_scope_kind="source_backlog",
+        source_listing_crawl_job_id=None, classification_ids=(), snapshot_cutoff_at=utc_now(),
+        eligible_target_count=2, selected_target_count=1, selected_row_count=2,
+        complete_run_cap=1, membership_fingerprint="b" * 64, targets=(target,),
+    )
+    fetch = AsyncMock(return_value={"detail": {
+        "source_job_id": "1234", "title": "Data Analyst", "company_name": "Tech Co",
+        "company_slug": "tech-co", "country_code": "SG", "location": "Singapore",
+        "description": "Maintain data models",
+    }})
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_job_detail_task", SimpleNamespace(fn=fetch))
+
+    async def run(frozen):
+        return await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+            crawl_job_id=str(run_id), session_factory=stage9_session_factory,
+            crawl_phase="detail", detail_runtime_plan=frozen, enforce_pacing=False,
+            sync_meilisearch=False,
+        )
+
+    empty = await run(replace(plan, targets=(), selected_target_count=0, selected_row_count=0))
+    assert empty["cards_seen"] == 0
+    fetch.assert_not_called()
+    with pytest.raises(DispatchPlanStaleError, match="another worker"):
+        await run(replace(plan, crawl_job_id=uuid4()))
+    result = await run(plan)
+    assert result["jobs_created"] == 1
+    assert _build_linkedin_metrics(result)["detail_snapshot_fetched_count"] == 1
+    assert (await run(plan))["cards_seen"] == 0
+    fetch.assert_awaited_once()
+    assert fetch.call_args.args == ("1234",) and fetch.call_args.kwargs["country_code"] == "SG"
+    with stage9_session_factory() as db:
+        first, second, other = (db.get(CrawlJobListing, lid) for lid in ids)
+        assert first.published_job_id == second.published_job_id is not None
+        assert first.detail_status == second.detail_status == "completed"
+        assert first.detail_attempts == second.detail_attempts == 1
+        assert other.detail_status == "pending" and other.detail_attempts == 0
+
+
+async def test_linkedin_reserves_page_budget_before_concurrent_requests(
+    stage9_session_factory, monkeypatch
+):
+    from types import SimpleNamespace
+    from app.workflows import linkedin_flows
+
+    calls = []
+
+    async def fetch(**kwargs):
+        calls.append(kwargs["keyword"])
+        await asyncio.sleep(0.01)
+        return {"cards": [], "quarantined_leases": []}
+
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_search_page_task", SimpleNamespace(fn=fetch))
+    result = await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+        query_targets=[{"function_code": "it", "keyword": str(i)} for i in range(7)],
+        session_factory=stage9_session_factory, listing_concurrency=5,
+        run_page_cap=2, max_pages=3, enforce_pacing=False,
+        sleep_fn=lambda _: None, sync_meilisearch=False,
+    )
+    assert len(calls) == result["pages_fetched"] == result["page_requests"] == 2
+
+
+async def test_resume_replays_only_unfinished_concurrent_targets_from_manual_event(
+    stage9_session_factory,
+):
+    from app.models.crawl_job import CrawlJobEvent
+    from app.workflows.listing_checkpoint import load_resume_state
+
+    factory = stage9_session_factory
+    job_id = uuid4()
+    with factory.begin() as db:
+        db.add(CrawlJob(
+            id=job_id, source_site="hkstp", request_payload={"crawl_phase": "listing"},
+            status="running", trigger_type="manual",
+        ))
+
+    calls = []
+    waiting = asyncio.Event()
+
+    class Connector(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            key = target["native_id"]
+            calls.append((key, page))
+            if key == "a":
+                waiting.set()
+                await asyncio.Event().wait()
+            if key == "b" and page == 2:
+                await waiting.wait()
+                raise SourceBlockedError("manual check", source_site="hkstp")
+            return ListingPageResult(
+                cards=[ListingCard(
+                    source_job_id=key, source_url=f"https://example.org/{key}", title="Test",
+                )], has_more=True,
+            )
+
+    args = dict(
+        source_site="hkstp", crawl_job_id=str(job_id), max_pages=3, run_page_cap=3,
+        concurrency=2, query_targets=[{"native_id": name} for name in ("a", "b", "c")],
+        session_factory=factory, enable_pacing=False, sync_meilisearch=False,
+    )
+    with pytest.raises(ManualActionRequiredError) as paused:
+        await asyncio.wait_for(generic_source_crawl_flow.fn(connector=Connector(), **args), timeout=5)
+    assert sorted(calls) == [("a", 1), ("b", 1), ("b", 2)]
+    resume = paused.value.resume_context
+    assert resume["listing_checkpoint"]["active"] == {"0": 1, "1": 2}
+    assert resume["listing_checkpoint"]["pages_completed"] == 1
+    # Old browser settings and query scope are never copied from event history.
+    resume.update(resume_strategy="reuse_open_browser", browser_profile_path="/old/profile", run_page_cap=600)
+    with factory.begin() as db:
+        db.add(CrawlJobEvent(
+            crawl_job_id=job_id, sequence_no=7, event_type="crawl.manual_action_required",
+            payload={"source_site": "hkstp", "crawl_phase": "listing",
+                     "manual_action": {"resume_context": resume}},
+        ))
+    state = {"manual_action_event_sequence": 7, "resume_strategy": "fresh_profile"}
+    assert load_resume_state(factory, job_id, state, "linkedin", "listing") == state
+    assert load_resume_state(factory, job_id, state, "hkstp", "detail") == state
+    assert load_resume_state(factory, uuid4(), state, "hkstp", "listing") == state
+    restored = load_resume_state(factory, job_id, state, "hkstp", "listing")
+    assert restored["resume_strategy"] == "fresh_profile"
+    assert "browser_profile_path" not in restored and "run_page_cap" not in restored
+
+    class Resume(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            calls.append((target["native_id"], page))
+            return ListingPageResult(cards=[], has_more=False)
+
+    calls.clear()
+    result = await generic_source_crawl_flow.fn(connector=Resume(), resume_context=state, **args)
+    assert sorted(calls) == [("a", 1), ("b", 2)]
+    assert result["pages_fetched"] == result["page_requests"] == 3
+    assert result["listings_staged"] == result["cards_seen"] == 1
+
+
+async def test_linkedin_resume_reads_exact_event_and_keeps_frozen_targets(
+    stage9_session_factory, monkeypatch
+):
+    from types import SimpleNamespace
+    from app.models.crawl_job import CrawlJobEvent
+    from app.workflows import linkedin_flows
+    from app.crawl_control.dispatch_plan_contracts import ExecutionResumeContextV1
+
+    factory = stage9_session_factory
+    job_id = uuid4()
+    with factory.begin() as db:
+        db.add(CrawlJob(
+            id=job_id, source_site="linkedin", request_payload={"crawl_phase": "listing"},
+            status="running", trigger_type="manual",
+        ))
+        for seq, index in ((2, 1), (4, 0)):
+            db.add(CrawlJobEvent(
+                crawl_job_id=job_id, sequence_no=seq, event_type="crawl.manual_action_required",
+                payload={"source_site": "linkedin", "crawl_phase": "listing",
+                         "manual_action": {"resume_context": {
+                             "target_index": index, "start_offset": 25,
+                             "function_code": "bad", "browser_profile_path": "/blocked",
+                         }}},
+            ))
+    calls = []
+
+    async def fetch(**kwargs):
+        calls.append((kwargs["keyword"], kwargs["start"], kwargs["use_live_browser"]))
+        assert kwargs["browser_profile_path"] != "/blocked"
+        return {"cards": []}
+
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_search_page_task", SimpleNamespace(fn=fetch))
+    result = await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+        query_targets=[{"function_code": "it", "keyword": name} for name in ("first", "second")],
+        session_factory=factory, listing_concurrency=1, max_pages=3, crawl_job_id=str(job_id),
+        resume_context=ExecutionResumeContextV1(
+            manual_action_event_sequence=2, requested_at=utc_now(), resume_strategy="fresh_profile",
+        ),
+        enforce_pacing=False, sync_meilisearch=False,
+    )
+    assert calls == [("second", 25, False)]
+    assert result["targets_run"] == result["pages_fetched"] == 1
+
+
+async def test_generic_resume_uses_only_distinct_verified_workers_including_gaps(
+    stage9_session_factory, recorded_browsers, monkeypatch,
+):
+    from app.manual_actions.live_browser_registry import LiveBrowserRegistry
+    from app.scraper import isolated_worker_pool
+
+    registry = LiveBrowserRegistry()
+    base = "/operator/robert-walters"
+    for index, status, port in [(1, "live", 9221), (2, "stale", 9222), (3, "live", 9223), (4, "live", 9223)]:
+        registry.register(
+            browser_channel="chromium",
+            browser_profile_path=base if index == 1 else f"{base}-w{index}",
+            blocked_url="https://www.robertwalters.com.hk/jobs.html",
+            debug_port=port, status=status,
+        )
+    monkeypatch.setattr(isolated_worker_pool, "get_live_browser_registry", lambda: registry)
+    result = await generic_source_crawl_flow.fn(
+        source_site="robert_walters", connector=_FakeAgencyConnector(), concurrency=4,
+        query_targets=[{"native_id": str(i)} for i in range(4)],
+        session_factory=stage9_session_factory, enable_pacing=False, sync_meilisearch=False,
+        resume_context={"resume_strategy": "reuse_open_browser", "browser_profile_path": base},
+    )
+    opened = [runner for event, runner in recorded_browsers if event == "open"]
+    assert result["targets_run"] == 4
+    assert sorted(runner.worker_index for runner in opened) == [1, 3]
+    assert {runner._resolve_profile_dir() for runner in opened} == {base, base + "-w3"}
+    assert all(runner.proxy_config is None for runner in opened)
+
+
+async def test_generic_dead_target_charges_one_page_even_after_manual_resume(stage9_session_factory):
+    calls = []
+
+    class Connector(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            key = target["native_id"]
+            calls.append(key)
+            if key == "dead":
+                request = httpx.Request("GET", "https://example.org/expired")
+                httpx.Response(404, request=request).raise_for_status()
+            if key == "blocked" and calls.count(key) == 1:
+                raise SourceBlockedError("manual check", source_site="hkstp")
+            return ListingPageResult(cards=[], has_more=False)
+
+    args = dict(
+        source_site="hkstp", max_pages=1, run_page_cap=2, concurrency=1, connector=Connector(),
+        query_targets=[{"native_id": key} for key in ("dead", "blocked", "extra")],
+        session_factory=stage9_session_factory, enable_pacing=False, sync_meilisearch=False,
+    )
+    with pytest.raises(ManualActionRequiredError) as paused:
+        await generic_source_crawl_flow.fn(**args)
+    state = paused.value.resume_context
+    assert state["listing_checkpoint"]["pages_skipped"] == 1
+    resumed = await generic_source_crawl_flow.fn(resume_context=state, **args)
+    assert calls == ["dead", "blocked", "blocked"]
+    assert resumed["pages_fetched"] == 1
+    assert resumed["page_requests"] == 2
+
+
+async def test_linkedin_replay_reuses_pending_rank_and_skips_settled_even_when_refreshing(
+    stage9_session_factory, monkeypatch,
+):
+    from types import SimpleNamespace
+    from app.workflows import linkedin_flows
+
+    factory = stage9_session_factory
+    job_id = uuid4()
+    pending_id = uuid4()
+    with factory.begin() as db:
+        db.add(CrawlJob(
+            id=job_id, source_site="linkedin", request_payload={"crawl_phase": "listing"},
+            status="running", trigger_type="manual",
+        ))
+        for key, rank, status in (("11", 2, "completed"), ("22", 8, "pending")):
+            db.add(CrawlJobListing(
+                id=pending_id if key == "22" else uuid4(), source_site="linkedin",
+                crawl_job_id=job_id, source_job_id=key, detail_status=status,
+                listing_page=1, listing_rank=rank, listing_payload={"original": True},
+                source_url=f"https://example.org/{key}",
+            ))
+    calls = []
+    ingested = []
+
+    async def search(**_kwargs):
+        # The page was reordered while verification was in progress.
+        return {"cards": [{"source_job_id": key} for key in ("33", "22", "11")]}
+
+    async def detail(source_job_id, **_kwargs):
+        calls.append(source_job_id)
+        return {"detail": {"source_job_id": source_job_id}}
+
+    def ingest(payload, *, listing_id, **_kwargs):
+        ingested.append((payload["source_job_id"], listing_id))
+        return {"action": "created", "job_id": str(uuid4())}
+
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_search_page_task", SimpleNamespace(fn=search))
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_job_detail_task", SimpleNamespace(fn=detail))
+    monkeypatch.setattr(linkedin_flows, "_ingest_and_queue_search", ingest)
+    result = await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+        query_targets=[{"function_code": "it"}], max_pages=1,
+        fetch_details=True, skip_existing=False, crawl_job_id=str(job_id),
+        resume_context={"target_index": 0, "start_offset": 0, "source_job_id": "22",
+                        "resume_strategy": "fresh_profile"},
+        session_factory=factory, enforce_pacing=False, sync_meilisearch=False,
+    )
+    assert calls == ["33", "22"]
+    assert ingested[1] == ("22", str(pending_id))
+    assert result["listings_staged"] == 3
+    with factory() as db:
+        rows = db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).all()
+        assert {row.source_job_id: row.listing_rank for row in rows} == {"11": 2, "22": 8, "33": 9}
+        assert db.get(CrawlJobListing, pending_id).listing_payload == {"original": True}
+
+
+async def test_linkedin_paused_at_budget_reports_limit_without_calling_transport(
+    stage9_session_factory, monkeypatch,
+):
+    from app.workflows import linkedin_flows
+    from app.workflows.listing_checkpoint import ListingCheckpoint
+
+    async def never_fetch(**kwargs):
+        pytest.fail("A settled run page cap cannot be reissued after resume")
+
+    checkpoint = ListingCheckpoint(next_target=1, pages_completed=1, active={0: 2}, cards_seen=5)
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_search_page_task", never_fetch)
+    result = await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+        query_targets=[{"function_code": "it", "keyword": "python"}],
+        session_factory=stage9_session_factory, max_pages=3, run_page_cap=1,
+        resume_context={"listing_checkpoint": checkpoint.snapshot()},
+        enforce_pacing=False, sync_meilisearch=False,
+    )
+    assert result["page_cap_reached"]
+    assert result["page_requests"] == result["pages_fetched"] == 1
+    assert result["targets_run"] == 0
+
+
+@pytest.mark.parametrize("durable", [False, True])
+async def test_generic_resume_preserves_target_duplicate_streak_across_pauses(stage9_session_factory, durable):
+    from app.models.crawl_job import CrawlJobEvent
+
+    factory = stage9_session_factory
+    calls = []
+    job_id = uuid4() if durable else None
+    if job_id:
+        with factory.begin() as db:
+            db.add(CrawlJob(
+                id=job_id, source_site="hkstp", request_payload={"crawl_phase": "listing"},
+                status="running", trigger_type="manual",
+            ))
+
+    class Connector(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            key = target["native_id"]
+            calls.append((key, page))
+            if key == "second" and page in {3, 4} and calls.count((key, page)) == 1:
+                raise SourceBlockedError("manual check", source_site="hkstp")
+            return ListingPageResult(
+                cards=[ListingCard(
+                    source_job_id="shared-id", source_url="https://example.org/shared", title="QA",
+                )],
+                has_more=True,
+            )
+
+    kwargs = dict(
+        source_site="hkstp", max_pages=10, run_page_cap=18, concurrency=1, connector=Connector(),
+        query_targets=[{"native_id": key} for key in ("first", "second")],
+        session_factory=factory, enable_pacing=False, sync_meilisearch=False,
+        crawl_job_id=str(job_id) if job_id else None,
+    )
+    state = None
+    sequences = []
+    for _ in range(2):
+        with pytest.raises(ManualActionRequiredError) as paused:
+            await generic_source_crawl_flow.fn(resume_context=state, **kwargs)
+        state = paused.value.resume_context
+        if job_id:
+            assert "shared-id" not in str(state)
+            sequences.append(state["listing_checkpoint"].get("generic_progress_sequence"))
+
+    result = await generic_source_crawl_flow.fn(resume_context=state, **kwargs)
+    assert [page for key, page in calls if key == "first"] == [1, 2, 3, 4]
+    assert [page for key, page in calls if key == "second"] == [1, 2, 3, 3, 4, 4]
+    assert result["pages_fetched"] == result["page_requests"] == result["cards_seen"] == 8
+    assert result["stalled_targets"] == ["hkstp:first", "hkstp:second"]
+    if job_id:
+        with factory() as db:
+            events = db.query(CrawlJobEvent).filter_by(
+                crawl_job_id=job_id, event_type="crawl.generic_listing_progress",
+            ).order_by(CrawlJobEvent.sequence_no).all()
+            assert sequences == [event.sequence_no for event in events]
+            assert [event.payload["trackers"]["1"]["stalls"] for event in events] == [1, 2]
+            assert db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).count() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["hkstp", "linkedin"])
+async def test_resumed_detail_summary_counts_both_sides_of_a_manual_pause(
+    source, stage9_session_factory, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from app.models.crawl_job import CrawlJobEvent
+    from app.repositories.crawl_job_repository import CrawlJobRepository
+    from app.scraper.access_block import PublicAccessEvidence
+    from app.services.crawl_snapshots.snapshot_metrics import extract_snapshot_metrics
+    from app.workflows import crawl_flows, linkedin_flows
+
+    owner, batch = uuid4(), uuid4()
+    ids = [uuid4(), uuid4()]
+    blocked = True
+    with stage9_session_factory.begin() as db:
+        for job_id, phase, state in [(owner, "detail", "running"), (batch, "listing", "completed")]:
+            db.add(CrawlJob(
+                id=job_id, source_site=source, status=state, trigger_type="manual",
+                request_payload={"crawl_phase": phase},
+            ))
+        for index, identity in enumerate(ids):
+            key = str(100 + index)
+            db.add(CrawlJobListing(
+                id=identity, crawl_job_id=batch, source_site=source, source_job_id=key,
+                source_url=f"https://example.test/{key}", detail_status="running",
+                last_detail_crawl_job_id=owner,
+                listing_payload={
+                    "source_job_id": key, "title": f"Engineer {key}", "company_name": "QA Company",
+                    "source_url": f"https://example.test/{key}", "has_full_detail": True,
+                    "description": "Design and maintain services", "country_code": "HK",
+                },
+            ))
+
+    class Connector(_FakeFeedHydratedConnector):
+        def hydrate_detail_from_listing(self, payload):
+            if blocked and payload["source_job_id"] == "101":
+                return None
+            return super().hydrate_detail_from_listing(payload)
+
+        async def fetch_job_detail(self, client, card, **kwargs):
+            raise SourceBlockedError("Review needed", source_site=source, classification="waf_challenge")
+
+    async def linkedin_fetch(source_job_id, **kwargs):
+        if blocked and source_job_id == "101":
+            raise linkedin_flows.LinkedInAccessBlockedError(
+                PublicAccessEvidence("waf_challenge", 403, None, "Review needed"), attempts=1,
+            )
+        return {"detail": {
+            **kwargs["listing_card"], "company_slug": "qa-company", "location": "Hong Kong",
+        }}
+
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_job_detail_task", SimpleNamespace(fn=linkedin_fetch))
+    plan = SimpleNamespace(
+        source_site=source, crawl_job_id=owner, complete_run_cap=2, snapshot_cutoff_at=utc_now(),
+        targets=tuple(SimpleNamespace(listing_ids=(identity,)) for identity in ids),
+    )
+
+    async def run():
+        kwargs = dict(
+            crawl_job_id=str(owner), crawl_phase="detail", session_factory=stage9_session_factory,
+            detail_runtime_plan=plan, sync_meilisearch=False,
+            resume_context=None if blocked else {"resume_strategy": "fresh_profile"},
+        )
+        if source == "linkedin":
+            return await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+                **kwargs, detail_concurrency=1, enforce_pacing=False,
+            )
+        return await generic_source_crawl_flow.fn(
+            **kwargs, source_site=source, connector=Connector(), concurrency=1, enable_pacing=False,
+        )
+
+    with pytest.raises(ManualActionRequiredError):
+        await run()
+    with stage9_session_factory() as db:
+        paused = db.get(CrawlJob, owner)
+        assert paused.metrics["ingest_jobs_created"] == 1
+        assert paused.metrics["detail_run_manual_action_required"] == 1
+        assert paused.metrics["detail_run_completed"] == 1
+        progress = extract_snapshot_metrics(
+            crawl_job=paused, event_payload={}, listing_completed_payload={},
+            request_payload=paused.request_payload, events=[],
+        )
+        assert progress["jobs_saved"] == 1 and progress["detail_snapshot_remaining_count"] == 1
+        assert db.get(CrawlJobListing, ids[0]).detail_status == "completed"
+        assert db.get(CrawlJobListing, ids[1]).detail_status == "manual_action_required"
+
+    blocked = False
+    result = await run()
+    assert result["cards_seen"] == 1
+    assert result["detail_snapshot_fetched_count"] == 2
+    assert result["detail_snapshot_remaining_count"] == 0
+    metrics = crawl_flows._build_generic_source_metrics(result)
+    if source == "linkedin":
+        metrics = crawl_flows._build_linkedin_metrics(result)
+    with stage9_session_factory() as db:
+        CrawlJobRepository().record_runtime_event(
+            db, crawl_job_id=owner, status="completed", event_type="crawl.completed",
+            payload={"crawl_phase": "detail", **metrics}, metrics=metrics,
+        )
+        stored = db.get(CrawlJob, owner)
+        completed = db.query(CrawlJobEvent).filter_by(crawl_job_id=owner, event_type="crawl.completed").one()
+        assert stored.metrics["ingest_jobs_created"] == 2
+        for summary in (result, completed.payload, stored.metrics):
+            assert summary["jobs_created"] == 2
+            assert summary["detail_run_completed"] == 2
+            assert summary["detail_run_manual_action_required"] == 0
+        visible = extract_snapshot_metrics(
+            crawl_job=stored, event_payload=completed.payload, listing_completed_payload={},
+            request_payload=stored.request_payload, events=[],
+        )
+        assert visible["jobs_saved"] == 2 and visible["detail_run_completed"] == 2
+
+
+@pytest.mark.parametrize("status", [429, 503])
+async def test_server_wait_survives_manual_pause_and_expired_time_is_not_repeated(
+    stage9_session_factory, monkeypatch, status,
+):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from app.scraper import retry_after
+
+    clock = [0.0]
+    sent, waits = [], []
+
+    class FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 1, tzinfo=UTC) + timedelta(seconds=clock[0])
+
+    async def sleep(delay):
+        waits.append(delay)
+        clock[0] += delay
+
+    def respond(request):
+        sent.append((request.url.path, clock[0]))
+        if len(sent) == 1:
+            return httpx.Response(
+                status, text="service unavailable " * 2000, headers={"Retry-After": "90"},
+            )
+        return httpx.Response(200, text="ready")
+
+    class Connector(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            await self.get_html(client, "https://example.org/" + target["native_id"])
+            return ListingPageResult(cards=[], has_more=False)
+
+    monkeypatch.setattr(retry_after, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(retry_after, "datetime", FakeDateTime)
+    monkeypatch.setattr(retry_after, "asyncio", SimpleNamespace(sleep=sleep))
+    args = dict(
+        source_site="hkstp", max_pages=1, run_page_cap=2, connector=Connector(),
+        query_targets=[{"native_id": key} for key in ("first", "last")],
+        session_factory=stage9_session_factory, enable_pacing=False, sync_meilisearch=False,
+        client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+    )
+    with pytest.raises(ManualActionRequiredError) as paused:
+        await generic_source_crawl_flow.fn(**args)
+    state = paused.value.resume_context
+    assert state["retry_after_utc"] == paused.value.evidence["retry_after_utc"]
+    assert state["retry_after_utc"] == "2026-12-01T00:01:30+00:00"
+    clock[0] = 60.0
+    result = await generic_source_crawl_flow.fn(**args, resume_context=state)
+    assert sent == [("/first", 0.0), ("/first", 90.0), ("/last", 90.0)]
+    assert waits == [30.0]
+    assert result["pages_fetched"] == 2
+
+
+async def test_long_retry_wait_keeps_pause_without_opening_new_transport(stage9_session_factory):
+    args = dict(
+        source_site="hkstp", max_pages=1, connector=_FakeFeedHydratedConnector(),
+        query_targets=[{"native_id": "limit"}], session_factory=stage9_session_factory,
+        enable_pacing=False, sync_meilisearch=False,
+        client_factory=lambda: pytest.fail("An excessive wait must not open a new client"),
+    )
+    deadline = "2999-01-01T00:00:00+00:00"
+    with pytest.raises(ManualActionRequiredError, match="over one hour") as paused:
+        await generic_source_crawl_flow.fn(**args, resume_context={"retry_after_utc": deadline})
+    state = paused.value.resume_context
+    assert state["retry_after_utc"].startswith("2999-01-01")
+    assert state["listing_checkpoint"]["pages_completed"] == 0

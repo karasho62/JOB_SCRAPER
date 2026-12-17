@@ -616,8 +616,8 @@ async def test_jobsdb_listing_summary_counts_historical_skips(
             )
 
     class Runtime(_Runtime):
-        def stage_listing_batch(self, **_kwargs):
-            return ListingBatchPersistResult(
+        def stage_listing_batch(self, *, page_event, **_kwargs):
+            result = ListingBatchPersistResult(
                 rows_created=1,
                 created_source_job_ids=("new",),
                 preexisting_staged_source_job_ids=(),
@@ -627,6 +627,8 @@ async def test_jobsdb_listing_summary_counts_historical_skips(
                 skipped_existing=1,
                 raw_job_ids_seen=2,
             )
+            self.write_progress_event(event_type="crawl.page_processed", payload=page_event(result))
+            return result
 
     monkeypatch.setattr(jobsdb_crawl, "CategoryListScraper", JobsdbScraper)
     runtime = Runtime()
@@ -1863,3 +1865,54 @@ async def test_offertoday_recovery_segments_only_frozen_complete_run_membership(
     assert runtime.completed[0]["metrics"][
         "detail_live_future_eligible_count"
     ] == 1
+
+
+def test_resumed_listing_cap_is_shared_across_request_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    plan = _runtime_plan("jobsdb", ("jobsdb:1200",), page_depth=10)
+    budget = plan.new_request_budget()
+    budget.restore(7)
+
+    def reserve(_index):
+        try:
+            return budget.claim()
+        except ListingRunPageCapExceededError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        admitted = list(workers.map(reserve, range(24)))
+    assert sorted(value for value in admitted if value is not None) == [8, 9, 10]
+    assert budget.requested_pages == 10
+    with pytest.raises(ValueError):
+        budget.restore(0)
+    with pytest.raises(ListingRunPageCapExceededError):
+        plan.new_request_budget().restore(11)
+
+
+def test_listing_settings_use_one_legacy_read_and_no_reads_for_frozen_values(monkeypatch):
+    from app.services.detail_pacing import resolve_listing_worker_settings
+    from app.services.scraper_pacing_settings_service import ResolvedDetailPacing, ScraperPacingSettingsService
+
+    reads, closes = [], []
+    live = ResolvedDetailPacing(1.5, 2.0, 5, 6.0, concurrency=4)
+    frozen = ResolvedDetailPacing(2.0, 2.5, 8, 10.0, concurrency=3)
+
+    def resolve(self, source):
+        reads.append(source)
+        return live
+
+    monkeypatch.setattr(ScraperPacingSettingsService, "resolve_listing", resolve)
+
+    def settings(pacing, concurrency):
+        return resolve_listing_worker_settings(
+            "offertoday", pacing_payload=pacing, concurrency=concurrency,
+            crawl_job_id="synthetic", session_factory=lambda: SimpleNamespace(close=lambda: closes.append(1)),
+        )
+
+    assert settings(frozen.to_payload(), 3) == (frozen.to_payload(), 3)
+    assert not reads and not closes
+    assert settings(None, None) == (live.to_payload(), 4)
+    assert settings(frozen.to_payload(), None) == (frozen.to_payload(), 4)
+    assert settings(None, 3) == (live.to_payload(), 3)
+    assert reads == ["offertoday"] * 3 and len(closes) == 3

@@ -127,6 +127,30 @@ def test_manual_create_detail_and_edit_never_invent_an_original_source_url(clien
     assert updated.json()["original_job_url"] is None
 
 
+def test_manual_write_sync_holds_no_post_commit_reads(client, database, monkeypatch):
+    engine = database.kw["bind"]
+    database.configure(expire_on_commit=True)
+    observed = []
+
+    def sync(db, key):
+        observed.append((str(key), db.in_transaction(), engine.pool.checkedout()))
+        return True
+
+    monkeypatch.setattr("app.api.jobs_routes.manual.sync_job_id_best_effort", sync)
+    created = _create(client)
+    response = client.patch(
+        f"/api/jobs/manual/{created['id']}",
+        json=_command(
+            company={"mode": "existing", "company_id": created["company_id"]},
+            title="Updated Job",
+        ),
+        headers={"Idempotency-Key": "manual-edit-free-connection"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["title"] == "Updated Job"
+    assert observed == [(created["id"], False, 0)] * 2
+
+
 def test_manual_entry_can_be_filtered_counted_and_exported(client, database):
     created = _create(client)
     with database() as db:

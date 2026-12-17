@@ -46,9 +46,11 @@ from app.scraper.ctgoodjobs.merge import merge_ctgoodjobs_job  # noqa: E402
 from app.scraper.ctgoodjobs.page_state import CTGoodJobsTerminalUnavailableError  # noqa: E402
 from app.scraper.ctgoodjobs_browser_page_scraper import CTGoodJobsBrowserPageScraper  # noqa: E402
 from app.scraper.log_events import build_scrape_log_event  # noqa: E402
+from app.utils.async_work import await_owned  # noqa: E402
 from app.scraper.isolated_worker_pool import (  # noqa: E402
     CoordinatorCancellationToken,
     IsolatedWorkerPoolCoordinator,
+    run_worker_io,
     WorkerPoolStopped,
     clamp_worker_count,
     derive_worker_task_id,
@@ -71,15 +73,18 @@ from app.search.meilisearch_service import (  # noqa: E402
 from app.services.crawl_job_cancellation_service import (  # noqa: E402
     CrawlJobCancellationService,
 )
-from app.services.crawl_job_runtime import CrawlJobRuntime  # noqa: E402
+from app.repositories.crawl_job_listing_repository import ListingIdentityMismatch  # noqa: E402
+from app.services.crawl_job_runtime import CrawlJobRuntime, DetailPublication  # noqa: E402
 from app.services.crawl_cancellation_token import (  # noqa: E402
     CrawlCancellationRequested,
     CrawlCancellationToken,
     resolve_cancellation_token,
 )
+from app.services.crawl_runtime.listing_pages import ListingPageProgress  # noqa: E402
 from app.services.detail_pacing import (  # noqa: E402
     build_detail_pacing_controller,
     build_listing_pacing_controller,
+    resolve_listing_worker_settings,
 )
 from app.sources.contracts import build_ctgoodjobs_canonical_job  # noqa: E402
 from app.source_classifications.runtime import load_source_scope_query_plan  # noqa: E402
@@ -183,6 +188,9 @@ def _apply_listing_runtime_plan(
     args.listing_runtime_plan = runtime_plan
     if runtime_plan is None:
         return
+    if getattr(runtime_plan, "listing_pacing", None) is not None:
+        args.listing_pacing = dict(runtime_plan.listing_pacing)
+        args.listing_concurrency = runtime_plan.listing_concurrency or 1
     args.category_ids = [target.classification_id for target in runtime_plan.targets]
     args.max_pages = runtime_plan.page_depth
     args.crawl_mode = runtime_plan.crawl_mode
@@ -473,7 +481,8 @@ def _validate_ctgoodjobs_storage_contract(
     if not isinstance(location, str) or len(location) <= 255:
         return
 
-    columns = inspect_database(db.get_bind()).get_columns("jobs")
+    bind = db.connection() if hasattr(db, "connection") else db.get_bind()
+    columns = inspect_database(bind).get_columns("jobs")
     location_column = next(
         (column for column in columns if column.get("name") == "location"),
         None,
@@ -498,8 +507,23 @@ async def _persist_ctgoodjobs_job(
     *,
     canonical_job: dict[str, Any],
     sync_meilisearch: bool = True,
+    publication: DetailPublication | None = None,
 ):
-    db = SessionLocal()
+    return await run_worker_io(
+        _persist_ctgoodjobs_job_sync,
+        canonical_job=canonical_job,
+        sync_meilisearch=sync_meilisearch,
+        publication=publication,
+    )
+
+
+def _persist_ctgoodjobs_job_sync(
+    *,
+    canonical_job: dict[str, Any],
+    sync_meilisearch: bool = True,
+    publication: DetailPublication | None = None,
+):
+    db = publication.runtime.session_factory() if publication is not None else SessionLocal()
     try:
         ingest_service = JobIngestService()
         company_repository = CompanyRepository()
@@ -524,11 +548,19 @@ async def _persist_ctgoodjobs_job(
                     auto_commit=False,
                 )
                 ingest_service.project_source_attributes(db, saved_job, canonical_job)
+                saved_id = saved_job.id
+                if publication is not None:
+                    publication.complete(
+                        db, saved_id, published_identity=(saved_job.source_site, saved_job.source_job_id),
+                    )
                 db.commit()
             if sync_meilisearch:
-                sync_job_id_best_effort(db, saved_job.id)
-            return saved_job.id
-        except InvalidIngestPayloadError:
+                sync_job_id_best_effort(db, saved_id)
+            return saved_id
+        except ListingIdentityMismatch as exc:
+            db.rollback()
+            raise InvalidIngestPayloadError("listing_identity_mismatch", str(exc)) from exc
+        except (InvalidIngestPayloadError, CrawlCancellationRequested):
             db.rollback()
             raise
         except Exception as exc:
@@ -537,28 +569,6 @@ async def _persist_ctgoodjobs_job(
                 source_site=CTGOODJOBS_SOURCE_SITE,
                 source_job_id=str(canonical_job.get("source_job_id") or "unknown"),
             ) from exc
-    finally:
-        db.close()
-
-
-def _resolve_ctgoodjobs_listing_concurrency(args) -> int:
-    override = getattr(args, "listing_concurrency", None)
-    if override is not None:
-        return clamp_worker_count(override, default=1)
-    if not getattr(args, "crawl_job_id", None):
-        return 1
-    db = SessionLocal()
-    try:
-        from app.services.scraper_pacing_settings_service import (
-            ScraperPacingSettingsService,
-        )
-
-        return ScraperPacingSettingsService(db).resolve_concurrency(
-            CTGOODJOBS_SOURCE_SITE,
-            phase="listing",
-        )
-    except Exception:  # noqa: BLE001
-        return 1
     finally:
         db.close()
 
@@ -595,6 +605,7 @@ def _build_ctgoodjobs_worker_scraper(
     listing_pacing_ctrl = (
         build_listing_pacing_controller(
             source_site=CTGOODJOBS_SOURCE_SITE,
+            pacing_payload=getattr(args, "listing_pacing", None),
             cancellation_owner=cancellation_token,
         )
         if include_listing_pacing
@@ -626,7 +637,7 @@ async def _run_listing_phase_impl(
         None,
     )
     category_lookup = (
-        _categories_by_id()
+        await run_worker_io(_categories_by_id)
         if runtime_plan is None
         else _categories_by_id(runtime_plan)
     )
@@ -635,6 +646,18 @@ async def _run_listing_phase_impl(
         if runtime_plan is not None
         else None
     )
+
+    progress = ListingPageProgress(CTGOODJOBS_SOURCE_SITE, totals=totals)
+    depth = int(args.max_pages)
+    if getattr(args, "is_resume", False):
+        await run_worker_io(
+            progress.restore, crawl_runtime, crawl_job_id=args.crawl_job_id,
+            categories=args.category_ids, depth=depth, budget=request_budget,
+        )
+    pending_categories = [
+        key for key in dict.fromkeys(args.category_ids)
+        if progress.pending_start(key, depth) is not None
+    ]
 
     async def _scrape_one_category(
         category_id: str,
@@ -657,7 +680,10 @@ async def _run_listing_phase_impl(
                 worker_index=worker_index,
             )
         )
-        for page_number in range(1, int(args.max_pages) + 1):
+        key = category.source_classification_id
+        for page_number in range(1, min(depth, progress.end_pages.get(key, depth)) + 1):
+            if page_number in progress.completed.get(key, ()):
+                continue
             url = category_page_url(category.url, page=page_number)
             current_page_context.update(
                 {
@@ -681,7 +707,7 @@ async def _run_listing_phase_impl(
                     worker_index=worker_index,
                 )
             )
-            active_token.raise_if_cancelled()
+            await run_worker_io(active_token.raise_if_cancelled)
             if request_budget is not None:
                 request_budget.claim()
             html = await active_scraper.fetch_page_html(
@@ -723,17 +749,12 @@ async def _run_listing_phase_impl(
                     }
                 )
 
-            batch_result = crawl_runtime.stage_listing_batch(
-                crawl_job_id=args.crawl_job_id,
-                source_site=CTGOODJOBS_SOURCE_SITE,
-                payloads=page_payloads,
-                skip_existing=args.skip_existing,
+            batch_result = await progress.stage(
+                crawl_runtime, crawl_job_id=args.crawl_job_id,
+                category_id=key, page=page_number, total_pages=depth,
+                category_finished=runtime_plan is not None and not job_ids,
+                payloads=page_payloads, skip_existing=args.skip_existing,
             )
-            totals["pages_processed"] += 1
-            totals["job_ids_collected"] += int(batch_result.job_ids_seen)
-            totals["raw_job_ids_collected"] += int(batch_result.raw_job_ids_seen)
-            totals["listings_staged"] += int(batch_result.rows_staged)
-            totals["jobs_skipped_existing"] += int(batch_result.skipped_existing)
             logger.info(
                 build_scrape_log_event(
                     "SCRAPE_LISTING_BATCH_STAGED",
@@ -759,38 +780,23 @@ async def _run_listing_phase_impl(
                     cumulative_skipped=totals["jobs_skipped_existing"],
                 )
             )
-            crawl_runtime.write_progress_event(
-                crawl_job_id=args.crawl_job_id,
-                event_type="crawl.page_processed",
-                emitted_by="ctgoodjobs-crawl",
-                payload={
-                    "phase": 1,
-                    "category_id": category.source_classification_id,
-                    "current_page": page_number,
-                    "total_pages": int(args.max_pages),
-                    "job_ids_collected": totals["job_ids_collected"],
-                    "raw_job_ids_collected": totals["raw_job_ids_collected"],
-                    "listings_staged": totals["listings_staged"],
-                    "jobs_skipped_existing": totals["jobs_skipped_existing"],
-                },
-            )
             if runtime_plan is not None and not job_ids:
                 break
 
     requested_listing_concurrency = (
-        _resolve_ctgoodjobs_listing_concurrency(args)
+        clamp_worker_count(getattr(args, "listing_concurrency", None), default=1)
         if isinstance(browser_scraper, CTGoodJobsBrowserPageScraper)
         else 1
     )
     effective_listing_concurrency = (
-        min(requested_listing_concurrency, len(args.category_ids))
-        if len(args.category_ids) > 1
+        min(requested_listing_concurrency, len(pending_categories))
+        if len(pending_categories) > 1
         else 1
     )
     args._effective_listing_concurrency = effective_listing_concurrency
 
     if effective_listing_concurrency <= 1:
-        for category_id in args.category_ids:
+        for category_id in pending_categories:
             await _scrape_one_category(
                 category_id,
                 active_scraper=browser_scraper,
@@ -806,7 +812,8 @@ async def _run_listing_phase_impl(
                     settings.jobsdb_headed_browser_user_data_dir,
                 )
             )
-            live_profiles = discover_reusable_worker_profiles(
+            live_profiles = await run_worker_io(
+                discover_reusable_worker_profiles,
                 base_profile,
                 requested_workers=effective_listing_concurrency,
             )
@@ -824,11 +831,11 @@ async def _run_listing_phase_impl(
             "Starting isolated CTGoodJobs listing worker pool crawl_job_id=%s workers=%s categories=%s",
             args.crawl_job_id,
             len(worker_slots),
-            len(args.category_ids),
+            len(pending_categories),
         )
         coordinator = IsolatedWorkerPoolCoordinator()
         category_queue: asyncio.Queue[str] = asyncio.Queue()
-        for cat_id in args.category_ids:
+        for cat_id in pending_categories:
             category_queue.put_nowait(cat_id)
 
         async def _ct_listing_worker(
@@ -874,7 +881,8 @@ async def _run_listing_phase_impl(
                             coordinator=coordinator,
                             stop_waiting_if=category_queue.empty,
                         ),
-                        _build_ctgoodjobs_worker_scraper(
+                        await run_worker_io(
+                            _build_ctgoodjobs_worker_scraper,
                             args,
                             worker_index=worker_idx,
                             override_profile_path=override_profile,
@@ -907,12 +915,7 @@ async def _run_listing_phase_impl(
                 coordinator.signal_error(exc)
                 return
 
-        await asyncio.gather(
-            *(
-                _ct_listing_worker(idx, override_profile)
-                for idx, override_profile in worker_slots
-            )
-        )
+        await coordinator.run_slots(_ct_listing_worker, worker_slots)
         if coordinator.cancelled:
             raise CrawlCancellationRequested()
         if coordinator.first_manual_action is not None:
@@ -920,7 +923,8 @@ async def _run_listing_phase_impl(
         if coordinator.first_unexpected_error is not None:
             raise coordinator.first_unexpected_error
 
-    crawl_runtime.write_progress_event(
+    await run_worker_io(
+        crawl_runtime.write_progress_event,
         crawl_job_id=args.crawl_job_id,
         event_type="listing_completed",
         emitted_by="ctgoodjobs-crawl",
@@ -1045,7 +1049,8 @@ async def _run_detail_phase(
     cancellation_token = resolve_cancellation_token(args)
     phase_started_at = time.perf_counter()
     try:
-        detail_targets = crawl_runtime.load_detail_targets(
+        detail_targets = await run_worker_io(
+            crawl_runtime.load_detail_targets,
             source_site=CTGOODJOBS_SOURCE_SITE,
             request_payload=_build_detail_request_payload(
                 args,
@@ -1139,8 +1144,9 @@ async def _run_detail_phase(
             )
         )
 
-    def record_failure(*, exc: Exception, index: int, target, item_started_at: float) -> None:
-        crawl_runtime.mark_detail_failed(
+    async def record_failure(*, exc: Exception, index: int, target, item_started_at: float) -> None:
+        await run_worker_io(
+            crawl_runtime.mark_detail_failed,
             listing_ids=_detail_target_listing_ids(target),
             detail_crawl_job_id=args.crawl_job_id,
             error_message=str(exc),
@@ -1175,14 +1181,15 @@ async def _run_detail_phase(
             )
         )
 
-    def pause_for_manual_action(
+    async def pause_for_manual_action(
         *,
         exc: ManualActionRequiredError,
         index: int,
         target,
         item_started_at: float,
     ) -> dict[str, int]:
-        crawl_runtime.mark_detail_manual_action_required(
+        await run_worker_io(
+            crawl_runtime.mark_detail_manual_action_required,
             listing_ids=_detail_target_listing_ids(target),
             detail_crawl_job_id=args.crawl_job_id,
             error_message=exc.message,
@@ -1219,7 +1226,8 @@ async def _run_detail_phase(
                 cumulative_saved=counts["completed"],
             )
         )
-        crawl_runtime.mark_manual_action_required(
+        await run_worker_io(
+            crawl_runtime.mark_manual_action_required,
             crawl_job_id=args.crawl_job_id,
             source_site=CTGOODJOBS_SOURCE_SITE,
             request_payload=_build_detail_request_payload(
@@ -1276,7 +1284,7 @@ async def _run_detail_phase(
         worker_index: int = 1,
     ) -> tuple[str, ManualActionRequiredError | None, float]:
         nonlocal last_content_anomaly_reason, progress_counter
-        active_token.raise_if_cancelled()
+        await run_worker_io(active_token.raise_if_cancelled)
         item_started_at = time.perf_counter()
         logger.info(
             build_scrape_log_event(
@@ -1294,7 +1302,8 @@ async def _run_detail_phase(
             )
         )
         listing_ids = _detail_target_listing_ids(target)
-        crawl_runtime.mark_detail_running(
+        await run_worker_io(
+            crawl_runtime.mark_detail_running,
             listing_ids=listing_ids,
             detail_crawl_job_id=args.crawl_job_id,
         )
@@ -1321,7 +1330,7 @@ async def _run_detail_phase(
                     ),
                     url=str(target.get("source_url") or ""),
                 )
-            active_token.raise_if_cancelled()
+            await run_worker_io(active_token.raise_if_cancelled)
             html = await active_scraper.fetch_page_html(
                 target["source_url"],
                 stage="detail_page",
@@ -1329,14 +1338,16 @@ async def _run_detail_phase(
             )
         except WorkerPoolStopped:
             if hasattr(crawl_runtime, "revert_detail_running_to_pending"):
-                crawl_runtime.revert_detail_running_to_pending(
+                await run_worker_io(
+                    crawl_runtime.revert_detail_running_to_pending,
                     listing_ids=listing_ids,
                     detail_crawl_job_id=args.crawl_job_id,
                 )
             raise
         except CrawlCancellationRequested:
             if hasattr(crawl_runtime, "revert_detail_running_to_pending"):
-                crawl_runtime.revert_detail_running_to_pending(
+                await run_worker_io(
+                    crawl_runtime.revert_detail_running_to_pending,
                     listing_ids=listing_ids,
                     detail_crawl_job_id=args.crawl_job_id,
                 )
@@ -1345,7 +1356,8 @@ async def _run_detail_phase(
             return ("manual_action", exc, item_started_at)
         except CTGoodJobsTerminalUnavailableError as exc:
             last_content_anomaly_reason = None
-            crawl_runtime.mark_detail_terminal_unavailable(
+            await run_worker_io(
+                crawl_runtime.mark_detail_terminal_unavailable,
                 listing_ids=listing_ids,
                 detail_crawl_job_id=args.crawl_job_id,
                 error_message=str(exc),
@@ -1384,7 +1396,7 @@ async def _run_detail_phase(
             )
         except Exception as exc:
             last_content_anomaly_reason = None
-            record_failure(
+            await record_failure(
                 exc=exc,
                 index=index,
                 target=target,
@@ -1411,17 +1423,20 @@ async def _run_detail_phase(
                     detail_job=detail_job,
                 )
                 canonical = build_ctgoodjobs_canonical_job(merged).to_dict()
-                saved_job_id = await _persist_ctgoodjobs_job(
-                    canonical_job=canonical,
-                    sync_meilisearch=False,
-                )
-                await asyncio.to_thread(meilisearch_sync_buffer.add, saved_job_id)
-                crawl_runtime.mark_detail_completed(
-                    listing_ids=listing_ids,
-                    detail_crawl_job_id=args.crawl_job_id,
-                    detail_payload=canonical["raw_data"],
-                    published_job_id=saved_job_id,
-                )
+
+                async def save_and_complete():
+                    saved_job_id = await _persist_ctgoodjobs_job(
+                        canonical_job=canonical,
+                        sync_meilisearch=False,
+                        publication=DetailPublication(
+                            runtime=crawl_runtime, listing_ids=listing_ids,
+                            detail_crawl_job_id=args.crawl_job_id, detail_payload=canonical["raw_data"],
+                        ),
+                    )
+                    await run_worker_io(meilisearch_sync_buffer.add, saved_job_id)
+                    return saved_job_id
+
+                saved_job_id = await await_owned(asyncio.create_task(save_and_complete()))
                 counts["completed"] += 1
                 last_content_anomaly_reason = None
                 logger.info(
@@ -1450,6 +1465,8 @@ async def _run_detail_phase(
                         cumulative_saved=counts["completed"],
                     )
                 )
+            except CrawlCancellationRequested:
+                raise
             except InvalidIngestPayloadError as exc:
                 if (
                     exc.reason in CONTENT_ANOMALY_REASONS
@@ -1467,7 +1484,7 @@ async def _run_detail_phase(
                 last_content_anomaly_reason = (
                     exc.reason if exc.reason in CONTENT_ANOMALY_REASONS else None
                 )
-                record_failure(
+                await record_failure(
                     exc=exc,
                     index=index,
                     target=target,
@@ -1475,7 +1492,7 @@ async def _run_detail_phase(
                 )
             except DetailPersistenceError as exc:
                 last_content_anomaly_reason = None
-                record_failure(
+                await record_failure(
                     exc=exc,
                     index=index,
                     target=target,
@@ -1484,7 +1501,7 @@ async def _run_detail_phase(
                 raise
             except Exception as exc:
                 last_content_anomaly_reason = None
-                record_failure(
+                await record_failure(
                     exc=exc,
                     index=index,
                     target=target,
@@ -1493,7 +1510,8 @@ async def _run_detail_phase(
                 raise
 
         progress_counter += 1
-        crawl_runtime.write_progress_event(
+        await run_worker_io(
+            crawl_runtime.write_progress_event,
             crawl_job_id=args.crawl_job_id,
             event_type="crawl.detail_progress",
             emitted_by="ctgoodjobs-crawl",
@@ -1533,7 +1551,7 @@ async def _run_detail_phase(
                     worker_index=1,
                 )
                 if status == "manual_action" and manual_exc is not None:
-                    return pause_for_manual_action(
+                    return await pause_for_manual_action(
                         exc=manual_exc,
                         index=index,
                         target=target,
@@ -1548,7 +1566,8 @@ async def _run_detail_phase(
                         settings.jobsdb_headed_browser_user_data_dir,
                     )
                 )
-                live_profiles = discover_reusable_worker_profiles(
+                live_profiles = await run_worker_io(
+                    discover_reusable_worker_profiles,
                     base_profile,
                     requested_workers=effective_detail_concurrency,
                 )
@@ -1636,7 +1655,8 @@ async def _run_detail_phase(
                                 coordinator=coordinator,
                                 stop_waiting_if=work_queue.empty,
                             ),
-                            _build_ctgoodjobs_worker_scraper(
+                            await run_worker_io(
+                                _build_ctgoodjobs_worker_scraper,
                                 args,
                                 worker_index=worker_idx,
                                 override_profile_path=override_profile,
@@ -1682,16 +1702,11 @@ async def _run_detail_phase(
                     coordinator.signal_error(exc)
                     return
 
-            await asyncio.gather(
-                *(
-                    _ct_detail_worker(idx, override_profile)
-                    for idx, override_profile in worker_slots
-                )
-            )
+            await coordinator.run_slots(_ct_detail_worker, worker_slots)
             if coordinator.cancelled:
                 raise CrawlCancellationRequested()
             if first_manual_pause_context:
-                return pause_for_manual_action(**first_manual_pause_context)
+                return await pause_for_manual_action(**first_manual_pause_context)
             if coordinator.first_manual_action is not None:
                 raise coordinator.first_manual_action
             if coordinator.first_unexpected_error is not None:
@@ -1700,7 +1715,7 @@ async def _run_detail_phase(
         log_detail_done("completed")
         return counts
     finally:
-        await asyncio.to_thread(meilisearch_sync_buffer.flush)
+        await run_worker_io(meilisearch_sync_buffer.flush)
 
 
 def _acknowledge_cancelled_best_effort(args) -> None:
@@ -1710,7 +1725,10 @@ def _acknowledge_cancelled_best_effort(args) -> None:
     try:
         CrawlJobCancellationService().acknowledge_cancelled(
             crawl_job_id=crawl_job_id,
-            execution_generation=getattr(args, "execution_generation", None) or None,
+            execution_generation=(
+                getattr(getattr(args, "cancellation_token", None), "execution_generation", None)
+                or getattr(args, "execution_generation", None) or None
+            ),
             emitted_by="ctgoodjobs-crawl",
         )
     except Exception:
@@ -1727,7 +1745,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
     args.detail_statuses = _parse_detail_statuses(args.detail_statuses)
     requested_crawl_job_id = str(args.crawl_job_id or "").strip()
     args.crawl_job_id = requested_crawl_job_id or str(uuid4())
-    startup = _load_runtime_input(
+    startup = await run_worker_io(
+        _load_runtime_input,
         args.crawl_job_id,
         allow_missing=not requested_crawl_job_id,
     )
@@ -1761,9 +1780,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
     crawl_runtime = CrawlJobRuntime()
     try:
-        args.cancellation_token.raise_if_cancelled()
+        await run_worker_io(args.cancellation_token.raise_if_cancelled)
     except CrawlCancellationRequested:
-        _acknowledge_cancelled_best_effort(args)
+        await run_worker_io(_acknowledge_cancelled_best_effort, args)
         logger.info(
             build_scrape_log_event(
                 "SCRAPE_EXECUTOR_CANCELLED",
@@ -1774,7 +1793,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         return 0
-    crawl_runtime.mark_started(
+    await run_worker_io(
+        crawl_runtime.mark_started,
         crawl_job_id=args.crawl_job_id,
         source_site=CTGOODJOBS_SOURCE_SITE,
         payload=(
@@ -1802,19 +1822,31 @@ async def main(argv: Sequence[str] | None = None) -> int:
     active_phase = "listing" if args.crawl_phase in {"listing", "full"} else "detail"
 
     try:
-        args.cancellation_token.raise_if_cancelled()
-        detail_pacing_controller = build_detail_pacing_controller(
+        await run_worker_io(args.cancellation_token.raise_if_cancelled)
+        detail_pacing_controller = await run_worker_io(
+            build_detail_pacing_controller,
             request_payload={"detail_pacing": getattr(args, "detail_pacing", None)},
             crawl_job_id=args.crawl_job_id,
             crawl_runtime=crawl_runtime,
             cancellation_owner=args,
         )
+        if args.crawl_phase in {"full", "listing"}:
+            args.listing_pacing, args.listing_concurrency = await run_worker_io(
+                resolve_listing_worker_settings,
+                CTGOODJOBS_SOURCE_SITE,
+                pacing_payload=getattr(args, "listing_pacing", None),
+                concurrency=getattr(args, "listing_concurrency", None),
+                crawl_job_id=args.crawl_job_id,
+                session_factory=SessionLocal,
+            )
         listing_pacing_controller = (
-            build_listing_pacing_controller(
+            await run_worker_io(
+                build_listing_pacing_controller,
                 source_site=CTGOODJOBS_SOURCE_SITE,
+                pacing_payload=getattr(args, "listing_pacing", None),
                 cancellation_owner=args,
             )
-            if args.crawl_phase in {"full", "listing"}
+            if args.crawl_phase in {"full", "listing"} and args.listing_pacing is not None
             else None
         )
         async with (
@@ -1889,7 +1921,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     )
                     return 1
 
-            crawl_runtime.mark_completed(
+            await run_worker_io(
+                crawl_runtime.mark_completed,
                 crawl_job_id=args.crawl_job_id,
                 source_site=CTGOODJOBS_SOURCE_SITE,
                 payload=(
@@ -1933,7 +1966,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
     except CrawlCancellationRequested:
-        _acknowledge_cancelled_best_effort(args)
+        await run_worker_io(_acknowledge_cancelled_best_effort, args)
         logger.info(
             build_scrape_log_event(
                 "SCRAPE_EXECUTOR_CANCELLED",
@@ -1962,7 +1995,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 blocked_url=exc.blocked_url,
             )
         )
-        crawl_runtime.mark_manual_action_required(
+        await run_worker_io(
+            crawl_runtime.mark_manual_action_required,
             crawl_job_id=args.crawl_job_id,
             source_site=CTGOODJOBS_SOURCE_SITE,
             request_payload=_build_browser_request_payload(args),
@@ -1996,14 +2030,16 @@ async def main(argv: Sequence[str] | None = None) -> int:
             }
         )
         if active_phase == "detail":
-            crawl_runtime.mark_detail_run_failed(
+            await run_worker_io(
+                crawl_runtime.mark_detail_run_failed,
                 crawl_job_id=args.crawl_job_id,
                 source_site=CTGOODJOBS_SOURCE_SITE,
                 error_message=str(exc),
                 payload=failure_payload,
             )
         else:
-            crawl_runtime.mark_failed(
+            await run_worker_io(
+                crawl_runtime.mark_failed,
                 crawl_job_id=args.crawl_job_id,
                 source_site=CTGOODJOBS_SOURCE_SITE,
                 error_message=str(exc),

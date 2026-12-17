@@ -1,3 +1,4 @@
+import { invalidateJobCatalog } from '@/api/workspaceQueries';
 import {
   keepPreviousData,
   useMutation,
@@ -288,7 +289,7 @@ export function useSaveManualJobMutation() {
       })) as JobDetailRecord;
     },
     onSuccess: (savedJob) => {
-      void queryClient.invalidateQueries({ queryKey: ['jobs', 'search'] });
+      invalidateJobCatalog(queryClient);
       if (savedJob?.id) {
         void queryClient.invalidateQueries({
           queryKey: ['jobs', 'detail', savedJob.id],

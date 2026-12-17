@@ -26,7 +26,6 @@ from fastapi import Body, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from app.config import settings
 from app.database import SessionLocal
@@ -40,9 +39,12 @@ from app.scraper.isolated_worker_pool import (
     MAX_ISOLATED_WORKERS,
     clamp_worker_count,
     derive_worker_profile_paths,
+    strip_worker_profile_suffix,
 )
+from app.scraper.retry_after import server_wait_message
 from app.scraper.manual_action import (
     RESUME_STRATEGY_FRESH_PROFILE,
+    SOURCE_BROWSER_PROFILE_DIR_NAMES,
     RESUME_STRATEGY_REUSE_OPEN_BROWSER,
     derive_source_browser_profile_path,
     normalize_manual_action_payload,
@@ -76,26 +78,25 @@ def _is_default_browser_profile_path(browser_profile_path: str) -> bool:
     if not normalized:
         return True
 
-    path_obj = PureWindowsPath(normalized)
-    parts = list(path_obj.parts)
-    if len(parts) < 4:
-        return False
-
-    lower_parts = [part.lower() for part in parts]
-    known_user_data_prefixes = [
-        ["google", "chrome", "user data"],
-        ["microsoft", "edge", "user data"],
-    ]
-    for prefix in known_user_data_prefixes:
-        for index in range(len(lower_parts) - len(prefix) + 1):
-            if lower_parts[index:index + len(prefix)] != prefix:
-                continue
-            tail = lower_parts[index + len(prefix):]
-            if not tail:
-                return True
-            if len(tail) == 1 and (tail[0] == "default" or re.fullmatch(r"profile \d+", tail[0])):
-                return True
-    return False
+    parts = PureWindowsPath(normalized).parts
+    # Reject the whole OS-managed tree, including named profiles and nested
+    # directories. The helper may receive either host or container paths.
+    roots = (
+        ("google", "chrome", "user data"),
+        ("microsoft", "edge", "user data"),
+        ("chromium", "user data"),
+        ("library", "application support", "google", "chrome"),
+        ("library", "application support", "microsoft edge"),
+        ("library", "application support", "chromium"),
+        (".config", "google-chrome"),
+        (".config", "microsoft-edge"),
+        (".config", "chromium"),
+    )
+    return any(
+        parts[index:index + len(root)] == root
+        for root in roots
+        for index in range(len(parts) - len(root) + 1)
+    )
 
 
 def probe_live_browser_session(session: Any) -> bool:
@@ -129,19 +130,6 @@ def _allowed_host_browser_profile_roots() -> tuple[Path, ...]:
             if candidate not in seen:
                 seen.add(candidate)
                 roots.append(candidate)
-    for configured in (
-        settings.jobsdb_headed_browser_user_data_dir,
-        settings.offertoday_headed_browser_user_data_dir,
-        settings.linkedin_social_browser_user_data_dir,
-    ):
-        raw = str(configured or "").strip()
-        if not raw:
-            continue
-        configured_path = Path(raw).expanduser().resolve(strict=False)
-        for root_candidate in (configured_path, configured_path.parent):
-            if root_candidate not in seen:
-                seen.add(root_candidate)
-                roots.append(root_candidate)
     return tuple(roots)
 
 
@@ -151,6 +139,24 @@ def _is_within_allowed_profile_roots(profile_path: Path) -> bool:
     resolved = profile_path.expanduser().resolve(strict=False)
     for allowed_root in _allowed_host_browser_profile_roots():
         if resolved != allowed_root and resolved.is_relative_to(allowed_root):
+            return True
+    # A configured profile authorizes that directory and its worker slots.
+    # Its parent can be a shared location such as the operator's home directory.
+    base = Path(strip_worker_profile_suffix(str(resolved)))
+    for configured in (
+        settings.jobsdb_headed_browser_user_data_dir,
+        settings.offertoday_headed_browser_user_data_dir,
+        settings.linkedin_social_browser_user_data_dir,
+    ):
+        if not configured:
+            continue
+        allowed = Path(configured).expanduser().resolve(strict=False)
+        if base == allowed or resolved.is_relative_to(allowed):
+            return True
+        if configured == settings.jobsdb_headed_browser_user_data_dir and (
+            base.parent == allowed.parent
+            and base.name in {*SOURCE_BROWSER_PROFILE_DIR_NAMES.values(), "linkedin-social-browser-profile"}
+        ):
             return True
     return False
 
@@ -200,8 +206,8 @@ def _require_host_browser_profile_parent(profile_path: Path) -> None:
             status_code=409,
             detail="Browser profile path contains invalid traversal segments.",
         )
-    if profile_path.parent.exists():
-        return
+    resolved = profile_path.expanduser().resolve(strict=False)
+    _ensure_non_default_browser_profile(str(resolved))
     if _is_within_allowed_profile_roots(profile_path):
         profile_path.parent.mkdir(parents=True, exist_ok=True)
         return
@@ -1073,8 +1079,22 @@ def build_host_manual_action_helper_app(
         allow_headers=["*"],
     )
 
+    # All helper operations are synchronous (database, process, file and CDP I/O).
+    # FastAPI runs regular def routes on its worker pool, keeping each Session
+    # on one thread and keeping the event loop available for other requests.
+    def read_manual_action(request: ManualActionRequest):
+        db = session_factory()
+        try:
+            return _load_manual_action_payload(
+                db,
+                crawl_job_id=request.crawl_job_id,
+                crawl_job_repository=crawl_job_repository,
+            )
+        finally:
+            db.close()
+
     @app.get("/health")
-    async def health():
+    def health():
         sessions = live_browser_registry.list_sessions()
         return {
             "status": "ok",
@@ -1084,16 +1104,10 @@ def build_host_manual_action_helper_app(
         }
 
     @app.post("/manual-actions/open-browser")
-    async def open_browser(request: ManualActionRequest):
-        db = session_factory()
-        try:
-            manual_action = _load_manual_action_payload(
-                db,
-                crawl_job_id=request.crawl_job_id,
-                crawl_job_repository=crawl_job_repository,
-            )
-        finally:
-            db.close()
+    def open_browser(request: ManualActionRequest):
+        manual_action = read_manual_action(request)
+        if wait_message := server_wait_message(manual_action):
+            raise HTTPException(status_code=409, detail=wait_message)
 
         blocked_url = str(manual_action.get("blocked_url") or "").strip()
         browser_channel = str(manual_action.get("browser_channel") or "").strip()
@@ -1111,16 +1125,14 @@ def build_host_manual_action_helper_app(
 
         sessions_payload: list[dict[str, Any]] = []
         for slot_profile in profile_paths:
-            existing_session = await run_in_threadpool(
-                _get_reusable_live_browser_session,
+            existing_session = _get_reusable_live_browser_session(
                 registry=live_browser_registry,
                 browser_profile_path=slot_profile,
                 reachability_probe=session_reachability_probe,
             )
             if existing_session is not None:
                 if str(existing_session.blocked_url or "").strip() != blocked_url:
-                    await run_in_threadpool(
-                        _open_url_in_live_browser_session,
+                    _open_url_in_live_browser_session(
                         existing_session,
                         blocked_url,
                     )
@@ -1153,8 +1165,7 @@ def build_host_manual_action_helper_app(
             }
             if _callable_accepts_kwarg(browser_launcher, "source_site"):
                 launcher_kwargs["source_site"] = source_site
-            launch_result = await run_in_threadpool(
-                browser_launcher,
+            launch_result = browser_launcher(
                 **launcher_kwargs,
             )
             launch_payload = _register_launch_result(
@@ -1164,8 +1175,7 @@ def build_host_manual_action_helper_app(
                 blocked_url=blocked_url,
                 launch_result=launch_result,
             )
-            ready_session = await run_in_threadpool(
-                _wait_for_live_browser_session_ready,
+            ready_session = _wait_for_live_browser_session_ready(
                 registry=live_browser_registry,
                 browser_profile_path=slot_profile,
                 reachability_probe=session_reachability_probe,
@@ -1188,16 +1198,8 @@ def build_host_manual_action_helper_app(
         return primary_payload
 
     @app.post("/manual-actions/reuse-status")
-    async def reuse_status(request: ManualActionRequest):
-        db = session_factory()
-        try:
-            manual_action = _load_manual_action_payload(
-                db,
-                crawl_job_id=request.crawl_job_id,
-                crawl_job_repository=crawl_job_repository,
-            )
-        finally:
-            db.close()
+    def reuse_status(request: ManualActionRequest):
+        manual_action = read_manual_action(request)
 
         browser_profile_path = str(manual_action.get("browser_profile_path") or "").strip()
         if not browser_profile_path:
@@ -1241,16 +1243,8 @@ def build_host_manual_action_helper_app(
         return payload
 
     @app.post("/manual-actions/close-profile-windows")
-    async def close_windows(request: ManualActionRequest):
-        db = session_factory()
-        try:
-            manual_action = _load_manual_action_payload(
-                db,
-                crawl_job_id=request.crawl_job_id,
-                crawl_job_repository=crawl_job_repository,
-            )
-        finally:
-            db.close()
+    def close_windows(request: ManualActionRequest):
+        manual_action = read_manual_action(request)
 
         browser_channel = str(manual_action.get("browser_channel") or "").strip()
         browser_profile_path = str(manual_action.get("browser_profile_path") or "").strip()
@@ -1268,8 +1262,7 @@ def build_host_manual_action_helper_app(
                 target_profiles.append(extra_profile)
 
         if len(target_profiles) == 1:
-            return await run_in_threadpool(
-                close_profile_windows,
+            return close_profile_windows(
                 browser_channel=browser_channel,
                 browser_profile_path=target_profiles[0],
                 live_browser_registry=live_browser_registry,
@@ -1280,8 +1273,7 @@ def build_host_manual_action_helper_app(
         total_matched = 0
         total_closed = 0
         for slot_profile in target_profiles:
-            result = await run_in_threadpool(
-                close_profile_windows,
+            result = close_profile_windows(
                 browser_channel=browser_channel,
                 browser_profile_path=slot_profile,
                 live_browser_registry=live_browser_registry,
@@ -1296,16 +1288,10 @@ def build_host_manual_action_helper_app(
         }
 
     @app.post("/manual-actions/capture-screenshot")
-    async def capture_screenshot(request: ManualActionRequest):
-        db = session_factory()
-        try:
-            manual_action = _load_manual_action_payload(
-                db,
-                crawl_job_id=request.crawl_job_id,
-                crawl_job_repository=crawl_job_repository,
-            )
-        finally:
-            db.close()
+    def capture_screenshot(request: ManualActionRequest):
+        manual_action = read_manual_action(request)
+        if wait_message := server_wait_message(manual_action):
+            raise HTTPException(status_code=409, detail=wait_message)
 
         blocked_url = str(manual_action.get("blocked_url") or "").strip()
         browser_channel = str(manual_action.get("browser_channel") or "").strip()
@@ -1326,8 +1312,7 @@ def build_host_manual_action_helper_app(
         }
         if _callable_accepts_kwarg(screenshot_capturer, "source_site"):
             screenshot_kwargs["source_site"] = source_site
-        return await run_in_threadpool(
-            screenshot_capturer,
+        return screenshot_capturer(
             **screenshot_kwargs,
         )
 
@@ -1369,10 +1354,17 @@ def build_host_manual_action_helper_app(
                 detail="LinkedIn Social browser profile configuration is missing",
             )
         _ensure_non_default_browser_profile(browser_profile_path)
+        host_profile = _resolve_host_browser_profile_path(browser_profile_path)
+        _require_host_browser_profile_parent(host_profile)
+        configured = resolve_linkedin_social_browser_profile_path()
+        if not configured or host_profile.resolve(strict=False) != (
+            _resolve_host_browser_profile_path(configured).resolve(strict=False)
+        ):
+            raise HTTPException(status_code=409, detail="LinkedIn Social profile is not configured")
         return browser_profile_path, browser_channel
 
     @app.post("/manual-actions/linkedin-social/open-browser")
-    async def open_linkedin_social_browser(
+    def open_linkedin_social_browser(
         request: LinkedInSocialBrowserActionRequest | None = OPTIONAL_LINKEDIN_SOCIAL_BODY,
     ):
         from app.leads.cdp_session import (
@@ -1385,8 +1377,7 @@ def build_host_manual_action_helper_app(
             request
         )
 
-        existing_session = await run_in_threadpool(
-            _get_reusable_live_browser_session,
+        existing_session = _get_reusable_live_browser_session(
             registry=live_browser_registry,
             browser_profile_path=browser_profile_path,
             reachability_probe=session_reachability_probe,
@@ -1396,8 +1387,7 @@ def build_host_manual_action_helper_app(
                 live_browser_registry,
                 browser_profile_path,
             )
-            if matched_alias is not None and await run_in_threadpool(
-                session_reachability_probe,
+            if matched_alias is not None and session_reachability_probe(
                 matched_alias,
             ):
                 existing_session = matched_alias
@@ -1412,8 +1402,7 @@ def build_host_manual_action_helper_app(
             }
             if _callable_accepts_kwarg(browser_launcher, "source_site"):
                 launcher_kwargs["source_site"] = "linkedin_social"
-            launch_result = await run_in_threadpool(
-                browser_launcher,
+            launch_result = browser_launcher(
                 **launcher_kwargs,
             )
             _register_launch_result(
@@ -1423,15 +1412,13 @@ def build_host_manual_action_helper_app(
                 blocked_url=LINKEDIN_SOCIAL_ENTRY_URL,
                 launch_result=launch_result,
             )
-            await run_in_threadpool(
-                _wait_for_live_browser_session_ready,
+            _wait_for_live_browser_session_ready(
                 registry=live_browser_registry,
                 browser_profile_path=browser_profile_path,
                 reachability_probe=session_reachability_probe,
             )
 
-        status_snapshot = await run_in_threadpool(
-            probe_linkedin_social_browser_status,
+        status_snapshot = probe_linkedin_social_browser_status(
             registry=live_browser_registry,
             profile_path=browser_profile_path,
             cdp_host="127.0.0.1",
@@ -1444,15 +1431,14 @@ def build_host_manual_action_helper_app(
         return payload
 
     @app.get("/manual-actions/linkedin-social/status")
-    async def linkedin_social_browser_status():
+    def linkedin_social_browser_status():
         from app.leads.cdp_session import (
             probe_linkedin_social_browser_status,
             resolve_linkedin_social_browser_profile_path,
         )
 
         browser_profile_path = resolve_linkedin_social_browser_profile_path()
-        status_snapshot = await run_in_threadpool(
-            probe_linkedin_social_browser_status,
+        status_snapshot = probe_linkedin_social_browser_status(
             registry=live_browser_registry,
             profile_path=browser_profile_path,
             cdp_host="127.0.0.1",
@@ -1460,7 +1446,7 @@ def build_host_manual_action_helper_app(
         return status_snapshot.to_dict()
 
     @app.post("/manual-actions/linkedin-social/close-windows")
-    async def close_linkedin_social_browser_windows(
+    def close_linkedin_social_browser_windows(
         request: LinkedInSocialBrowserActionRequest | None = OPTIONAL_LINKEDIN_SOCIAL_BODY,
     ):
         from app.leads.cdp_session import find_linkedin_social_live_session
@@ -1474,8 +1460,7 @@ def build_host_manual_action_helper_app(
         )
         if existing is not None:
             browser_profile_path = existing.browser_profile_path
-        return await run_in_threadpool(
-            close_profile_windows,
+        return close_profile_windows(
             browser_channel=browser_channel,
             browser_profile_path=browser_profile_path,
             live_browser_registry=live_browser_registry,

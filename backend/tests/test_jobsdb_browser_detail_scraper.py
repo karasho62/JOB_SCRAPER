@@ -20,6 +20,8 @@ from app.services.crawl_cancellation_token import CrawlCancellationRequested
 
 
 class _FakePage:
+    url = "https://hk.jobsdb.com/job/123"
+
     def wait_for_timeout(self, _milliseconds: int) -> None:
         return None
 
@@ -83,7 +85,7 @@ async def test_jobsdb_reuse_browser_connects_via_configured_cdp_host(
     context = _FakeContext()
     chromium = _FakeChromium(_FakeBrowser(context))
     fake_playwright = _FakePlaywright(chromium)
-    registry = SimpleNamespace(get=lambda _profile: SimpleNamespace(debug_port=9333))
+    registry = SimpleNamespace(get=lambda _profile: SimpleNamespace(debug_port=9333, status="live"))
 
     monkeypatch.setattr(
         "playwright.sync_api.sync_playwright",
@@ -138,7 +140,7 @@ async def test_jobsdb_reuse_browser_keeps_attach_failure_resumable(
         connect_error=ConnectionError("CDP endpoint unavailable"),
     )
     fake_playwright = _FakePlaywright(chromium)
-    registry = SimpleNamespace(get=lambda _profile: SimpleNamespace(debug_port=9444))
+    registry = SimpleNamespace(get=lambda _profile: SimpleNamespace(debug_port=9444, status="live"))
 
     monkeypatch.setattr(
         "playwright.sync_api.sync_playwright",

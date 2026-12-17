@@ -1,5 +1,5 @@
 import * as React from 'react';
-import DOMPurify from 'dompurify';
+import { buildSafeDescriptionHtml } from './jobDescription';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -51,18 +51,6 @@ export interface JobDetailPaneProps {
   onToggleSkillFilter: (skillId: string) => void;
   onSelectJobById: (jobId: string) => void;
   onEditJob: (job: JobDetailRecord) => void;
-}
-
-function buildSafeDescriptionHtml(raw?: string | null): string {
-  if (!raw || !raw.trim()) return '';
-  const hasHtmlTags = /<[a-z][\s\S]*>/i.test(raw);
-  const candidate = hasHtmlTags
-    ? raw
-    : raw
-        .split(/\n{2,}/)
-        .map((paragraph) => `<p>${paragraph.replace(/\n/g, '<br />')}</p>`)
-        .join('');
-  return DOMPurify.sanitize(candidate, { USE_PROFILES: { html: true } });
 }
 
 const SIMILAR_JOBS_DEBOUNCE_MS = 120;
@@ -255,7 +243,7 @@ export function JobDetailPane({
   return (
     <section
       aria-label="Job detail preview"
-      className="flex min-h-[420px] min-w-0 flex-1 flex-col gap-5 overflow-y-auto rounded-lg border border-border-subtle bg-surface-1 p-5 lg:max-h-[calc(100vh-180px)]"
+      className="flex min-h-[420px] min-w-0 flex-1 flex-col gap-5 overflow-y-auto rounded-lg border border-border-subtle bg-surface-1 p-4 [overflow-wrap:anywhere] sm:p-5 xl:max-h-[calc(100vh-180px)]"
     >
       {/* Inline read error if detail refresh failed while summary is displayed */}
       {detailError && (
@@ -286,7 +274,7 @@ export function JobDetailPane({
       {/* Header */}
       <header className="flex flex-col gap-3 border-b border-border-subtle pb-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-[1_1_190px]">
             <h2 className="text-xl font-bold leading-snug text-ink-primary">
               {job.title}
             </h2>
@@ -596,7 +584,7 @@ export function JobDetailPane({
         </h3>
         {sanitizedDescription ? (
           <div
-            className="prose prose-invert max-w-none text-sm leading-relaxed text-ink-primary [&_a]:text-brand [&_li]:my-0.5 [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
+            className="prose prose-invert max-w-none overflow-x-auto text-sm leading-relaxed text-ink-primary [&_a]:text-brand [&_li]:my-0.5 [&_p]:my-2 [&_ul]:list-disc [&_ul]:pl-5"
             dangerouslySetInnerHTML={{ __html: sanitizedDescription }}
           />
         ) : (

@@ -52,7 +52,12 @@ export interface EmployerDetailSheetProps {
   saveError: ApiErrorInfo | null;
 }
 
-export function EmployerDetailSheet({
+export function EmployerDetailSheet(props: EmployerDetailSheetProps) {
+  const key = props.open ? props.employer?.key : null;
+  return <EmployerDetailForm key={key} {...props} />;
+}
+
+function EmployerDetailForm({
   employer,
   open,
   onOpenChange,
@@ -66,25 +71,12 @@ export function EmployerDetailSheet({
   isSavingClassification,
   saveError,
 }: EmployerDetailSheetProps) {
-  const [employerKind, setEmployerKind] = React.useState<EmployerKind>('direct');
-  const [industryL1, setIndustryL1] = React.useState<string>('');
-  const [industryL2, setIndustryL2] = React.useState<string>('');
+  const [kindDraft, setKindDraft] = React.useState<EmployerKind | null>(null);
+  const [industryDraft, setIndustryDraft] = React.useState<{ l1: string; l2: string } | null>(null);
   const [savedConfirmed, setSavedConfirmed] = React.useState(false);
-
-  const employerSyncKey = employer
-    ? `${employer.key}|${employer.employerKind}|${employer.industryL1Code ?? ''}|${employer.industryL2Code ?? ''}`
-    : '';
-
-  React.useEffect(() => {
-    if (!employer) return;
-    setEmployerKind(employer.employerKind);
-    setIndustryL1(employer.industryL1Code ?? '');
-    setIndustryL2(employer.industryL2Code ?? '');
-  }, [employer, employerSyncKey]);
-
-  React.useEffect(() => {
-    setSavedConfirmed(false);
-  }, [employer?.key, open]);
+  const employerKind = kindDraft ?? employer?.employerKind ?? 'direct';
+  const industryL1 = industryDraft?.l1 ?? employer?.industryL1Code ?? '';
+  const industryL2 = industryDraft?.l2 ?? employer?.industryL2Code ?? '';
 
   const activeL1Group = React.useMemo(
     () => industryCatalog.find((group) => group.code === industryL1) ?? null,
@@ -92,21 +84,21 @@ export function EmployerDetailSheet({
   );
 
   const handleL1Change = (nextL1: string) => {
-    setIndustryL1(nextL1);
     setSavedConfirmed(false);
     const nextGroup = industryCatalog.find((group) => group.code === nextL1);
-    if (!nextGroup || !nextGroup.subSectors.some((s) => s.code === industryL2)) {
-      setIndustryL2('');
-    }
+    setIndustryDraft({
+      l1: nextL1,
+      l2: nextGroup?.subSectors.some((s) => s.code === industryL2) ? industryL2 : '',
+    });
   };
 
   const handleL2Change = (nextL2: string) => {
-    setIndustryL2(nextL2);
+    setIndustryDraft({ l1: industryL1, l2: nextL2 });
     setSavedConfirmed(false);
   };
 
   const handleKindChange = (nextKind: EmployerKind) => {
-    setEmployerKind(nextKind);
+    setKindDraft(nextKind);
     setSavedConfirmed(false);
   };
 
@@ -116,7 +108,9 @@ export function EmployerDetailSheet({
     employer?.industryL1Code ||
     employer?.primaryIndustryCode ||
     null;
-  const nextPrimaryIndustryCode = industryL2 || industryL1 || null;
+  const nextPrimaryIndustryCode = industryDraft
+    ? industryL2 || industryL1 || null
+    : initialPrimaryIndustryCode;
   const hasClassificationChanges = Boolean(
     employer &&
       (employerKind !== initialEmployerKind ||
@@ -139,6 +133,8 @@ export function EmployerDetailSheet({
     }
     try {
       await onSaveClassification(employer, payload);
+      setKindDraft((current) => current === kindDraft ? null : current);
+      setIndustryDraft((current) => current === industryDraft ? null : current);
       setSavedConfirmed(true);
     } catch {
       // Error surfaced via saveError inline alert
@@ -201,7 +197,7 @@ export function EmployerDetailSheet({
                   </Badge>
                 ))}
               </div>
-              <SheetTitle className="mt-1 text-xl">{employer.name}</SheetTitle>
+              <SheetTitle className="mt-1 text-xl wrap-anywhere">{employer.name}</SheetTitle>
               <SheetDescription>
                 {industrySummary ?? 'Unclassified industry'}
               </SheetDescription>

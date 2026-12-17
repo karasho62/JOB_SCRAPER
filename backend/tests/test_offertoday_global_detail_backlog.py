@@ -152,6 +152,9 @@ class _DetailCandidateRepository:
         self.candidate_kwargs = dict(kwargs)
         return list(self.rows)
 
+    def detail_identity_evidence(self, db, *, source_job_ids, crawl_jobs):
+        return self.list_offertoday_identity_history(db), crawl_jobs.list_offertoday_listing_identity_observations(db)
+
     def list_offertoday_identity_history(self, _db):
         return list(self.rows)
 
@@ -169,7 +172,12 @@ class _DetailCrawlJobRepository:
     def append_event(self, _db, **_kwargs):
         return None
 
-    def merge_metrics(self, _db, *, metrics_patch, **_kwargs):
+    def lock_progress_row(self, _db, _job_id):
+        return SimpleNamespace(
+            source_site="offertoday", dispatch_plan_id=None, dispatch_plan_fingerprint=None,
+        )
+
+    def merge_locked_metrics(self, _db, *, metrics_patch, **_kwargs):
         self.metrics.append(dict(metrics_patch))
 
 

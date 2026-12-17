@@ -10,6 +10,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -446,7 +447,8 @@ class WantedlyHKConnector(BaseSourceConnector):
             WANTEDLY_PROJECTS_URL,
             params=params,
         )
-        return parse_wantedly_listing_html(
+        return await run_worker_io(
+            parse_wantedly_listing_html,
             raw_html,
             base_url=WANTEDLY_BASE_URL,
             page=page_num,
@@ -471,7 +473,8 @@ class WantedlyHKConnector(BaseSourceConnector):
                 raise ValueError("wantedly card is missing source_url and source_job_id")
             source_url = f"{WANTEDLY_BASE_URL}/projects/{job_id}"
         raw_html, final_url = await self.get_html(client, source_url)
-        return parse_wantedly_detail_html(
+        return await run_worker_io(
+            parse_wantedly_detail_html,
             raw_html,
             source_url=final_url or source_url,
             fallback_card=card,

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.repositories.crawl_job_listing_repository import StagedListingPage
 from app.services.crawl_job_runtime import (
     CrawlJobRuntime,
     OfferTodayListingIdentityConflictError,
@@ -49,7 +50,7 @@ class _ListingRepository:
         self.fail_existing_lookup = fail_existing_lookup
         self.existing_lookup_calls: list[dict] = []
 
-    def acquire_offertoday_staging_lock(self, _db) -> None:
+    def acquire_staging_lock(self, _db, **_kwargs) -> None:
         return None
 
     def list_existing_source_job_ids(self, _db, **kwargs):
@@ -66,7 +67,7 @@ class _ListingRepository:
             and row.crawl_job_id != excluded_crawl_job_id
         }
 
-    def list_source_rows_by_job_ids(self, _db, **kwargs):
+    def iter_listing_history(self, _db, **kwargs):
         source_job_ids = set(kwargs["source_job_ids"])
         return [
             row
@@ -77,6 +78,16 @@ class _ListingRepository:
 
     def get_max_listing_rank_for_crawl_job(self, _db, **_kwargs) -> int:
         return 0
+
+    def upsert_listing_page(self, db, *, cards, **scope):
+        created = set()
+        listing_ids = {}
+        for card in cards:
+            row, status = self.upsert_listing(db, **scope, **card)
+            listing_ids[row.source_job_id] = row.id
+            if status == "created":
+                created.add(row.source_job_id)
+        return StagedListingPage(listing_ids, frozenset(created))
 
     def upsert_listing(self, _db, **kwargs):
         for row in [*self.source_rows, *self.rows]:
@@ -110,13 +121,20 @@ class _DetailListingRepository:
     def list_detail_candidates(self, _db, **_kwargs):
         return [self.row]
 
+    def detail_identity_evidence(self, db, *, source_job_ids, crawl_jobs):
+        return self.list_offertoday_identity_history(db), crawl_jobs.list_offertoday_listing_identity_observations(db)
+
     def list_offertoday_identity_history(self, _db):
         return [self.row]
 
-    def mark_detail_completed(self, _db, **kwargs) -> None:
-        self.completed.append(dict(kwargs))
+    def reconcile_detail_candidates(self, _db, *, rows, published_jobs, **kwargs) -> None:
+        assert rows == [self.row]
         self.row.detail_status = "completed"
-        self.row.published_job_id = kwargs["published_job_id"]
+        self.row.published_job_id = published_jobs[self.row.source_job_id].id
+        self.completed.append({"published_job_id": self.row.published_job_id, **kwargs})
+
+    def count_detail_statuses(self, _db, **_kwargs):
+        return {"completed": 1}
 
     def count_detail_statuses_for_detail_crawl_job(self, _db, **_kwargs):
         return {"completed": 1}
@@ -126,6 +144,8 @@ class _CrawlJobRepository:
     def __init__(self, *, trigger_type: str = "manual") -> None:
         self.crawl_job = SimpleNamespace(
             id="listing-task",
+            dispatch_plan_id=None,
+            dispatch_plan_fingerprint=None,
             metrics={},
             trigger_type=trigger_type,
         )
@@ -134,7 +154,13 @@ class _CrawlJobRepository:
     def get_crawl_job_by_id(self, _db, _crawl_job_id):
         return self.crawl_job
 
-    def merge_metrics(self, _db, *, metrics_patch, **_kwargs) -> None:
+    def get_active_listing_trigger(self, db, crawl_job_id, *, source_site):
+        return self.get_crawl_job_by_id(db, crawl_job_id).trigger_type
+
+    def lock_progress_row(self, db, crawl_job_id):
+        return self.get_crawl_job_by_id(db, crawl_job_id)
+
+    def merge_locked_metrics(self, _db, *, metrics_patch, **_kwargs) -> None:
         self.crawl_job.metrics.update(metrics_patch)
 
     def append_event(self, _db, **kwargs) -> None:
@@ -149,6 +175,21 @@ class _JobRepository:
         self.existing = dict(existing or {})
         self.calls: list[dict] = []
 
+    def published_source_ids(self, db, **kwargs):
+        self.calls.append(dict(kwargs))
+        return set(self.existing).intersection(kwargs["source_job_ids"])
+
+    def offertoday_listing_evidence(self, db, source_job_ids):
+        from app.sources.offertoday.completeness import PublishedListingEvidence, is_complete_offertoday_job
+
+        jobs = self.list_existing_jobs_by_source_ids(
+            db, source_site="offertoday", source_job_ids=source_job_ids, raise_on_error=True,
+        )
+        return {
+            key: PublishedListingEvidence(dict(job.raw_data or {}), is_complete_offertoday_job(job))
+            for key, job in jobs.items()
+        }
+
     def list_existing_jobs_by_source_ids(self, _db, **kwargs):
         self.calls.append(dict(kwargs))
         return {
@@ -159,6 +200,10 @@ class _JobRepository:
 
 
 class _FailingJobRepository(_JobRepository):
+    def published_source_ids(self, db, **kwargs):
+        self.calls.append(dict(kwargs))
+        raise RuntimeError("published Job lookup failed")
+
     def list_existing_jobs_by_source_ids(self, _db, **kwargs):
         self.calls.append(dict(kwargs))
         raise RuntimeError("published Job lookup failed")
@@ -432,7 +477,6 @@ def test_stage_listing_batch_skips_published_jobs_even_for_legacy_false_payload(
         {
             "source_site": source_site,
             "source_job_ids": ["existing", "new"],
-            "raise_on_error": True,
         }
     ]
     assert result.published_source_job_ids == ("existing",)
@@ -491,7 +535,9 @@ def test_stage_listing_batch_fails_closed_when_published_job_lookup_fails(
             skip_existing=False,
         )
 
-    assert job_repository.calls[0]["raise_on_error"] is True
+    assert len(job_repository.calls) == 1
+    if source_site == "offertoday":
+        assert job_repository.calls[0]["raise_on_error"] is True
     assert listing_repository.rows == []
     assert session.commits == 0
     assert session.rollbacks == 1
@@ -531,6 +577,7 @@ def test_detail_loader_reconciles_published_jobs_even_for_legacy_false_payload(
     session = _Session()
     listing_repository = _DetailListingRepository(row)
     crawl_job_repository = _CrawlJobRepository()
+    crawl_job_repository.crawl_job.source_site = source_site
     job_repository = _JobRepository({"existing": existing})
     runtime = CrawlJobRuntime(
         lambda: session,
@@ -554,6 +601,7 @@ def test_detail_loader_reconciles_published_jobs_even_for_legacy_false_payload(
         {
             "source_site": source_site,
             "source_job_ids": ["existing"],
+            "for_reconciliation": True,
             "raise_on_error": True,
         }
     ]

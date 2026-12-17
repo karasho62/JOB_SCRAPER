@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, TypeGuard
+
+from filelock import FileLock
 
 
 logger = logging.getLogger(__name__)
@@ -41,6 +45,23 @@ class LiveBrowserSession:
         return payload
 
 
+def _debug_port(value: Any) -> int:
+    try:
+        port = int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return port if 1 <= port <= 65535 else 0
+
+
+def is_live_browser_session(session: LiveBrowserSession | None) -> TypeGuard[LiveBrowserSession]:
+    """Never connect to a stale registration, even if its old port still responds."""
+    return (
+        session is not None
+        and str(getattr(session, "status", "")).strip().lower() == "live"
+        and _debug_port(getattr(session, "debug_port", None)) != 0
+    )
+
+
 class LiveBrowserRegistry:
     def __init__(self, *, storage_path: str | Path | None = None) -> None:
         self._storage_path = Path(storage_path) if storage_path else None
@@ -49,7 +70,20 @@ class LiveBrowserRegistry:
         with self._lock:
             self._load_unlocked()
 
-    def _load_unlocked(self) -> None:
+    @contextmanager
+    def _edit(self):
+        """Serialize a complete read/modify/replace across helper and worker processes."""
+        with self._lock:
+            if self._storage_path is None:
+                yield
+                return
+            self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+            with FileLock(str(self._storage_path) + ".lock", timeout=10):
+                self._load_unlocked(strict=True)
+                yield
+                self._save_unlocked()
+
+    def _load_unlocked(self, *, strict: bool = False) -> None:
         if self._storage_path is None:
             return
 
@@ -61,6 +95,9 @@ class LiveBrowserRegistry:
         try:
             raw_payload = json.loads(self._storage_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            if strict:
+                raise
+            self._sessions = {}
             logger.exception("Failed to load live browser registry state from %s", self._storage_path)
             return
 
@@ -87,7 +124,7 @@ class LiveBrowserRegistry:
                 browser_channel=str(row.get("browser_channel") or ""),
                 browser_profile_path=browser_profile_path,
                 blocked_url=str(row.get("blocked_url") or ""),
-                debug_port=int(row.get("debug_port") or 0),
+                debug_port=_debug_port(row.get("debug_port")),
                 launched_at=launched_at,
                 last_seen_at=last_seen_at,
                 status=str(row.get("status") or "stale"),
@@ -102,12 +139,14 @@ class LiveBrowserRegistry:
         payload = {
             "sessions": [session.to_dict() for session in self._sessions.values()],
         }
-        temp_path = self._storage_path.with_suffix(f"{self._storage_path.suffix}.tmp")
-        temp_path.write_text(
-            json.dumps(payload, ensure_ascii=True, indent=2),
-            encoding="utf-8",
-        )
-        temp_path.replace(self._storage_path)
+        # Readers always see a complete snapshot, including on a failed write.
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self._storage_path.parent,
+            prefix=self._storage_path.name + ".", suffix=".tmp", delete_on_close=False,
+        ) as tmp:
+            json.dump(payload, tmp, ensure_ascii=True, indent=2)
+            tmp.close()
+            Path(tmp.name).replace(self._storage_path)
 
     def register(
         self,
@@ -118,8 +157,7 @@ class LiveBrowserRegistry:
         debug_port: int,
         status: str = "live",
     ) -> LiveBrowserSession:
-        with self._lock:
-            self._load_unlocked()
+        with self._edit():
             normalized_profile_path = normalize_browser_profile_path(browser_profile_path)
             existing = self._sessions.get(normalized_profile_path)
             launched_at = existing.launched_at if existing is not None else _utcnow()
@@ -133,7 +171,6 @@ class LiveBrowserRegistry:
                 status=status,
             )
             self._sessions[normalized_profile_path] = session
-            self._save_unlocked()
             return session
 
     def get(self, browser_profile_path: str) -> LiveBrowserSession | None:
@@ -142,21 +179,17 @@ class LiveBrowserRegistry:
             return self._sessions.get(normalize_browser_profile_path(browser_profile_path))
 
     def remove(self, browser_profile_path: str) -> LiveBrowserSession | None:
-        with self._lock:
-            self._load_unlocked()
+        with self._edit():
             removed = self._sessions.pop(normalize_browser_profile_path(browser_profile_path), None)
-            self._save_unlocked()
             return removed
 
     def touch(self, browser_profile_path: str, *, status: str = "live") -> LiveBrowserSession | None:
-        with self._lock:
-            self._load_unlocked()
+        with self._edit():
             session = self._sessions.get(normalize_browser_profile_path(browser_profile_path))
             if session is None:
                 return None
             session.last_seen_at = _utcnow()
             session.status = status
-            self._save_unlocked()
             return session
 
     def mark_stale(self, browser_profile_path: str) -> LiveBrowserSession | None:
@@ -168,24 +201,26 @@ class LiveBrowserRegistry:
             return list(self._sessions.values())
 
     def revalidate(self, reachability_probe: Callable[[LiveBrowserSession], bool]) -> dict[str, int]:
-        with self._lock:
-            self._load_unlocked()
-            live_count = 0
-            stale_count = 0
-            for session in self._sessions.values():
-                if reachability_probe(session):
-                    session.status = "live"
+        # A slow CDP probe must not block registrations. Discard stale probe
+        # results when another process has replaced or touched the session.
+        observations = []
+        for session in self.list_sessions():
+            key = normalize_browser_profile_path(session.browser_profile_path)
+            state = (session.debug_port, session.launched_at, session.last_seen_at, session.status)
+            observations.append((key, state, reachability_probe(session)))
+        with self._edit():
+            for key, state, reachable in observations:
+                session = self._sessions.get(key)
+                if session is None or state != (
+                    session.debug_port, session.launched_at, session.last_seen_at, session.status
+                ):
+                    continue
+                session.status = "live" if reachable else "stale"
+                if reachable:
                     session.last_seen_at = _utcnow()
-                    live_count += 1
-                else:
-                    session.status = "stale"
-                    stale_count += 1
-            self._save_unlocked()
-            return {
-                "total_sessions": len(self._sessions),
-                "live_sessions": live_count,
-                "stale_sessions": stale_count,
-            }
+            total = len(self._sessions)
+            live = sum(session.status == "live" for session in self._sessions.values())
+            return {"total_sessions": total, "live_sessions": live, "stale_sessions": total - live}
 
 
 def _parse_datetime(value: Any) -> datetime:

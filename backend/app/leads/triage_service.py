@@ -6,12 +6,15 @@ import json
 import logging
 import re
 from collections.abc import Callable, Sequence
+from itertools import batched
 from typing import Any
 from uuid import UUID
 
 from prefect import flow, task
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.ai.gateway import (
@@ -31,6 +34,7 @@ from app.models.company import Company
 from app.models.social_hiring import SocialHiringLead, SocialHiringPost
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.canonical_employer_service import normalize_employer_name
+from app.utils.async_work import run_sync_step
 from app.utils.time import utc_now
 
 logger = logging.getLogger(__name__)
@@ -231,45 +235,48 @@ class SocialHiringTriageService:
         posts: Sequence[DiscoveredSocialPost],
     ) -> list[SocialHiringPost]:
         """Persist newly discovered posts deduplicated by unique ``activity_urn``."""
-        created: list[SocialHiringPost] = []
-        urns = list(dict.fromkeys(p.activity_urn for p in posts if p.activity_urn))
-        if not urns:
-            return created
-        existing_urns = set(
-            self.db.scalars(
-                select(SocialHiringPost.activity_urn).where(
-                    SocialHiringPost.activity_urn.in_(urns)
-                )
-            ).all()
-        )
+        unique: dict[str, DiscoveredSocialPost] = {}
+        for post in posts:
+            if post.activity_urn:
+                unique.setdefault(post.activity_urn, post)
+        if not unique:
+            return []
+
+        # Discovery, manual import and watchlist capture can overlap. The unique
+        # constraint decides which transaction owns triage for each new post.
+        insert = pg_insert if self.db.get_bind().dialect.name == "postgresql" else sqlite_insert
         now = utc_now()
-        for item in posts:
-            if not item.activity_urn or item.activity_urn in existing_urns:
-                continue
-            existing_urns.add(item.activity_urn)
-            row = SocialHiringPost(
-                activity_urn=item.activity_urn,
-                provider=item.provider,
-                post_url=item.post_url,
-                author_name=item.author_name,
-                author_headline=item.author_headline,
-                author_profile_url=item.author_profile_url,
-                raw_text=item.raw_text or "",
-                image_urls=list(item.image_urls or []),
-                outbound_job_urls=extract_outbound_job_urls(item.raw_text),
-                raw_payload=dict(item.raw_payload or {}),
-                triage_status="pending",
-                published_at=item.published_at,
-                discovered_at=now,
-                updated_at=now,
-            )
-            self.db.add(row)
-            created.append(row)
-        if created:
+        created: dict[str, SocialHiringPost] = {}
+        try:
+            for batch in batched(sorted(unique), 100):
+                rows = [
+                    {
+                        "activity_urn": item.activity_urn, "provider": item.provider,
+                        "post_url": item.post_url, "author_name": item.author_name,
+                        "author_headline": item.author_headline,
+                        "author_profile_url": item.author_profile_url,
+                        "raw_text": item.raw_text or "", "image_urls": list(item.image_urls or []),
+                        "outbound_job_urls": extract_outbound_job_urls(item.raw_text),
+                        "raw_payload": dict(item.raw_payload or {}), "triage_status": "pending",
+                        "published_at": item.published_at, "discovered_at": now, "updated_at": now,
+                    }
+                    for item in (unique[urn] for urn in batch)
+                ]
+                stmt = (
+                    insert(SocialHiringPost).values(rows)
+                    .on_conflict_do_nothing(index_elements=[SocialHiringPost.activity_urn])
+                    .returning(SocialHiringPost)
+                )
+                for row in self.db.scalars(stmt):
+                    created[row.activity_urn] = row
+                    # Callers need the IDs after commit. Avoid an expired-object
+                    # SELECT per post and a transaction held during remote I/O.
+                    self.db.expunge(row)
             self.db.commit()
-            for row in created:
-                self.db.refresh(row)
-        return created
+        except Exception:
+            self.db.rollback()
+            raise
+        return [created[urn] for urn in unique if urn in created]
 
     def _match_employer(
         self,
@@ -324,6 +331,24 @@ class SocialHiringTriageService:
         # Strictly direct employers ONLY — NEVER recruitment agencies or unknown employers!
         return str(employer.employer_kind or "").strip().lower() == "direct"
 
+    def _post_snapshot(self, post_id: UUID) -> SocialHiringPost | None:
+        # Model requests may take minutes. Return a detached read snapshot so
+        # their latency does not pin a database connection or row lock.
+        with Session(bind=self.db.get_bind()) as reader:
+            return reader.get(SocialHiringPost, post_id)
+
+    def _save_outcome(self, snapshot: SocialHiringPost) -> None:
+        post = self.db.get(SocialHiringPost, snapshot.id, populate_existing=True, with_for_update=True)
+        if post is None or post.triage_status == "extracted":
+            self.db.rollback()
+            return
+        post.triage_status = snapshot.triage_status
+        post.intent_reason = snapshot.intent_reason
+        post.outbound_job_urls = snapshot.outbound_job_urls
+        post.raw_payload = snapshot.raw_payload
+        post.updated_at = utc_now()
+        self.db.commit()
+
     async def triage_post(
         self,
         post_id: UUID,
@@ -333,7 +358,7 @@ class SocialHiringTriageService:
         """Run stages (a) intent gate, (b) outbound URL router, (c) multi-role extraction,
         and (d) opt-in high-confidence direct-employer auto-promotion on one post.
         """
-        post = self.db.get(SocialHiringPost, post_id)
+        post = await run_sync_step(self._post_snapshot, post_id)
         if post is None:
             return {"post_id": str(post_id), "status": "not_found", "leads_created": 0}
 
@@ -342,8 +367,7 @@ class SocialHiringTriageService:
         if is_seeker:
             post.triage_status = "dismissed_non_hiring"
             post.intent_reason = seeker_reason
-            post.updated_at = utc_now()
-            self.db.commit()
+            await run_sync_step(self._save_outcome, post)
             return {
                 "post_id": str(post.id),
                 "triage_status": post.triage_status,
@@ -367,8 +391,7 @@ class SocialHiringTriageService:
         except Exception as exc:
             post.triage_status = "failed"
             post.intent_reason = f"intent_gate_error:{type(exc).__name__}"
-            post.updated_at = utc_now()
-            self.db.commit()
+            await run_sync_step(self._save_outcome, post)
             raise
 
         if not intent.is_hiring_post or intent.is_job_seeker:
@@ -378,8 +401,7 @@ class SocialHiringTriageService:
                 if intent.reason and intent.reason.strip()
                 else ("job_seeker_post" if intent.is_job_seeker else "non_hiring_post")
             )
-            post.updated_at = utc_now()
-            self.db.commit()
+            await run_sync_step(self._save_outcome, post)
             return {
                 "post_id": str(post.id),
                 "triage_status": post.triage_status,
@@ -392,7 +414,7 @@ class SocialHiringTriageService:
         outbound_urls = extract_outbound_job_urls(post.raw_text)
         post.outbound_job_urls = outbound_urls
         if outbound_urls and self.outbound_router is not None:
-            routed_meta = self.outbound_router(outbound_urls, self.db)
+            routed_meta = await run_sync_step(self.outbound_router, outbound_urls, self.db)
             if hasattr(routed_meta, "__await__"):
                 routed_meta = await routed_meta
             payload = dict(post.raw_payload or {})
@@ -402,8 +424,7 @@ class SocialHiringTriageService:
             post.raw_payload = payload
             post.triage_status = "routed_outbound"
             post.intent_reason = intent.reason or "outbound_job_urls_routed"
-            post.updated_at = utc_now()
-            self.db.commit()
+            await run_sync_step(self._save_outcome, post)
             return {
                 "post_id": str(post.id),
                 "triage_status": post.triage_status,
@@ -424,7 +445,7 @@ class SocialHiringTriageService:
             vision_image_urls = effective_override_images
         elif post.image_urls:
             if self.image_ocr_fn is not None:
-                maybe_ocr = self.image_ocr_fn(list(post.image_urls))
+                maybe_ocr = await run_sync_step(self.image_ocr_fn, list(post.image_urls))
                 if hasattr(maybe_ocr, "__await__"):
                     maybe_ocr = await maybe_ocr
                 if isinstance(maybe_ocr, str) and maybe_ocr.strip():
@@ -473,10 +494,22 @@ class SocialHiringTriageService:
         except Exception as exc:
             post.triage_status = "failed"
             post.intent_reason = f"extraction_error:{type(exc).__name__}"
-            post.updated_at = utc_now()
-            self.db.commit()
+            await run_sync_step(self._save_outcome, post)
             raise
 
+        return await run_sync_step(
+            self._persist_vacancies, post_id, extraction, intent, outbound_urls,
+        )
+
+    def _persist_vacancies(
+        self, post_id: UUID, extraction: HiringPostVacanciesOutput, intent: HiringPostIntentOutput,
+        outbound_urls: list[dict[str, str]],
+    ) -> dict[str, Any]:
+        post = self.db.get(SocialHiringPost, post_id, populate_existing=True, with_for_update=True)
+        if post is None:
+            self.db.rollback()
+            return {"post_id": str(post_id), "status": "not_found", "leads_created": 0}
+        post.outbound_job_urls = outbound_urls
         created_leads: list[SocialHiringLead] = []
         existing_indices = set(
             self.db.scalars(
@@ -486,12 +519,14 @@ class SocialHiringTriageService:
             ).all()
         )
         now = utc_now()
+        employer_matches: dict[str, tuple[Company | None, CanonicalEmployer | None]] = {}
         for role_index, vacancy in enumerate(extraction.vacancies):
             if role_index in existing_indices:
                 continue
-            matched_company, matched_canonical = self._match_employer(
-                vacancy.company_name
-            )
+            key = (vacancy.company_name or "").strip().casefold()
+            if key not in employer_matches:
+                employer_matches[key] = self._match_employer(vacancy.company_name)
+            matched_company, matched_canonical = employer_matches[key]
             application_cta = (
                 (vacancy.application_cta or "").strip()
                 or (extraction.application_cta or "").strip()
@@ -562,36 +597,36 @@ class SocialHiringTriageService:
         post.triage_status = "extracted"
         post.intent_reason = intent.reason or "extracted"
         post.updated_at = utc_now()
+        self.db.flush()
+        created_ids = [str(lead.id) for lead in created_leads]
+        eligible_ids = [lead.id for lead in created_leads if self._should_auto_promote(lead)]
         self.db.commit()
-        for lead in created_leads:
-            self.db.refresh(lead)
 
         # Stage (d): Opt-in auto-promotion gate (>= 0.90 AND matched direct employer ONLY)
         auto_promoted_job_ids: list[str] = []
         promotion_service = LeadPromotionService(self.db)
-        for lead in created_leads:
-            if self._should_auto_promote(lead):
-                try:
-                    result = promotion_service.promote(
-                        lead.id,
-                        overrides=None,
-                        auto_promoted=True,
-                    )
-                except LeadPromotionError as exc:
-                    self.db.rollback()
-                    logger.warning(
-                        "Auto-promotion failed for lead %s (%s); leaving in pending_review",
-                        lead.id,
-                        exc.code,
-                    )
-                    continue
-                auto_promoted_job_ids.append(str(result.job.id))
+        for lead_id in eligible_ids:
+            try:
+                result = promotion_service.promote(
+                    lead_id,
+                    overrides=None,
+                    auto_promoted=True,
+                )
+            except LeadPromotionError as exc:
+                self.db.rollback()
+                logger.warning(
+                    "Auto-promotion failed for lead %s (%s); leaving in pending_review",
+                    lead_id,
+                    exc.code,
+                )
+                continue
+            auto_promoted_job_ids.append(str(result.job.id))
 
         return {
-            "post_id": str(post.id),
-            "triage_status": post.triage_status,
-            "leads_created": len(created_leads),
-            "lead_ids": [str(lead.id) for lead in created_leads],
+            "post_id": str(post_id),
+            "triage_status": "extracted",
+            "leads_created": len(created_ids),
+            "lead_ids": created_ids,
             "auto_promoted_count": len(auto_promoted_job_ids),
             "auto_promoted_job_ids": auto_promoted_job_ids,
         }
@@ -627,13 +662,12 @@ async def discover_linkedin_hiring_posts_task(
         queries,
         limit_per_query=limit_per_query,
     )
-    db = (session_factory or SessionLocal)()
-    try:
-        triage_service = SocialHiringTriageService(db)
-        persisted = triage_service.ingest_discovered_posts(discovered)
-        return [str(post.id) for post in persisted]
-    finally:
-        db.close()
+    def persist():
+        with (session_factory or SessionLocal)() as db:
+            posts = SocialHiringTriageService(db).ingest_discovered_posts(discovered)
+            return [str(post.id) for post in posts]
+
+    return await run_sync_step(persist)
 
 
 @task(name="triage-social-hiring-post-task", retries=1, retry_delay_seconds=15)
@@ -658,7 +692,7 @@ async def triage_social_hiring_post_task(
         )
         return await service.triage_post(UUID(str(post_id)))
     finally:
-        db.close()
+        await run_sync_step(db.close)
 
 
 @flow(name="linkedin-hiring-posts-triage-flow", log_prints=True)
@@ -702,16 +736,15 @@ async def linkedin_hiring_posts_triage_flow(
     if retry_failed:
         queued_statuses.append("failed")
     if queued_statuses:
-        pending_db = (session_factory or SessionLocal)()
-        try:
-            pending_rows = pending_db.scalars(
-                select(SocialHiringPost.id)
-                .where(SocialHiringPost.triage_status.in_(queued_statuses))
-                .order_by(SocialHiringPost.discovered_at.asc(), SocialHiringPost.id.asc())
-            ).all()
-            target_post_ids.extend(str(pid) for pid in pending_rows)
-        finally:
-            pending_db.close()
+        def pending_ids():
+            with (session_factory or SessionLocal)() as db:
+                return [str(pid) for pid in db.scalars(
+                    select(SocialHiringPost.id)
+                    .where(SocialHiringPost.triage_status.in_(queued_statuses))
+                    .order_by(SocialHiringPost.discovered_at.asc(), SocialHiringPost.id.asc())
+                )]
+
+        target_post_ids.extend(await run_sync_step(pending_ids))
 
     triage_fn = getattr(
         triage_social_hiring_post_task,
@@ -775,11 +808,11 @@ async def linkedin_social_capture_flow(
         if run_id:
             target_run_id = UUID(str(run_id))
         else:
-            config = service.get_or_create_config()
+            config = await run_sync_step(service.get_or_create_config)
             if trigger_source == "scheduled" and not config.schedule_enabled:
                 return {"status": "skipped_schedule_disabled"}
             try:
-                run = service.create_capture_run(trigger_source=trigger_source)
+                run = await run_sync_step(service.create_capture_run, trigger_source=trigger_source)
             except SocialCaptureError as exc:
                 logger.info(
                     "Scheduled/automatic social capture skipped (%s): %s",
@@ -802,7 +835,7 @@ async def linkedin_social_capture_flow(
             image_ocr_fn=image_ocr_fn,
         )
     finally:
-        db.close()
+        await run_sync_step(db.close)
 
 
 __all__ = [

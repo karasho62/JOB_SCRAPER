@@ -11,6 +11,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
+from tests.db_test_helpers import COMPANY_TABLES
 from app.database import Base
 from app.api.jobs import (
     _apply_structured_filters,
@@ -59,7 +60,7 @@ def source_attribute_db():
     with engine.begin() as connection:
         connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     tables = (
-        Company.__table__,
+        *COMPANY_TABLES,
         Job.__table__,
         CrawlJobListing.__table__,
         *GOVERNANCE_FOUNDATION_TABLES,
@@ -311,6 +312,58 @@ def test_concurrent_exact_projection_serializes_to_one_current_row_and_event(
         "results": [False, True],
         "has_version": False,
     }
+
+
+def test_projection_uses_current_hash_after_a_concurrent_change_and_skips_optional_view(source_attribute_db):
+    db = source_attribute_db
+    company = Company(
+        company_id="fresh", source_site="jobsdb", source_company_id="fresh", name="Example",
+    )
+    job = Job(
+        job_id="fresh", source_site="jobsdb", source_job_id="fresh", company=company, title="QA",
+    )
+    db.add(job)
+    db.flush()
+    job_id = job.id
+
+    def evidence(label):
+        return JobsDBSourceEvidenceAdapter().extract(
+            {"workTypes": [label]},
+            provenance=Provenance(
+                method="fixture", source_site="jobsdb", evidence_refs=({"id": "fresh"},),
+                captured_at=datetime(2026, 7, 18, 10, 20, tzinfo=timezone.utc),
+            ),
+        )
+
+    module = SourceJobAttributes(db)
+    original = evidence("Full-time")
+    first = module.project(job_id, original).view
+    db.commit()
+    stale = db.get(JobSourceAttributeProjection, job_id)
+    factory = sessionmaker(bind=db.get_bind())
+    with factory.begin() as writer:
+        changed = SourceJobAttributes(writer).project(job_id, evidence("Part-time"))
+        assert changed.changed and changed.view.evidence_hash != stale.evidence_hash
+
+    reads = []
+
+    def observe(_conn, _cursor, statement, *_):
+        if statement.lstrip().upper().startswith("SELECT"):
+            reads.append(statement)
+
+    event.listen(db.get_bind(), "before_cursor_execute", observe)
+    try:
+        assert module.project(job_id, original, load_view=False) is None
+        db.commit()
+        assert stale is not None
+        assert module.project(job_id, original, load_view=False) is None
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", observe)
+    assert len(reads) == 4
+    assert all("jobs.raw_data" not in sql for sql in reads)
+    restored = module.get(job_id)
+    assert restored.evidence_hash == first.evidence_hash
+    assert restored.employment_types == first.employment_types
 
 
 def test_changed_projection_is_idempotent_on_identical_evidence(source_attribute_db):

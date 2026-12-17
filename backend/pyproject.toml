@@ -10,6 +10,7 @@ dependencies = [
     "croniter>=3.0.0",
     "cryptography>=44.0.0",
     "fastapi>=0.115.0",
+    "filelock>=3.16.1",
     "google-genai>=1.0.0",
     "httpx>=0.28.1",
     "litellm>=1.60.0",
@@ -19,6 +20,7 @@ dependencies = [
     "psycopg2-binary>=2.9.10",
     "pydantic>=2.10.0",
     "pydantic-ai>=0.1.0",
+    "pydantic-core>=2.27.0",
     "pydantic-settings>=2.7.0",
     "python-dotenv>=1.0.1",
     "python-jobspy>=1.1.75",
@@ -50,6 +52,8 @@ onnx = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["integration: requires local service or browser binaries"]
 testpaths = ["tests"]
 
 [tool.ruff]

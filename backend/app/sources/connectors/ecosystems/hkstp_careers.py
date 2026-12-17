@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -18,13 +19,13 @@ from app.sources.connectors.base import (
     ListingCard,
     ListingPageResult,
     clean_text,
-    extract_json_ld_job_postings,
     extract_main_description,
     html_to_text,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 HKSTP_CAREERS_BASE_URL = "https://careers.hkstp.org"
 HKSTP_CAREERS_LATEST_PATH = "/go/LATEST-JOB/7846910/"
@@ -293,10 +294,13 @@ def parse_hkstp_careers_detail(
         clean_text(fallback_title) or clean_text(card_map.get("title")) or ""
     )
 
-    json_ld_postings = extract_json_ld_job_postings(raw_html)
-    if json_ld_postings:
+    posting = select_detail_posting(
+        raw_html, card=card_map, source_url=source_url,
+        url_pattern=_JOB_ID_PATH_RE,
+    )
+    if posting:
         detail = parse_json_ld_to_detail(
-            json_ld_postings[0],
+            posting,
             fallback_id=resolved_id,
             fallback_url=source_url,
             fallback_title=resolved_fallback_title,
@@ -465,7 +469,8 @@ class HKSTPCareersConnector(BaseSourceConnector):
             params=params or None,
             browser_runner=browser_runner,
         )
-        return parse_hkstp_careers_listing(
+        return await run_worker_io(
+            parse_hkstp_careers_listing,
             html,
             page=max(1, int(page)),
             page_size=HKSTP_CAREERS_PAGE_SIZE,
@@ -492,7 +497,8 @@ class HKSTPCareersConnector(BaseSourceConnector):
             source_url,
             browser_runner=browser_runner,
         )
-        return parse_hkstp_careers_detail(
+        return await run_worker_io(
+            parse_hkstp_careers_detail,
             html,
             source_url=final_url or source_url,
             fallback_job_id=str(card.get("source_job_id") or "").strip(),

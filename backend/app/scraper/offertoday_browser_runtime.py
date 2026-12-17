@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,7 +12,9 @@ from typing import Any
 from uuid import uuid4
 
 from app.config import settings
-from app.manual_actions.live_browser_registry import get_live_browser_registry
+from app.utils.async_work import await_owned
+from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.browser_launch import launch_persistent_context_with_fallback_async
 from app.scraper.browser_lightweight import (
     install_async_lightweight_routes,
@@ -180,33 +184,35 @@ class OfferTodayBrowserRuntime:
 
         from playwright.async_api import async_playwright
 
-        self._playwright = await async_playwright().start()
         try:
+            self._playwright = await async_playwright().start()
             if self.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
                 await self._attach_to_live_browser()
             else:
                 await self._launch_fresh_profile()
             await self._warmup_page()
-        except Exception:
-            await self.stop()
+        except BaseException:
+            try:
+                await self.stop()
+            except Exception:
+                logger.warning("Failed to clean up OfferToday startup", exc_info=True)
             raise
         self._context_id = uuid4().hex
         self._runtime_started = True
 
     async def stop(self) -> None:
-        try:
-            if not self._owns_context and self._page is not None:
-                try:
-                    await self._page.close()
-                except Exception:
-                    pass
-            if self._owns_context and self._context is not None:
-                await self._context.close()
-            if self._owns_browser and self._browser is not None:
-                await self._browser.close()
-        finally:
-            if self._playwright is not None:
-                await self._playwright.stop()
+        # Drop references before closing so a failing callback cannot leave a
+        # half-started runtime. ExitStack still runs every remaining cleanup.
+        cleanup = AsyncExitStack()
+        if self._playwright is not None:
+            cleanup.push_async_callback(self._playwright.stop)
+        if self._owns_browser and self._browser is not None:
+            cleanup.push_async_callback(self._browser.close)
+        if self._owns_context and self._context is not None:
+            cleanup.push_async_callback(self._context.close)
+        elif self._page is not None:
+            # Only our probe tab belongs to us when attached to a host browser.
+            cleanup.push_async_callback(self._close_probe_tab, self._page)
         self._page = None
         self._context = None
         self._browser = None
@@ -216,6 +222,14 @@ class OfferTodayBrowserRuntime:
         self._runtime_started = False
         self._context_id = None
         self._proxy_lease = None
+        await await_owned(asyncio.create_task(cleanup.aclose()))
+
+    @staticmethod
+    async def _close_probe_tab(page: Any) -> None:
+        try:
+            await page.close()
+        except Exception:
+            logger.debug("OfferToday probe tab already closed", exc_info=True)
 
     async def restart_after_stalled_query(self) -> None:
         """Open one fresh browser/source session for bounded stall recovery."""
@@ -468,6 +482,7 @@ class OfferTodayBrowserRuntime:
             self._browser = await self._playwright.chromium.launch(
                 **headless_launch_kwargs,
             )
+            self._owns_browser = True
             context_kwargs: dict[str, Any] = {
                 "user_agent": (
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -480,6 +495,7 @@ class OfferTodayBrowserRuntime:
                 if auth_path.exists():
                     context_kwargs["storage_state"] = str(auth_path)
             self._context = await self._browser.new_context(**context_kwargs)
+            self._owns_context = True
             self._context.set_default_navigation_timeout(self.navigation_timeout_ms)
             if should_enable_lightweight_page_mode(
                 lightweight_page_mode=self.lightweight_page_mode,
@@ -488,8 +504,6 @@ class OfferTodayBrowserRuntime:
             ):
                 await install_async_lightweight_routes(self._context)
             self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-            self._owns_context = True
-            self._owns_browser = True
             return
 
         launch_kwargs: dict[str, Any] = {"headless": False}
@@ -522,14 +536,15 @@ class OfferTodayBrowserRuntime:
                 str(self._resolve_user_data_dir()),
             )
         self._context = launch_result.context
+        self._owns_context = True
         self._context.set_default_navigation_timeout(self.navigation_timeout_ms)
         self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-        self._owns_context = True
-        self._owns_browser = False
 
     async def _attach_to_live_browser(self) -> None:
-        session = get_live_browser_registry().get(str(self._resolve_user_data_dir()))
-        if session is None or int(getattr(session, "debug_port", 0) or 0) <= 0:
+        session = await run_worker_io(
+            lambda: get_live_browser_registry().get(str(self._resolve_user_data_dir()))
+        )
+        if not is_live_browser_session(session):
             raise self._build_reuse_open_browser_unavailable_error(
                 message=(
                     "No reusable OfferToday browser session is available for this profile. "
@@ -611,7 +626,7 @@ class OfferTodayBrowserRuntime:
     async def _warmup_page(self) -> None:
         if self._page is None:
             raise RuntimeError("OfferToday browser runtime was not initialized")
-        self.cancellation_token.raise_if_cancelled()
+        await run_worker_io(self.cancellation_token.raise_if_cancelled)
         await self._page.goto(
             f"{OFFERTODAY_BASE_URL}/hk/search",
             wait_until="domcontentloaded",
@@ -671,7 +686,7 @@ class OfferTodayBrowserRuntime:
             "}"
         )
         try:
-            self.cancellation_token.raise_if_cancelled()
+            await run_worker_io(self.cancellation_token.raise_if_cancelled)
             result = await self._page.evaluate(
                 script,
                 {

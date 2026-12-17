@@ -9,9 +9,9 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 
+from app.database import runtime_table_names
 from app.job_intelligence.enrichment_evidence import SOCIAL_POST_ORIGIN
 from app.job_intelligence.foundation.hashing import normalized_content_hash
 from app.models.canonical_employer import CanonicalEmployer
@@ -480,11 +480,12 @@ class LeadPromotionService:
         lead.reviewed_at = now
         lead.updated_at = now
 
+        published_id = job.id
         self.db.commit()
+        sync_job_id_best_effort(self.db, published_id)
         self.db.refresh(lead)
         self.db.refresh(job)
         self.db.refresh(evidence)
-        sync_job_id_best_effort(self.db, job.id)
         return LeadPromotionResult(
             lead=lead,
             job=job,
@@ -562,8 +563,7 @@ class LeadPromotionService:
         )
         if not normalized:
             return []
-        conn = self.db.connection()
-        if not sa_inspect(conn).has_table(EmploymentType.__tablename__):
+        if EmploymentType.__tablename__ not in runtime_table_names(self.db):
             return []
         known_codes = set(
             self.db.scalars(

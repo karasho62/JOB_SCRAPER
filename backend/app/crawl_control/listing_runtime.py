@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from threading import Lock
 from typing import Iterator
 from uuid import UUID
 
@@ -41,6 +42,8 @@ class ListingRuntimePlan:
     targets: tuple[ListingRuntimeTarget, ...]
     resume_context: ExecutionResumeContextV1 | None = None
     lightweight_page_mode: bool = False
+    listing_pacing: dict[str, float | int] | None = None
+    listing_concurrency: int | None = None
 
     def __post_init__(self) -> None:
         if not self.targets:
@@ -94,6 +97,9 @@ class ListingRuntimePlan:
             "estimated_max_pages": self.estimated_max_pages,
             "run_page_cap": self.run_page_cap,
         }
+        if self.listing_pacing is not None:
+            payload["listing_pacing"] = dict(self.listing_pacing)
+            payload["listing_concurrency"] = self.listing_concurrency
         if self.lightweight_page_mode:
             payload["lightweight_page_mode"] = True
         return payload
@@ -104,17 +110,31 @@ class ListingRequestBudget:
     dispatch_plan_id: UUID
     run_page_cap: int
     requested_pages: int = 0
+    _lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
+
+    def restore(self, settled_pages: int) -> None:
+        """Restore durable pages once, before admitting any more requests."""
+        with self._lock:
+            if self.requested_pages or settled_pages < 0:
+                raise ValueError("Invalid listing request budget checkpoint")
+            if settled_pages > self.run_page_cap:
+                raise ListingRunPageCapExceededError(
+                    plan_id=self.dispatch_plan_id, requested_pages=settled_pages,
+                    run_page_cap=self.run_page_cap,
+                )
+            self.requested_pages = settled_pages
 
     def claim(self) -> int:
-        next_count = self.requested_pages + 1
-        if next_count > self.run_page_cap:
-            raise ListingRunPageCapExceededError(
-                plan_id=self.dispatch_plan_id,
-                requested_pages=next_count,
-                run_page_cap=self.run_page_cap,
-            )
-        self.requested_pages = next_count
-        return self.requested_pages
+        with self._lock:
+            next_count = self.requested_pages + 1
+            if next_count > self.run_page_cap:
+                raise ListingRunPageCapExceededError(
+                    plan_id=self.dispatch_plan_id,
+                    requested_pages=next_count,
+                    run_page_cap=self.run_page_cap,
+                )
+            self.requested_pages = next_count
+            return self.requested_pages
 
 
 def build_listing_runtime_plan(
@@ -144,7 +164,11 @@ def build_listing_runtime_plan(
         content.listing_settings,
         enforce=True,
     )
-    from app.services.scraper_pacing_settings_service import is_browser_backed_source
+    from app.crawl_control.dispatch_plan_service import DispatchPlanService
+    from app.services.scraper_pacing_settings_service import (
+        clamp_worker_concurrency,
+        is_browser_backed_source,
+    )
     from app.sources.registry import ALL_SOURCE_SPECS
 
     expected_adapter = {
@@ -177,7 +201,13 @@ def build_listing_runtime_plan(
         and is_browser_backed_source(content.source_site)
         else False
     )
+    listing_pacing = DispatchPlanService.listing_pacing_payload(snapshot)
     return ListingRuntimePlan(
+        listing_pacing=listing_pacing,
+        listing_concurrency=(
+            clamp_worker_concurrency(snapshot.readiness.capabilities.get("listing_concurrency"))
+            if listing_pacing is not None else None
+        ),
         crawl_job_id=authority.crawl_job_id,
         dispatch_plan_id=snapshot.plan_id,
         dispatch_plan_fingerprint=snapshot.plan_fingerprint,

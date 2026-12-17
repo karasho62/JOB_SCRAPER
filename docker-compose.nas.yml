@@ -1,11 +1,31 @@
+x-identity: &identity
+  APP_UID: ${NAS_UID:-1000}
+  APP_GID: ${NAS_GID:-1000}
+
+# Limit bind mounts to source paths needed for a Python-only reload. Never
+# mount the backend checkout (host virtualenvs, profiles or local secrets).
+x-nas-python: &nas-python
+  build:
+    args: *identity
+  volumes: !override
+    - ./backend/app:/app/app:ro
+    - ./backend/scripts:/app/scripts:ro
+    - ./backend/alembic:/app/alembic:ro
+    - ./backend/alembic.ini:/app/alembic.ini:ro
+    - ./backend/runtime:/app/runtime
+    - hf_cache:/cache/huggingface
+
 services:
   postgres-db:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a production Postgres password}
     shm_size: 512m
     mem_limit: 4g
     cpu_shares: 1024
 
   meilisearch:
     environment:
+      MEILI_MASTER_KEY: ${MEILISEARCH_MASTER_KEY:?Set a production Meilisearch key}
       MEILI_ENV: production
       MEILI_MAX_INDEXING_MEMORY: 2GiB
       MEILI_MAX_INDEXING_THREADS: "2"
@@ -18,10 +38,20 @@ services:
     mem_limit: 2g
     cpu_shares: 1024
 
+  db-migrate:
+    <<: *nas-python
+    environment:
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?Set a stable encryption key}
+
+  prefect-deploy:
+    <<: *nas-python
+
   backend-api:
+    <<: *nas-python
     ports: !override
       - "127.0.0.1:8000:8000"
     environment:
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?Set a stable encryption key}
       DEBUG: "false"
       UVICORN_RELOAD: "false"
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
@@ -30,21 +60,23 @@ services:
     cpu_shares: 1024
 
   prefect-worker-default:
+    <<: *nas-python
     profiles: !reset []
     command:
       - sh
       - -c
-      - "prefect work-pool create default --type process || true && exec prefect worker start --pool default --limit ${PREFECT_DEFAULT_CONCURRENCY_LIMIT:-2}"
+      - "prefect work-pool create default --type process || true && exec prefect worker start --with-healthcheck --pool default --limit ${PREFECT_DEFAULT_CONCURRENCY_LIMIT:-2}"
     cpus: 1.5
     mem_limit: 4g
     cpu_shares: 512
 
   prefect-worker-crawler:
+    <<: *nas-python
     profiles: !reset []
     command:
       - sh
       - -c
-      - "prefect work-pool create crawler --type process || true && exec prefect worker start --pool crawler --limit ${PREFECT_CRAWLER_CONCURRENCY_LIMIT:-3}"
+      - "prefect work-pool create crawler --type process || true && exec prefect worker start --with-healthcheck --pool crawler --limit ${PREFECT_CRAWLER_CONCURRENCY_LIMIT:-3}"
     cpus: 2.0
     mem_limit: 8g
     cpu_shares: 512
@@ -57,6 +89,7 @@ services:
   # Production Caddy gateway: built React SPA + Basic Auth + /api/* reverse proxy
   web-gateway:
     build:
+      args: *identity
       context: ./frontend
       dockerfile: Dockerfile.prod
     container_name: web-gateway

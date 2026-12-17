@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Container
 from dataclasses import dataclass
 from typing import Any
 
-from app.sources.offertoday.detail_identity import resolve_offertoday_detail_identity
+from app.scraper.isolated_worker_pool import run_worker_io
+from app.sources.offertoday.detail_identity import (
+    OfferTodayDetailIdentity,
+    resolve_offertoday_detail_identity,
+)
 from app.sources.offertoday.parsers import build_offertoday_job_url
 
 
@@ -101,6 +106,7 @@ class OfferTodayReconciledListingStagingSink:
         self.rows_created = 0
         self.skipped_existing = 0
         self.stage_calls = 0
+        self.restored_identities: Container[OfferTodayDetailIdentity] = ()
         self.created_source_job_ids: list[str] = []
         self.complete_existing_source_job_ids: list[str] = []
         self.terminal_unavailable_source_job_ids: list[str] = []
@@ -136,8 +142,7 @@ class OfferTodayReconciledListingStagingSink:
         condition: Any,
         page: int,
         rows: list[dict[str, Any]],
-    ) -> None:
-        self.stage_calls += 1
+    ):
         payloads = [
             build_offertoday_listing_staging_payload(
                 parsed_row,
@@ -147,12 +152,32 @@ class OfferTodayReconciledListingStagingSink:
             )
             for index, parsed_row in enumerate(rows, start=1)
         ]
-        result = self.crawl_runtime.stage_listing_batch(
+        if self.restored_identities:
+            # Rebuilding a cursor may replay an already committed page. Allow
+            # new routes (including an upgrade from a fallback) through.
+            payloads = [
+                item for item in payloads
+                if OfferTodayDetailIdentity(
+                    item["source_job_id"],
+                    item["listing_payload"]["encrypted_job_id"],
+                    item["listing_payload"]["encrypted_job_id_source"],
+                ) not in self.restored_identities
+            ]
+            if not payloads:
+                return None
+        result = await run_worker_io(
+            self.crawl_runtime.stage_listing_batch,
             crawl_job_id=self.crawl_job_id,
             source_site="offertoday",
             payloads=payloads,
             skip_existing=self.skip_existing,
         )
+        self.apply_batch(result)
+        return result
+
+    def apply_batch(self, result) -> None:
+        """Use the same counters for newly committed and replayed batch evidence."""
+        self.stage_calls += 1
         self.rows_seen += int(result.job_ids_seen)
         self.raw_job_ids_collected += int(
             getattr(result, "raw_job_ids_seen", 0) or 0
@@ -185,7 +210,8 @@ class OfferTodayReconciledListingStagingSink:
         reason: str,
     ) -> None:
         self.deferred_identity_conflict_ids.extend(str(value) for value in job_ids)
-        self.crawl_runtime.defer_listing_identity_conflict(
+        await run_worker_io(
+            self.crawl_runtime.defer_listing_identity_conflict,
             crawl_job_id=self.crawl_job_id,
             source_job_ids=tuple(job_ids),
             encrypted_job_ids=tuple(encrypted_job_ids),

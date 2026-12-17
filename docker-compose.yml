@@ -1,5 +1,13 @@
 x-shared-runtime-env: &shared-runtime-env
   PYTHONPATH: /app
+  LINKEDIN_SOCIAL_BROWSER_CHANNEL: ${LINKEDIN_SOCIAL_BROWSER_CHANNEL:-}
+  LINKEDIN_SOCIAL_BROWSER_USER_DATA_DIR: ${LINKEDIN_SOCIAL_BROWSER_USER_DATA_DIR:-}
+  FILTER_SKILL_L1_MIN_JOBS: ${FILTER_SKILL_L1_MIN_JOBS:-20}
+  FILTER_SKILL_L2_MIN_JOBS: ${FILTER_SKILL_L2_MIN_JOBS:-10}
+  FILTER_SKILL_L3_MIN_JOBS: ${FILTER_SKILL_L3_MIN_JOBS:-5}
+  FILTER_JOB_L1_MIN_JOBS: ${FILTER_JOB_L1_MIN_JOBS:-20}
+  FILTER_JOB_L2_MIN_JOBS: ${FILTER_JOB_L2_MIN_JOBS:-10}
+  FILTER_JOB_L3_MIN_JOBS: ${FILTER_JOB_L3_MIN_JOBS:-5}
   DATABASE_URL: postgresql://admin:${POSTGRES_PASSWORD:-dev_password}@postgres-db:5432/jobsdb
   # Hardcode container-internal URLs so host .env 127.0.0.1 never breaks container networking.
   PREFECT_API_URL: http://prefect-server:4200/api
@@ -53,6 +61,13 @@ x-shared-runtime-env: &shared-runtime-env
   LINKEDIN_PROXY_URL: ${LINKEDIN_PROXY_URL:-}
   OFFERTODAY_PROXY_MODE: ${OFFERTODAY_PROXY_MODE:-direct_or_static_only}
   OFFERTODAY_STATIC_PROXY_URL: ${OFFERTODAY_STATIC_PROXY_URL:-}
+
+x-worker-health: &worker-health
+  test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+  interval: 30s
+  timeout: 5s
+  start_period: 45s
+  retries: 3
 
 services:
   postgres-db:
@@ -176,11 +191,14 @@ services:
       JOBSDB_HEADED_BROWSER_USER_DATA_DIR: ${JOBSDB_HEADED_BROWSER_USER_DATA_DIR:-/app/.host_browser_profiles/chromium}
       OFFERTODAY_HEADED_BROWSER_CHANNEL: ${OFFERTODAY_HEADED_BROWSER_CHANNEL:-chromium}
       MANUAL_ACTION_CDP_HOST: ${MANUAL_ACTION_CDP_HOST:-host.docker.internal}
-      DEBUG: "true"
+      # Default pool ceiling: 2 API processes x 8 + 12 flow processes x 4 = 64.
+      DB_POOL_SIZE: "4"
+      DB_MAX_OVERFLOW: "4"
+      DEBUG: ${DEBUG:-true}
       UVICORN_RELOAD: "false"
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
-      LOG_LEVEL: INFO
-      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:3000,http://127.0.0.1:3000
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:3000,http://127.0.0.1:3000}
     depends_on:
       postgres-db:
         condition: service_healthy
@@ -207,7 +225,8 @@ services:
       context: ./backend
       dockerfile: Dockerfile.worker
     restart: unless-stopped
-    command: ["sh", "-c", "prefect work-pool create default --type process || true && exec prefect worker start --pool default --limit ${PREFECT_DEFAULT_CONCURRENCY_LIMIT:-4}"]
+    healthcheck: *worker-health
+    command: ["sh", "-c", "prefect work-pool create default --type process || true && exec prefect worker start --with-healthcheck --pool default --limit ${PREFECT_DEFAULT_CONCURRENCY_LIMIT:-4}"]
     volumes:
       - ./backend:/app
       - hf_cache:/cache/huggingface
@@ -215,7 +234,7 @@ services:
       <<: *shared-runtime-env
       WORKER_NAME: prefect-worker-default
       DB_POOL_SIZE: "2"
-      DB_MAX_OVERFLOW: "4"
+      DB_MAX_OVERFLOW: "2"
     depends_on:
       postgres-db:
         condition: service_healthy
@@ -238,7 +257,9 @@ services:
       dockerfile: Dockerfile.crawler
     restart: unless-stopped
     shm_size: "2gb"
-    command: ["sh", "-c", "prefect work-pool create crawler --type process || true && exec prefect worker start --pool crawler --limit ${PREFECT_CRAWLER_CONCURRENCY_LIMIT:-8}"]
+    mem_limit: 8g
+    healthcheck: *worker-health
+    command: ["sh", "-c", "prefect work-pool create crawler --type process || true && exec prefect worker start --with-healthcheck --pool crawler --limit ${PREFECT_CRAWLER_CONCURRENCY_LIMIT:-8}"]
     volumes:
       - ./backend:/app
       - hf_cache:/cache/huggingface
@@ -252,7 +273,7 @@ services:
       MANUAL_ACTION_CDP_HOST: ${MANUAL_ACTION_CDP_HOST:-host.docker.internal}
       WORKER_NAME: prefect-worker-crawler
       DB_POOL_SIZE: "2"
-      DB_MAX_OVERFLOW: "4"
+      DB_MAX_OVERFLOW: "2"
     depends_on:
       postgres-db:
         condition: service_healthy

@@ -531,7 +531,7 @@ MultiSourceLaunchPreviewRowStatus: TypeAlias = Literal[
     "ready", "skipped_conflict", "skipped_empty", "skipped_error"
 ]
 MultiSourceLaunchDispatchRowStatus: TypeAlias = Literal[
-    "dispatched", "skipped_conflict", "failed"
+    "dispatched", "unconfirmed", "skipped_conflict", "failed"
 ]
 
 
@@ -670,6 +670,7 @@ class MultiSourceLaunchDispatchResultRowV1(FrozenContract):
 
 class MultiSourceLaunchDispatchResponseV1(FrozenContract):
     dispatched_count: int = Field(ge=0)
+    unconfirmed_count: int = Field(default=0, ge=0)
     skipped_count: int = Field(ge=0)
     failed_count: int = Field(ge=0)
     results: list[MultiSourceLaunchDispatchResultRowV1]
