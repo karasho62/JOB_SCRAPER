@@ -6,7 +6,7 @@ import asyncio
 import importlib
 import logging
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import wraps
 from threading import RLock
@@ -38,6 +38,7 @@ from app.database import SessionLocal
 from app.services.ai_runtime_settings_service import (
     AIRuntimeSettingsService,
     EffectiveAIRuntimeSettings,
+    ProfileRuntimeMetadata,
     get_effective_runtime_settings,
 )
 
@@ -118,6 +119,8 @@ def _load_profile_metadata(scope: str):
 
 
 _client_instances: dict[str, LLMClient] = {}
+_client_fingerprints: dict[str, str | None] = {}
+_profile_generation = object()
 _provider_names: dict[str, str] = {}
 _configured_provider_names: dict[str, str] = {}
 _active_models: dict[str, str | None] = {}
@@ -132,7 +135,7 @@ _last_test_fingerprints: dict[str, str | None] = {}
 _last_successful_test_fingerprints: dict[str, str | None] = {}
 
 _ALL_STATE_MAPS = (
-    _client_instances, _provider_names, _configured_provider_names, _active_models,
+    _client_instances, _client_fingerprints, _provider_names, _configured_provider_names, _active_models,
     _degraded_states, _degradation_reasons, _ready_states, _requires_test_states,
     _last_test_statuses, _last_tested_at, _last_test_errors,
     _last_test_fingerprints, _last_successful_test_fingerprints,
@@ -203,14 +206,23 @@ def get_llm_client(scope: str = "jobs") -> LLMClient:
         runtime_settings = _load_effective_runtime_settings(scope)
     except Exception as exc:  # noqa: BLE001
         _configured_provider_names[scope] = "unknown"
-        _mark_degraded(scope, "", f"Runtime settings resolution failed: {exc}", "runtime_settings_resolution_failed")
+        _mark_degraded(scope, "", f"Runtime settings resolution failed: {safe_llm_error_message(exc)}", "runtime_settings_resolution_failed")
 
+    return _initialize_client(scope, runtime_settings)
+
+
+def _initialize_client(
+    scope: str,
+    runtime_settings: EffectiveAIRuntimeSettings,
+    metadata: ProfileRuntimeMetadata | None = None,
+) -> LLMClient:
     provider = (runtime_settings.llm_provider or "").lower()
     _configured_provider_names[scope] = provider
     if not provider:
         _mark_degraded(scope, "", "Profile is not configured", "profile_not_configured")
 
-    metadata = _load_profile_metadata(scope)
+    if metadata is None:
+        metadata = _load_profile_metadata(scope)
     _sync_metadata_state(scope, metadata)
     if metadata.requires_test or not metadata.is_ready:
         reason = metadata.last_test_error or "Profile requires a successful test before it can run"
@@ -231,13 +243,14 @@ def get_llm_client(scope: str = "jobs") -> LLMClient:
     try:
         client = spec.builder(runtime_settings)
         _client_instances[scope] = client
+        _client_fingerprints[scope] = getattr(metadata, "config_fingerprint", None)
         _provider_names[scope] = spec.name
         _active_models[scope] = getattr(client, "model", None)
         _degraded_states[scope] = False
         _degradation_reasons[scope] = None
         logger.info("Initialized LLM provider '%s' with model '%s'", spec.name, _active_models[scope])
     except Exception as exc:  # noqa: BLE001
-        _mark_degraded(scope, provider, f"Failed to initialize provider '{spec.name}': {exc}", "provider_init_failed")
+        _mark_degraded(scope, provider, f"Failed to initialize provider '{spec.name}': {safe_llm_error_message(exc)}", "provider_init_failed")
     return _client_instances[scope]
 
 
@@ -255,6 +268,10 @@ def get_llm_status(scope: str = "jobs") -> dict[str, Any]:
         metadata = _load_profile_metadata(scope)
     except Exception:  # noqa: BLE001
         metadata = None
+    return _status_with_metadata(scope, configured, metadata)
+
+
+def _status_with_metadata(scope: str, configured: str, metadata: ProfileRuntimeMetadata | None) -> dict[str, Any]:
     if metadata is not None:
         _sync_metadata_state(scope, metadata)
 
@@ -305,11 +322,56 @@ def refresh_llm_status(scope: str = "jobs") -> dict[str, Any]:
     return get_llm_status(scope)
 
 
-@_runtime_cache_locked(default_scope=None)
-def reset_client(scope: str | None = None) -> None:
-    """Reset cached runtime clients (useful for testing)."""
+@contextmanager
+def stable_profile_generation():
+    """Serialize just the retry when a settings read raced a cache reset."""
+    with _runtime_scope_locks["jobs"], _runtime_scope_locks["companies"]:
+        yield
+
+
+def profile_generation() -> object:
+    """Capture before reading settings so an older response cannot undo a reset."""
+    return _profile_generation
+
+
+def refresh_profile_snapshot(
+    scope: str,
+    settings: EffectiveAIRuntimeSettings,
+    metadata: ProfileRuntimeMetadata,
+    generation: object,
+) -> dict[str, Any] | None:
+    """Use the request's detached profile after its database transaction ends."""
+    with _runtime_scope_locks[scope]:
+        if generation is not _profile_generation:
+            return None
+        provider = (settings.llm_provider or "").lower()
+        if not (
+            metadata.is_ready
+            and not metadata.requires_test
+            and metadata.config_fingerprint
+            and _client_fingerprints.get(scope) == metadata.config_fingerprint
+            and _configured_provider_names.get(scope) == provider
+            and scope in _client_instances
+        ):
+            _clear_client_state(scope)
+            try:
+                _initialize_client(scope, settings, metadata)
+            except LLMProfileNotReadyError:
+                pass
+        return _status_with_metadata(scope, provider, metadata)
+
+
+def _clear_client_state(scope: str | None) -> None:
     for mapping in _ALL_STATE_MAPS:
         mapping.clear() if scope is None else mapping.pop(scope, None)
+
+
+@_runtime_cache_locked(default_scope=None)
+def reset_client(scope: str | None = None) -> None:
+    """Invalidate cached clients and pending snapshots after a save or a probe."""
+    global _profile_generation
+    _profile_generation = object()
+    _clear_client_state(scope)
 
 
 __all__ = [
@@ -337,7 +399,10 @@ __all__ = [
     "asyncio",
     "get_llm_client",
     "get_llm_status",
+    "profile_generation",
     "refresh_llm_status",
+    "refresh_profile_snapshot",
+    "stable_profile_generation",
     "reset_client",
     "resolve_current_llm_runtime",
     "safe_llm_error_message",

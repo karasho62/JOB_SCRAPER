@@ -38,7 +38,7 @@ def _build_recommendations_response(
 
 
 @router.get("/jobs/{job_id}/similar", response_model=JobRecommendationsResponse)
-async def get_similar_jobs_internal(
+def get_similar_jobs_internal(
     job_id: UUID,
     limit: int = Query(default=5, ge=1, le=20),
     db: Session = Depends(get_db),
@@ -51,7 +51,7 @@ async def get_similar_jobs_internal(
 
 
 @router.get("/recommendations/jobs", response_model=JobRecommendationsResponse)
-async def get_job_recommendations_internal(
+def get_job_recommendations_internal(
     job_id: UUID,
     limit: int = Query(default=5, ge=1, le=20),
     db: Session = Depends(get_db),

@@ -707,6 +707,7 @@ def test_failed_run_attention_dismissal_is_sequence_safe_and_idempotent(
     task_after = client.get(f"/api/crawl-jobs/tasks/{crawl_job_id}")
     assert task_after.status_code == 200
     assert task_after.json()["persisted_status"] == "failed"
+    assert task_after.json()["latest_event_sequence"] == failure_sequence + 1
     assert task_after.json()["issue"]["summary"] == "synthetic terminal failure"
 
     db = session_factory()

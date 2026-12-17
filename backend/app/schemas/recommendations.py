@@ -41,7 +41,7 @@ class JobRecommendationSchema(BaseModel):
         availability = self.job_intelligence_availability
         if (
             availability is not None
-            and self.origin != "manual_entry"
+            and self.origin not in {"manual_entry", "social_post"}
             and not availability.source_attributes.available
             and self.employment_types
         ):

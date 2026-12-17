@@ -12,10 +12,9 @@ import httpx
 import pytest
 from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
 from app.api import jobs as jobs_api, retrieval
-from app.database import Base, get_db
+from app.database import Base, build_application_session_factory, get_db
 from app.models import Company, Job
 from app.schemas.job_search import JobSearchRequestSchema
 from app.search.deterministic_order import apply_deterministic_lexical_order
@@ -31,7 +30,10 @@ URL_CASES = [
     ("ctgoodjobs", "ctgoodjobs:123", None, "https://jobs.ctgoodjobs.hk/job/123"),
     ("offertoday", "offertoday:123", None, "https://www.offertoday.com/hk/job/123"),
     ("manual", "manual:123", {"url": "https://example.org/ignored"}, ""),
-    ("future_source", "future_source:123", None, "https://hk.jobsdb.com/job/123"),
+    # Never invent a JobsDB URL for a Source absent from the registry.
+    ("future_source", "future_source:123", None, ""),
+    ("linkedin", "linkedin:123", None, "https://www.linkedin.com/jobs/view/123"),
+    ("jobstreet_sg", "jobstreet_sg:123", None, "https://sg.jobstreet.com/job/123"),
     ("jobsdb", "canonical", {"canonical_job_url": "https://example.org/canonical?x=1"}, "https://example.org/canonical?x=1"),
     ("ctgoodjobs", "job-url", {"job_url": "https://example.org/job-url"}, "https://example.org/job-url"),
     ("offertoday", "url", {"url": "https://example.org/url"}, "https://example.org/url"),
@@ -92,7 +94,7 @@ def seed_csv_jobs(db, *, repeats=0):
 
 @pytest.fixture()
 def csv_context(csv_engine, monkeypatch, request):
-    db = sessionmaker(bind=csv_engine, expire_on_commit=False)()
+    db = build_application_session_factory(csv_engine, autoflush=True, expire_on_commit=False)()
     repeats = getattr(request, "param", 0)
     seed_csv_jobs(db, repeats=repeats)
     db.expunge_all()

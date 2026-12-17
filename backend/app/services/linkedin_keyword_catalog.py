@@ -20,6 +20,8 @@ from app.models.linkedin_coverage import (
     LinkedInKeywordMutationLog,
 )
 from app.models.source_classification import SourceClassification
+from app.services.keyword_catalog_snapshot import KeywordCatalogSnapshot, read_keyword_catalog
+from app.services.keyword_evidence import KeywordEvidence, record_keyword_evidence
 from app.source_classifications.domain import payload_fingerprint
 from app.utils.time import utc_now
 
@@ -103,22 +105,11 @@ class LinkedInKeywordCatalog:
     def __init__(self, db: Session) -> None:
         self.db = db
 
+    def snapshot(self, *, include_evidence: bool = False) -> KeywordCatalogSnapshot:
+        return read_keyword_catalog(self.db, source_site="linkedin", include_evidence=include_evidence)
+
     def list_entries(self) -> tuple[dict[str, Any], ...]:
-        rows = self.db.execute(
-            select(LinkedInKeywordEntry, SourceClassification)
-            .join(
-                SourceClassification,
-                SourceClassification.id
-                == LinkedInKeywordEntry.source_classification_id,
-            )
-            .order_by(
-                SourceClassification.classification_id,
-                LinkedInKeywordEntry.normalized_keyword,
-            )
-        )
-        return tuple(
-            self._entry_payload(entry, classification) for entry, classification in rows
-        )
+        return self.snapshot(include_evidence=True).items
 
     def enabled_entries_for_classification(
         self,
@@ -142,11 +133,11 @@ class LinkedInKeywordCatalog:
         )
 
     def catalog_updated_at(self) -> datetime | None:
-        values = [
-            self._aware_utc(entry.updated_at)
-            for entry in self.db.scalars(select(LinkedInKeywordEntry))
-        ]
-        return max(values) if values else None
+        latest = self.db.scalar(select(func.max(LinkedInKeywordEntry.updated_at)))
+        return self._aware_utc(latest) if latest is not None else None
+
+    def record_completed_targets(self, updates: list[KeywordEvidence]) -> int:
+        return record_keyword_evidence(self.db, source_site="linkedin", updates=updates)
 
     def record_completed_execution_evidence(
         self,
@@ -158,24 +149,13 @@ class LinkedInKeywordCatalog:
         run_at: datetime | None = None,
     ) -> bool:
         """Update runtime-owned evidence after one completed LinkedIn keyword target."""
-        classification = self._classification_by_identity().get(classification_id)
-        if classification is None:
-            return False
-        entry = self.db.scalar(
-            select(LinkedInKeywordEntry)
-            .where(
-                LinkedInKeywordEntry.source_classification_id == classification.id,
-                LinkedInKeywordEntry.normalized_keyword == normalized_keyword,
-            )
-            .with_for_update()
-        )
-        if entry is None:
-            return False
-        entry.last_new_job_ids = max(0, int(newly_contributed_job_ids))
-        entry.last_duplicate_rate = min(1.0, max(0.0, float(duplicate_rate)))
-        entry.last_run_at = run_at or utc_now()
-        self.db.flush()
-        return True
+        return bool(self.record_completed_targets([KeywordEvidence(
+            classification_id=classification_id,
+            normalized_keyword=normalized_keyword,
+            newly_contributed_job_ids=newly_contributed_job_ids,
+            duplicate_rate=duplicate_rate,
+            run_at=run_at,
+        )]))
 
     def export_csv(self) -> str:
         output = io.StringIO(newline="")
@@ -812,31 +792,9 @@ class LinkedInKeywordCatalog:
         }
 
     def catalog_fingerprint(self, *, for_update: bool = False) -> str:
-        statement = select(LinkedInKeywordEntry, SourceClassification).join(
-            SourceClassification
-        )
-        if for_update:
-            statement = statement.with_for_update()
-        entries = [
-            {
-                "classification_id": classification.classification_id,
-                "keyword": entry.keyword,
-                "normalized_keyword": entry.normalized_keyword,
-                "enabled": entry.enabled,
-                "notes": entry.notes,
-            }
-            for entry, classification in self.db.execute(statement)
-        ]
-        entries.sort(
-            key=lambda item: (item["classification_id"], item["normalized_keyword"])
-        )
-        active_classifications = sorted(self._classification_by_identity())
-        return payload_fingerprint(
-            {
-                "active_top_level_classification_ids": active_classifications,
-                "entries": entries,
-            }
-        )
+        return read_keyword_catalog(
+            self.db, source_site="linkedin", for_update=for_update,
+        ).fingerprint
 
     def _enabled_counts_by_classification(self) -> dict[str, int]:
         rows = self.db.execute(

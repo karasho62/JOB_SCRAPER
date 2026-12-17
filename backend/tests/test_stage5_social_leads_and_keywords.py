@@ -360,8 +360,8 @@ def test_task_2_2_auto_promote_setting_preserves_llm_fingerprint_and_proxy_polic
     engine, SessionLocal, db = _create_sqlite_session()
     try:
         monkeypatch.setattr(
-            "app.api.settings.refresh_llm_status",
-            lambda scope="jobs": {
+            "app.api.settings.refresh_profile_snapshot",
+            lambda scope, *_: {
                 "scope": scope,
                 "active_provider": "mock",
                 "ready": True,
@@ -965,11 +965,13 @@ async def test_task_2_5_lead_promote_selective_locking_enrichment_detail_meilise
 ):
     engine, SessionLocal, db = _create_sqlite_session()
     try:
-        # Disable live Meilisearch calls in SQLite unit test while checking build_job_document directly
-        monkeypatch.setattr(
-            "app.leads.promotion_service.sync_job_id_best_effort",
-            lambda _db, _job_id: False,
-        )
+        sync_transactions = []
+
+        def observe_sync(session, job_id):
+            sync_transactions.append((str(job_id), session.in_transaction()))
+            return False
+
+        monkeypatch.setattr("app.leads.promotion_service.sync_job_id_best_effort", observe_sync)
         monkeypatch.setattr(
             "app.services.ai_enrichment_service.sync_job_id_best_effort",
             lambda _db, _job_id: False,
@@ -1036,6 +1038,7 @@ async def test_task_2_5_lead_promote_selective_locking_enrichment_detail_meilise
         )
         assert promote_res.status_code == 200
         promoted = promote_res.json()
+        assert sync_transactions == [(promoted["job"]["id"], False)]
         assert promoted["already_promoted"] is False
         assert promoted["operator_authored_fields"] == ["title"]
         assert promoted["job"]["origin"] == "social_post"

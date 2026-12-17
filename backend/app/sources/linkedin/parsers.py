@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
@@ -204,28 +204,56 @@ def parse_linkedin_search_cards(
     return results
 
 
+class LinkedInDetailIdentityError(ValueError):
+    """A redirect or a primary detail element identifies another posting."""
+
+
+def _detail_job_id(
+    soup: BeautifulSoup, json_ld: dict[str, Any], source_job_id: str | int, response_url: str | None,
+) -> str:
+    # Recommendations have their own posting URNs and links. Never treat the
+    # first arbitrary job link on a detail page as the current job.
+    requested = strip_source_prefix(str(source_job_id), "linkedin")
+    title = soup.select_one(".top-card-layout__title, .topcard__title")
+    primary = title.find_parent(attrs={"data-entity-urn": _JOB_URN_RE}) if title else None
+    if primary is None:
+        primary = soup.select_one(
+            ".top-card-layout[data-entity-urn], .topcard[data-entity-urn], main[data-entity-urn]"
+        )
+    if primary is not None:
+        found = _extract_numeric_job_id(urn=str(primary.get("data-entity-urn") or ""))
+        if found and found != requested:
+            raise LinkedInDetailIdentityError("LinkedIn detail posting ID differs from the requested job")
+
+    urls = [response_url, json_ld.get("url")]
+    for element in soup.select('link[rel~="canonical"][href], meta[property="og:url"][content]'):
+        urls.append(element.get("href") or element.get("content"))
+    for url in urls:
+        if not isinstance(url, str) or not url:
+            continue
+        try:
+            path = urlsplit(url).path
+        except ValueError:
+            continue
+        match = _JOB_VIEW_URL_RE.search(path) or re.search(r"/jobs-guest/jobs/api/jobPosting/(\d+)/?$", path)
+        if match and match.group(1) != requested:
+            raise LinkedInDetailIdentityError("LinkedIn detail URL differs from the requested job")
+    return requested
+
+
 def parse_linkedin_detail_html(
     html: str,
     *,
     source_job_id: str | int,
     country_code: str = "HK",
+    response_url: str | None = None,
 ) -> dict[str, Any]:
     """Parse LinkedIn guest `/jobs-guest/jobs/api/jobPosting/{id}` detail HTML."""
 
     soup = BeautifulSoup(html or "", "html.parser")
     json_ld = _extract_json_ld_job_posting(soup)
 
-    entity_el = soup.find(attrs={"data-entity-urn": True})
-    urn = str(entity_el.get("data-entity-urn") or "") if entity_el is not None else None
-    canonical_link = soup.find("a", href=_JOB_VIEW_URL_RE)
-    canonical_href = (
-        str(canonical_link.get("href") or "") if canonical_link is not None else None
-    )
-    resolved_job_id = _extract_numeric_job_id(
-        urn=urn,
-        href=canonical_href,
-        fallback=source_job_id,
-    ) or strip_source_prefix(str(source_job_id), "linkedin")
+    resolved_job_id = _detail_job_id(soup, json_ld, source_job_id, response_url)
 
     title = (
         _clean_text(

@@ -21,10 +21,11 @@ from difflib import SequenceMatcher
 from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.database import runtime_table_names
 from app.data.company_industries import (
     RECRUITMENT_STAFFING_L1_CODE,
     get_industry_seed,
@@ -363,8 +364,7 @@ def effective_job_industry_code(
 
 
 def _table_exists(db: Session, table_name: str) -> bool:
-    connection = db.connection()
-    return bool(sa_inspect(connection).has_table(table_name))
+    return table_name in runtime_table_names(db)
 
 
 def _resolve_seeded_industry_code(db: Session, code: str | None) -> str | None:
@@ -406,36 +406,59 @@ def resolve_or_create_canonical_employer(
         ),
     )
 
-    employer = (
-        db.query(CanonicalEmployer)
-        .filter(CanonicalEmployer.normalized_key == normalized_key)
-        .one_or_none()
-    )
-
-    if employer is None:
-        canonical_name = str(company.name or "").strip() or normalized_key
-        candidate = CanonicalEmployer(
-            canonical_name=canonical_name,
-            normalized_key=normalized_key,
-            employer_kind=detected_kind,
-            primary_industry_code=mapped_industry,
-            industry_override_by_operator=False,
-            employer_kind_override_by_operator=False,
-            ai_description=company.ai_description,
-            ai_description_updated_at=company.ai_description_updated_at,
+    def lock_matching_employer():
+        return (
+            db.query(CanonicalEmployer)
+            .filter(CanonicalEmployer.normalized_key == normalized_key)
+            .populate_existing()
+            .with_for_update(key_share=True)
+            .one_or_none()
         )
-        try:
-            with db.begin_nested():
-                db.add(candidate)
-                db.flush()
-            employer = candidate
-        except IntegrityError:
-            employer = (
-                db.query(CanonicalEmployer)
-                .filter(CanonicalEmployer.normalized_key == normalized_key)
-                .one()
-            )
+
+    # Linking a new source company may also contribute a description or
+    # classification. Check the latest operator flags before changing either.
+    db.flush()
+    facts = dict(
+        canonical_name=str(company.name or "").strip() or normalized_key,
+        normalized_key=normalized_key,
+        employer_kind=detected_kind,
+        primary_industry_code=mapped_industry,
+        industry_override_by_operator=False,
+        employer_kind_override_by_operator=False,
+        ai_description=company.ai_description,
+        ai_description_updated_at=company.ai_description_updated_at,
+    )
+    if db.get_bind().dialect.name == "postgresql":
+        # A first sighting needs one round trip. A competing source can only win
+        # on the normalized key. Leave all of its operator choices untouched and
+        # reload under the lock before applying any missing evidence below.
+        employer = db.scalar(
+            pg_insert(CanonicalEmployer)
+            .values(**facts)
+            .on_conflict_do_nothing(index_elements=[CanonicalEmployer.normalized_key])
+            .returning(CanonicalEmployer)
+        )
+        created = employer is not None
+        if employer is None:
+            employer = lock_matching_employer()
+            if employer is None:
+                raise RuntimeError("Canonical Employer disappeared during linking")
     else:
+        employer = lock_matching_employer()
+        created = False
+        if employer is None:
+            candidate = CanonicalEmployer(**facts)
+            try:
+                with db.begin_nested():
+                    db.add(candidate)
+                    db.flush()
+                employer = candidate
+                created = True
+            except IntegrityError:
+                employer = lock_matching_employer()
+                if employer is None:
+                    raise
+    if not created:
         if not employer.ai_description and company.ai_description:
             employer.ai_description = company.ai_description
             employer.ai_description_updated_at = company.ai_description_updated_at
@@ -458,7 +481,7 @@ def resolve_or_create_canonical_employer(
         ):
             employer.primary_industry_code = mapped_industry
 
-    company.canonical_employer_id = employer.id
+    company.canonical_employer = employer
     if auto_commit:
         db.commit()
         db.refresh(employer)
@@ -471,32 +494,40 @@ def _sync_canonical_employer_jobs_best_effort(
     db: Session,
     canonical_employer_id: UUID,
 ) -> None:
-    linked_ids = [
-        row[0]
-        for row in db.query(Company.id)
-        .filter(
-            Company.canonical_employer_id == canonical_employer_id,
-            Company.is_deleted.is_(False),
-        )
-        .all()
-    ]
-    if not linked_ids:
-        return
-    try:
-        from app.search.meilisearch_service import sync_company_jobs_best_effort
-    except ImportError:
-        logger.debug("Meilisearch service unavailable during canonical employer sync")
-        return
+    from app.search.meilisearch_service import sync_company_jobs_best_effort
 
-    for linked_company_id in linked_ids:
+    # Called immediately after the operator's commit. Release each page before
+    # embeddings and Meilisearch, even for a heavily linked employer.
+    cursor = None
+    while True:
         try:
-            sync_company_jobs_best_effort(db, linked_company_id)
-        except Exception as exc:  # noqa: BLE001
+            with db.begin():
+                query = db.query(Company.id).filter(
+                    Company.canonical_employer_id == canonical_employer_id,
+                    Company.is_deleted.is_(False),
+                )
+                if cursor is not None:
+                    query = query.filter(Company.id > cursor)
+                linked_ids = [row.id for row in query.order_by(Company.id).limit(500)]
+        except SQLAlchemyError as exc:
+            # This read runs after commit. Its transaction has rolled back, and
+            # an index failure cannot revert the operator's classification.
             logger.warning(
-                "Best-effort Meilisearch resync failed for company %s: %s",
-                linked_company_id,
-                exc,
+                "Cannot enumerate companies for search sync employer=%s error_type=%s",
+                canonical_employer_id, type(exc).__name__,
             )
+            return
+        for linked_company_id in linked_ids:
+            try:
+                sync_company_jobs_best_effort(db, linked_company_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Meilisearch resync failed for company %s error_type=%s",
+                    linked_company_id, type(exc).__name__,
+                )
+        if len(linked_ids) < 500:
+            return
+        cursor = linked_ids[-1]
 
 
 def update_employer_classification(
@@ -510,32 +541,38 @@ def update_employer_classification(
     auto_commit: bool = True,
 ) -> tuple[CanonicalEmployer, Company | None]:
     """Update ``employer_kind`` and/or ``primary_industry_code`` immediately (no review queue)."""
+    db.flush()
     company = (
         db.query(Company)
-        .filter(
-            Company.id == company_id_or_canonical_id,
-            Company.is_deleted.is_(False),
-        )
-        .first()
+        .filter(Company.id == company_id_or_canonical_id, Company.is_deleted.is_(False))
+        .populate_existing()
+        .with_for_update(key_share=True)
+        .one_or_none()
     )
-    employer: CanonicalEmployer | None = None
-    if company is not None:
+    if company is not None and company.canonical_employer_id is None:
         employer = resolve_or_create_canonical_employer(db, company, auto_commit=False)
     else:
-        employer = db.get(CanonicalEmployer, company_id_or_canonical_id)
-        if employer is not None:
-            company = (
-                db.query(Company)
-                .filter(
-                    Company.canonical_employer_id == employer.id,
-                    Company.is_deleted.is_(False),
-                )
-                .order_by(Company.created_at.asc(), Company.id.asc())
-                .first()
-            )
-
+        employer_id = company.canonical_employer_id if company is not None else company_id_or_canonical_id
+        employer = db.get(
+            CanonicalEmployer, employer_id, populate_existing=True, with_for_update={"key_share": True},
+        )
     if employer is None:
         raise LookupError("Company or CanonicalEmployer not found")
+    if company is None:
+        company = (
+            db.query(Company)
+            .filter(Company.canonical_employer_id == employer.id, Company.is_deleted.is_(False))
+            .order_by(Company.created_at.asc(), Company.id.asc())
+            .first()
+        )
+
+    if not operator_override:
+        # Detection may have started before an operator edit or AI enrichment.
+        # An explicitly cleared industry remains protected just like a selected code.
+        if employer.employer_kind_override_by_operator:
+            employer_kind = _UNSET
+        if employer.industry_override_by_operator or employer.primary_industry_code is not None:
+            primary_industry_code = _UNSET
 
     if employer_kind is not _UNSET:
         normalized_kind = str(employer_kind or "").strip().lower()
@@ -568,14 +605,16 @@ def update_employer_classification(
         if operator_override:
             employer.industry_override_by_operator = True
 
-    employer.updated_at = utc_now()
+    if employer_kind is not _UNSET or primary_industry_code is not _UNSET:
+        employer.updated_at = utc_now()
     if auto_commit:
+        canonical_id = employer.id
         db.commit()
+        if trigger_search_sync:
+            _sync_canonical_employer_jobs_best_effort(db, canonical_id)
         db.refresh(employer)
         if company is not None:
             db.refresh(company)
-        if trigger_search_sync:
-            _sync_canonical_employer_jobs_best_effort(db, employer.id)
     else:
         db.flush()
 

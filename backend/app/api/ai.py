@@ -413,9 +413,9 @@ def _publish_run_request(
     run_id: str,
     source_service: str = "ai-api",
 ) -> bool:
-    requested = service.request_run_execution(run_id, source_service=source_service)
+    # A worker may start as soon as Prefect accepts the request.
     db.commit()
-    return requested
+    return service.request_run_execution(run_id, source_service=source_service)
 
 
 def _run_execution_result(run: EnrichmentRun, requested: bool) -> str:

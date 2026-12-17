@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     ConnectorCategory,
     JobDetailData,
@@ -27,6 +28,7 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 if TYPE_CHECKING:
     from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
@@ -170,16 +172,14 @@ def _active_pagination_page(soup: BeautifulSoup) -> int | None:
     return None
 
 
-def _has_pagination_item_for_page(soup: BeautifulSoup, page: int) -> bool:
-    target_str = str(page)
-    for item in soup.select(".searchResults-pagination-item"):
-        if clean_text(item.get_text(" ", strip=True)) == target_str:
-            return True
-    return False
-
-
-def _has_next_page(soup: BeautifulSoup, *, page: int, total_count: int | None, card_count: int) -> bool:
-    active_page = _active_pagination_page(soup)
+def _has_next_page(
+    soup: BeautifulSoup,
+    *,
+    active_page: int | None,
+    page: int,
+    total_count: int | None,
+    card_count: int,
+) -> bool:
     if active_page is not None and active_page < page:
         return False
     for anchor in soup.select(
@@ -409,7 +409,7 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
 
         # 2. Fallback: JSON-LD JobPosting entries embedded in the listing page.
         if not cards:
-            for posting in extract_json_ld_job_postings(raw_html):
+            for posting in extract_json_ld_job_postings(soup):
                 title = clean_text(posting.get("title"))
                 if not title:
                     continue
@@ -458,12 +458,16 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
                 )
 
         total_count = _extract_total_count(soup)
-        has_more = _has_next_page(soup, page=page, total_count=total_count, card_count=len(cards))
+        active_page = _active_pagination_page(soup)
+        has_more = _has_next_page(
+            soup, active_page=active_page, page=page, total_count=total_count, card_count=len(cards)
+        )
         return ListingPageResult(
             cards=cards,
             has_more=has_more,
             next_page=(page + 1) if has_more else None,
             total_count=total_count,
+            observed_page=active_page,
         )
 
     def parse_detail_html(
@@ -487,9 +491,12 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
 
         jld_raw: dict[str, Any] = {}
         jld_detail: JobDetailData | None = None
-        postings = extract_json_ld_job_postings(raw_html)
-        if postings:
-            jld_raw = dict(postings[0])
+        posting = select_detail_posting(
+            soup, card=card, source_url=source_url,
+            url_pattern=_JOB_ID_FROM_URL_RE,
+        )
+        if posting:
+            jld_raw = dict(posting)
             jld_detail = parse_json_ld_to_detail(
                 jld_raw,
                 fallback_id=fallback_id or stable_slug_id(self.source_site, source_url),
@@ -655,47 +662,40 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
         native_id, label, url_path = self._resolve_target(target)
         wait_selector = "div.search-result, article.job-card, div.job-card, .search-results__item, [data-job-id]"
         url = self.build_listing_url(url_path, page)
-        html, final_url = await self._fetch_html_checked(
-            client,
-            url,
-            browser_runner=browser_runner,
-            wait_selector=wait_selector,
-        )
-        if (
-            page > 1
-            and browser_runner is not None
-            and hasattr(browser_runner, "click_pagination_item")
-        ):
-            soup = BeautifulSoup(html, "html.parser")
-            active_page = _active_pagination_page(soup)
-            if (
-                active_page is not None
-                and active_page < page
-                and _has_pagination_item_for_page(soup, page)
-            ):
-                click_result = await browser_runner.click_pagination_item(
-                    base_url=self.build_listing_url(url_path, 1),
-                    item_selectors=(".searchResults-pagination-item",),
-                    target_page=page,
-                    wait_selector=wait_selector,
-                )
-                if click_result is not None:
-                    px_block = _detect_perimeterx_block(
-                        source_site=self.source_site,
-                        url=click_result.final_url or url,
-                        body=click_result.html,
-                    )
-                    if px_block is not None:
-                        raise px_block
-                    html = click_result.html
-                    final_url = click_result.final_url or final_url
-        return self.parse_listing_html(
-            html,
-            classification_native_id=native_id,
-            classification_label=label,
-            page=page,
-            page_url=final_url or url,
-        )
+        base_url = self.build_listing_url(url_path, 1)
+        click = getattr(browser_runner, "click_pagination_item", None)
+        can_continue = getattr(browser_runner, "can_continue_pagination", None)
+
+        async def click_page():
+            return await click(
+                base_url=base_url, item_selectors=(".searchResults-pagination-item",),
+                target_page=page, wait_selector=wait_selector,
+            )
+
+        async def parse(html: str, final_url: str) -> ListingPageResult:
+            return await run_worker_io(
+                self.parse_listing_html,
+                html,
+                classification_native_id=native_id,
+                classification_label=label,
+                page=page,
+                page_url=final_url or url,
+            )
+
+        clicked = None
+        if page > 1 and click and can_continue and can_continue(base_url, page):
+            clicked = await click_page()
+        if clicked is None:
+            html, final_url = await self._fetch_html_checked(
+                client, url, browser_runner=browser_runner, wait_selector=wait_selector,
+            )
+            result = await parse(html, final_url)
+            if click and result.observed_page is not None and result.observed_page < page:
+                clicked = await click_page()
+        if clicked is not None:
+            result = await parse(clicked.html, clicked.final_url)
+        result.require_page(self.source_site, page)
+        return result
 
     async def fetch_job_detail(
         self,
@@ -714,4 +714,6 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
             browser_runner=browser_runner,
             wait_selector="h1, .job-description, .job-detail__description",
         )
-        return self.parse_detail_html(html, card=card, source_url=final_url or source_url)
+        return await run_worker_io(
+            self.parse_detail_html, html, card=card, source_url=final_url or source_url,
+        )

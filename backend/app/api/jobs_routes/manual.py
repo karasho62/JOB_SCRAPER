@@ -93,8 +93,10 @@ def _execute_manual_job_mutation(
                 idempotency_key=idempotency_key,
             )
         )
+        # Accessing an expired Job here would start a new transaction before HTTP.
+        saved_id = result.job.id
         db.commit()
-        sync_job_id_best_effort(db, result.job.id)
+        sync_job_id_best_effort(db, saved_id)
     except ManualJobIntakeError as exc:
         db.rollback()
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -120,9 +122,10 @@ def _execute_manual_job_mutation(
                     "message": "Manual Job could not be persisted due to a conflict",
                 },
             ) from exc
+        saved_id = result.job.id
 
     job = (
-        db.query(Job).filter(Job.id == result.job.id, Job.is_deleted.is_(False)).first()
+        db.query(Job).filter(Job.id == saved_id, Job.is_deleted.is_(False)).first()
     )
     if job is None:
         raise HTTPException(status_code=500, detail="Created Manual Job was not found")

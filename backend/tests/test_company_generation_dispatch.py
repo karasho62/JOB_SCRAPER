@@ -425,3 +425,176 @@ async def test_failed_batch_rolls_back_previously_staged_description(database, m
     with factory() as db:
         for company in db.query(Company).all():
             assert company.ai_description is None and company.ai_description_updated_at is None
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_leaves_provider_cleanup_intact(database):
+    _engine, factory, _app, _identity, _loop_thread = database
+    with factory() as db:
+        run = CompanyEnrichmentRunService(db).create_pending_run(requested_limit=1)
+        run_id = run.id
+        db.commit()
+    generating, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    order = []
+
+    class Provider:
+        async def enrich_company_id(self, company_id, **kwargs):
+            try:
+                generating.set()
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                order.append("cleaned")
+
+    with factory() as db:
+        pending = asyncio.create_task(CompanyEnrichmentRunService(db).execute_run(run_id, Provider()))
+        try:
+            await asyncio.wait_for(generating.wait(), 3)
+            pending.cancel()
+            await asyncio.wait_for(cleaning.wait(), 3)
+            pending.cancel()
+            await asyncio.sleep(0.03)
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    assert order == ["cleaned"]
+
+
+@pytest.mark.asyncio
+async def test_company_run_recovers_actual_aborted_sql_transaction(database, monkeypatch):
+    _engine, factory, _app, _identity, loop_thread = database
+    loop_thread[0] = get_ident()
+    with factory() as db:
+        service = CompanyEnrichmentRunService(db)
+        run = service.create_pending_run(requested_limit=1)
+        run_id = run.id
+        db.commit()
+
+        def fail_write(*_args, **_kwargs):
+            db.execute(text("SELECT 1 / 0"))
+
+        monkeypatch.setattr(service, "_update_item_finished", fail_write)
+        await service.execute_run(run_id)
+    with factory() as db:
+        run = db.get(CompanyEnrichmentRun, run_id)
+        assert run.status == "failed"
+        assert run.failed_items == 1
+        assert db.query(CompanyEnrichmentRunItem).filter_by(run_id=run_id).one().status == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["single", "batch", "fail_batch", "cancel_batch"])
+async def test_company_generation_releases_connection_and_publishes_atomically(database, mode):
+    from app.models import Job
+    from app.search.meilisearch_service import BatchedMeilisearchSyncBuffer
+
+    engine, factory, _app, identity, _loop_thread = database
+    with factory() as db:
+        second = Company(company_id="another", source_site="manual",
+                         source_company_id="another", name="Another Ltd")
+        db.add(second)
+        db.flush()
+        companies = [UUID(identity), second.id]
+        jobs = []
+        for pos, cid in enumerate(companies):
+            job = Job(company_id=cid, job_id=f"sample-{pos}", source_site="manual",
+                      source_job_id=f"sample-{pos}", title="Analyst", description="Financial analysis")
+            db.add(job)
+            db.flush()
+            jobs.append(job.id)
+        db.commit()
+
+    held, flushed = [], []
+
+    class Provider:
+        async def generate(self, prompt, **kwargs):
+            held.append(engine.pool.checkedout())
+            if len(held) == 2:
+                if mode == "fail_batch":
+                    raise RuntimeError("second response failed")
+                if mode == "cancel_batch":
+                    raise asyncio.CancelledError()
+            return "The company provides financial services."
+
+    buffer = BatchedMeilisearchSyncBuffer(
+        batch_size=1, manages_own_session=True,
+        sync_fn=lambda _db, ids: flushed.append((ids[0], engine.pool.checkedout())),
+    )
+    service = CompanyEnrichmentService(llm=Provider())
+    with factory() as db:
+        if mode == "single":
+            await service.enrich_company_description(db.get(Company, companies[0]), db,
+                                                     meilisearch_sync_buffer=buffer)
+        else:
+            work = service.enrich_company_descriptions(
+                [db.get(Company, cid) for cid in companies], db, meilisearch_sync_buffer=buffer,
+            )
+            if mode == "batch":
+                await work
+            else:
+                with pytest.raises(RuntimeError if mode == "fail_batch" else asyncio.CancelledError):
+                    await work
+        assert held == ([0] if mode == "single" else [0, 0])
+        assert not db.in_transaction()
+    published = {"single": 1, "batch": 2}.get(mode, 0)
+    assert set(flushed) == {(job_id, 0) for job_id in jobs[:published]}
+    with factory() as db:
+        assert [bool(db.get(Company, cid).ai_description) for cid in companies] == [
+            idx < published for idx in range(2)
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["link", "relink", "delete", "company", "employer"])
+async def test_stale_company_generation_preserves_concurrent_edits(database, change):
+    from app.models import CanonicalEmployer
+    from sqlalchemy.orm.exc import NoResultFound
+
+    engine, factory, _app, identity, _loop = database
+    cid = UUID(identity)
+    with factory() as db:
+        owner = CanonicalEmployer(canonical_name="Original Ltd", normalized_key="original")
+        other = CanonicalEmployer(canonical_name="Other Ltd", normalized_key="other")
+        db.add_all([owner, other])
+        db.flush()
+        first, second = owner.id, other.id
+        if change != "link":
+            db.get(Company, cid).canonical_employer_id = first
+        db.commit()
+
+    def edit():
+        with factory() as db:
+            company = db.get(Company, cid)
+            if change in ("link", "relink"):
+                company.canonical_employer_id = second
+            elif change == "delete":
+                company.is_deleted = True
+            elif change == "company":
+                company.ai_description = "New company text."
+            else:
+                db.get(CanonicalEmployer, first).ai_description = "New employer text."
+            db.commit()
+
+    class Provider:
+        async def generate(self, prompt, **kwargs):
+            assert engine.pool.checkedout() == 0
+            await asyncio.to_thread(edit)
+            return "Stale company description."
+
+    error = ValueError if change in ("company", "employer") else NoResultFound
+    with factory() as db:
+        with pytest.raises(error):
+            await CompanyEnrichmentService(llm=Provider()).enrich_company_description(
+                db.get(Company, cid), db, force=True,
+            )
+        assert not db.in_transaction()
+    with factory() as db:
+        row = db.get(Company, cid)
+        assert row.canonical_employer_id == (second if change in ("link", "relink") else first)
+        assert row.is_deleted == (change == "delete")
+        assert row.ai_description == ("New company text." if change == "company" else None)
+        assert db.get(CanonicalEmployer, first).ai_description == (
+            "New employer text." if change == "employer" else None
+        )
+        assert db.get(CanonicalEmployer, second).ai_description is None

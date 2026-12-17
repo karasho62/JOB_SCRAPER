@@ -1,11 +1,15 @@
 """Actual PostgreSQL Settings HTTP contracts; external probes deterministic."""
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from threading import Event
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
@@ -150,3 +154,77 @@ def test_invalid_save_preserves_both_configurations_and_runtime_state(settings_c
     after = client.get("/api/settings/ai").json()
     assert after == before
     assert calls == []
+
+
+def test_settings_response_reads_once_and_reuses_only_ready_clients(settings_client, monkeypatch):
+    client, factory, _control, _calls = settings_client
+    engine = factory.kw["bind"]
+    builds, queries = [], []
+
+    def build(settings):
+        builds.append((settings.custom_model, engine.pool.checkedout()))
+        return SimpleNamespace(model=settings.custom_model)
+
+    monkeypatch.setitem(
+        llm_client.PROVIDER_REGISTRY, "custom",
+        replace(llm_client.PROVIDER_REGISTRY["custom"], builder=build),
+    )
+
+    def record_sql(*_args):
+        queries.append(1)
+
+    event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        initial = client.get("/api/settings/ai")
+        assert initial.status_code == 200
+        assert len(queries) == 1
+        refreshed = client.get("/api/settings/ai")
+        assert refreshed.json() == initial.json()
+        assert len(queries) == 2
+        assert builds == [("settings-job-model", 0), ("settings-company-model", 0)]
+    finally:
+        event.remove(engine, "before_cursor_execute", record_sql)
+
+    with factory.begin() as db:
+        runtime_service.AIRuntimeSettingsService(db).update_settings({"custom_model": "another-model"})
+    changed = client.get("/api/settings/ai").json()
+    assert changed["runtime_status"]["requires_test"]
+    assert not changed["runtime_status"]["active_model"]
+    assert "jobs" not in llm_client._client_instances
+    assert len(builds) == 2
+
+
+@pytest.mark.parametrize("pause_scope", ["jobs", "companies"])
+def test_delayed_settings_read_cannot_republish_a_profile_after_save(
+    settings_client, monkeypatch, pause_scope,
+):
+    client, factory, _control, _calls = settings_client
+    entered, resume = Event(), Event()
+    refresh = settings_api.refresh_profile_snapshot
+
+    def delay_once(scope, *args):
+        if scope == pause_scope and not entered.is_set():
+            entered.set()
+            assert resume.wait(5)
+        return refresh(scope, *args)
+
+    def read():
+        with factory() as db:
+            return settings_api.get_ai_settings(db)
+
+    monkeypatch.setattr(settings_api, "refresh_profile_snapshot", delay_once)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        delayed = executor.submit(read)
+        try:
+            assert entered.wait(3)
+            assert factory.kw["bind"].pool.checkedout() == 0
+            saved = client.put("/api/settings/ai", json={"custom_model": "changed-during-read"})
+            assert saved.status_code == 200
+        finally:
+            resume.set()
+        response = delayed.result(timeout=3)
+
+    assert response["effective_config"]["custom"]["model"] == "changed-during-read"
+    assert response["runtime_status"]["requires_test"]
+    assert "jobs" not in llm_client._client_instances
+    assert response["company_runtime_status"]["is_ready"]

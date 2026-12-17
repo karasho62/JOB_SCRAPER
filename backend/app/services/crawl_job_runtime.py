@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from uuid import UUID
 from typing import Any
 
 from app.crawl_control.detail_runtime import DetailRuntimePlan, DetailRuntimeTarget
@@ -55,6 +58,7 @@ _UNSET = CRAWL_JOB_REPOSITORY_UNSET
 __all__ = [
     "_UNSET",
     "CrawlJobRuntime",
+    "DetailPublication",
     "DetailTargetLoadResult",
     "ListingBatchPersistResult",
     "OfferTodayListingIdentityConflictError",
@@ -63,6 +67,25 @@ __all__ = [
     "_canonical_id_hash",
     "_group_detail_rows",
 ]
+
+
+@dataclass(frozen=True)
+class DetailPublication:
+    """Bind one fetched detail to its frozen rows in the source writer's transaction."""
+
+    runtime: CrawlJobRuntime
+    listing_ids: Sequence[UUID | str]
+    detail_crawl_job_id: UUID | str
+    detail_payload: dict[str, Any]
+
+    def complete(
+        self, db, published_job_id, *, published_identity: tuple[str, str] | None = None,
+    ) -> None:
+        self.runtime.transition_detail_completed(
+            db, listing_ids=self.listing_ids, detail_crawl_job_id=self.detail_crawl_job_id,
+            detail_payload=self.detail_payload, published_job_id=published_job_id,
+            published_identity=published_identity,
+        )
 
 
 class CrawlJobRuntime:
@@ -219,12 +242,14 @@ class CrawlJobRuntime:
         source_site: str,
         payloads: list[dict[str, Any]],
         skip_existing: bool,
+        page_event: Callable[[ListingBatchPersistResult], dict[str, Any]] | None = None,
     ) -> ListingBatchPersistResult:
         return self.listing_executor.stage_listing_batch(
             crawl_job_id=crawl_job_id,
             source_site=source_site,
             payloads=payloads,
             skip_existing=skip_existing,
+            page_event=page_event,
         )
 
     def load_detail_targets(
@@ -344,6 +369,7 @@ class CrawlJobRuntime:
         detail_crawl_job_id,
         detail_payload: dict[str, Any],
         published_job_id=None,
+        published_identity: tuple[str, str] | None = None,
     ):
         return self.detail_executor.transition_detail_completed(
             db,
@@ -351,6 +377,7 @@ class CrawlJobRuntime:
             detail_crawl_job_id=detail_crawl_job_id,
             detail_payload=detail_payload,
             published_job_id=published_job_id,
+            published_identity=published_identity,
         )
 
     def transition_detail_outcome(

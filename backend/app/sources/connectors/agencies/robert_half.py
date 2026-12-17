@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     ConnectorCategory,
     JobDetailData,
@@ -19,13 +20,13 @@ from app.sources.connectors.base import (
     ListingPageResult,
     SourceBlockedError,
     clean_text,
-    extract_json_ld_job_postings,
     extract_main_description,
     html_to_text,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 if TYPE_CHECKING:
     from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
@@ -407,10 +408,12 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
         # Fallback: JSON-LD or SSR #joblisting HTML.
         soup = BeautifulSoup(raw_html, "html.parser")
         jld_detail: JobDetailData | None = None
-        postings = extract_json_ld_job_postings(raw_html)
-        if postings:
+        posting = select_detail_posting(
+            soup, card=card, source_url=source_url,
+        )
+        if posting:
             jld_detail = parse_json_ld_to_detail(
-                postings[0],
+                posting,
                 fallback_id=fallback_id or stable_slug_id(self.source_site, source_url),
                 fallback_url=source_url,
                 fallback_title=fallback_title,
@@ -506,7 +509,8 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
                     http_status=403,
                 ) from exc
             raise
-        return self.parse_listing_html(
+        return await run_worker_io(
+            self.parse_listing_html,
             html,
             classification_native_id=native_id,
             classification_label=label,
@@ -540,4 +544,6 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
                     http_status=403,
                 ) from exc
             raise
-        return self.parse_detail_html(html, card=card, source_url=final_url or source_url)
+        return await run_worker_io(
+            self.parse_detail_html, html, card=card, source_url=final_url or source_url,
+        )

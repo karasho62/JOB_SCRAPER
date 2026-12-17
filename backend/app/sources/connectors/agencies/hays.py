@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 import json
 import re
 from typing import Any, TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
+from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
 import httpx
 
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     ConnectorCategory,
@@ -21,7 +24,6 @@ from app.sources.connectors.base import (
     SourceBlockedError,
     clean_text,
     detect_waf_or_block,
-    extract_json_ld_job_postings,
     extract_main_description,
     format_json_ld_salary,
     html_to_text,
@@ -29,6 +31,7 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 if TYPE_CHECKING:
     from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
@@ -88,10 +91,7 @@ def _unescape_angular_state(raw: str) -> str:
     )
 
 
-def _extract_server_app_state(raw_html: str) -> dict[str, Any] | None:
-    if not raw_html or "serverApp-state" not in raw_html:
-        return None
-    soup = BeautifulSoup(raw_html, "html.parser")
+def _extract_server_app_state(soup: BeautifulSoup) -> dict[str, Any] | None:
     script = soup.find("script", id="serverApp-state")
     if script is None:
         return None
@@ -243,6 +243,16 @@ def _extract_detail_summary_fields(soup: BeautifulSoup) -> dict[str, str]:
     return fields
 
 
+@dataclass(repr=False)
+class _HaysCursor:
+    specialism: str
+    page: int = 1
+    token: str = ""
+    session: str = ""
+    next_token: str | None = None
+    used_tokens: set[str] = field(default_factory=set)
+
+
 class HaysHKConnector(RecruitmentAgencyConnector):
     """HTTP connector for Hays Hong Kong (Angular SSR + public jobsv2 cursor pagination)."""
 
@@ -250,7 +260,8 @@ class HaysHKConnector(RecruitmentAgencyConnector):
     canonical_agency_name = "Hays"
 
     def __init__(self) -> None:
-        self._page_state: dict[str, dict[str, Any]] = {}
+        # A cursor is tied to the anonymous session that received it.
+        self._page_state: WeakKeyDictionary[httpx.AsyncClient, _HaysCursor] = WeakKeyDictionary()
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -438,7 +449,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         classification_native_id: str,
         classification_label: str,
         page: int,
-        cache_key: str | None = None,
+        cursor: _HaysCursor | None = None,
     ) -> ListingPageResult:
         soup = BeautifulSoup(raw_html, "html.parser")
 
@@ -452,7 +463,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
                 parsed = urlsplit(href)
                 html_url_by_apply_id[apply_id] = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
 
-        state = _extract_server_app_state(raw_html)
+        state = _extract_server_app_state(soup)
         if state:
             token: str | None = None
             user_session: str | None = None
@@ -490,15 +501,12 @@ class HaysHKConnector(RecruitmentAgencyConnector):
                     page=page,
                     html_url_by_apply_id=html_url_by_apply_id,
                 )
-                if cache_key and token and user_session:
-                    entry = self._page_state.setdefault(
-                        cache_key,
-                        {"token": token, "session": user_session, "next_tokens": {}},
-                    )
-                    entry["token"] = token
-                    entry["session"] = user_session
-                    if next_token:
-                        entry["next_tokens"][page + 1] = next_token
+                if cursor is not None and page_result.has_more:
+                    if not token or not user_session:
+                        raise ValueError("Hays returned a page cursor without session data")
+                    cursor.token = token
+                    cursor.session = user_session
+                    cursor.next_token = next_token
                 return page_result
 
         # Fallback: parse server-rendered HTML job containers directly.
@@ -572,9 +580,11 @@ class HaysHKConnector(RecruitmentAgencyConnector):
 
         jld_raw: dict[str, Any] = {}
         jld_detail: JobDetailData | None = None
-        postings = extract_json_ld_job_postings(raw_html)
-        if postings:
-            jld_raw = dict(postings[0])
+        posting = select_detail_posting(
+            soup, card=card, source_url=source_url,
+        )
+        if posting:
+            jld_raw = dict(posting)
             # Hays JSON-LD sometimes uses "doller" instead of "HKD".
             base_sal = jld_raw.get("baseSalary")
             if isinstance(base_sal, Mapping) and str(base_sal.get("currency") or "").lower() == "doller":
@@ -729,46 +739,42 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         browser_runner: GenericBrowserSourceRunner | None = None,
     ) -> ListingPageResult:
         native_id, label, specialism_id = self._resolve_target(target)
-        cache_key = specialism_id or "all"
-
-        if page <= 1:
+        cursor = self._page_state.get(client)
+        if cursor is None or cursor.specialism != specialism_id or cursor.page >= page:
+            self._page_state.pop(client, None)
             html = await self._fetch_ssr_page(
-                client,
-                specialism_id=specialism_id,
-                browser_runner=browser_runner,
+                client, specialism_id=specialism_id, browser_runner=browser_runner,
             )
-            return self.parse_listing_html(
-                html,
-                classification_native_id=native_id,
-                classification_label=label,
-                page=1,
-                cache_key=cache_key,
+            cursor = _HaysCursor(specialism=specialism_id)
+            first = await run_worker_io(
+                self.parse_listing_html, html, classification_native_id=native_id,
+                classification_label=label, page=1, cursor=cursor,
             )
+            self._page_state[client] = cursor
+            if page <= 1:
+                return first
 
-        # Ensure we have anonymous session token & cursor for page > 1.
-        state = self._page_state.get(cache_key)
-        if state is None:
-            html = await self._fetch_ssr_page(
-                client,
-                specialism_id=specialism_id,
-                browser_runner=browser_runner,
+        # A fresh worker has only page 2's token, even if the durable checkpoint
+        # requests a later page. Traverse preceding pages without publishing them.
+        while True:
+            page_token = cursor.next_token
+            if not page_token:
+                return ListingPageResult(cards=[], has_more=False, next_page=None)
+            if page_token in cursor.used_tokens:
+                raise ValueError("Hays pagination did not advance")
+            page_result, next_token = await self._fetch_cursor_page(
+                client, cursor=cursor, page_token=page_token, native_id=native_id, label=label,
             )
-            self.parse_listing_html(
-                html,
-                classification_native_id=native_id,
-                classification_label=label,
-                page=1,
-                cache_key=cache_key,
-            )
-            state = self._page_state.get(cache_key)
+            cursor.used_tokens.add(page_token)
+            cursor.next_token = next_token if page_result.has_more else None
+            cursor.page += 1
+            if cursor.page == page:
+                return page_result
 
-        if state is None:
-            return ListingPageResult(cards=[], has_more=False, next_page=None)
-
-        page_token = state.get("next_tokens", {}).get(page)
-        if not page_token:
-            return ListingPageResult(cards=[], has_more=False, next_page=None)
-
+    async def _fetch_cursor_page(
+        self, client: httpx.AsyncClient, *, cursor: _HaysCursor, page_token: str,
+        native_id: str, label: str,
+    ) -> tuple[ListingPageResult, str | None]:
         payload = {
             "facetLocation": "",
             "flexibleWorking": "false",
@@ -782,7 +788,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             "salMax": "",
             "salMin": "",
             "sortType": "RELEVANCE_DESC",
-            "specialismId": specialism_id,
+            "specialismId": cursor.specialism,
             "subSpecialismId": "",
             "typeOnlyFilter": "",
             "userAgent": "-Desktop",
@@ -802,8 +808,8 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             **DEFAULT_HTTP_HEADERS,
             "Accept": "application/json, text/plain, */*",
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {state['token']}",
-            "x-session": str(state["session"]),
+            "Authorization": f"Bearer {cursor.token}",
+            "x-session": cursor.session,
             "Origin": BASE_URL,
             "Referer": f"{BASE_URL}/",
         }
@@ -833,17 +839,15 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             raise blocked
         response.raise_for_status()
 
-        body = response.json()
-        result = (body.get("data") or {}).get("result") or {}
-        page_result, next_token = self.parse_api_jobs_payload(
-            result,
-            classification_native_id=native_id,
-            classification_label=label,
-            page=page,
+        body = await run_worker_io(response.json)
+        data = body.get("data") if isinstance(body, Mapping) else None
+        result = data.get("result") if isinstance(data, Mapping) else None
+        if not isinstance(result, Mapping) or not isinstance(result.get("jobs"), list):
+            raise ValueError("Hays pagination response is missing job results")
+        return await run_worker_io(
+            self.parse_api_jobs_payload, result, classification_native_id=native_id,
+            classification_label=label, page=cursor.page + 1,
         )
-        if next_token:
-            state.setdefault("next_tokens", {})[page + 1] = next_token
-        return page_result
 
     async def fetch_job_detail(
         self,
@@ -873,4 +877,6 @@ class HaysHKConnector(RecruitmentAgencyConnector):
                     http_status=403,
                 ) from exc
             raise
-        return self.parse_detail_html(html, card=card, source_url=final_url or source_url)
+        return await run_worker_io(
+            self.parse_detail_html, html, card=card, source_url=final_url or source_url,
+        )

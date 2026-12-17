@@ -11,13 +11,13 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     ConnectorCategory,
     JobDetailData,
     ListingCard,
     ListingPageResult,
     clean_text,
-    extract_json_ld_job_postings,
     extract_main_description,
     format_json_ld_location,
     format_json_ld_salary,
@@ -25,6 +25,7 @@ from app.sources.connectors.base import (
     normalize_url,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 MORGAN_MCKINLEY_BASE_URL = "https://www.morganmckinley.com"
 MORGAN_MCKINLEY_HK_JOBS_URL = f"{MORGAN_MCKINLEY_BASE_URL}/hk/jobs"
@@ -350,7 +351,8 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             params=params,
             browser_runner=browser_runner,
         )
-        return self.parse_listing_html(
+        return await run_worker_io(
+            self.parse_listing_html,
             raw_html,
             page=page_num,
             target_native_id=native_id,
@@ -370,8 +372,10 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         ).strip()
         fallback_title = clean_text(card.get("title")) or ""
 
-        postings = extract_json_ld_job_postings(raw_html)
-        ld = postings[0] if postings else {}
+        posting = select_detail_posting(
+            soup, card=card, source_url=fallback_url,
+        )
+        ld = posting or {}
         full_rsc, _ = _decode_rsc_stream(raw_html)
 
         title = (
@@ -484,4 +488,4 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             browser_runner=browser_runner,
         )
         enriched_card = {**dict(card), "source_url": final_url or url}
-        return self.parse_detail_html(raw_html, card=enriched_card)
+        return await run_worker_io(self.parse_detail_html, raw_html, card=enriched_card)

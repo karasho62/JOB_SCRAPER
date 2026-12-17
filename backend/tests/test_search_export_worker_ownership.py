@@ -169,14 +169,18 @@ async def test_ranked_internal_model_and_sql_leave_loop_available(database, path
             response = await pending
             event.remove(engine, "before_cursor_execute", hold_sql)
     assert response.status_code == 200, response.text
+    # No vector service is configured here. Both routes must honor the
+    # lexical fallback instead of including the unrelated Rust vacancy.
+    expected = {"Worker Role 0", "Worker Role 2"}
     if path.endswith("export"):
-        assert len(list(csv.DictReader(StringIO(response.text)))) == 3
-        assert response.headers["x-export-row-count"] == "3"
+        assert {row["title"] for row in csv.DictReader(StringIO(response.text))} == expected
+        assert response.headers["x-export-row-count"] == "2"
     else:
         payload = response.json()
-        assert payload["total"] == 3 and len(payload["jobs"]) == 2
+        assert payload["total"] == 2
+        assert {job["title"] for job in payload["jobs"]} == expected
         assert payload["result_kind"] == "ranked" and payload["result_limit"] == 1000
-        assert payload["ranked_candidate_count"] == 3
+        assert payload["ranked_candidate_count"] == 2
         assert payload["applied_scope"]["layers"][0]["text_expression"] == "Python"
     assert snapshot(engine) == before
 
@@ -189,16 +193,12 @@ async def test_canceled_worker_finishes_before_dependency_close(database, monkey
     before = snapshot(engine)
     entered, release, finished = Event(), Event(), Event()
     order = []
-    public_export = path == "/api/jobs/search/export"
-    if public_export:
-        target, name = jobs_api, "_export_lexical_scope"
-    else:
-        target, name = RetrievalService, "export_csv" if path.endswith("export") else "search"
+    target, name = RetrievalService, "export_csv" if path.endswith("export") else "search"
     original = getattr(target, name)
     owner = [None]
 
     def complete(*args, **kwargs):
-        db = args[1] if public_export else args[0].db
+        db = args[0].db
         owner[0] = id(db)
         try:
             result = original(*args, **kwargs)

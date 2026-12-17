@@ -1,7 +1,7 @@
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, String, Text, UUID, UniqueConstraint, text
 from sqlalchemy.orm import deferred, relationship
-from datetime import datetime
 from app.database import Base
+from app.utils.time import utc_now_naive
 from app.utils.company_descriptions import COMPANY_DESCRIPTION_WHITESPACE
 from app.utils.source_identity import derive_source_company_id_from_compat, normalize_source_site
 import uuid
@@ -81,8 +81,8 @@ class Company(Base):
         index=True,
     )
     is_deleted = Column(Boolean, default=False, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utc_now_naive, index=True)
+    updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     # Relationships
     canonical_employer = relationship("CanonicalEmployer", back_populates="companies")

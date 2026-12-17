@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from bs4 import BeautifulSoup, Tag
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -33,6 +34,7 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 CYBERPORT_BASE_URL = "https://www.cyberport.hk"
 CYBERPORT_CAREERS_PATH = "/en/news/career_opportunities/"
@@ -123,13 +125,13 @@ def _detect_has_next_page(soup: BeautifulSoup, page: int) -> bool:
 
 
 def _parse_cards_from_json_ld(
-    raw_html: str,
+    soup: BeautifulSoup,
     *,
     base_url: str,
     classification_id: str | None,
     classification_name: str | None,
 ) -> list[ListingCard]:
-    postings = extract_json_ld_job_postings(raw_html)
+    postings = extract_json_ld_job_postings(soup)
     if not postings:
         return []
     cards: list[ListingCard] = []
@@ -209,7 +211,7 @@ def parse_cyberport_listing(
     has_more = _detect_has_next_page(soup, page)
 
     ld_cards = _parse_cards_from_json_ld(
-        raw_html,
+        soup,
         base_url=base_url,
         classification_id=classification_id,
         classification_name=classification_name,
@@ -394,10 +396,12 @@ def parse_cyberport_detail(
         clean_text(fallback_title) or clean_text(card_map.get("title")) or ""
     )
 
-    postings = extract_json_ld_job_postings(raw_html)
-    if postings:
+    posting = select_detail_posting(
+        raw_html, card=card_map, source_url=source_url,
+    )
+    if posting:
         detail = parse_json_ld_to_detail(
-            postings[0],
+            posting,
             fallback_id=resolved_id,
             fallback_url=source_url,
             fallback_title=resolved_fallback_title,
@@ -547,7 +551,8 @@ class CyberportConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector=".career-item, .job-item, .job-card, main",
         )
-        return parse_cyberport_listing(
+        return await run_worker_io(
+            parse_cyberport_listing,
             html,
             page=page_num,
             base_url=final_url or target_url,
@@ -578,7 +583,8 @@ class CyberportConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector="h1, .job-description, .career-detail, main",
         )
-        return parse_cyberport_detail(
+        return await run_worker_io(
+            parse_cyberport_detail,
             html,
             source_url=final_url or source_url,
             fallback_job_id=str(card.get("source_job_id") or "").strip(),

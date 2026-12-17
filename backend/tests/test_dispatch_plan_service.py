@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 
+from tests.db_test_helpers import COMPANY_TABLES
 from app.crawl_control.automation_contracts import AutomationConfigurationV1
 from app.crawl_control.automation_repository import AutomationRepository
 from app.crawl_control.automation_service import AutomationService
@@ -56,7 +57,6 @@ from app.models.crawl_job import CrawlJob, CrawlJobEvent
 from app.models.crawl_job_execution import CrawlJobExecution
 from app.models.crawl_job_listing import CrawlJobListing
 from app.models.crawl_run import CrawlRun
-from app.models.company import Company
 from app.models.job import Job
 from app.models.schedule import (
     ScheduleExecution,
@@ -86,7 +86,7 @@ def compile_uuid_for_sqlite(_type, _compiler, **_kwargs):
 
 def _dispatch_test_tables():
     return (
-        Company.__table__,
+        *COMPANY_TABLES,
         Job.__table__,
         ScrapeSchedule.__table__,
         CrawlJob.__table__,
@@ -995,10 +995,11 @@ def test_detail_review_reclaims_rows_left_running_by_terminal_run(dispatch_db):
     ]
 
 
+@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
 def test_detail_runtime_uses_only_frozen_membership_and_tracks_future(
-    dispatch_db,
+    request, database,
 ):
-    _engine, factory, db, revision = dispatch_db
+    _engine, factory, db, revision = request.getfixturevalue(database)
     now = [datetime(2026, 7, 20, 10, 0, tzinfo=UTC)]
     listing_jobs = tuple(
         CrawlJobRepository().create_crawl_job(
@@ -1070,6 +1071,14 @@ def test_detail_runtime_uses_only_frozen_membership_and_tracks_future(
     assert startup.listing_runtime_plan is None
     assert startup.detail_runtime_plan is not None
     runtime = CrawlJobRuntime(factory)
+    with pytest.raises(DispatchPlanStaleError) as unbound:
+        runtime.load_detail_targets(
+            source_site="jobsdb",
+            request_payload={"source_job_ids": ["future-job"]},
+            detail_crawl_job_id=crawl_job.id,
+        )
+    assert unbound.value.context["reason"] == "detail_runtime_authority_mismatch"
+    assert db.get(CrawlJobListing, future_row.id).detail_status == "pending"
     loaded = runtime.load_detail_targets(
         source_site="jobsdb",
         request_payload={"source_job_ids": ["future-job"]},
@@ -1093,6 +1102,30 @@ def test_detail_runtime_uses_only_frozen_membership_and_tracks_future(
         db.query(CrawlJobListing).filter(CrawlJobListing.id == row.id).one().detail_status
         for row in duplicate_rows
     } == {"running"}
+    assert crawl_job.metrics["detail_snapshot_remaining_count"] == 1
+    assert crawl_job.metrics["detail_live_future_eligible_count"] == 1
+
+    # A newly failed owner is still a replacement. Neither the browser
+    # runtime nor an inline connector may reclaim it with the prior plan.
+    from sqlalchemy.orm.exc import StaleDataError
+    from app.workflows.detail_backlog import apply_listing_status
+
+    replacement = uuid4()
+    duplicate_rows[1].last_detail_crawl_job_id = replacement
+    duplicate_rows[1].detail_status = "failed"
+    db.commit()
+    with pytest.raises(StaleDataError):
+        runtime.mark_detail_running(
+            listing_ids=loaded.targets[0]["listing_ids"], detail_crawl_job_id=crawl_job.id,
+        )
+    with pytest.raises(StaleDataError), factory.begin() as session:
+        apply_listing_status(
+            session, listing_ids=loaded.targets[0]["listing_ids"], crawl_job_uuid=crawl_job.id,
+            status="completed", attempt_started_at=datetime(2035, 1, 1, tzinfo=UTC),
+        )
+    db.expire_all()
+    assert duplicate_rows[0].detail_attempts == 1
+    assert duplicate_rows[1].last_detail_crawl_job_id == replacement
     duplicate_rows[0].listing_payload = {"tampered": True}
     db.commit()
     with pytest.raises(DispatchPlanStaleError) as changed_inputs:
@@ -2346,3 +2379,484 @@ def test_postgres_recovery_lock_cannot_overwrite_concurrent_terminal_outcome(
     settled = db.get(CrawlJobListing, row_id)
     assert settled.detail_status == "completed"
     assert settled.last_detail_crawl_job_id == crawl_job_id
+
+
+def test_listing_plan_retains_reviewed_pacing_across_settings_edits(dispatch_db):
+    _, _, db, revision = dispatch_db
+    now = [datetime(2026, 7, 20, 10, 0, tzinfo=UTC)]
+    service = _request_plan_service(db, now, revision)
+    settings = db.get(ScraperPacingSettings, "jobsdb")
+    settings.listing_interval_min_seconds = 4
+    settings.listing_interval_max_seconds = 9
+    settings.listing_burst_size = 7
+    settings.listing_burst_pause_seconds = 45
+    settings.listing_concurrency = 3
+    settings.lightweight_page_mode = True
+    db.commit()
+    prepared = service.prepare_run(_one_off_listing_run(revision), prepared_by="operator")
+    settings.listing_concurrency = 1
+    settings.listing_interval_min_seconds = 1
+    settings.lightweight_page_mode = False
+    db.commit()
+    job = _create_linked_job(db, prepared)
+    service.consume(
+        prepared.plan.plan_id, crawl_job_id=job.id,
+        confirmation_token=prepared.confirmation_token,
+    )
+    startup = load_worker_startup_input(db, crawl_job_id=job.id, default_source_site="jobsdb")
+    plan = startup.listing_runtime_plan
+    assert plan.listing_concurrency == 3 and plan.lightweight_page_mode
+    assert plan.listing_pacing == {
+        "interval_min_seconds": 4, "interval_max_seconds": 9,
+        "burst_size": 7, "burst_pause_seconds": 45,
+    }
+
+
+@pytest.mark.parametrize("change", ["plan", "execution", "target", "member", "delete"])
+def test_postgres_detail_progress_refreshes_links_and_never_caches_counts(
+    postgres_dispatch_db, change,
+):
+    from app.models.crawl_dispatch_plan import CrawlDispatchPlanTarget, CrawlDispatchPlanTargetRow
+
+    engine, factory, db, revision = postgres_dispatch_db
+    now = [datetime(2026, 7, 20, 10, 0, tzinfo=UTC)]
+    listing = CrawlJobRepository().create_crawl_job(
+        db, source_site="jobsdb", trigger_type="manual", request_payload={"crawl_phase": "listing"},
+    )
+    listing_id = listing.id
+    members = [
+        _staging_row(
+            source_job_id=f"frozen-{rank}", crawl_job_id=listing_id,
+            created_at=now[0] - timedelta(minutes=2), listing_rank=rank,
+        )
+        for rank in range(1, 4)
+    ]
+    db.add_all(members)
+    db.commit()
+    service = _service(db, now)
+    prepared = service.prepare(
+        _detail_content_with_settings(
+            revision,
+            {
+                "crawl_mode": "headless",
+                "backlog_scope": {"kind": "source_backlog"},
+                "limit": {"kind": "stop_after", "detail_run_cap": 3},
+            },
+        ),
+        readiness=_ready(now[0]), prepared_by="operator@example.com",
+    )
+    detail_id = _create_linked_job(db, prepared).id
+    plan_id = prepared.plan.plan_id
+    service.consume(
+        plan_id, crawl_job_id=detail_id,
+        confirmation_token=prepared.confirmation_token,
+    )
+    db.commit()
+    runtime = CrawlJobRuntime(db_session_factory=factory)
+    first, second, third = [member.id for member in members]
+
+    def complete(member_id):
+        with factory.begin() as session:
+            runtime.transition_detail_completed(
+                session, listing_ids=(member_id,), detail_crawl_job_id=detail_id,
+                detail_payload={"title": "Done"},
+            )
+
+    complete(first)
+    # Multiple batches with the same new ID count as one future target. A
+    # newly seen duplicate of a frozen source ID must never become eligible.
+    for name in ("future", "future", "\tfuture\xa0", "frozen-1", " \u3000frozen-1", "\t "):
+        db.add(_staging_row(
+            source_job_id=name, crawl_job_id=uuid4(), created_at=now[0] + timedelta(minutes=2),
+        ))
+    db.commit()
+    statements = []
+
+    def capture(_connection, _cursor, statement, *_args):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        complete(second)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert not any("crawl_dispatch_plan_targets.status_metadata" in s for s in statements)
+    assert not any("FROM crawl_runs " in s for s in statements)
+    metrics = db.get(CrawlJob, detail_id).metrics
+    assert metrics["detail_snapshot_fetched_count"] == 2
+    assert metrics["detail_snapshot_remaining_count"] == 1
+    assert metrics["detail_live_future_eligible_count"] == 1
+
+    if change == "plan":
+        db.execute(update(CrawlDispatchPlan).where(CrawlDispatchPlan.id == plan_id)
+                   .values(prepared_by="changed@example.com"))
+    elif change == "execution":
+        db.add(ScheduleExecution(
+            crawl_job_id=detail_id, dispatch_plan_id=plan_id,
+            dispatch_plan_fingerprint="0" * 64, status="pending",
+        ))
+    elif change == "target":
+        db.execute(update(CrawlDispatchPlanTarget)
+                   .where(CrawlDispatchPlanTarget.source_job_id == "frozen-2")
+                   .values(eligibility_status="changed"))
+    elif change == "member":
+        db.execute(update(CrawlDispatchPlanTargetRow)
+                   .where(CrawlDispatchPlanTargetRow.crawl_job_listing_id == second)
+                   .values(eligibility_fingerprint="1" * 64))
+    else:
+        db.query(CrawlDispatchPlanTarget).filter_by(source_job_id="frozen-3").delete()
+    db.commit()
+    with pytest.raises(DispatchPlanFingerprintMismatchError):
+        complete(third)
+    db.expire_all()
+    assert db.get(CrawlJobListing, third).detail_status == "pending"
+    assert db.get(CrawlJob, listing_id).metrics["detail_completed"] == 2
+
+
+@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+@pytest.mark.parametrize("outcome", [
+    "missing", "lookup_timeout", "bad_deployment", "post_timeout", "bad_id",
+    "already_claimed", "claimed_before_response", "completed", "disabled",
+])
+def test_scheduled_detail_submission_releases_only_unsubmitted_untouched_claims(
+    request, database, outcome,
+):
+    import httpx
+
+    engine, factory, db, revision = request.getfixturevalue(database)
+    now = [datetime(2026, 7, 20, 10, 0, tzinfo=UTC)]
+    source = CrawlJobRepository().create_crawl_job(
+        db, source_site="jobsdb", trigger_type="manual",
+        request_payload={"crawl_phase": "listing"}, status="completed",
+    )
+    row = _staging_row(
+        source_job_id="scheduled-dispatch", crawl_job_id=source.id,
+        created_at=now[0] - timedelta(minutes=1),
+    )
+    db.add(row)
+    db.commit()
+    created = AutomationService(db, scope_service=_FixtureScopeService(revision)).create(
+        _detail_automation_configuration(revision), actor="operator", initial_state="active",
+    )
+    schedule = db.get(ScrapeSchedule, created.snapshot.automation_id)
+    requests = []
+
+    def reply(req):
+        requests.append(req.method)
+        if database == "postgres_dispatch_db":
+            assert engine.pool.checkedout() == 0
+        if req.method == "GET":
+            if outcome == "missing":
+                return httpx.Response(404)
+            if outcome == "lookup_timeout":
+                raise httpx.ReadTimeout("unavailable")
+            if outcome == "bad_deployment":
+                return httpx.Response(200, json={"id": ["wrong type"]})
+            if outcome in {"already_claimed", "completed"}:
+                with factory.begin() as worker:
+                    job = worker.query(CrawlJob).filter_by(trigger_type="schedule").one()
+                    if outcome == "already_claimed":
+                        job.prefect_flow_run_id = "actual-owner"
+                    else:
+                        job.status = "completed"
+                        worker.query(CrawlJobListing).one().detail_status = "completed"
+                return httpx.Response(404)
+            return httpx.Response(200, json={"id": "deploy-1"})
+        if req.url.path.endswith("/flow_runs/filter"):
+            return httpx.Response(200, json=[])
+        assert req.url.path.endswith("/deployments/deploy-1/create_flow_run")
+        if outcome == "bad_id":
+            return httpx.Response(201, json={"id": "x" * 65})
+        if outcome == "claimed_before_response":
+            with factory.begin() as worker:
+                job = worker.query(CrawlJob).filter_by(trigger_type="schedule").one()
+                job.prefect_flow_run_id = "actual-owner"
+            return httpx.Response(201, json={"id": "late-receipt"})
+        raise httpx.ReadTimeout("lost after acceptance")
+
+    with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+        service = CrawlJobDispatchService(
+            prefect_orchestrator=PrefectOrchestrator(
+                enabled=outcome != "disabled", api_url="http://local.test/api", http_client=client,
+            ),
+            dispatch_plan_service_factory=lambda current: _request_plan_service(current, now, revision),
+        )
+        result = service.dispatch_schedule_crawl_job(db, schedule=schedule)
+    job = result.crawl_job
+    execution = result.schedule_execution
+    assert result.dispatch_plan.state == "consumed"
+    assert execution.crawl_job_id == job.id == row.last_detail_crawl_job_id
+    events = db.query(CrawlJobEvent).filter_by(crawl_job_id=job.id).order_by(CrawlJobEvent.sequence_no).all()
+    assert events[0].event_type == "crawl.requested"
+    if outcome in {"missing", "lookup_timeout", "bad_deployment"}:
+        assert requests == ["GET"]
+        assert result.dispatch_status == job.status == execution.status == "failed"
+        assert job.completed_at and execution.completed_at
+        assert execution.error_message == job.error_message == result.dispatch_reason
+        assert events[-1].event_type == "crawl.failed"
+        assert events[-1].payload["released_detail_rows"] == 1
+        assert row.detail_status == "pending" and row.detail_started_at is None
+    elif outcome in {"bad_id", "post_timeout"}:
+        assert requests == ["GET", "POST", "POST"]
+        assert result.dispatch_status == "unconfirmed" and result.dispatch_reason
+        assert job.status == "queued" and execution.status == "pending"
+        assert row.detail_status == "running"
+        assert events[-1].event_type == "crawl.dispatch_unconfirmed"
+    else:
+        assert len(events) == 1 and result.dispatch_status == "dispatched"
+        if outcome == "completed":
+            assert row.detail_status == job.status == "completed"
+        elif outcome == "disabled":
+            assert not requests and row.detail_status == "running"
+        else:
+            assert job.prefect_flow_run_id == "actual-owner"
+            assert row.detail_status == "running"
+
+
+@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+def test_capped_detail_plan_loads_only_selected_siblings_and_preserves_original_hash(request, database):
+    from app.crawl_control.dispatch_plan_contracts import dispatch_plan_fingerprint
+    from app.crawl_control.detail_runtime import detail_membership_fingerprint
+
+    engine, _factory, db, revision = request.getfixturevalue(database)
+    moment = datetime(2026, 7, 29, 8, 0, tzinfo=UTC)
+    rows = [
+        _staging_row(
+            source_job_id=key, crawl_job_id=uuid4(), created_at=moment - timedelta(minutes=1),
+            listing_rank=rank, detail_status=status,
+        )
+        for key, rank, status in [
+            ("job-1", 1, "pending"),
+            ("job-2", None, "failed"),
+            ("job-3", 10, "pending"),
+            (" \t\u3000", 1, "manual_action_required"),
+            ("\u3000職位-甲\t", 11, "manual_action_required"),
+            ("職位-甲", None, "pending"),
+            ("job-4", 1, "completed"),
+            ("job-2", 17, "pending"),
+        ]
+    ]
+    for row in rows:
+        row.detail_payload = {"previous": "x" * 4096}
+    db.add_all(rows)
+    db.flush()
+    ids = [r.id for r in rows]
+    db.commit()
+    db.expunge_all()
+    content = _detail_content_with_settings(revision, {
+        "crawl_mode": "headless", "backlog_scope": {"kind": "source_backlog"},
+        "limit": {"kind": "stop_after", "detail_run_cap": 2},
+    })
+    builder = DetailBacklogSnapshotBuilder()
+    queries = []
+    loaded = []
+
+    def observe_sql(_connection, _cursor, statement, *_args):
+        queries.append(statement)
+
+    def observe_rows(_session, instance):
+        if isinstance(instance, CrawlJobListing):
+            loaded.append(instance.id)
+
+    event.listen(db, "loaded_as_persistent", observe_rows)
+    event.listen(engine, "before_cursor_execute", observe_sql)
+    try:
+        preview = builder.preview(db, content=content, eligible_at_or_before=moment)
+        assert (preview.eligible_target_count, preview.selected_target_count) == (4, 2)
+        assert len(queries) == 1 and not loaded
+        assert "listing_payload" not in queries[0] and "detail_payload" not in queries[0]
+        frozen = builder.freeze(db, content=content, cutoff_at=moment)
+        assert len(queries) == 2 and "detail_payload" not in queries[1]
+    finally:
+        event.remove(db, "loaded_as_persistent", observe_rows)
+        event.remove(engine, "before_cursor_execute", observe_sql)
+
+    assert set(loaded) == {ids[4], ids[5], ids[1], ids[7]}
+    snapshot = frozen.content.detail_settings.backlog_snapshot
+    assert (snapshot.eligible_target_count, snapshot.selected_target_count, snapshot.selected_row_count) == (4, 2, 4)
+    assert [t.source_job_id for t in frozen.targets] == ["職位-甲", "job-2"]
+    assert [[row.crawl_job_listing_id for row in t.rows] for t in frozen.targets] == [
+        [ids[4], ids[5]], [ids[1], ids[7]],
+    ]
+    for targets in (frozen.targets, ()):
+        serialized = [target.model_dump(mode="json") for target in targets]
+        assert detail_membership_fingerprint(targets) == payload_fingerprint(serialized)
+        plan_id = uuid4()
+        expires_at = moment + timedelta(minutes=15)
+        readiness = _ready(moment)
+        assert dispatch_plan_fingerprint(
+            plan_id=plan_id, content=frozen.content, readiness=readiness, targets=targets,
+            confirmation_required=True, prepared_by="操作員\n\"targets\":[]", prepared_at=moment,
+            expires_at=expires_at,
+        ) == payload_fingerprint({
+            "plan_id": str(plan_id), "content": frozen.content.model_dump(mode="json"),
+            "readiness": readiness.model_dump(mode="json"), "targets": serialized,
+            "confirmation_required": True, "prepared_by": "操作員\n\"targets\":[]",
+            "prepared_at": moment.isoformat(), "expires_at": expires_at.isoformat(),
+        })
+
+
+@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+def test_multi_batch_detail_claim_checks_last_member_before_writes_and_rolls_back(request, database):
+    engine, _factory, db, revision = request.getfixturevalue(database)
+    moment = datetime(2026, 7, 29, 8, 0, tzinfo=UTC)
+    db.add_all([
+        _staging_row(
+            source_job_id=f"job-{n}", crawl_job_id=uuid4(), created_at=moment - timedelta(minutes=2),
+            listing_rank=n + 1,
+        )
+        for n in range(503)
+    ])
+    db.commit()
+    content = _detail_content_with_settings(revision, {
+        "crawl_mode": "headless", "backlog_scope": {"kind": "source_backlog"},
+        "limit": {"kind": "entire_snapshot"},
+    })
+    frozen = DetailBacklogSnapshotBuilder().freeze(db, content=content, cutoff_at=moment)
+    ids = sorted((t.rows[0].crawl_job_listing_id for t in frozen.targets), key=str)
+    plan = SimpleNamespace(content=frozen.content, targets=frozen.targets, plan_id=uuid4())
+    owner = uuid4()
+    service = _service(db, [moment])
+    db.execute(update(CrawlJobListing).where(CrawlJobListing.id == ids[-1]).values(listing_payload={"changed": True}))
+    writes = []
+
+    def capture(_connection, _cursor, statement, _args, _context, many):
+        if statement.lstrip().startswith("UPDATE crawl_job_listings"):
+            writes.append(many)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with pytest.raises(DispatchPlanStaleError) as stale:
+            service.claim_detail_membership(plan, crawl_job_id=owner)
+        assert stale.value.context["reason"] == "detail_target_inputs_changed"
+        assert not writes
+        db.rollback()
+
+        observed = [db.get(CrawlJobListing, key) for key in (ids[0], ids[-1])]
+        service.claim_detail_membership(plan, crawl_job_id=owner)
+        assert writes == [False, False]
+        assert all(r.detail_status == "running" and r.last_detail_crawl_job_id == owner for r in observed)
+        assert db.query(CrawlJobListing).filter_by(last_detail_crawl_job_id=owner).count() == len(ids)
+        db.rollback()
+        assert db.query(CrawlJobListing).filter_by(detail_status="pending").count() == len(ids)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+def test_streamed_plan_membership_is_atomic_and_missing_rows_fail_closed(request, database):
+    from app.models.crawl_dispatch_plan import CrawlDispatchPlanTarget, CrawlDispatchPlanTargetRow
+
+    engine, _factory, db, revision = request.getfixturevalue(database)
+    moment = datetime(2026, 7, 30, 10, 0, tzinfo=UTC)
+    db.add_all([
+        _staging_row(
+            source_job_id=f"t-{n}", crawl_job_id=uuid4(), created_at=moment - timedelta(minutes=1),
+            listing_rank=n + 1,
+        )
+        for n in range(1003)
+    ])
+    db.commit()
+    content = _detail_content_with_settings(revision, {
+        "crawl_mode": "headless", "backlog_scope": {"kind": "source_backlog"},
+        "limit": {"kind": "entire_snapshot"},
+    })
+    service = _service(db, [moment])
+    inserts = 0
+
+    def stop_second_segment(_connection, _cursor, statement, *_args):
+        nonlocal inserts
+        if statement.startswith("INSERT INTO crawl_dispatch_plan_target_rows"):
+            inserts += 1
+            if inserts == 2:
+                raise RuntimeError("Interrupted membership write")
+
+    event.listen(engine, "before_cursor_execute", stop_second_segment)
+    try:
+        with pytest.raises(RuntimeError, match="Interrupted membership write"):
+            service.prepare(content, readiness=_ready(moment), prepared_by="qa")
+    finally:
+        event.remove(engine, "before_cursor_execute", stop_second_segment)
+    assert inserts == 2
+    for model in (CrawlDispatchPlanTargetRow, CrawlDispatchPlanTarget, CrawlDispatchPlan):
+        assert db.query(model).count() == 0
+
+    saved = service.prepare(content, readiness=_ready(moment), prepared_by="qa").plan
+    assert len(saved.targets) == 1003
+    selects = []
+
+    def count_reads(_connection, _cursor, statement, *_args):
+        if statement.lstrip().startswith("SELECT"):
+            selects.append(statement)
+
+    event.listen(engine, "before_cursor_execute", count_reads)
+    try:
+        assert service.get(saved.plan_id) == saved
+    finally:
+        event.remove(engine, "before_cursor_execute", count_reads)
+    assert len(selects) == 2
+    row_id = saved.targets[-1].rows[0].crawl_job_listing_id
+    db.query(CrawlDispatchPlanTargetRow).filter_by(crawl_job_listing_id=row_id).delete()
+    db.commit()
+    with pytest.raises(DispatchPlanFingerprintMismatchError):
+        service.get(saved.plan_id)
+
+
+@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+def test_multi_source_counts_use_same_eligibility_and_trim_as_frozen_plans(request, database):
+    engine, _factory, db, _revision = request.getfixturevalue(database)
+    now = datetime(2026, 7, 30, 10, 0, tzinfo=UTC)
+    previous, active = uuid4(), uuid4()
+    db.add_all([
+        CrawlJob(id=job_id, trigger_type="manual", source_site="jobsdb", status="failed", request_payload={})
+        for job_id in (previous, active)
+    ])
+    db.flush()
+    db.add(CrawlJobExecution(
+        crawl_job_id=active, generation=uuid4(), launcher_instance_id="local", status="stop_requested",
+    ))
+    for index, (source, key, status, owner) in enumerate([
+        ("jobsdb", "claimable", "running", previous),
+        ("jobsdb", "still-active", "running", active),
+        ("jobsdb", "\t\u3000", "pending", None),
+        ("jobsdb", "one", "failed", None),
+        ("jobsdb", "one\xa0", "pending", None),
+        ("offertoday", "blocked", "pending", None),
+        ("offertoday", "\tblocked", "terminal_unavailable", None),
+        ("offertoday", "another", "pending", None),
+        ("offertoday", "   ", "identity_conflict", None),
+        ("offertoday", "future", "pending", None),
+    ]):
+        row = _staging_row(
+            source_job_id=key, crawl_job_id=uuid4(), listing_rank=index + 1, detail_status=status,
+            created_at=now + timedelta(seconds=1 if key == "future" else -1),
+        )
+        row.source_site = source
+        row.last_detail_crawl_job_id = owner
+        db.add(row)
+    db.commit()
+    statements = []
+
+    def capture(_connection, _cursor, statement, *_args):
+        statements.append(statement)
+
+    repo = CrawlJobListingRepository()
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        counts = repo.count_eligible_targets_by_source(db, source_sites=("jobsdb", "offertoday"), cutoff=now)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert len(statements) == 1
+    assert "listing_payload" not in statements[0]
+    assert counts == {"jobsdb": 2, "offertoday": 1}
+    for source, count in counts.items():
+        assert repo.count_eligible_detail_targets(db, source_site=source, eligible_at_or_before=now) == count
+        # The live projection has no cutoff and must omit all blank keys.
+        assert repo.count_future_detail_targets(
+            db, source_site=source, source_listing_crawl_job_id=None,
+            detail_scope="global" if source == "offertoday" else None, category_ids=(),
+            dispatch_plan_id=uuid4(),
+        ) == 2
+        assert {row[0] for row in repo.detail_snapshot_rows(
+            db, source_site=source, eligible_at_or_before=now, target_limit=50,
+        )} == ({"claimable", "one"} if source == "jobsdb" else {"another"})

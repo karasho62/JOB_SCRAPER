@@ -1,5 +1,4 @@
 import uuid
-from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
@@ -19,6 +18,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from app.database import Base
+from app.utils.time import utc_now_naive
 
 
 class CompanyEnrichmentRun(Base):
@@ -58,7 +58,7 @@ class CompanyEnrichmentRun(Base):
     completed_at = Column(DateTime, nullable=True)
     current_company_name = Column(String(255), nullable=True)
     error_message = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
     items = relationship(
         "CompanyEnrichmentRunItem",
@@ -73,6 +73,14 @@ class CompanyEnrichmentRunItem(Base):
 
     __tablename__ = "company_enrichment_run_items"
     __table_args__ = (
+        Index(
+            "uq_company_enrichment_run_employer",
+            "run_id",
+            "canonical_employer_id",
+            unique=True,
+            postgresql_where=text("canonical_employer_id IS NOT NULL"),
+            sqlite_where=text("canonical_employer_id IS NOT NULL"),
+        ),
         Index(
             "ix_company_enrichment_run_items_run_position",
             "run_id",
@@ -104,11 +112,17 @@ class CompanyEnrichmentRunItem(Base):
         nullable=False,
         index=True,
     )
+    # Historical and unlinked items keep their Source Company key.
+    canonical_employer_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("canonical_employers.id"),
+        nullable=True,
+    )
     position = Column(Integer, nullable=False)
     status = Column(String(32), nullable=False, default="pending")
     error_message = Column(Text, nullable=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
     run = relationship("CompanyEnrichmentRun", back_populates="items")

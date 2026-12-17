@@ -33,10 +33,10 @@ WINDOWS = [
     ({"salary_min": 40000, "salary_max": 40000}, {"wide", "exact"}),
     ({"salary_min": 100000, "salary_max": 100000}, {"wide"}),
     ({"salary_min": 100001, "salary_max": 100001}, set()),
-    ({"salary_min": 0}, {"wide", "zero", "exact", "maximum-only"}),
-    ({"salary_max": 50000}, {"wide", "zero", "exact", "minimum-only"}),
-    ({"salary_min": 40000, "salary_max": 50000}, {"wide", "exact"}),
-    ({"salary_min": 0, "salary_max": 200000}, {"wide", "zero", "exact"}),
+    ({"salary_min": 0}, set(BOUNDS) - {"unknown"}),
+    ({"salary_max": 50000}, set(BOUNDS) - {"unknown"}),
+    ({"salary_min": 40000, "salary_max": 50000}, {"wide", "exact", "minimum-only"}),
+    ({"salary_min": 0, "salary_max": 200000}, set(BOUNDS) - {"unknown"}),
 ]
 
 

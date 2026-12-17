@@ -5,10 +5,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy import func, literal, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.crawl_modes import normalize_source_site
+from app.database import runtime_table_names
 from app.models.app_runtime_settings import AppRuntimeSettings
 from app.models.browser_worker_slot_lease import BrowserWorkerSlotLease
 from app.models.scraper_pacing_settings import ScraperPacingSettings
@@ -265,21 +267,16 @@ class ScraperPacingSettingsService:
             self.resolve(normalized, phase="detail", for_update=for_update).lightweight_page_mode
         )
 
-    def get_global_browser_worker_budget(self) -> int:
-        try:
-            with self.db.begin_nested():
-                row = (
-                    self.db.query(AppRuntimeSettings)
-                    .filter(AppRuntimeSettings.id == 1)
-                    .one_or_none()
-                )
-        except SQLAlchemyError:
-            return DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET
-        if row is None:
-            return DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET
-        return clamp_global_browser_worker_budget(
-            getattr(row, "global_browser_worker_budget", DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET)
+    @staticmethod
+    def _budget_query():
+        return select(AppRuntimeSettings.global_browser_worker_budget).where(
+            AppRuntimeSettings.id == 1
         )
+
+    def get_global_browser_worker_budget(self) -> int:
+        if AppRuntimeSettings.__tablename__ not in runtime_table_names(self.db):
+            return DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET
+        return clamp_global_browser_worker_budget(self.db.scalar(self._budget_query()))
 
     def set_global_browser_worker_budget(self, budget: int) -> int:
         clamped = clamp_global_browser_worker_budget(budget)
@@ -318,36 +315,40 @@ class ScraperPacingSettingsService:
         self,
         *,
         now: datetime | None = None,
+        exclude_lease_id: str | None = None,
     ) -> dict[str, int]:
-        budget = self.get_global_browser_worker_budget()
+        """Observe limits and occupancy in one read, including live budget changes."""
         effective_now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-        active_count = 0
-        queued_count = 0
-        try:
-            with self.db.begin_nested():
-                active_count = int(
-                    self.db.query(BrowserWorkerSlotLease)
-                    .filter(
-                        BrowserWorkerSlotLease.status == "active",
-                        BrowserWorkerSlotLease.expires_at > effective_now,
-                    )
-                    .count()
-                )
-                queued_count = int(
-                    self.db.query(BrowserWorkerSlotLease)
-                    .filter(
-                        BrowserWorkerSlotLease.status == "queued",
-                        BrowserWorkerSlotLease.expires_at > effective_now,
-                    )
-                    .count()
-                )
-        except SQLAlchemyError:
-            active_count = 0
-            queued_count = 0
+        # Acquiring on PostgreSQL requires the migrated tables. A failed read
+        # must never grant the default budget or assume zero busy workers.
+        partial_schema = (
+            exclude_lease_id is None or self.db.get_bind().dialect.name != "postgresql"
+        )
+        tables = runtime_table_names(self.db) if partial_schema else None
+        if tables is not None and BrowserWorkerSlotLease.__tablename__ not in tables:
+            return {
+                "global_browser_worker_budget": self.get_global_browser_worker_budget(),
+                "active_browser_workers": 0,
+                "queued_browser_workers": 0,
+            }
+        budget_value = (
+            self._budget_query().scalar_subquery()
+            if tables is None or AppRuntimeSettings.__tablename__ in tables
+            else literal(DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET)
+        )
+        lease = BrowserWorkerSlotLease
+        query = select(
+            budget_value,
+            func.count().filter(lease.status == "active"),
+            func.count().filter(lease.status == "queued"),
+        ).select_from(lease).where(lease.expires_at > effective_now)
+        if exclude_lease_id is not None:
+            query = query.where(lease.lease_id != exclude_lease_id)
+        budget, active, queued = self.db.execute(query).one()
         return {
-            "global_browser_worker_budget": budget,
-            "active_browser_workers": active_count,
-            "queued_browser_workers": queued_count,
+            "global_browser_worker_budget": clamp_global_browser_worker_budget(budget),
+            "active_browser_workers": int(active),
+            "queued_browser_workers": int(queued),
         }
 
     def update(self, source_site: str, payload: dict[str, Any]) -> ScraperPacingSettings:

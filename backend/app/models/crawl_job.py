@@ -6,6 +6,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     DateTime,
+    FetchedValue,
     ForeignKey,
     Index,
     Integer,
@@ -17,7 +18,7 @@ from sqlalchemy import (
     inspect,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import query_expression, relationship
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -82,6 +83,8 @@ class CrawlJob(Base):
     completed_at = Column(DateTime(timezone=True), nullable=True)
     error_message = Column(Text, nullable=True)
     metrics = Column(JSON, nullable=True)
+    # Read-only page counts for legacy listings and live OfferToday attempts.
+    listing_request_summary = query_expression()
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
@@ -128,7 +131,10 @@ class CrawlJobEvent(Base):
         nullable=False,
         index=True,
     )
-    sequence_no = Column(Integer, nullable=False)
+    # Allocated by the repository's INSERT expression under the job lock.
+    # Include the value in RETURNING so it survives a non-expiring session
+    # closing without a lazy SELECT. This marker adds no database default.
+    sequence_no = Column(Integer, nullable=False, server_default=FetchedValue())
     event_type = Column(String(100), nullable=False)
     payload = Column(JSON, nullable=False)
     emitted_by = Column(String(100), nullable=True)

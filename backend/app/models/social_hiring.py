@@ -485,6 +485,14 @@ class SocialCaptureRun(Base):
             "'paused_auth_required', 'rate_limited', 'failed')",
             name="ck_social_capture_runs_status",
         ),
+        # The singleton watchlist owns one shared browser tab across all workers.
+        Index(
+            "uq_social_capture_runs_active",
+            text("(1)"),
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'running')"),
+            sqlite_where=text("status IN ('queued', 'running')"),
+        ),
         Index(
             "ix_social_capture_runs_status_created",
             "status",

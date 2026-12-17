@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime
-
 from sqlalchemy import CheckConstraint, Column, DateTime, Index, Integer, String
 
 from app.database import Base
+from app.utils.time import utc_now_naive
 
 
 class BrowserWorkerSlotLease(Base):
@@ -32,6 +31,6 @@ class BrowserWorkerSlotLease(Base):
     source_site = Column(String(32), nullable=False, index=True)
     worker_index = Column(Integer, nullable=False, default=1)
     status = Column(String(16), nullable=False, default="active")
-    acquired_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    heartbeat_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    acquired_at = Column(DateTime, nullable=False, default=utc_now_naive)
+    heartbeat_at = Column(DateTime, nullable=False, default=utc_now_naive)
     expires_at = Column(DateTime, nullable=False, index=True)

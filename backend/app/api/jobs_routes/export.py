@@ -9,6 +9,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session, object_session
 
+from app.utils.company_descriptions import effective_company_description
 from app.api.jobs_routes.search import _validate_scope_expressions
 from app.config import settings
 from app.database import get_db
@@ -136,7 +137,7 @@ def _build_export_rows_from_results(results, *, db: Session | None = None):
                 else str(job.experience_max_years),
                 "experience_summary": job.experience_summary or "",
                 "skills": " | ".join(skill_states[job.id]["governed_skill_names"]),
-                "company_ai_description": company.ai_description if company else "",
+                "company_ai_description": effective_company_description(company) or "",
                 "description_text": _strip_html_text(job.description),
             }
         )

@@ -338,3 +338,69 @@ async def test_validation_rollback_is_dispatched_and_preserves_saved_row(databas
     with factory() as db:
         after = db.execute(text("SELECT row_to_json(t)::text FROM app_runtime_settings t")).scalar_one()
     assert before == after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["jobs", "companies"])
+@pytest.mark.parametrize("first_fails", [False, True])
+@pytest.mark.parametrize("concurrent", ["save", "probe", "other_scope"])
+async def test_profile_probe_releases_pool_and_discards_superseded_results(
+    database, monkeypatch, scope, first_fails, concurrent,
+):
+    engine, factory, app = database
+    entered, release = asyncio.Event(), asyncio.Event()
+    pool_usage, clients = [], []
+
+    class Controlled(DeterministicProfileClient):
+        async def _model_probe(self):
+            pool_usage.append(engine.pool.checkedout())
+            first = self is clients[0]
+            if first:
+                entered.set()
+                await release.wait()
+            if first == first_fails:
+                raise ValueError("Test-only rejection")
+
+        async def probe_web_search(self, prompt):
+            pool_usage.append(engine.pool.checkedout())
+            return await super().probe_web_search(prompt)
+
+    def build(_self, scope, _values):
+        pool_usage.append(engine.pool.checkedout())
+        client = Controlled(scope, "owned-model", {}, [])
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(runtime_service.AIRuntimeSettingsService, "build_draft_client", build)
+    request = {"scope": scope, "profile": {"llm_provider": "custom", "custom_api_key": ""}}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
+        pending = asyncio.create_task(client.post("/api/settings/ai/test", json=request))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            assert engine.pool.checkedout() == 0
+            if concurrent == "probe":
+                response = await client.post("/api/settings/ai/test", json=request)
+                assert response.status_code == (200 if first_fails else 422)
+            else:
+                companies = (scope == "companies") ^ (concurrent == "other_scope")
+                field = "company_custom_model" if companies else "custom_model"
+                response = await client.put("/api/settings/ai", json={field: "newly-saved-model"})
+                assert response.status_code == 200, response.text
+        finally:
+            release.set()
+            response = await pending
+    assert pool_usage and not any(pool_usage)
+    if concurrent == "other_scope":
+        assert response.status_code == (422 if first_fails else 200)
+        status = "failed" if first_fails else "passed"
+    else:
+        assert response.status_code == 409
+        assert "tested" in response.json()["detail"]
+        status = ("passed" if first_fails else "failed") if concurrent == "probe" else "untested"
+    with factory() as db:
+        service = runtime_service.AIRuntimeSettingsService(db)
+        current = service.get_profile_runtime_metadata(scope)
+        assert current.last_test_status == status
+        assert current.is_ready is (status == "passed")
+        if concurrent != "probe":
+            assert getattr(service.get_or_create(), field) == "newly-saved-model"

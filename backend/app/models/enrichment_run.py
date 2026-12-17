@@ -1,5 +1,4 @@
 import uuid
-from datetime import datetime
 
 from sqlalchemy import (
     JSON,
@@ -14,9 +13,10 @@ from sqlalchemy import (
     Uuid,
     text,
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import deferred, relationship
 
 from app.database import Base
+from app.utils.time import utc_now_naive
 
 
 class EnrichmentRun(Base):
@@ -64,13 +64,13 @@ class EnrichmentRun(Base):
     failed_items = Column(Integer, nullable=False, default=0)
     cancelled_items = Column(Integer, nullable=False, default=0)
     excluded_items = Column(Integer, nullable=False, default=0)
-    run_snapshot = Column(JSON, nullable=True)
+    run_snapshot = deferred(Column(JSON, nullable=True))
     started_at = Column(DateTime, nullable=True)
     stop_requested_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     current_job_title = Column(String(255), nullable=True)
     error_message = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
     items = relationship(
         "EnrichmentRunItem",
@@ -122,6 +122,6 @@ class EnrichmentRunItem(Base):
     attempt_count = Column(Integer, nullable=False, default=0)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
     run = relationship("EnrichmentRun", back_populates="items")

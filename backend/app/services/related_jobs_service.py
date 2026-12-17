@@ -4,9 +4,10 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, inspect as sa_inspect, or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session, aliased, undefer
 
+from app.database import runtime_table_names
 from app.job_intelligence.enrichment_evidence import (
     MANUAL_ORIGIN,
     SOCIAL_POST_ORIGIN,
@@ -94,9 +95,7 @@ class RelatedJobsService:
 
     def recommend_for_job(self, job_id: UUID, *, limit: int = 5) -> dict[str, Any]:
         source_job = aliased(Job)
-        has_social = sa_inspect(self.db.connection()).has_table(
-            SocialPostJobEvidence.__tablename__
-        )
+        has_social = SocialPostJobEvidence.__tablename__ in runtime_table_names(self.db)
         stmt = (
             select(
                 JobRelatedJobsSnapshotItem,

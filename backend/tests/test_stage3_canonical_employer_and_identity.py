@@ -461,7 +461,8 @@ def test_company_endpoints_industries_filters_and_operator_classification_overri
         "/api/companies", params={"status": "all", "employer_kind": "direct"}
     )
     assert direct_res.status_code == 200
-    assert {item["id"] for item in direct_res.json()["items"]} == {
+    assert direct_res.json()["total"] == 1
+    assert {item["id"] for item in direct_res.json()["items"][0]["linked_companies"]} == {
         str(dbs_hk_id),
         str(dbs_sg_id),
     }
@@ -471,7 +472,8 @@ def test_company_endpoints_industries_filters_and_operator_classification_overri
         params={"status": "all", "industry_code": "banking_capital_markets"},
     )
     assert l1_filter_res.status_code == 200
-    assert {item["id"] for item in l1_filter_res.json()["items"]} == {
+    assert l1_filter_res.json()["total"] == 1
+    assert {item["id"] for item in l1_filter_res.json()["items"][0]["linked_companies"]} == {
         str(dbs_hk_id),
         str(dbs_sg_id),
     }
@@ -481,10 +483,15 @@ def test_company_endpoints_industries_filters_and_operator_classification_overri
         params={"status": "all", "country_code": "SG"},
     )
     assert sg_filter_res.status_code == 200
-    assert {item["id"] for item in sg_filter_res.json()["items"]} == {
-        str(dbs_sg_id),
-        str(hays_sg_id),
-    }
+    assert sg_filter_res.json()["total"] == 2
+    assert {
+        member["id"] for employer in sg_filter_res.json()["items"]
+        for member in employer["linked_companies"] if member["country_code"] == "SG"
+    } == {str(dbs_sg_id), str(hays_sg_id)}
+    lookup = client.get("/api/companies", params={
+        "status": "all", "employer_kind": "direct", "projection": "lookup",
+    })
+    assert {row["id"] for row in lookup.json()["items"]} == {str(dbs_hk_id), str(dbs_sg_id)}
 
     # Updating by canonical_employer_id directly also works.
     with factory() as db:

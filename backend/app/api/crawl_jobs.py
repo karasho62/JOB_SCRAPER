@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -481,13 +482,17 @@ def list_crawl_job_events(
     crawl_job_id: UUID,
     limit: int = Query(default=100, ge=1, le=1000),
     db: Session = Depends(get_db),
+    view: Literal["full", "summary"] = "full",
 ):
-    crawl_job = crawl_job_repository.get_crawl_job_by_id(db, crawl_job_id)
-    if crawl_job is None:
+    """Read the ordered tail. The optional summary omits raw audit and page data."""
+    total = crawl_job_repository.event_total_for_job(db, crawl_job_id)
+    if total is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Crawl job not found"
         )
 
-    total = crawl_job_repository.count_events(db, crawl_job_id)
-    events = crawl_job_repository.list_events(db, crawl_job_id, limit=limit, tail=True)
+    if view == "summary":
+        events = crawl_job_repository.list_event_summaries(db, crawl_job_id, limit=limit)
+    else:
+        events = crawl_job_repository.list_events(db, crawl_job_id, limit=limit, tail=True)
     return CrawlJobEventsResponse(events=events, total=total)

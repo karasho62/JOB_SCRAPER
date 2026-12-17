@@ -172,7 +172,7 @@ def test_current_selection_and_running_item_ties_keep_default_service_shapes(com
             db.commit()
         assert http.get("/api/companies/enrichment-runs/current").json()["id"] == "active-newer"
     # Reads above do not alter the seeded state; only the explicit terminal update does.
-    assert len(before) == 44
+    assert set(before) == set(Base.metadata.tables)
 
 
 @pytest.mark.parametrize("route, code, payload", [("current", 200, None), ("missing", 404, {"detail": "Run not found"})])

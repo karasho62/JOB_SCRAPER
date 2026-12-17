@@ -21,7 +21,6 @@ from sqlalchemy import (
     table,
     true,
 )
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.job_search_parser import (
@@ -38,7 +37,7 @@ from app.job_intelligence.current_taxonomies import (
 )
 from app.job_intelligence.read_state import read_job_intelligence_states
 from app.job_intelligence.source_attributes import SourceJobAttributes
-from app.models import Company, Job
+from app.models import CanonicalEmployer, Company, Job
 from app.models.current_taxonomy import CurrentTaxonomyNodeRecord
 from app.models.source_job_attributes import (
     EmploymentType,
@@ -755,6 +754,19 @@ def _apply_sql_text_clauses(query, clauses: list[ParsedSearchClause]):
     unit tests). Primary search runs through Meilisearch (ADR-0006).
     """
     for clause in clauses:
+        if clause.clause_type in {"exact", "phrase"}:
+            # Treat spaces and underscores as word separators, preserving
+            # technical punctuation. Escape every term before building a regex.
+            words = [re.escape(word) for word in re.split(r"[\s_]+", clause.value) if word]
+            if words:
+                phrase = r"[\s_]+".join(words)
+                pattern = rf"(?i)(?:^|_|[^\w+#]){phrase}(?:$|_|[^\w+#])"
+                query = query.filter(or_(
+                    Job.title.regexp_match(pattern),
+                    Job.description.regexp_match(pattern),
+                    Job.company.has(Company.name.regexp_match(pattern)),
+                ))
+                continue
         pattern = f"%{escape_like_literal(clause.value)}%"
         query = query.filter(
             or_(
@@ -1000,64 +1012,38 @@ def _load_card_stage3_metadata(
         for job, _company in results
     )
     if needs_job_fetch:
-        try:
-            select_cols = [Job.id] + [getattr(Job, col) for col in optional_job_cols]
-            rows = db.execute(select(*select_cols).where(Job.id.in_(job_ids))).all()
-            for row in rows:
-                job_meta[row[0]] = {
-                    col: row[idx + 1] for idx, col in enumerate(optional_job_cols)
-                }
-        except SQLAlchemyError:
-            pass
+        select_cols = [Job.id] + [getattr(Job, col) for col in optional_job_cols]
+        rows = db.execute(select(*select_cols).where(Job.id.in_(job_ids))).all()
+        for row in rows:
+            job_meta[row[0]] = dict(zip(optional_job_cols, row[1:], strict=True))
 
-    table_names = _session_table_names(db)
-    canonical_id_col = getattr(Company, "canonical_employer_id", None)
-    company_ids = list(
-        dict.fromkeys(
-            company.id
-            for _job, company in results
-            if company is not None and getattr(company, "id", None) is not None
-        )
-    )
-    if (
-        company_ids
-        and canonical_id_col is not None
-        and "canonical_employers" in table_names
-    ):
-        try:
-            ce_tbl = table(
-                "canonical_employers",
-                column("id", SA_UUID(as_uuid=True)),
-                column("employer_kind"),
-                column("primary_industry_code"),
+    if "canonical_employers" not in _session_table_names(db):
+        return job_meta, company_meta
+    # Projected cards already include their employer. Backfill only callers
+    # passing partially loaded ORM rows, in one query for the whole page.
+    missing = set()
+    for _job, company in results:
+        if company is None or getattr(company, "id", None) is None:
+            continue
+        state = getattr(company, "_sa_instance_state", None)
+        if state is not None and "canonical_employer" in state.unloaded:
+            missing.add(company.id)
+        elif _safe_orm_attr(company, "canonical_employer", None) is None:
+            company_meta[company.id] = {"employer_kind": "direct"}
+    if missing:
+        for company_id, employer_id, kind, industry in db.execute(
+            select(
+                Company.id, Company.canonical_employer_id,
+                CanonicalEmployer.employer_kind, CanonicalEmployer.primary_industry_code,
             )
-            ce_rows = db.execute(
-                select(
-                    Company.id,
-                    canonical_id_col,
-                    ce_tbl.c.employer_kind,
-                    ce_tbl.c.primary_industry_code,
-                )
-                .outerjoin(ce_tbl, ce_tbl.c.id == canonical_id_col)
-                .where(Company.id.in_(company_ids))
-            ).all()
-            for comp_id, canonical_id, emp_kind, ind_code in ce_rows:
-                normalized_kind = (
-                    "agency"
-                    if str(emp_kind or "").strip().lower() == "agency"
-                    else "direct"
-                )
-                company_meta[comp_id] = {
-                    "canonical_employer_id": canonical_id,
-                    "employer_kind": normalized_kind,
-                    # ADR-0012: agency staffing sector is never exposed as vacancy industry.
-                    "company_industry_code": (
-                        None if normalized_kind == "agency" else ind_code
-                    ),
-                }
-        except SQLAlchemyError:
-            pass
-
+            .outerjoin(CanonicalEmployer, CanonicalEmployer.id == Company.canonical_employer_id)
+            .where(Company.id.in_(missing))
+        ):
+            company_meta[company_id] = {
+                "canonical_employer_id": employer_id,
+                "employer_kind": kind or "direct",
+                "company_industry_code": None if kind == "agency" else industry,
+            }
     return job_meta, company_meta
 
 
@@ -1146,6 +1132,7 @@ def _build_search_response_from_results(
     result_limit: int | None = None,
     ranked_candidate_count: int | None = None,
     fold_duplicates: bool | None = None,
+    fold_first_pair: bool = False,
 ):
     results = list(results)
     job_meta_map, company_meta_map = _load_card_stage3_metadata(db, results)
@@ -1156,13 +1143,24 @@ def _build_search_response_from_results(
     )
     alternates_by_job_id: dict[Any, list[AlternateJobSourceSchema]] = {}
     if should_fold and results:
+        raw_rows = results
         results, alternates_by_job_id = _apply_duplicate_folding(
             results,
             job_meta_map=job_meta_map,
             company_meta_map=company_meta_map,
         )
-        if len(results) > page_size:
-            results = results[:page_size]
+        if fold_first_pair and len(results) <= page_size and total > 2 * page_size:
+            # Exceptionally dense duplicates must not empty an intermediate
+            # page while later raw pages remain accessible.
+            start = (page - 1) * page_size
+            results, alternates_by_job_id = _apply_duplicate_folding(
+                raw_rows[start:start + page_size],
+                job_meta_map=job_meta_map,
+                company_meta_map=company_meta_map,
+            )
+        else:
+            start = (page - 1) * page_size if fold_first_pair else 0
+            results = results[start:start + page_size]
 
     intelligence_states = (
         read_job_intelligence_states(db, (job.id for job, _company in results))

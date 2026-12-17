@@ -9,6 +9,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -16,13 +17,14 @@ from app.sources.connectors.base import (
     ListingCard,
     ListingPageResult,
     clean_text,
-    extract_json_ld_job_postings,
     extract_main_description,
     html_to_text,
     normalize_url,
     parse_json_ld_to_detail,
+    require_job_rows,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 EFINANCIALCAREERS_SEARCH_URL = (
     "https://job-search-api.efinancialcareers.com/v1/efc/jobs/search"
@@ -170,27 +172,24 @@ def parse_efinancialcareers_search_payload(
     classification_name: str | None = None,
 ) -> ListingPageResult:
     """Parse JSON from eFinancialCareers /v1/efc/jobs/search into a ListingPageResult."""
-    items = payload.get("data")
-    if not isinstance(items, list):
-        items = []
+    items = require_job_rows(payload, "data", "efinancialcareers")
     meta = payload.get("meta") if isinstance(payload.get("meta"), Mapping) else {}
 
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
     for item in items:
-        if not isinstance(item, Mapping):
-            continue
         title = clean_text(item.get("title"))
-        if not title:
-            continue
-        raw_job_id = clean_text(item.get("jobId")) or clean_text(item.get("id"))
         details_path = str(item.get("detailsPageUrl") or "").strip()
-        source_url = (
-            normalize_url(details_path, EFINANCIALCAREERS_WEB_BASE)
-            if details_path
-            else f"{EFINANCIALCAREERS_WEB_BASE}/jobs-Hong_Kong"
+        if not title or not details_path:
+            raise ValueError("eFinancialCareers listing is missing a title or detail URL")
+        source_url = normalize_url(details_path, EFINANCIALCAREERS_WEB_BASE)
+        job_id = clean_text(item.get("jobId"))
+        url_id = _EFINANCIAL_JOB_ID_RE.search(details_path)
+        if job_id and url_id and job_id != url_id.group(1):
+            raise ValueError("eFinancialCareers listing URL has a different job ID")
+        source_job_id = job_id or clean_text(item.get("id")) or (
+            url_id.group(1) if url_id else stable_slug_id("efinancialcareers", title, source_url)
         )
-        source_job_id = raw_job_id or stable_slug_id("efinancialcareers", title, source_url)
         if source_job_id in seen_ids:
             continue
         seen_ids.add(source_job_id)
@@ -240,21 +239,29 @@ def parse_efinancialcareers_search_payload(
             )
         )
 
-    current_page = int(meta.get("currentPage") or page)
+    current_page = int(meta["currentPage"]) if meta.get("currentPage") is not None else None
     page_count = int(meta.get("pageCount") or 0)
     total_results = meta.get("totalResults")
     total_count = int(total_results) if isinstance(total_results, (int, float)) else None
     has_more = (
-        current_page < page_count
+        page < page_count
         if page_count > 0
-        else len(cards) >= EFINANCIALCAREERS_PAGE_SIZE
+        else len(items) >= EFINANCIALCAREERS_PAGE_SIZE
     )
-    return ListingPageResult(
+    result = ListingPageResult(
         cards=cards,
         has_more=has_more,
         next_page=(page + 1) if has_more else None,
         total_count=total_count,
+        observed_page=current_page,
     )
+    result.require_page("efinancialcareers", page)
+    if not cards and has_more:
+        raise ValueError("eFinancialCareers returned an empty intermediate page")
+    return result
+
+
+_EFINANCIAL_JOB_ID_RE = re.compile(r"\.id(\d+)(?:[/?#]|$)")
 
 
 def parse_efinancialcareers_detail_html(
@@ -267,16 +274,19 @@ def parse_efinancialcareers_detail_html(
     card = fallback_card or {}
     fallback_id = str(card.get("source_job_id") or "").strip()
     if not fallback_id:
-        match = re.search(r"\.id(\d+)(?:[/?#]|$)", source_url)
+        match = _EFINANCIAL_JOB_ID_RE.search(source_url)
         fallback_id = (
             match.group(1) if match else stable_slug_id("efinancialcareers", source_url)
         )
     fallback_title = clean_text(card.get("title")) or ""
 
-    postings = extract_json_ld_job_postings(raw_html)
-    if postings:
+    posting = select_detail_posting(
+        raw_html, card=card, source_url=source_url,
+        url_pattern=_EFINANCIAL_JOB_ID_RE,
+    )
+    if posting:
         detail = parse_json_ld_to_detail(
-            postings[0],
+            posting,
             fallback_id=fallback_id,
             fallback_url=source_url,
             fallback_title=fallback_title,
@@ -383,9 +393,8 @@ class EFinancialCareersConnector(BaseSourceConnector):
             params["q"] = search_term
 
         payload = await self.get_json(client, EFINANCIALCAREERS_SEARCH_URL, params=params)
-        if not isinstance(payload, Mapping):
-            return ListingPageResult(cards=[], has_more=False, next_page=None)
-        return parse_efinancialcareers_search_payload(
+        return await run_worker_io(
+            parse_efinancialcareers_search_payload,
             payload,
             page=max(1, int(page)),
             classification_id=classification_id,
@@ -410,7 +419,8 @@ class EFinancialCareersConnector(BaseSourceConnector):
             raise ValueError("efinancialcareers card is missing source_url")
 
         raw_html, final_url = await self.get_html(client, source_url)
-        return parse_efinancialcareers_detail_html(
+        return await run_worker_io(
+            parse_efinancialcareers_detail_html,
             raw_html,
             source_url=final_url or source_url,
             fallback_card=card,

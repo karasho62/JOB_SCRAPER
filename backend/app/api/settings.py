@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from app.ai.gateway import GatewayLLMClient, run_structured_output
 from app.ai.llm_client import (
     LLMProfileNotReadyError,
-    refresh_llm_status,
+    profile_generation,
+    refresh_profile_snapshot,
+    stable_profile_generation,
     reset_client,
     safe_llm_error_message,
 )
@@ -18,6 +20,7 @@ from app.ai.schemas import CompaniesProbeOutput, JobsProbeOutput
 from app.config import settings as app_settings
 from app.crawl_cancellation import ACTIVE_MANUAL_DETAIL_STATUSES
 from app.database import get_db
+from app.models.app_runtime_settings import AppRuntimeSettings
 from app.repositories.crawl_job_repository import CrawlJobRepository
 from app.schemas.scraper_pacing import (
     GlobalBrowserBudgetResponse,
@@ -37,6 +40,7 @@ from app.services.scraper_pacing_settings_service import (
     serialize_scraper_pacing_row,
 )
 from app.utils.async_work import run_sync_step as _run_probe_db_step
+from app.utils.db_transactions import release_implicit_read
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 MAX_AI_TEST_ERROR_MESSAGE_LENGTH = 512
@@ -266,16 +270,43 @@ def _format_validation_errors(exc: RuntimeSettingsValidationError) -> list[dict]
     ]
 
 
-def _build_ai_settings_response(service: AIRuntimeSettingsService) -> dict:
-    job_status = refresh_llm_status()
-    company_status = refresh_llm_status("companies")
+def _read_ai_settings(service: AIRuntimeSettingsService) -> dict | None:
+    generation = profile_generation()
+    row = service.get_or_create()
+    persisted = service.serialize_persisted_config(row)
+    effective = service.serialize_effective_config(row)
+    profiles = {
+        scope: (
+            service.get_effective_settings(scope, row),
+            service.get_profile_runtime_metadata(scope, row),
+        )
+        for scope in ("jobs", "companies")
+    }
+    # Release the connection before waiting for the client locks or building providers.
+    service.db.commit()
+    statuses = {}
+    for scope, profile in profiles.items():
+        status = refresh_profile_snapshot(scope, *profile, generation)
+        if status is None:
+            return None
+        statuses[scope] = status
     return {
-        "persisted_config": service.serialize_persisted_config(),
-        "effective_config": service.serialize_effective_config(),
-        "runtime_status": job_status,
-        "company_runtime_status": company_status,
+        "persisted_config": persisted,
+        "effective_config": effective,
+        "runtime_status": statuses["jobs"],
+        "company_runtime_status": statuses["companies"],
         "provider_catalog": build_ai_provider_catalog(),
     }
+
+
+def _build_ai_settings_response(service: AIRuntimeSettingsService) -> dict:
+    response = _read_ai_settings(service)
+    if response is None:
+        with stable_profile_generation():
+            service.db.expire_all()
+            response = _read_ai_settings(service)
+            assert response is not None
+    return response
 
 
 def _safe_ai_test_error_message(exc: Exception) -> str:
@@ -367,25 +398,44 @@ async def _run_web_search_probe(client) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class _ProfileProbe:
+    revision: str
+    fingerprint: str | None
+
+    def lock_current(self, service: AIRuntimeSettingsService, scope: str) -> None:
+        row = service.get_or_create(for_update=True)
+        if self.revision != service.profile_probe_revision(scope, row):
+            service.db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="This profile was saved or tested while the probe was running. Test the current profile again.",
+            )
+
+
 def _prepare_profile_probe(
     scope: str,
     profile_payload: dict,
     service: AIRuntimeSettingsService,
 ) -> tuple:
-    draft_values = service.draft_profile_values_from_payload(scope, profile_payload)
+    # A first-ever probe must not hold an insert lock while waiting on an LLM.
+    row = service.db.get(AppRuntimeSettings, 1) or AppRuntimeSettings(id=1)
+    revision = service.profile_probe_revision(scope, row)
+    draft_values = service.draft_profile_values_from_payload(scope, profile_payload, row=row)
     service._validate_profile(draft_values, scope)
     effective = service._build_effective_settings(draft_values, scope)
     service._validate_effective_settings(scope, effective)
     fingerprint = service.build_config_fingerprint(scope, draft_values)
-    return draft_values, effective, fingerprint
+    release_implicit_read(service.db)
+    return draft_values, effective, _ProfileProbe(revision, fingerprint)
 
 
 async def probe_profile_configuration(
     scope: str,
     profile_payload: dict,
     service: AIRuntimeSettingsService,
-) -> dict:
-    draft_values, effective, fingerprint = await _run_probe_db_step(
+) -> tuple[_ProfileProbe, dict]:
+    draft_values, effective, probe = await _run_probe_db_step(
         _prepare_profile_probe, scope, profile_payload, service
     )
     try:
@@ -398,23 +448,22 @@ async def probe_profile_configuration(
             "active_provider": effective.llm_provider,
             "model": getattr(client, "model", None),
             "latency_ms": model_check["latency_ms"],
-            "config_fingerprint": fingerprint,
+            "config_fingerprint": probe.fingerprint,
             "response_preview": model_check["response_preview"],
             "model_check": model_check,
         }
         if scope == "companies":
             result["web_search_check"] = await _run_web_search_probe(client)
-        return result
-    finally:
-        await run_in_threadpool(reset_client, scope)
+        return probe, result
+    except RuntimeSettingsValidationError:
+        raise
+    except Exception as exc:
+        return probe, {"ok": False, "error_message": _safe_ai_test_error_message(exc)}
 
 
 @router.get("/ai")
 def get_ai_settings(db: Session = DB_SESSION):
-    service = AIRuntimeSettingsService(db)
-    service.get_or_create()
-    db.commit()
-    return _build_ai_settings_response(service)
+    return _build_ai_settings_response(AIRuntimeSettingsService(db))
 
 
 @router.put("/ai")
@@ -427,9 +476,8 @@ def update_ai_settings(
         values = request.model_dump(exclude_unset=True)
         if values:
             service.update_settings(values)
-        else:
-            service.get_or_create()
-        db.commit()
+            db.commit()
+            reset_client()
     except RuntimeSettingsValidationError as exc:
         db.rollback()
         raise HTTPException(
@@ -446,36 +494,41 @@ async def test_ai_settings_profile(
     service = AIRuntimeSettingsService(db)
 
     try:
-        result = await probe_profile_configuration(
+        probe, result = await probe_profile_configuration(
             request.scope,
             request.profile.model_dump(exclude_unset=True),
             service,
         )
-        await _run_probe_db_step(_record_passed_profile_probe, service, db, request.scope, result)
-        result["scope"] = request.scope
-        return result
     except RuntimeSettingsValidationError as exc:
         await _run_probe_db_step(db.rollback)
         raise HTTPException(
             status_code=422, detail=_format_validation_errors(exc)
         ) from exc
-    except Exception as exc:
-        safe_error = _safe_ai_test_error_message(exc)
-        fingerprint = await _run_probe_db_step(
-            _record_failed_profile_probe, service, db, request, safe_error
-        )
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "ok": False,
-                "scope": request.scope,
-                "error_message": safe_error,
-                "config_fingerprint": fingerprint,
-            },
-        ) from exc
+    except (ProfileRuntimeNotReadyError, LLMProfileNotReadyError) as exc:
+        probe = None
+        result = {"ok": False, "error_message": _safe_ai_test_error_message(exc)}
+
+    if result["ok"]:
+        await _run_probe_db_step(_record_passed_profile_probe, service, db, request.scope, result, probe)
+        return result
+
+    safe_error = result["error_message"]
+    fingerprint = await _run_probe_db_step(
+        _record_failed_profile_probe, service, db, request, safe_error, probe,
+    )
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "ok": False,
+            "scope": request.scope,
+            "error_message": safe_error,
+            "config_fingerprint": fingerprint,
+        },
+    )
 
 
-def _record_passed_profile_probe(service, db, scope, result):
+def _record_passed_profile_probe(service, db, scope, result, probe):
+    probe.lock_current(service, scope)
     service.record_profile_test_result(
         scope,
         ok=True,
@@ -500,19 +553,13 @@ def _record_passed_profile_probe(service, db, scope, result):
             error_message=web_search_check.get("error_message"),
         )
     db.commit()
+    reset_client(scope)
 
 
-def _record_failed_profile_probe(service, db, request, safe_error):
-    fingerprint = None
-    try:
-        draft_values = service.draft_profile_values_from_payload(
-            request.scope,
-            request.profile.model_dump(exclude_unset=True),
-        )
-        fingerprint = service.build_config_fingerprint(request.scope, draft_values)
-    except Exception:  # noqa: BLE001
-        fingerprint = None
-
+def _record_failed_profile_probe(service, db, request, safe_error, probe):
+    if probe is not None:
+        probe.lock_current(service, request.scope)
+    fingerprint = probe.fingerprint if probe is not None else None
     service.record_profile_test_result(
         request.scope,
         ok=False,
@@ -527,6 +574,7 @@ def _record_failed_profile_probe(service, db, request, safe_error):
         error_message=safe_error,
     )
     db.commit()
+    reset_client(request.scope)
     return fingerprint
 
 

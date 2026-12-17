@@ -11,6 +11,7 @@ from weakref import WeakKeyDictionary
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     BaseSourceConnector,
@@ -477,12 +478,8 @@ class JobsGovHKConnector(BaseSourceConnector):
             for native_id, label, job_type_id in JOBS_GOV_HK_CATEGORIES
         )
 
-    async def _prime_job_type_filter(
-        self,
-        client: httpx.AsyncClient,
-        job_type_id: str,
-    ) -> None:
-        seed_html, _ = await self.get_html(client, JOBS_GOV_HK_LIST_URL)
+    @staticmethod
+    def _parse_job_type_form(seed_html: str, job_type_id: str) -> dict[str, str]:
         soup = BeautifulSoup(seed_html, "html.parser")
         form = soup.find("form", action=re.compile(r"simple", re.IGNORECASE))
         form_data: dict[str, str] = {}
@@ -503,7 +500,15 @@ class JobsGovHKConnector(BaseSourceConnector):
         form_data.setdefault("IsMobile", "False")
         form_data.setdefault("isMobile", "false")
         form_data["Search"] = "Search"
+        return form_data
 
+    async def _prime_job_type_filter(
+        self,
+        client: httpx.AsyncClient,
+        job_type_id: str,
+    ) -> None:
+        seed_html, _ = await self.get_html(client, JOBS_GOV_HK_LIST_URL)
+        form_data = await run_worker_io(self._parse_job_type_form, seed_html, job_type_id)
         response = await client.post(
             JOBS_GOV_HK_SIMPLE_SEARCH_URL,
             data=form_data,
@@ -571,7 +576,8 @@ class JobsGovHKConnector(BaseSourceConnector):
             params=params or None,
             browser_runner=browser_runner,
         )
-        return parse_jobs_gov_hk_listing(
+        return await run_worker_io(
+            parse_jobs_gov_hk_listing,
             html,
             page=page_num,
             classification_id=classification_id,
@@ -597,7 +603,8 @@ class JobsGovHKConnector(BaseSourceConnector):
             source_url,
             browser_runner=browser_runner,
         )
-        return parse_jobs_gov_hk_detail(
+        return await run_worker_io(
+            parse_jobs_gov_hk_detail,
             html,
             source_url=final_url or source_url,
             fallback_job_id=str(card.get("source_job_id") or "").strip(),

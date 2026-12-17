@@ -11,6 +11,7 @@ from bs4 import BeautifulSoup
 import httpx
 
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     ConnectorCategory,
@@ -20,7 +21,6 @@ from app.sources.connectors.base import (
     SourceBlockedError,
     clean_text,
     detect_waf_or_block,
-    extract_json_ld_job_postings,
     extract_main_description,
     format_json_ld_location,
     format_json_ld_salary,
@@ -28,6 +28,7 @@ from app.sources.connectors.base import (
     normalize_url,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 AMBITION_BASE_URL = "https://www.ambition.com.hk"
 AMBITION_JOBS_URL = f"{AMBITION_BASE_URL}/jobs"
@@ -304,7 +305,8 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             browser_runner=browser_runner,
             wait_selector="div.job-details, li.job-result-item, article.job-result",
         )
-        return self.parse_listing_html(
+        return await run_worker_io(
+            self.parse_listing_html,
             raw_html,
             page=page_num,
             target_native_id=native_id,
@@ -324,8 +326,10 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
         ).strip()
         fallback_title = clean_text(card.get("title")) or ""
 
-        postings = extract_json_ld_job_postings(raw_html)
-        ld = postings[0] if postings else {}
+        posting = select_detail_posting(
+            soup, card=card, source_url=fallback_url,
+        )
+        ld = posting or {}
 
         h1 = soup.select_one("h1.job-title, h1")
         title = (
@@ -444,4 +448,4 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             wait_selector="h1.job-title, h1, div.job-description",
         )
         enriched_card = {**dict(card), "source_url": final_url or url}
-        return self.parse_detail_html(raw_html, card=enriched_card)
+        return await run_worker_io(self.parse_detail_html, raw_html, card=enriched_card)

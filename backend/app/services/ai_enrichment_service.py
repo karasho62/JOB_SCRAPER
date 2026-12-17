@@ -5,17 +5,20 @@ Orchestrates unified job insight enrichment with batch processing.
 """
 
 import asyncio
-import json
 import logging
 import re
 from typing import Any, Callable, Dict, List, Optional
 from uuid import UUID
 
-from sqlalchemy import func, inspect as sa_inspect, or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, undefer
 
-from app.ai.job_insight_extractor import JobInsightExtractor, get_job_insight_extractor
-from app.ai.llm_client import LLMResponseFormatError, LLMUpstreamError, get_llm_status
+from app.ai.job_insight_extractor import (
+    JobInsightExtractor,
+    JobInsightValidationError,
+    get_job_insight_extractor,
+)
+from app.ai.llm_client import get_llm_status, safe_llm_error_message
 from app.job_intelligence.current_taxonomies.enrichment import (
     CurrentSkillEnrichment,
 )
@@ -27,7 +30,7 @@ from app.job_intelligence.enrichment_evidence import (
 from app.models.current_taxonomy import CurrentJobSkillAssignment
 from app.models.job import Job
 from app.models.social_hiring import SocialPostJobEvidence
-from app.database import SessionLocal
+from app.database import SessionLocal, runtime_table_names
 from app.search.meilisearch_service import (
     BatchedMeilisearchSyncBuffer,
     sync_job_id_best_effort,
@@ -106,9 +109,6 @@ class AIEnrichmentService:
                     # status seam before generation rather than relabeling afterwards.
                     llm_status = dict(await run_sync_step(get_llm_status, "jobs"))
                     insight = await self.insight_extractor.extract(**inputs)
-            should_defer_sync = bool(
-                defer_meilisearch_sync or meilisearch_sync_buffer is not None
-            )
             await run_sync_step(
                 self._publish_job,
                 job,
@@ -118,54 +118,31 @@ class AIEnrichmentService:
                 inputs,
                 insight,
                 llm_status,
-                defer_meilisearch_sync=should_defer_sync,
+                defer_meilisearch_sync=defer_meilisearch_sync,
+                meilisearch_sync_buffer=meilisearch_sync_buffer,
             )
-            if (
-                meilisearch_sync_buffer is not None
-                and results.get("status") == "success"
-            ):
-                await run_sync_step(
-                    meilisearch_sync_buffer.add, UUID(results["job_id"])
-                )
 
-        except LLMUpstreamError as e:
-            logger.error(
-                f"Enrichment upstream failure for job {results['job_id']}: {e}"
-            )
-            results["status"] = "error"
-            error_text = str(e)
-            if isinstance(e, LLMResponseFormatError):
-                # Provide a stable, sanitized envelope preview for downstream parsing/tests,
-                # without depending on provider-specific output structures.
-                normalized_preview = None
-                try:
-                    payload = json.loads(getattr(e, "raw_response", "") or "")
-                    if (
-                        isinstance(payload, dict)
-                        and isinstance(payload.get("response"), dict)
-                        and "output" in payload["response"]
-                    ):
-                        payload["response"]["output"] = []
-                        normalized_preview = json.dumps(payload, separators=(",", ":"))
-                except Exception:
-                    normalized_preview = None
-                if normalized_preview:
-                    error_text = f"{error_text} Normalized raw response preview: {normalized_preview}"
-            results["error"] = error_text
-            await run_sync_step(db.rollback)
         except asyncio.CancelledError:
             await run_sync_step(db.rollback)
             raise
-        except Exception as e:
-            logger.error(f"Enrichment failed for job {results['job_id']}: {e}")
+        except Exception as exc:
+            # Never re-serialize the response envelope. Fields outside output
+            # may include echoed prompts, job text, request headers or credentials.
+            # Local contract errors contain field names and indexes only.
+            message = (
+                str(exc) if isinstance(exc, JobInsightValidationError)
+                else safe_llm_error_message(exc)
+            )
+            logger.error("Enrichment failed for job %s: %s", results["job_id"], message)
             results["status"] = "error"
-            results["error"] = str(e)
+            results["error"] = message
             await run_sync_step(db.rollback)
 
         return results
 
     def _prepare_job(
         self, job: Job, db: Session, results: Dict[str, Any],
+        *, frozen_related_job_ids: list[str] | None = None,
     ) -> tuple[JobEnrichmentInput, dict[str, Any]] | None:
         """Capture complete plain input and release the read transaction."""
         if not self._refresh_job_for_update(
@@ -186,26 +163,34 @@ class AIEnrichmentService:
             return None
         enrichment_input = inspection.enrichment_input
         assert enrichment_input is not None
-        role_mode = resolve_job_role_mode(
-            title=job.title,
-            source_subclassification_name=job.source_subclassification_name or "",
-            source_classification_name=job.source_classification_name or "",
-        )
-        job_text = f"{job.title or ''}\n{job.description or ''}"
-        skill_enrichment = CurrentSkillEnrichment(db)
-        try:
-            skill_candidates = skill_enrichment.build_skill_prompt(
-                role_mode=role_mode,
-                job_text=job_text,
+        if frozen_related_job_ids is not None:
+            # Batch publication validates against the exact candidates sent to
+            # the provider, even if newer postings have changed the ranking.
+            skill_candidates = {
+                "assignable_skill_codes": CurrentSkillEnrichment(db).assignable_skill_codes()
+            }
+            related_jobs_candidates = [{"id": value} for value in frozen_related_job_ids]
+        else:
+            role_mode = resolve_job_role_mode(
+                title=job.title,
+                source_subclassification_name=job.source_subclassification_name or "",
+                source_classification_name=job.source_classification_name or "",
             )
-        except TypeError:
-            skill_candidates = skill_enrichment.build_skill_prompt(
-                role_mode=role_mode,
+            job_text = f"{job.title or ''}\n{job.description or ''}"
+            skill_enrichment = CurrentSkillEnrichment(db)
+            try:
+                skill_candidates = skill_enrichment.build_skill_prompt(
+                    role_mode=role_mode,
+                    job_text=job_text,
+                )
+            except TypeError:
+                skill_candidates = skill_enrichment.build_skill_prompt(
+                    role_mode=role_mode,
+                )
+            related_jobs_candidates = JobRecommendationService(db).recommend_for_job(
+                job.id,
+                limit=10,
             )
-        related_jobs_candidates = JobRecommendationService(db).recommend_for_job(
-            job.id,
-            limit=10,
-        )
         title = job.title
         description = job.description or ""
         # Release the read lock before the provider so Source repair and
@@ -397,6 +382,7 @@ class AIEnrichmentService:
         llm_status: Dict[str, Any],
         *,
         defer_meilisearch_sync: bool = False,
+        meilisearch_sync_buffer: BatchedMeilisearchSyncBuffer | None = None,
     ) -> None:
         """Validate, fence and publish the complete response in one transaction."""
         skill_candidates = inputs["skill_taxonomy_candidates"]
@@ -499,9 +485,15 @@ class AIEnrichmentService:
             job.social_post_evidence.enriched_evidence_hash = (
                 enrichment_input.evidence.evidence_hash
             )
+        # Keep the handoff in the owned publication step. Cancellation can
+        # arrive during commit, before the coroutine would resume. Reading an
+        # expired Job after commit would also pin a connection during a flush.
+        published_id = job.id
         db.commit()
-        if not defer_meilisearch_sync:
-            sync_job_id_best_effort(db, job.id)
+        if meilisearch_sync_buffer is not None:
+            meilisearch_sync_buffer.add(published_id)
+        elif not defer_meilisearch_sync:
+            sync_job_id_best_effort(db, published_id)
 
     @staticmethod
     def _refresh_job_for_update(job: Job, db: Session, *, job_id: UUID) -> bool:
@@ -670,9 +662,7 @@ class AIEnrichmentService:
 
     @staticmethod
     def _load_unenriched_ids(db: Session, limit: int) -> List[UUID]:
-        has_social = sa_inspect(db.connection()).has_table(
-            SocialPostJobEvidence.__tablename__
-        )
+        has_social = SocialPostJobEvidence.__tablename__ in runtime_table_names(db)
         evidence_filter = (
             or_(
                 Job.source_attribute_projection.has(),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import os
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -17,11 +18,23 @@ from prefect.cache_policies import NO_CACHE
 from prefect.context import FlowRunContext
 
 from app.config import settings
+from app.crawl_cancellation import (
+    CANCELLATION_PROTECTED_STATUSES,
+    PREFECT_CRAWL_OWNER_ENV,
+    TERMINAL_CRAWL_JOB_STATUSES,
+    CrawlOwnerChanged,
+    crawl_flow_owner,
+    expected_flow_owner,
+    require_flow_owner,
+)
 from app.crawl_control.dispatch_plan_service import DispatchPlanService
 from app.crawl_control.runtime_authority import load_worker_startup_input
 from app.crawl_modes import normalize_source_site
 from app.database import SessionLocal
+from app.models.crawl_job import CrawlJob
 from app.repositories.crawl_job_repository import CrawlJobRepository
+from app.scraper.browser_worker_budget import BROWSER_LEASE_OWNER_ENV, browser_worker_scope
+from app.scraper.request_errors import crawl_error_message
 from app.scraper.manual_action import (
     SOURCE_BROWSER_PROFILE_DIR_NAMES,
     ManualActionRequiredError,
@@ -56,6 +69,8 @@ def _execute_source_crawl_script(
     *,
     source_site: str,
     crawl_job_id: str,
+    lease_owner: str | None = None,
+    flow_run_id: str | None = None,
 ) -> dict[str, Any]:
     normalized_source = normalize_source_site(source_site)
     script_name = SOURCE_RUNNER_SCRIPTS.get(normalized_source)
@@ -68,7 +83,12 @@ def _execute_source_crawl_script(
         "--crawl-job-id",
         str(crawl_job_id),
     ]
-    completed = subprocess.run(command, check=False)
+    env = os.environ.copy()
+    if lease_owner:
+        env[BROWSER_LEASE_OWNER_ENV] = lease_owner
+    if flow_run_id:
+        env[PREFECT_CRAWL_OWNER_ENV] = f"{crawl_job_id}:{flow_run_id}"
+    completed = subprocess.run(command, check=False, env=env)
     return {
         "source_site": normalized_source,
         "crawl_job_id": str(crawl_job_id),
@@ -83,6 +103,8 @@ def run_listing_task(
     dispatch_plan_id: str | None = None,
     *,
     source_site: str,
+    lease_owner: str | None = None,
+    flow_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute listing phase for one frozen DispatchPlan."""
     logger.info(
@@ -94,6 +116,8 @@ def run_listing_task(
     return _execute_source_crawl_script(
         source_site=source_site,
         crawl_job_id=crawl_job_id,
+        lease_owner=lease_owner,
+        flow_run_id=flow_run_id,
     )
 
 
@@ -103,6 +127,8 @@ def run_detail_task(
     dispatch_plan_id: str | None = None,
     *,
     source_site: str,
+    lease_owner: str | None = None,
+    flow_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute detail phase for one frozen DispatchPlan."""
     logger.info(
@@ -114,6 +140,8 @@ def run_detail_task(
     return _execute_source_crawl_script(
         source_site=source_site,
         crawl_job_id=crawl_job_id,
+        lease_owner=lease_owner,
+        flow_run_id=flow_run_id,
     )
 
 
@@ -160,7 +188,7 @@ def sync_meilisearch_task(
         return {"synced_count": 0, "job_ids": synced_ids}
 
     parsed_uuids: list[UUID] = []
-    fallback_strings: list[str] = []
+    fallback_strings: dict[str, None] = {}
     seen_uuids: set[UUID] = set()
     for raw_id in job_ids:
         try:
@@ -170,8 +198,8 @@ def sync_meilisearch_task(
                 parsed_uuids.append(uid)
         except (TypeError, ValueError):
             text_id = str(raw_id)
-            if text_id and text_id not in fallback_strings:
-                fallback_strings.append(text_id)
+            if text_id:
+                fallback_strings[text_id] = None
 
     db = (session_factory or SessionLocal)()
     try:
@@ -183,7 +211,9 @@ def sync_meilisearch_task(
             else:
                 indexed_count = int(sync_result or 0)
                 deleted_count = 0
-            if indexed_count > 0 or deleted_count > 0:
+            if isinstance(sync_result, Mapping) and "synced_ids" in sync_result:
+                synced_ids.extend(sync_result["synced_ids"])
+            elif indexed_count + deleted_count == len(parsed_uuids):
                 synced_ids.extend(str(uid) for uid in parsed_uuids)
         for text_id in fallback_strings:
             if sync_job_id_best_effort(db, text_id):
@@ -213,15 +243,36 @@ def _pause_for_manual_action(reason: str, timeout: int = 86_400) -> bool:
         return False
 
 
+def _worker_should_stop(session_factory: Any, job_uuid: UUID) -> bool:
+    # A shared worker pool polls frequently. Do not hydrate request payloads,
+    # resume data, metrics or relationships just to read one status.
+    with session_factory() as db:
+        row = db.query(CrawlJob.status, CrawlJob.prefect_flow_run_id).filter(CrawlJob.id == job_uuid).one_or_none()
+    if row is None:
+        raise ValueError(f"CrawlJob not found: {job_uuid}")
+    owner = expected_flow_owner(job_uuid)
+    return bool(owner and owner != row.prefect_flow_run_id) or row.status in (
+        CANCELLATION_PROTECTED_STATUSES | TERMINAL_CRAWL_JOB_STATUSES
+    )
+
+
 def _load_crawl_job_state(
     session_factory: Any,
     job_uuid: UUID,
 ) -> tuple[str | None, str | None, dict[str, Any] | None, Any]:
     db = session_factory()
     try:
-        job = CrawlJobRepository().get_crawl_job_by_id(db, job_uuid)
+        job = (
+            db.query(
+                CrawlJob.status, CrawlJob.error_message, CrawlJob.resume_context,
+                CrawlJob.started_at, CrawlJob.prefect_flow_run_id,
+            )
+            .filter(CrawlJob.id == job_uuid)
+            .one_or_none()
+        )
         if job is None:
             return None, None, None, None
+        require_flow_owner(job_uuid, job.prefect_flow_run_id, job.status)
         return (
             job.status,
             job.error_message,
@@ -296,7 +347,7 @@ def _build_linkedin_metrics(linkedin_result: dict[str, Any]) -> dict[str, Any]:
     pages_fetched = int(linkedin_result.get("pages_fetched") or 0)
     targets_run = int(linkedin_result.get("targets_run") or 0)
     stalled_targets = list(linkedin_result.get("stalled_targets") or [])
-    return {
+    metrics: dict[str, Any] = {
         "jobs_created": jobs_created,
         "jobs_updated": jobs_updated,
         "jobs_skipped": jobs_skipped,
@@ -305,10 +356,29 @@ def _build_linkedin_metrics(linkedin_result: dict[str, Any]) -> dict[str, Any]:
         "cards_seen": cards_seen,
         "pages_fetched": pages_fetched,
         "pages_processed": pages_fetched,
-        "listing_pages_requested": pages_fetched,
+        "listing_pages_requested": int(linkedin_result.get("page_requests", pages_fetched)),
         "targets_run": targets_run,
         "stalled_targets_count": len(stalled_targets),
     }
+    for key in (
+        "listings_staged",
+        "detail_run_completed",
+        "detail_run_failed",
+        "detail_run_manual_action_required",
+        "detail_run_terminal_unavailable",
+        "detail_target_rows",
+        "detail_snapshot_target_count",
+        "detail_snapshot_fetched_count",
+        "detail_snapshot_failed_count",
+        "detail_snapshot_manual_action_count",
+        "detail_snapshot_unavailable_count",
+        "detail_snapshot_remaining_count",
+        "detail_run_cap",
+        "detail_snapshot_cutoff_at",
+    ):
+        if key in linkedin_result and linkedin_result[key] is not None:
+            metrics[key] = linkedin_result[key]
+    return metrics
 
 
 def _run_linkedin_dispatch_flow(
@@ -357,8 +427,7 @@ def _run_linkedin_dispatch_flow(
     repository = CrawlJobRepository()
 
     def _cancel_check() -> bool:
-        status, _, _, _ = _load_crawl_job_state(session_factory, job_uuid)
-        return status in {"cancelling", "cancelled"}
+        return _worker_should_stop(session_factory, job_uuid)
 
     pause_count = 0
     try:
@@ -366,6 +435,11 @@ def _run_linkedin_dispatch_flow(
             current_status, current_error, prior_resume_context, started_at = (
                 _load_crawl_job_state(session_factory, job_uuid)
             )
+            if current_status in {"failed", "completed", "manual_action_required"}:
+                return {
+                    "status": current_status, "crawl_job_id": str(job_uuid), "skipped": True,
+                    "dispatch_plan_id": resolved_plan_id, "source_site": "linkedin", "crawl_phase": crawl_phase,
+                }
             if current_status in {"cancelling", "cancelled"}:
                 if current_status == "cancelling":
                     _acknowledge_if_cancelling(
@@ -454,6 +528,8 @@ def _run_linkedin_dispatch_flow(
                     "resume_context": resume_context,
                     "detail_pacing": detail_pacing,
                     "detail_concurrency": detail_concurrency,
+                    "listing_pacing": getattr(listing_plan, "listing_pacing", None),
+                    "listing_concurrency": getattr(listing_plan, "listing_concurrency", None),
                     "detail_runtime_plan": detail_plan,
                 },
             )
@@ -562,7 +638,7 @@ def _run_linkedin_dispatch_flow(
                         _acknowledge_if_cancelling(
                             session_factory,
                             job_uuid,
-                            reason=err_reason or str(exc) or "Cancelled during LinkedIn crawl.",
+                            reason=err_reason or crawl_error_message(exc) or "Cancelled during LinkedIn crawl.",
                             emitted_by="prefect-linkedin-flow",
                         )
                     return {
@@ -586,12 +662,12 @@ def _run_linkedin_dispatch_flow(
                             "crawl_mode": "headless",
                             "dispatch_plan_id": resolved_plan_id,
                             "status": "failed",
-                            "error": str(exc),
+                            "error": crawl_error_message(exc),
                             "error_type": type(exc).__name__,
                         },
                         emitted_by="prefect-linkedin-flow",
                         completed_at=utc_now(),
-                        error_message=str(exc),
+                        error_message=crawl_error_message(exc),
                     )
                 finally:
                     fail_db.close()
@@ -693,6 +769,8 @@ def _run_linkedin_dispatch_flow(
                 "meilisearch_sync": result_dict.get("meilisearch_sync")
                 or {"synced_count": 0, "job_ids": []},
             }
+    except CrawlOwnerChanged:
+        raise
     except BaseException:
         try:
             current_status, current_error, _, _ = _load_crawl_job_state(
@@ -723,22 +801,6 @@ def _build_generic_source_metrics(result: dict[str, Any]) -> dict[str, Any]:
         "detail_fetched_count": int(result.get("detail_fetched_count") or 0),
         "meilisearch_synced": int(result.get("meilisearch_synced") or 0),
     }
-    for key in (
-        "detail_run_completed",
-        "detail_run_failed",
-        "detail_run_manual_action_required",
-        "detail_target_rows",
-        "detail_snapshot_target_count",
-        "detail_snapshot_fetched_count",
-        "detail_snapshot_failed_count",
-        "detail_snapshot_manual_action_count",
-        "detail_snapshot_unavailable_count",
-        "detail_snapshot_remaining_count",
-        "detail_run_cap",
-        "detail_snapshot_cutoff_at",
-    ):
-        if key in result and result[key] is not None:
-            metrics[key] = result[key]
     return metrics
 
 
@@ -782,8 +844,7 @@ def _run_generic_source_dispatch_flow(
     emitter = f"prefect-{source_site}-flow"
 
     def _cancel_check() -> bool:
-        status, _, _, _ = _load_crawl_job_state(session_factory, job_uuid)
-        return status in {"cancelling", "cancelled"}
+        return _worker_should_stop(session_factory, job_uuid)
 
     pause_count = 0
     try:
@@ -791,6 +852,11 @@ def _run_generic_source_dispatch_flow(
             current_status, current_error, prior_resume_context, started_at = (
                 _load_crawl_job_state(session_factory, job_uuid)
             )
+            if current_status in {"failed", "completed", "manual_action_required"}:
+                return {
+                    "status": current_status, "crawl_job_id": str(job_uuid), "skipped": True,
+                    "dispatch_plan_id": resolved_plan_id, "source_site": source_site, "crawl_phase": crawl_phase,
+                }
             if current_status in {"cancelling", "cancelled"}:
                 if current_status == "cancelling":
                     _acknowledge_if_cancelling(
@@ -848,7 +914,11 @@ def _run_generic_source_dispatch_flow(
                     if detail_plan is not None
                     else DispatchPlanService.detail_concurrency(authority.dispatch_plan)
                 )
+            elif getattr(listing_plan, "listing_pacing", None) is not None:
+                pacing_payload = listing_plan.listing_pacing
+                concurrency = listing_plan.listing_concurrency or 1
             else:
+                # Plans prepared before listing pacing was persisted remain runnable.
                 pacing_db = session_factory()
                 try:
                     resolved_listing_pacing = ScraperPacingSettingsService(
@@ -1005,7 +1075,7 @@ def _run_generic_source_dispatch_flow(
                         _acknowledge_if_cancelling(
                             session_factory,
                             job_uuid,
-                            reason=err_reason or str(exc) or f"Cancelled during {source_site} crawl.",
+                            reason=err_reason or crawl_error_message(exc) or f"Cancelled during {source_site} crawl.",
                             emitted_by=emitter,
                         )
                     return {
@@ -1029,12 +1099,12 @@ def _run_generic_source_dispatch_flow(
                             "crawl_mode": crawl_mode,
                             "dispatch_plan_id": resolved_plan_id,
                             "status": "failed",
-                            "error": str(exc),
+                            "error": crawl_error_message(exc),
                             "error_type": type(exc).__name__,
                         },
                         emitted_by=emitter,
                         completed_at=utc_now(),
-                        error_message=str(exc),
+                        error_message=crawl_error_message(exc),
                     )
                 finally:
                     fail_db.close()
@@ -1095,6 +1165,8 @@ def _run_generic_source_dispatch_flow(
                 "crawl_phase": crawl_phase,
                 "task_result": result_dict,
             }
+    except CrawlOwnerChanged:
+        raise
     except BaseException:
         try:
             current_status, current_error, _, _ = _load_crawl_job_state(
@@ -1114,6 +1186,31 @@ def _run_generic_source_dispatch_flow(
                 job_uuid,
             )
         raise
+
+
+def _claim_flow(db, job, flow_run) -> bool:
+    """Bind a worker which arrived before the dispatch response was persisted."""
+    owner = str(getattr(flow_run, "id", "") or "")
+    if owner:
+        db.refresh(job, with_for_update={"key_share": True})
+    if job.status in TERMINAL_CRAWL_JOB_STATUSES or job.status == "manual_action_required":
+        return False
+    if not owner or job.prefect_flow_run_id == owner:
+        return True
+    if job.status not in {"queued", "dispatching"}:
+        return False
+    expected_key = f"crawl-job:{job.id}"
+    sequence = (job.resume_context or {}).get("manual_action_event_sequence")
+    if sequence is not None:
+        # A replacement can win the race with the HTTP response only when
+        # Prefect identifies this exact operator resume, never a previous one.
+        if getattr(flow_run, "idempotency_key", None) != f"{expected_key}:resume-{sequence}":
+            return False
+    elif job.prefect_flow_run_id or getattr(flow_run, "idempotency_key", None) not in (None, expected_key):
+        return False
+    job.prefect_flow_run_id = owner
+    db.commit()
+    return True
 
 
 @flow(name="crawl-dispatch-flow", log_prints=True)
@@ -1149,34 +1246,60 @@ def crawl_dispatch_flow(
         source_site = authority.dispatch_plan.content.source_site
         crawl_phase = authority.dispatch_plan.content.crawl_phase
         resolved_plan_id = str(authority.dispatch_plan.plan_id)
+        flow_run = getattr(FlowRunContext.get(), "flow_run", None)
+        owner = str(getattr(flow_run, "id", "") or "") or None
+        identity = {
+            "crawl_job_id": str(job_uuid), "dispatch_plan_id": resolved_plan_id,
+            "source_site": source_site, "crawl_phase": crawl_phase,
+        }
+        if not _claim_flow(db, crawl_job, flow_run):
+            return {**identity, "status": crawl_job.status, "skipped": True}
     finally:
         db.close()
 
-    if normalize_source_site(source_site) == "linkedin":
-        return _run_linkedin_dispatch_flow(
-            job_uuid=job_uuid,
-            resolved_plan_id=resolved_plan_id,
-            crawl_phase=crawl_phase,
-            authority=authority,
-            session_factory=resolved_factory,
-        )
+    with crawl_flow_owner(job_uuid, owner):
+        try:
+            if normalize_source_site(source_site) == "linkedin":
+                return _run_linkedin_dispatch_flow(
+                    job_uuid=job_uuid, resolved_plan_id=resolved_plan_id, crawl_phase=crawl_phase,
+                    authority=authority, session_factory=resolved_factory,
+                )
+            with browser_worker_scope(str(job_uuid)) as lease_owner:
+                return _run_browser_dispatch(
+                    source_site=source_site, crawl_phase=crawl_phase, job_uuid=job_uuid,
+                    resolved_plan_id=resolved_plan_id, authority=authority,
+                    resolved_factory=resolved_factory, lease_owner=lease_owner,
+                )
+        except CrawlOwnerChanged as exc:
+            logger.info("Stopping superseded crawl %s flow=%s", job_uuid, owner)
+            return {**identity, "status": exc.status, "skipped": True}
 
-    if is_generic_source(source_site):
-        return _run_generic_source_dispatch_flow(
-            source_site=normalize_source_site(source_site),
-            job_uuid=job_uuid,
-            resolved_plan_id=resolved_plan_id,
-            crawl_phase=crawl_phase,
-            authority=authority,
-            session_factory=resolved_factory,
-        )
 
+def _run_browser_dispatch(
+    *, source_site: str, crawl_phase: str, job_uuid: UUID, resolved_plan_id: str,
+    authority: Any, resolved_factory: Any, lease_owner: str,
+) -> dict[str, Any]:
     pause_count = 0
     try:
+        if is_generic_source(source_site):
+            return _run_generic_source_dispatch_flow(
+                source_site=normalize_source_site(source_site),
+                job_uuid=job_uuid,
+                resolved_plan_id=resolved_plan_id,
+                crawl_phase=crawl_phase,
+                authority=authority,
+                session_factory=resolved_factory,
+            )
+
         while True:
             pre_status, pre_error, prior_resume_context, _ = _load_crawl_job_state(
                 resolved_factory, job_uuid
             )
+            if pre_status in {"failed", "completed", "manual_action_required"}:
+                return {
+                    "status": pre_status, "crawl_job_id": str(job_uuid), "skipped": True,
+                    "dispatch_plan_id": resolved_plan_id, "source_site": source_site, "crawl_phase": crawl_phase,
+                }
             if pre_status in {"cancelling", "cancelled"}:
                 if pre_status == "cancelling":
                     _acknowledge_if_cancelling(
@@ -1200,6 +1323,8 @@ def crawl_dispatch_flow(
                         crawl_job_id=str(job_uuid),
                         dispatch_plan_id=resolved_plan_id,
                         source_site=source_site,
+                        lease_owner=lease_owner,
+                        flow_run_id=expected_flow_owner(job_uuid),
                     )
                 else:
                     task_result = run_detail_task.with_options(
@@ -1208,6 +1333,8 @@ def crawl_dispatch_flow(
                         crawl_job_id=str(job_uuid),
                         dispatch_plan_id=resolved_plan_id,
                         source_site=source_site,
+                        lease_owner=lease_owner,
+                        flow_run_id=expected_flow_owner(job_uuid),
                     )
             except ManualActionRequiredError as exc:
                 reason = str(exc) or "manual_action_required"
@@ -1366,6 +1493,8 @@ def crawl_dispatch_flow(
                 "task_result": task_result,
                 "meilisearch_sync": sync_summary,
             }
+    except CrawlOwnerChanged:
+        raise
     except BaseException:
         try:
             current_status, current_error, _, _ = _load_crawl_job_state(
@@ -1383,20 +1512,6 @@ def crawl_dispatch_flow(
                 job_uuid,
             )
         raise
-    finally:
-        try:
-            from app.scraper.browser_worker_budget import (
-                get_browser_worker_budget_coordinator,
-            )
-
-            get_browser_worker_budget_coordinator().release_all_for_crawl_job_sync(
-                str(job_uuid)
-            )
-        except Exception:  # noqa: BLE001
-            logger.debug(
-                "Best-effort browser budget cleanup skipped on flow exit crawl_job_id=%s",
-                job_uuid,
-            )
 
 
 @flow(name="scheduled-automation-dispatch-flow", log_prints=True)
@@ -1430,7 +1545,8 @@ def scheduled_automation_dispatch_flow(
             trigger_type="schedule",
         )
         return {
-            "status": "dispatched",
+            "status": dispatch_result.dispatch_status,
+            **({"reason": dispatch_result.dispatch_reason} if dispatch_result.dispatch_reason else {}),
             "automation_id": str(schedule_uuid),
             "crawl_job_id": str(dispatch_result.crawl_job.id),
             "dispatch_plan_id": (

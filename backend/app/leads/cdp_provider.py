@@ -4,7 +4,7 @@ STRICT SAFETY & COMPLIANCE INVARIANTS:
 - Connects ONLY to the operator-opened isolated ``linkedin-social-browser-profile`` registered
   in ``LiveBrowserRegistry`` (never reads default browser cookies, never shares the
   ``linkedin-browser-profile`` used by LinkedIn Jobs crawling).
-- Single-tab serialized execution via per-profile ``asyncio.Lock`` (never spawns parallel tabs).
+- Single-tab serialized execution via per-profile and cross-process locks (never spawns parallel tabs).
 - Fail-closed: immediately aborts on ``/login``, ``/uas/login``, ``/authwall``, ``/checkpoint/``,
   HTTP 429/999, or restriction banners without attempting bypass or retries.
 - Reads rendered DOM cards only (never invokes private Voyager GraphQL endpoints directly).
@@ -15,11 +15,14 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import logging
 import random
 from typing import Any
 from weakref import WeakKeyDictionary
+
+from filelock import FileLock, Timeout
 
 from app.config import settings
 from app.leads.cdp_session import (
@@ -39,64 +42,16 @@ from app.leads.linkedin_dom_parser import (
     is_promoted_feed_card,
     normalize_dom_card_to_discovered_post,
 )
+from app.manual_actions.browser_tabs import linkedin_tab
 from app.manual_actions.live_browser_registry import (
     LiveBrowserRegistry,
     get_live_browser_registry,
+    is_live_browser_session,
 )
 from app.scraper.manual_action import resolve_manual_action_cdp_connect_host
+from app.utils.async_work import run_sync_step
 
 logger = logging.getLogger(__name__)
-
-_NON_REUSABLE_CDP_URL_PREFIXES: tuple[str, ...] = (
-    "about:",
-    "chrome://",
-    "edge://",
-    "devtools://",
-    "chrome-extension://",
-    "extension://",
-)
-
-
-def _select_reusable_cdp_page(context: Any) -> Any | None:
-    """Pick an existing open tab in a CDP browser context so single-tab reuse stays serialized."""
-    raw_pages = list(getattr(context, "pages", ()) or ())
-    open_pages = [
-        p
-        for p in raw_pages
-        if not (callable(getattr(p, "is_closed", None)) and p.is_closed())
-    ]
-    if not open_pages:
-        return None
-    linkedin_page = next(
-        (
-            p
-            for p in open_pages
-            if "linkedin.com" in str(getattr(p, "url", "") or "").lower()
-        ),
-        None,
-    )
-    if linkedin_page is not None:
-        return linkedin_page
-    web_page = next(
-        (
-            p
-            for p in open_pages
-            if str(getattr(p, "url", "") or "").startswith(("http://", "https://"))
-        ),
-        None,
-    )
-    if web_page is not None:
-        return web_page
-    return next(
-        (
-            p
-            for p in open_pages
-            if not str(getattr(p, "url", "") or "")
-            .lower()
-            .startswith(_NON_REUSABLE_CDP_URL_PREFIXES)
-        ),
-        None,
-    )
 
 _MAX_TRANSIENT_IMAGES_PER_POST = 2
 _MAX_TRANSIENT_IMAGE_BYTES = 2 * 1024 * 1024
@@ -125,6 +80,26 @@ class LinkedInSocialBrowserUnavailableError(RuntimeError):
     def __init__(self, reason: str, message: str | None = None) -> None:
         self.reason = reason
         super().__init__(message or f"LinkedIn Social browser unavailable ({reason})")
+
+
+@asynccontextmanager
+async def _exclusive_social_tab(profile_path: str):
+    # The browser helper, API and worker processes share the registry volume.
+    # Its social browser is a singleton even when mounted at different paths.
+    async with _get_social_profile_lock(profile_path):
+        lock = FileLock(
+            str(settings.manual_action_registry_state_path) + ".social.lock",
+            timeout=0, thread_local=False,
+        )
+        try:
+            try:
+                await run_sync_step(lock.acquire)
+            except Timeout as exc:
+                raise LinkedInSocialBrowserUnavailableError("profile_in_use") from exc
+            yield
+        finally:
+            if lock.is_locked:
+                await run_sync_step(lock.release)
 
 
 class LinkedInSocialAuthRequiredError(RuntimeError):
@@ -462,6 +437,7 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
         query_delay_max_s: float = 12.0,
         timeout_ms: int = 35_000,
         existing_urns: set[str] | None = None,
+        lookup_existing_urns: Callable[[Sequence[str]], set[str]] | None = None,
         capture_transient_images: bool = True,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         page_factory: Callable[[], Awaitable[Any]] | None = None,
@@ -485,6 +461,7 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
         self.query_delay_max_s = max(self.query_delay_min_s, float(query_delay_max_s))
         self.timeout_ms = max(5_000, int(timeout_ms))
         self.existing_urns: set[str] = set(existing_urns or ())
+        self.lookup_existing_urns = lookup_existing_urns
         self.capture_transient_images = bool(capture_transient_images)
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._page_factory = page_factory
@@ -584,15 +561,26 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
             if not isinstance(raw_cards, list):
                 raw_cards = []
 
+            candidates = [
+                (card, extract_card_activity_urn(card))
+                for card in raw_cards if isinstance(card, dict)
+            ]
+            if self.lookup_existing_urns is not None:
+                unseen = {
+                    urn for _, urn in candidates if urn
+                    and urn not in seen_scanned_urns
+                    and urn not in seen_urns
+                    and urn not in self.existing_urns
+                }
+                if unseen:
+                    known = await run_sync_step(self.lookup_existing_urns, tuple(unseen))
+                    self.existing_urns.update(known)
             new_urns_this_scroll = 0
-            for raw_card in raw_cards:
-                if not isinstance(raw_card, dict):
-                    continue
+            for raw_card, urn in candidates:
                 if len(collected) >= effective_limit:
                     break
 
                 # Quick URN extraction (legacy data-urn or 2026 Flagship SDUI keys) to avoid recounting across scrolls.
-                urn = extract_card_activity_urn(raw_card)
                 if not urn:
                     continue
                 if urn in seen_scanned_urns:
@@ -799,15 +787,18 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
                 "LinkedIn Social browser profile path is not configured.",
             )
 
-        active_registry = self.registry or get_live_browser_registry()
-        session = find_linkedin_social_live_session(active_registry, self.profile_path)
-        debug_port = int(getattr(session, "debug_port", 0) or 0) if session is not None else 0
-        if session is None or debug_port <= 0:
+        session = await run_sync_step(
+            lambda: find_linkedin_social_live_session(
+                self.registry or get_live_browser_registry(), self.profile_path
+            )
+        )
+        if not is_live_browser_session(session):
             raise LinkedInSocialBrowserUnavailableError(
                 "browser_closed",
                 "Isolated LinkedIn Social browser is not open. Open it from AI & Leads and sign in first.",
             )
 
+        debug_port = session.debug_port
         raw_host = self.cdp_host or settings.manual_action_cdp_host or settings.manual_action_helper_host
         connect_host = resolve_manual_action_cdp_connect_host(raw_host)
 
@@ -819,8 +810,7 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
                 "Playwright is not installed in this runtime. Run capture on the crawler worker pool.",
             ) from exc
 
-        profile_lock = _get_social_profile_lock(self.profile_path)
-        async with profile_lock:
+        async with _exclusive_social_tab(self.profile_path):
             async with async_playwright() as pw:
                 try:
                     browser = await pw.chromium.connect_over_cdp(
@@ -839,7 +829,7 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
                         "Attached LinkedIn Social browser has no open context.",
                     )
 
-                reused_page = _select_reusable_cdp_page(context)
+                reused_page = linkedin_tab(context, "social")
                 created_new_page = reused_page is None
                 page = reused_page if reused_page is not None else await context.new_page()
                 try:

@@ -549,12 +549,18 @@ async def test_cdp_provider_captures_home_feed_and_search_with_dedup_and_expansi
     async def _no_sleep(_seconds: float) -> None:
         return None
 
+    batches = []
+
+    def lookup(urns):
+        batches.append(set(urns))
+        return {"urn:li:activity:1002"}.intersection(urns)
+
     provider = LinkedInCdpBrowserPostsProvider(
         include_home_feed=True,
         home_feed_prefilter_mode="broad_bilingual",
         max_home_feed_posts=10,
         max_posts_per_query=10,
-        existing_urns={"urn:li:activity:1002"},
+        lookup_existing_urns=lookup,
         sleep_fn=_no_sleep,
         page_factory=lambda: _async_return(fake_page),
     )
@@ -566,6 +572,7 @@ async def test_cdp_provider_captures_home_feed_and_search_with_dedup_and_expansi
     ]
     # Existing URN 1002 was skipped BEFORE clicking "see more"; only 1004 was expanded!
     assert fake_page.expanded_urns == ["urn:li:activity:1004"]
+    assert len(batches) == 2 and "urn:li:activity:1002" in batches[0]
     assert "WhatsApp +852 98765432" in posts[0].raw_text
     assert stats.queries_executed == 1
     assert stats.cards_scanned == 5

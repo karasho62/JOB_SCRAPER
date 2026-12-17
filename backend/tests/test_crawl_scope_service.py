@@ -425,3 +425,67 @@ def test_offertoday_detail_selected_scope_expands_active_children(scope_db):
     assert [
         item.classification_id for item in all_resolved.selected_classifications
     ] == ["offertoday:118000", "offertoday:119000"]
+
+
+@pytest.mark.parametrize("with_table", [False, True])
+def test_linkedin_sweep_reads_keyword_packs_once_and_preserves_empty_packs(scope_db, with_table):
+    from sqlalchemy import event
+
+    from app.models.linkedin_coverage import LinkedInKeywordEntry
+    from app.source_classifications.adapters.linkedin import LinkedInSourceClassificationAdapter
+
+    adapter = LinkedInSourceClassificationAdapter()
+    registry = SourceClassificationRegistry(scope_db)
+    registry.synchronize_catalog(adapter.discover(), complete=True, compiler=adapter)
+    roots = registry.list_top_level("linkedin")
+    assert len(roots) > 10
+    key = roots[0].classification_id
+    if with_table:
+        LinkedInKeywordEntry.__table__.create(scope_db.get_bind())
+        for keyword, enabled in (("Rust", True), ("C++", True), ("Go", False)):
+            scope_db.add(LinkedInKeywordEntry(
+                source_classification_id=roots[0].id, keyword=keyword, normalized_keyword=keyword.casefold(),
+                enabled=enabled, created_by="test", updated_by="test", notes="",
+            ))
+        scope_db.commit()
+
+    calls = []
+
+    def capture(_conn, _cursor, sql, *_args):
+        calls.append(sql)
+
+    engine = scope_db.get_bind()
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        result = CrawlScopeService(scope_db, adapters={"linkedin": adapter}).preview(
+            AuthoredCrawlScopeV1(source_site="linkedin", mode="all"),
+            listing_settings=ListingSettingsV1(crawl_mode="headless", page_depth=1, run_page_cap=1000),
+        ).resolved_scope
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert sum("linkedin_keyword_entries" in sql and sql.startswith("SELECT") for sql in calls) == int(with_table)
+    assert len(calls) <= 5
+    first = [t.parameters.keyword for t in result.query_targets if t.classification_id == key]
+    assert list(dict.fromkeys(first)) == (["C++", "Rust"] if with_table else [""])
+    assert all(not t.parameters.keyword for t in result.query_targets if t.classification_id != key)
+    assert len({t.parameters.keyword_catalog_fingerprint for t in result.query_targets}) == 1
+
+
+def test_linkedin_catalog_errors_do_not_fall_back_to_a_keywordless_run(scope_db, monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.source_classifications.adapters.linkedin import LinkedInSourceClassificationAdapter
+
+    adapter = LinkedInSourceClassificationAdapter()
+    registry = SourceClassificationRegistry(scope_db)
+    registry.synchronize_catalog(adapter.discover(), complete=True, compiler=adapter)
+
+    def fail(_db):
+        raise SQLAlchemyError("catalog connection lost")
+
+    monkeypatch.setattr("app.crawl_control.scope_service.sa_inspect", fail)
+    with pytest.raises(SQLAlchemyError, match="catalog connection lost"):
+        CrawlScopeService(scope_db, adapters={"linkedin": adapter}).preview(
+            AuthoredCrawlScopeV1(source_site="linkedin", mode="all"),
+            listing_settings=ListingSettingsV1(crawl_mode="headless", page_depth=1, run_page_cap=1000),
+        )

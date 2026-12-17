@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, is_dataclass
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 from uuid import UUID
+
+from pydantic import TypeAdapter
 
 from app.sources.offertoday.constants import _validate_offertoday_rcd_type
 from app.sources.offertoday.detail_identity import (
@@ -208,6 +210,35 @@ class ListingPageObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class ListingPageSummary:
+    """The merge and stop evidence retained after the full audit is durable."""
+
+    condition_id: str
+    page: int
+    attempt: int
+    classification: str
+    stop_reason: str | None
+    api_code: int | None
+    response_url: str | None
+    non_job_cards_observed: int
+    result_job_ids: tuple[str, ...]
+
+    @classmethod
+    def from_observation(cls, observation: ListingPageObservation) -> ListingPageSummary:
+        return cls(
+            condition_id=observation.condition_id,
+            page=observation.page,
+            attempt=observation.attempt,
+            classification=observation.classification,
+            stop_reason=observation.stop_reason,
+            api_code=observation.api_code,
+            response_url=observation.response_url,
+            non_job_cards_observed=observation.non_job_cards_observed,
+            result_job_ids=tuple(pair.job_id for pair in observation.id_pairs),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ListingConditionOutcome:
     condition: OfferTodayListingCondition
     pages_observed: int
@@ -228,7 +259,7 @@ class ListingRunResult:
     ordered_job_ids: tuple[str, ...]
     accepted_job_ids: tuple[str, ...]
     id_pairs: tuple[OfferTodayIdentityPair, ...]
-    observations: tuple[ListingPageObservation, ...]
+    observations: tuple[ListingPageObservation | ListingPageSummary, ...]
     condition_outcomes: tuple[ListingConditionOutcome, ...]
     identity_conflicts: tuple[ListingIdentityConflict, ...]
     identity_issues: tuple[ListingIdentityIssue, ...]
@@ -274,13 +305,14 @@ class _ListingRowIdentityAnalysis:
 class ListingRunState:
     """Mutable cross-condition accumulator owned by one ListingRun execution."""
 
-    observations: list[ListingPageObservation] = field(default_factory=list)
+    observations: list[ListingPageObservation | ListingPageSummary] = field(default_factory=list)
     outcomes: list[ListingConditionOutcome] = field(default_factory=list)
     gaps: list[ListingGap] = field(default_factory=list)
     ordered_job_ids: list[str] = field(default_factory=list)
     ordered_job_id_set: set[str] = field(default_factory=set)
     accepted_job_ids: set[str] = field(default_factory=set)
     job_to_identity: dict[str, OfferTodayDetailIdentity] = field(default_factory=dict)
+    job_by_route: dict[str, str] = field(default_factory=dict, init=False)
     staged_identity_values: set[
         tuple[str, str, OfferTodayEncryptedJobIdSource]
     ] = field(default_factory=set)
@@ -297,6 +329,65 @@ class ListingRunState:
     capped_condition_ids: list[str] = field(default_factory=list)
     requests_started: int = 0
 
+    def __post_init__(self) -> None:
+        self.rebuild_route_index()
+
+    async def record_attempt(
+        self, sink: ListingObservationSink, observation: ListingPageObservation,
+    ) -> None:
+        summary = await sink.record_page_attempt(observation)
+        self.observations.append(summary if summary is not None else observation)
+
+    def rebuild_route_index(self) -> None:
+        self.job_by_route = {
+            identity.encrypted_job_id: job_id
+            for job_id, identity in self.job_to_identity.items()
+        }
+
+    def apply_identities(self, updates: dict[str, OfferTodayDetailIdentity]) -> None:
+        # An explicit route may replace a fallback and free it for a different
+        # job on this same page. Release all previous routes before assigning.
+        for job_id in updates:
+            if (prior := self.job_to_identity.get(job_id)) is not None:
+                self.job_by_route.pop(prior.encrypted_job_id, None)
+        self.job_to_identity.update(updates)
+        for job_id, identity in updates.items():
+            self.job_by_route[identity.encrypted_job_id] = job_id
+
+
+class ListingConditionCheckpoint:
+    """Remember only identities touched by the current cursor condition."""
+
+    def __init__(self, state: ListingRunState) -> None:
+        self.state = state
+        self.ordered_count = len(state.ordered_job_ids)
+        self.previous: dict[str, tuple[OfferTodayDetailIdentity | None, bool]] = {}
+        self.staged: list[tuple[str, str, OfferTodayEncryptedJobIdSource]] = []
+
+    def remember(self, job_ids: Iterable[str]) -> None:
+        for job_id in job_ids:
+            if job_id not in self.previous:
+                self.previous[job_id] = (
+                    self.state.job_to_identity.get(job_id),
+                    job_id in self.state.accepted_job_ids,
+                )
+
+    def rollback(self) -> None:
+        state = self.state
+        state.ordered_job_id_set.difference_update(state.ordered_job_ids[self.ordered_count:])
+        del state.ordered_job_ids[self.ordered_count:]
+        state.staged_identity_values.difference_update(self.staged)
+        for job_id, (identity, accepted) in self.previous.items():
+            if identity is None:
+                state.job_to_identity.pop(job_id, None)
+            else:
+                state.job_to_identity[job_id] = identity
+            if accepted:
+                state.accepted_job_ids.add(job_id)
+            else:
+                state.accepted_job_ids.discard(job_id)
+        state.rebuild_route_index()
+
 
 class OfferTodayListingTransport(Protocol):
     async def fetch_listing_json(
@@ -311,7 +402,9 @@ class ListingObservationSink(Protocol):
     async def record_page_attempt(
         self,
         observation: ListingPageObservation,
-    ) -> None: ...
+    ) -> ListingPageSummary | None:
+        """Return a summary only if the full audit can be read from storage."""
+        ...
 
     async def record_condition_outcome(
         self,
@@ -337,43 +430,49 @@ class ListingStagingSink(Protocol):
     ) -> None: ...
 
 
-def listing_observation_to_payload(value: Any) -> Any:
-    """Recursively convert listing evidence values to JSON-safe primitives."""
+# Compile the two hot serializers once. Their JSON mode handles nested
+# cursor evidence, tuples, UUIDs and enums without a deep-copy pass per row.
+_PAGE_PAYLOAD = TypeAdapter(ListingPageObservation)
+_OUTCOME_PAYLOAD = TypeAdapter(ListingConditionOutcome)
+
+
+_RUNTIME_PAGE_FIELDS = {
+    "non_job_cards_observed", "response_url", "supplemental_identity_issues",
+    "supplemental_identity_conflicts", "distinct_job_id_count", "new_job_id_count",
+    "duplicate_rate", "consecutive_no_growth_pages", "terminal_empty_count",
+    "stall_recovery_count", "browser_loss_recovery_count", "transition_reason",
+}
+_RUNTIME_OUTCOME_FIELDS = {
+    "observed_job_id_count", "distinct_job_id_count", "newly_contributed_job_id_count",
+    "duplicate_rate", "stall_recovery_count", "browser_loss_recovery_count", "terminal_empty_count",
+}
+
+
+def listing_observation_to_payload(value: Any, *, runtime: bool = False) -> Any:
+    """Serialize listing evidence while keeping the research export contract stable."""
     if isinstance(value, ListingPageObservation):
-        payload = asdict(value)
+        payload = _PAGE_PAYLOAD.dump_python(
+            value, mode="json", exclude=None if runtime else _RUNTIME_PAGE_FIELDS,
+        )
         if value.cursor_evidence is None:
             payload.pop("cursor_evidence", None)
-        payload.pop("supplemental_identity_issues", None)
-        payload.pop("supplemental_identity_conflicts", None)
-        payload.pop("non_job_cards_observed", None)
-        payload.pop("response_url", None)
-        for field_name in (
-            "distinct_job_id_count",
-            "new_job_id_count",
-            "duplicate_rate",
-            "consecutive_no_growth_pages",
-            "terminal_empty_count",
-            "stall_recovery_count",
-            "browser_loss_recovery_count",
-            "transition_reason",
-        ):
-            payload.pop(field_name, None)
-        return listing_observation_to_payload(payload)
+        if runtime:
+            url = str(value.response_url or "").strip()
+            if url:
+                payload["response_url"] = url
+            else:
+                payload.pop("response_url", None)
+            for name in ("supplemental_identity_issues", "supplemental_identity_conflicts"):
+                if not payload.get(name):
+                    payload.pop(name, None)
+        return payload
     if isinstance(value, ListingConditionOutcome):
-        payload = asdict(value)
+        payload = _OUTCOME_PAYLOAD.dump_python(
+            value, mode="json", exclude=None if runtime else _RUNTIME_OUTCOME_FIELDS,
+        )
         if not value.is_partial:
             payload.pop("is_partial", None)
-        for field_name in (
-            "observed_job_id_count",
-            "distinct_job_id_count",
-            "newly_contributed_job_id_count",
-            "duplicate_rate",
-            "stall_recovery_count",
-            "browser_loss_recovery_count",
-            "terminal_empty_count",
-        ):
-            payload.pop(field_name, None)
-        return listing_observation_to_payload(payload)
+        return payload
     if is_dataclass(value) and not isinstance(value, type):
         return listing_observation_to_payload(asdict(value))
     if isinstance(value, StrEnum):

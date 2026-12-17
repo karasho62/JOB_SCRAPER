@@ -5,10 +5,9 @@ import uuid
 from types import SimpleNamespace
 from typing import List, Optional
 
-from sqlalchemy import and_, case, func, or_
+from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import NoResultFound
-from starlette.concurrency import run_in_threadpool
 
 from app.ai.llm_client import safe_llm_error_message
 from app.models import Company
@@ -17,9 +16,10 @@ from app.models.company_enrichment_run import (
     CompanyEnrichmentRunItem,
 )
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
-from app.utils.async_work import await_owned, run_sync_step
-from app.utils.time import utc_now
-from app.utils.company_descriptions import company_description_present_clause
+from app.services.enrichment_dispatch import dispatch_committed_enrichment
+from app.utils.async_work import gather_workers, run_sync_step
+from app.utils.time import utc_now_naive
+from app.services.company_queries import ranked_employers
 from app.workflows.prefect_runtime import PrefectOrchestrator
 
 ACTIVE_RUN_STATUSES = ("pending", "running")
@@ -39,44 +39,48 @@ class CompanyEnrichmentRunService:
         self.prefect_orchestrator = prefect_orchestrator or PrefectOrchestrator()
 
     def _eligible_company_query(self, mode: str):
-        description_present = company_description_present_clause(Company.ai_description)
-        if mode == "generate_missing":
-            base_filter = (~description_present,)
-            order_cols = (Company.created_at.asc(), Company.id.asc())
-        elif mode == "regenerate_existing":
-            base_filter = (description_present,)
-            order_cols = (
-                Company.ai_description_updated_at.asc().nullsfirst(),
-                Company.id.asc(),
-            )
-        else:
+        if mode not in {"generate_missing", "regenerate_existing"}:
             raise ValueError(f"Unsupported Company Enrichment mode: {mode}")
-
-        employer_group = func.coalesce(Company.canonical_employer_id, Company.id)
-        ranked = (
-            self.db.query(
-                Company.id.label("company_id"),
-                Company.created_at.label("created_at"),
-                Company.ai_description_updated_at.label("ai_description_updated_at"),
-                func.row_number()
-                .over(partition_by=employer_group, order_by=order_cols)
-                .label("employer_rank"),
-            )
-            .filter(Company.is_deleted.is_(False), *base_filter)
-            .subquery()
+        groups = ranked_employers(self.db, mode=mode)
+        missing = mode == "generate_missing"
+        priority = (
+            groups.c.created_at.asc() if missing
+            else groups.c.ai_description_updated_at.asc().nullsfirst()
         )
-        if mode == "generate_missing":
-            outer_order = (ranked.c.created_at.asc(), ranked.c.company_id.asc())
-        else:
-            outer_order = (
-                ranked.c.ai_description_updated_at.asc().nullsfirst(),
-                ranked.c.company_id.asc(),
-            )
         return (
-            self.db.query(ranked.c.company_id)
-            .filter(ranked.c.employer_rank == 1)
-            .order_by(*outer_order)
+            self.db.query(groups.c.company_id, groups.c.canonical_employer_id)
+            .filter(groups.c.missing == int(missing))
+            .order_by(priority, groups.c.company_id.asc())
         )
+
+    def _explicit_targets(
+        self, company_ids: list[str], limit: int,
+    ) -> list[tuple[uuid.UUID, uuid.UUID | None]]:
+        # Preserve request order while charging at most one item per employer.
+        ordered = list(dict.fromkeys(uuid.UUID(str(value)) for value in company_ids))
+        available = {}
+        for start in range(0, len(ordered), 500):
+            available.update(dict(self.db.query(Company.id, Company.canonical_employer_id).filter(
+                Company.id.in_(ordered[start : start + 500]),
+                Company.is_deleted.is_(False),
+            ).all()))
+        targets = {}
+        for company_id in ordered:
+            if company_id in available:
+                employer_id = available[company_id]
+                targets.setdefault(employer_id or company_id, (company_id, employer_id))
+            if len(targets) >= limit:
+                break
+        return list(targets.values())
+
+    def lock_active_slot_for_dispatch(self) -> Optional[CompanyEnrichmentRun]:
+        """Serialize concurrent API launches, including the absence of an active run."""
+        if self.db.get_bind().dialect.name == "postgresql":
+            self.db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": "job_scraper:company_enrichment_run:active_slot"},
+            )
+        return self.get_active_run()
 
     def get_active_run(self) -> Optional[CompanyEnrichmentRun]:
         return (
@@ -215,14 +219,13 @@ class CompanyEnrichmentRunService:
         # without items as corrupt data instead of turning them into a no-op run.
         return [run_id for run_id in candidate_run_ids if item_counts.get(run_id, 0) > 0]
 
-    def claim_run(self, run_id: str) -> Optional[CompanyEnrichmentRun]:
-        """Atomically claim a queued run, returning None for another owner."""
-        run = (
-            self.db.query(CompanyEnrichmentRun)
-            .filter(CompanyEnrichmentRun.id == run_id)
-            .with_for_update()
-            .first()
+    def _lock_run(self, run_id: str) -> CompanyEnrichmentRun | None:
+        return self.db.get(
+            CompanyEnrichmentRun, run_id, populate_existing=True, with_for_update=True,
         )
+
+    def _claim_pending(self, run_id: str):
+        run = self._lock_run(run_id)
         if (
             run is None
             or run.status != "pending"
@@ -232,7 +235,7 @@ class CompanyEnrichmentRunService:
             return None
 
         items = self.list_run_items(run_id)
-        if not items or any(
+        if not items or len(items) != run.total_items or any(
             item.status != "pending"
             or item.started_at is not None
             or item.completed_at is not None
@@ -240,12 +243,22 @@ class CompanyEnrichmentRunService:
         ):
             return None
 
-        timestamp = utc_now()
+        timestamp = utc_now_naive()
         run.status = "running"
         run.started_at = run.started_at or timestamp
         run.completed_at = None
         run.error_message = None
         run.current_company_name = None
+        run.pending_items = len(items)
+        run.completed_items = run.failed_items = 0
+        return run, items
+
+    def claim_run(self, run_id: str) -> Optional[CompanyEnrichmentRun]:
+        """Claim a pending batch and release the lock before provider preparation."""
+        claim = self._claim_pending(run_id)
+        if claim is None:
+            return None
+        run, _ = claim
         self.db.commit()
         self.db.refresh(run)
         return run
@@ -253,6 +266,7 @@ class CompanyEnrichmentRunService:
     def list_run_items(self, run_id: str) -> List[CompanyEnrichmentRunItem]:
         return (
             self.db.query(CompanyEnrichmentRunItem)
+            .populate_existing()
             .filter(CompanyEnrichmentRunItem.run_id == run_id)
             .order_by(
                 CompanyEnrichmentRunItem.position.asc(),
@@ -269,7 +283,15 @@ class CompanyEnrichmentRunService:
         if company_ids is not None:
             join_condition = and_(
                 join_condition,
-                CompanyEnrichmentRunItem.company_id.in_(set(company_ids)),
+                or_(
+                    CompanyEnrichmentRunItem.company_id.in_(set(company_ids)),
+                    CompanyEnrichmentRunItem.canonical_employer_id.in_(
+                        select(Company.canonical_employer_id).where(
+                            Company.id.in_(set(company_ids)),
+                            Company.canonical_employer_id.is_not(None),
+                        )
+                    ),
+                ),
             )
         rows = (
             self.db.query(
@@ -324,29 +346,45 @@ class CompanyEnrichmentRunService:
         return row[0] if row else None
 
     def _resolve_run_concurrency(self) -> int:
-        try:
-            return max(1, int(AIRuntimeSettingsService(self.db).get_effective_concurrency("companies") or 1))
-        except Exception:
-            return 1
+        return AIRuntimeSettingsService(self.db).get_effective_concurrency("companies")
 
-    def _update_item_started(self, run_id: str, item_id: str, company_name: str) -> None:
-        timestamp = utc_now()
-        run = self.db.query(CompanyEnrichmentRun).filter(CompanyEnrichmentRun.id == run_id).one()
-        item = self.db.query(CompanyEnrichmentRunItem).filter(CompanyEnrichmentRunItem.id == item_id).one()
+    def _transition_item(
+        self, run_id: str, item_id: str, *, expected: str, **values,
+    ) -> CompanyEnrichmentRun | None:
+        """Lock parent first, then change one owned item exactly once."""
+        run = self._lock_run(run_id)
+        if run is None or run.status != "running":
+            self.db.commit()
+            return None
+        changed = self.db.scalar(
+            update(CompanyEnrichmentRunItem)
+            .where(
+                CompanyEnrichmentRunItem.run_id == run_id,
+                CompanyEnrichmentRunItem.id == item_id,
+                CompanyEnrichmentRunItem.status == expected,
+            )
+            .values(**values)
+            .returning(CompanyEnrichmentRunItem.id)
+        )
+        if changed is None:
+            self.db.commit()
+            return None
+        return run
 
-        item.status = "running"
-        item.started_at = item.started_at or timestamp
-        item.completed_at = None
-        item.error_message = None
+    def _update_item_started(
+        self, run_id: str, item_id: str, company_name: str | None,
+    ) -> bool:
+        run = self._transition_item(
+            run_id, item_id, expected="pending",
+            status="running", started_at=utc_now_naive(), completed_at=None, error_message=None,
+        )
+        if run is None:
+            return False
+        run.pending_items -= 1
         run.current_company_name = company_name
         run.error_message = None
-
-        self.db.flush()
-        counts = self._count_items_by_status(run_id)
-        run.pending_items = counts["pending"]
-        run.completed_items = counts["completed"]
-        run.failed_items = counts["failed"]
         self.db.commit()
+        return True
 
     def _update_item_finished(
         self,
@@ -356,28 +394,20 @@ class CompanyEnrichmentRunService:
         error_message: Optional[str],
         company_names_by_id: dict[uuid.UUID, str],
     ) -> None:
-        timestamp = utc_now()
-        run = self.db.query(CompanyEnrichmentRun).filter(CompanyEnrichmentRun.id == run_id).one()
-        item = self.db.query(CompanyEnrichmentRunItem).filter(CompanyEnrichmentRunItem.id == item_id).one()
-
+        run = self._transition_item(
+            run_id, item_id, expected="running",
+            status="completed" if error_message is None else "failed",
+            error_message=error_message, completed_at=utc_now_naive(),
+        )
+        if run is None:
+            return
+        running = run.total_items - run.pending_items - run.completed_items - run.failed_items
+        current_id = self._resolve_latest_running_company_id(run_id) if running > 1 else None
         if error_message is None:
-            item.status = "completed"
-            item.error_message = None
+            run.completed_items += 1
         else:
-            item.status = "failed"
-            item.error_message = error_message
-        item.completed_at = timestamp
-
-        # Clear the current label before any autoflush-triggering query so the run never
-        # exposes a stale company name after the last running item has finished.
-        run.current_company_name = None
-        self.db.flush()
-        counts = self._count_items_by_status(run_id)
-        run.pending_items = counts["pending"]
-        run.completed_items = counts["completed"]
-        run.failed_items = counts["failed"]
-        current_company_id = self._resolve_latest_running_company_id(run_id)
-        run.current_company_name = company_names_by_id.get(current_company_id)
+            run.failed_items += 1
+        run.current_company_name = company_names_by_id.get(current_id)
         self.db.commit()
 
     def create_pending_run(
@@ -397,38 +427,16 @@ class CompanyEnrichmentRunService:
         if normalized_execution_mode not in {"interactive", "batch"}:
             raise ValueError(f"Unsupported execution_mode: {execution_mode}")
         if company_ids is None:
-            selected_company_ids = [
-                company_id
-                for (company_id,) in self._eligible_company_query(mode)
-                .limit(requested_limit)
-                .all()
-            ]
+            targets = self._eligible_company_query(mode).limit(requested_limit).all()
         else:
-            normalized_company_ids = [uuid.UUID(str(company_id)) for company_id in company_ids]
-            existing_company_ids = {
-                company_id
-                for (company_id,) in (
-                    self.db.query(Company.id)
-                    .filter(
-                        Company.id.in_(normalized_company_ids),
-                        Company.is_deleted.is_(False),
-                    )
-                    .all()
-                )
-            }
-            selected_company_ids = [
-                company_id
-                for company_id in normalized_company_ids
-                if company_id in existing_company_ids
-            ]
-
-        if not selected_company_ids:
+            targets = self._explicit_targets(company_ids, requested_limit)
+        if not targets:
             return None
 
         run = CompanyEnrichmentRun(
             status="pending",
-            total_items=len(selected_company_ids),
-            pending_items=len(selected_company_ids),
+            total_items=len(targets),
+            pending_items=len(targets),
             completed_items=0,
             failed_items=0,
             web_search_enabled=bool(web_search_enabled),
@@ -440,11 +448,12 @@ class CompanyEnrichmentRunService:
         self.db.add(run)
         self.db.flush()
 
-        for position, company_id in enumerate(selected_company_ids):
+        for position, (company_id, employer_id) in enumerate(targets):
             self.db.add(
                 CompanyEnrichmentRunItem(
                     run_id=run.id,
                     company_id=company_id,
+                    canonical_employer_id=employer_id,
                     position=position,
                     status="pending",
                 )
@@ -454,42 +463,36 @@ class CompanyEnrichmentRunService:
         return run
 
     def dispatch_run_to_prefect(self, run_id: str) -> str | None:
-        """Trigger Canonical Employer enrichment one-way via Prefect and store flow run ID."""
-        run = self.get_run(run_id)
-        if run is None or run.status != "pending":
-            return None
-        execution_mode = getattr(run, "execution_mode", "interactive") or "interactive"
-        trigger_result = self.prefect_orchestrator.trigger_company_enrichment_flow(
-            run.id,
-            execution_mode=execution_mode,
+        """Trigger a committed Canonical Employer enrichment run once."""
+        return dispatch_committed_enrichment(
+            self.db, CompanyEnrichmentRun, run_id,
+            self.prefect_orchestrator.trigger_company_enrichment_flow,
         )
-        if trigger_result.flow_run_id and hasattr(run, "prefect_flow_run_id"):
-            run.prefect_flow_run_id = trigger_result.flow_run_id
-            self.db.commit()
-            self.db.refresh(run)
-        return trigger_result.flow_run_id
 
     def mark_run_failed(self, run_id: str, error_message: str) -> Optional[CompanyEnrichmentRun]:
-        run = self.get_run(run_id)
-        if run is None:
-            return None
+        run = self._lock_run(run_id)
+        if run is None or run.status in TERMINAL_RUN_STATUSES:
+            return run
 
-        items = self.list_run_items(run_id)
-        timestamp = utc_now()
-        completed_items = 0
-        failed_items = 0
-        for item in items:
-            if item.status == "completed":
-                completed_items += 1
-                continue
-
-            item.status = "failed"
-            item.error_message = item.error_message or error_message
-            item.started_at = item.started_at or timestamp
-            item.completed_at = item.completed_at or timestamp
-            failed_items += 1
-
-        run.status = "failed" if completed_items == 0 else "completed_with_failures"
+        timestamp = utc_now_naive()
+        item = CompanyEnrichmentRunItem
+        self.db.execute(
+            update(item)
+            .where(item.run_id == run_id, item.status.in_(("pending", "running")))
+            .values(
+                status="failed",
+                error_message=func.coalesce(item.error_message, error_message),
+                started_at=func.coalesce(item.started_at, timestamp),
+                completed_at=timestamp,
+            )
+        )
+        counts = self._count_items_by_status(run_id)
+        completed_items, failed_items = counts["completed"], counts["failed"]
+        if failed_items == 0 and completed_items == run.total_items:
+            run.status = "completed"
+            error_message = None
+        else:
+            run.status = "failed" if completed_items == 0 else "completed_with_failures"
         run.pending_items = 0
         run.completed_items = completed_items
         run.failed_items = failed_items
@@ -500,23 +503,25 @@ class CompanyEnrichmentRunService:
         self.db.flush()
         return run
 
+    def _commit_result(self, run: CompanyEnrichmentRun | None):
+        # Make the scalar result readable after the worker returns its
+        # connection, including when the caller immediately closes the Session.
+        self.db.flush()
+        if run is not None:
+            self.db.expunge(run)
+        self.db.commit()
+        return run
+
     def _prepare_execution(self, run_id: str):
-        run = self.claim_run(run_id)
-        if run is None:
-            existing = self.get_run(run_id)
+        # Publish the claim only after the local inputs have loaded. A preparation
+        # failure rolls back to a pending run, with no provider request issued.
+        claim = self._claim_pending(run_id)
+        if claim is None:
+            existing = self._commit_result(self.get_run(run_id))
             if existing is None:
                 raise NoResultFound(f"Company Enrichment run not found: {run_id}")
             return existing, None
-        items = (
-            self.db.query(CompanyEnrichmentRunItem)
-            .filter_by(run_id=run_id)
-            .order_by(
-                CompanyEnrichmentRunItem.position.asc(),
-                CompanyEnrichmentRunItem.id.asc(),
-            )
-            .all()
-        )
-
+        run, items = claim
         company_ids = [item.company_id for item in items]
         companies_by_id = {
             company.id: company
@@ -546,13 +551,20 @@ class CompanyEnrichmentRunService:
         }
 
         context = SimpleNamespace(
-            items=[SimpleNamespace(id=item.id, company_id=item.company_id) for item in items],
+            items=[
+                SimpleNamespace(
+                    id=item.id, company_id=item.company_id,
+                    canonical_employer_id=item.canonical_employer_id,
+                )
+                for item in items
+            ],
             companies=company_snapshots_by_id,
             names=company_names_by_id,
             force=run.mode == "regenerate_existing",
             web_search_enabled=bool(run.web_search_enabled),
             concurrency=min(self._resolve_run_concurrency(), len(items) or 1),
         )
+        self.db.commit()
         return run, context
 
     async def execute_run(self, run_id: str, enrichment_service=None) -> CompanyEnrichmentRun:
@@ -567,21 +579,30 @@ class CompanyEnrichmentRunService:
             async with session_lock:
                 return await run_sync_step(operation, *args, **kwargs)
 
-        existing, context = await db_step(self._prepare_execution, run_id)
+        try:
+            existing, context = await db_step(self._prepare_execution, run_id)
+        except BaseException:
+            await db_step(self.db.rollback)
+            raise
         if context is None:
             return existing
         item_queue = asyncio.Queue()
         for item in context.items:
             item_queue.put_nowait(item)
 
-        sync_buffer = BatchedMeilisearchSyncBuffer(batch_size=50)
+        bind = self.db.get_bind()
+        sync_buffer = BatchedMeilisearchSyncBuffer(
+            batch_size=50, session_factory=(lambda: Session(bind=bind)) if bind is not None else None,
+        )
         try:
-            service = enrichment_service or await run_in_threadpool(CompanyEnrichmentService)
+            service = enrichment_service or await run_sync_step(CompanyEnrichmentService)
             supports_buffer_on_id = False
+            supports_employer_id = False
             if hasattr(service, "enrich_company_id"):
                 try:
                     sig = inspect.signature(service.enrich_company_id)
                     supports_buffer_on_id = "meilisearch_sync_buffer" in sig.parameters
+                    supports_employer_id = "canonical_employer_id" in sig.parameters
                 except (TypeError, ValueError):
                     supports_buffer_on_id = False
 
@@ -592,47 +613,41 @@ class CompanyEnrichmentRunService:
                     except asyncio.QueueEmpty:
                         return
 
-                    error_message = None
-                    company = context.companies.get(item.company_id)
                     try:
-                        if company is None:
-                            raise NoResultFound(f"Company not found for enrichment run item {item.id}")
-                        await db_step(
-                            self._update_item_started,
-                            run_id,
-                            item.id,
-                            context.names[item.company_id],
-                        )
-                        if hasattr(service, "enrich_company_id"):
-                            if supports_buffer_on_id:
+                        if not await db_step(
+                            self._update_item_started, run_id, item.id,
+                            context.names.get(item.company_id),
+                        ):
+                            continue
+                        error_message = None
+                        company = context.companies.get(item.company_id)
+                        try:
+                            if company is None:
+                                raise NoResultFound(f"Company not found for enrichment run item {item.id}")
+                            if hasattr(service, "enrich_company_id"):
+                                extra = {}
+                                if supports_buffer_on_id:
+                                    extra["meilisearch_sync_buffer"] = sync_buffer
+                                if supports_employer_id:
+                                    extra["canonical_employer_id"] = item.canonical_employer_id
                                 await service.enrich_company_id(
                                     item.company_id,
                                     force=context.force,
                                     web_search_enabled=context.web_search_enabled,
-                                    meilisearch_sync_buffer=sync_buffer,
+                                    **extra,
                                 )
                             else:
-                                await service.enrich_company_id(
-                                    item.company_id,
-                                    force=context.force,
-                                    web_search_enabled=context.web_search_enabled,
-                                )
-                        else:
-                            # Compatibility services receive the shared Session.
-                            # Own it until their entire call has completed.
-                            async with session_lock:
-                                await service.enrich_company_description(
-                                    company,
-                                    self.db,
-                                    force=context.force,
-                                    web_search_enabled=context.web_search_enabled,
-                                )
-                    except asyncio.CancelledError:
-                        item_queue.task_done()
-                        raise
-                    except Exception as exc:
-                        error_message = safe_llm_error_message(exc)
-                    try:
+                                # Compatibility services receive the shared Session.
+                                # Own it until their entire call has completed.
+                                async with session_lock:
+                                    await service.enrich_company_description(
+                                        company,
+                                        self.db,
+                                        force=context.force,
+                                        web_search_enabled=context.web_search_enabled,
+                                    )
+                        except Exception as exc:
+                            error_message = safe_llm_error_message(exc)
                         await db_step(
                             self._update_item_finished,
                             run_id,
@@ -643,39 +658,34 @@ class CompanyEnrichmentRunService:
                     finally:
                         item_queue.task_done()
 
-            workers = [asyncio.create_task(worker()) for _ in range(context.concurrency)]
-            try:
-                await asyncio.gather(*workers)
-            except BaseException:
-                for task in workers:
-                    task.cancel()
-                # gather does not drain siblings after the first exception.
-                # Drain before any caller rollback or Session teardown.
-                await await_owned(asyncio.gather(*workers, return_exceptions=True))
-                raise
-            finally:
-                await run_sync_step(sync_buffer.flush)
+            await gather_workers(*(worker() for _ in range(context.concurrency)))
+            return await db_step(self._finalize_execution, run_id)
+        except asyncio.CancelledError:
+            await db_step(self.db.rollback)
+            raise
         except Exception as exc:
             error_message = safe_llm_error_message(exc)
 
             def _fail_and_commit():
-                failed = self.mark_run_failed(run_id, error_message)
-                self.db.commit()
-                if failed is not None:
-                    self.db.refresh(failed)
-                return failed
+                self.db.rollback()
+                return self._commit_result(self.mark_run_failed(run_id, error_message))
 
             failed_run = await db_step(_fail_and_commit)
             if failed_run is None:
                 raise NoResultFound(f"Company Enrichment run not found: {run_id}")
             return failed_run
-
-        return await db_step(self._finalize_execution, run_id)
+        finally:
+            await run_sync_step(sync_buffer.flush)
 
     def _finalize_execution(self, run_id: str):
-        self.db.expire_all()
-        run = self.db.query(CompanyEnrichmentRun).filter(CompanyEnrichmentRun.id == run_id).one()
+        run = self._lock_run(run_id)
+        if run is None:
+            raise NoResultFound(f"Company Enrichment run not found: {run_id}")
+        if run.status != "running":
+            return self._commit_result(run)
         counts = self._count_items_by_status(run_id)
+        if counts["pending"] or counts["running"]:
+            raise RuntimeError("Cannot finish a company enrichment run with unfinished items")
         first_failed_item = (
             self.db.query(CompanyEnrichmentRunItem)
             .filter(
@@ -694,7 +704,7 @@ class CompanyEnrichmentRunService:
         run.completed_items = counts["completed"]
         run.failed_items = counts["failed"]
         run.current_company_name = None
-        run.completed_at = utc_now()
+        run.completed_at = utc_now_naive()
         if run.failed_items == 0:
             run.status = "completed"
             run.error_message = None
@@ -708,9 +718,7 @@ class CompanyEnrichmentRunService:
                 if first_error_message
                 else f"{run.failed_items} item(s) failed"
             )
-        self.db.commit()
-        self.db.refresh(run)
-        return run
+        return self._commit_result(run)
 
     def create_retry_run_from_failed_items(
         self,
@@ -719,10 +727,25 @@ class CompanyEnrichmentRunService:
         original = self.get_run(run_id)
         if original is None:
             return None
+        item = CompanyEnrichmentRunItem
+        # A failed representative might have moved or been deleted. Retry the
+        # frozen employer through a live sibling, never the new owner.
         failed_ids = [
-            str(item.company_id)
-            for item in self.list_run_items(run_id)
-            if item.status == "failed"
+            str(company_id)
+            for (company_id,) in (
+                self.db.query(Company.id)
+                .select_from(item)
+                .join(Company, or_(
+                    Company.canonical_employer_id == item.canonical_employer_id,
+                    and_(item.canonical_employer_id.is_(None), Company.id == item.company_id),
+                ))
+                .filter(item.run_id == run_id, item.status == "failed", Company.is_deleted.is_(False))
+                .order_by(
+                    item.position, item.id, (item.company_id == Company.id).desc(),
+                    Company.created_at, Company.id,
+                )
+                .with_for_update(of=Company)
+            )
         ]
         if not failed_ids:
             raise ValueError(f"Run {run_id} has no failed items to retry")

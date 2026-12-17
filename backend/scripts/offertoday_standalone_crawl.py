@@ -14,8 +14,8 @@ import logging
 import sys
 import time
 import uuid
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -34,6 +34,7 @@ from app.sources.offertoday.constants import (  # noqa: E402
 from app.scraper.isolated_worker_pool import (  # noqa: E402
     CoordinatorCancellationToken,
     IsolatedWorkerPoolCoordinator,
+    run_worker_io,
     WorkerPoolStopped,
     clamp_worker_count,
     derive_worker_profile_path,
@@ -61,11 +62,16 @@ from app.services.crawl_cancellation_token import (  # noqa: E402
     CrawlCancellationToken,
     resolve_cancellation_token,
 )
-from app.services.detail_pacing import build_detail_pacing_controller  # noqa: E402
+from app.services.detail_pacing import (  # noqa: E402
+    build_detail_pacing_controller,
+    resolve_listing_worker_settings,
+)
+from app.services.offertoday_listing_progress import OfferTodayListingProgress  # noqa: E402
 from app.services.offertoday_listing_staging_service import (  # noqa: E402
     OfferTodayReconciledListingStagingSink,
     build_offertoday_listing_staging_payload,
 )
+from app.services.keyword_evidence import KeywordEvidence  # noqa: E402
 from app.services.offertoday_keyword_catalog import OfferTodayKeywordCatalog  # noqa: E402
 from app.services.offertoday_detail_pipeline import (  # noqa: E402
     OfferTodayDetailPipeline,
@@ -93,13 +99,16 @@ from app.crawl_control.runtime_authority import (  # noqa: E402
     WorkerStartupInput,
     load_worker_startup_input,
 )
+from app.sources.offertoday.listing.merge import (  # noqa: E402
+    ListingHistory,
+    merge_listing_results as _merge_offertoday_listing_results,
+)
+from app.sources.offertoday.listing.models import ListingPageSummary  # noqa: E402
 from app.sources.offertoday.listing_runner import (  # noqa: E402
     ListingRetryPolicy,
-    ListingRunState,
     ListingStopPolicy,
     OfferTodayListingCondition,
     OfferTodayListingRunner,
-    build_listing_run_result,
     listing_observation_to_payload,
 )
 from app.sources.offertoday.listing_contract import (  # noqa: E402
@@ -139,7 +148,7 @@ async def _check_and_handle_waf_challenge(
     *,
     headed: bool,
     crawl_job_id: str,
-    db: Any,
+    crawl_runtime=None,
     cancellation_token=None,
 ) -> bool:
     """Return True if a WAF challenge was detected (and handled or timed out)."""
@@ -159,33 +168,25 @@ async def _check_and_handle_waf_challenge(
         else "Headless mode — cannot complete challenge automatically. Retrying warmup.",
     )
 
-    if crawl_job_id and db:
+    async def emit(event_type: str, **payload) -> None:
+        if not crawl_job_id or crawl_runtime is None:
+            return
         try:
-            from app.models.crawl_job import CrawlJobEvent
-
-            seq = (
-                db.query(CrawlJobEvent)
-                .filter(CrawlJobEvent.crawl_job_id == crawl_job_id)
-                .count()
-            )
-            _write_progress_event(
-                db,
+            await run_worker_io(
+                crawl_runtime.write_progress_event,
                 crawl_job_id=crawl_job_id,
-                sequence_no=seq + 1,
-                event_type="waf.challenge",
-                payload={
-                    "message": "WAF security challenge detected. Complete the verification in the browser window to continue.",
-                    "challenge_url": current_url,
-                    "headed": headed,
-                },
+                event_type=event_type,
+                payload={**payload, "headed": headed},
+                emitted_by="offertoday-crawl",
             )
-            db.commit()
         except Exception as exc:
-            logger.warning("Failed to emit waf.challenge event: %s", exc)
-            try:
-                db.rollback()
-            except Exception:
-                pass
+            logger.warning("Failed to emit %s event: %s", event_type, exc)
+
+    await emit(
+        "waf.challenge",
+        message="Manual verification is required in the browser window.",
+        challenge_url=current_url,
+    )
 
     if not headed:
         return True  # caller will decide whether to abort or retry
@@ -196,46 +197,36 @@ async def _check_and_handle_waf_challenge(
             _WAF_MANUAL_TIMEOUT_SECONDS,
         )
         challenge_url = current_url
-        await page.wait_for_url(
-            lambda current_url: _WAF_CHALLENGE_PATH not in current_url,
+        waiter = asyncio.create_task(page.wait_for_url(
+            lambda url: _WAF_CHALLENGE_PATH not in url,
             timeout=_WAF_MANUAL_TIMEOUT_SECONDS * 1000,
+        ))
+        try:
+            if cancellation_token is not None:
+                while not waiter.done():
+                    await run_worker_io(cancellation_token.raise_if_cancelled)
+                    await asyncio.wait({waiter}, timeout=0.5)
+            await waiter
+        finally:
+            if not waiter.done():
+                waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        logger.info("Manual verification completed. Current URL: %s", page.url)
+        await emit(
+            "waf.challenge_cleared",
+            message="Manual verification completed in the browser window.",
+            challenge_url=challenge_url,
+            cleared_url=page.url,
         )
-        logger.info("WAF challenge cleared. Current URL: %s", page.url)
-        if crawl_job_id and db:
-            try:
-                from app.models.crawl_job import CrawlJobEvent
-
-                seq = (
-                    db.query(CrawlJobEvent)
-                    .filter(CrawlJobEvent.crawl_job_id == crawl_job_id)
-                    .count()
-                )
-                _write_progress_event(
-                    db,
-                    crawl_job_id=crawl_job_id,
-                    sequence_no=seq + 1,
-                    event_type="waf.challenge_cleared",
-                    payload={
-                        "message": "WAF verification completed in the browser window.",
-                        "challenge_url": challenge_url,
-                        "cleared_url": page.url,
-                        "headed": headed,
-                    },
-                )
-                db.commit()
-            except Exception as exc:
-                logger.warning("Failed to emit waf.challenge_cleared event: %s", exc)
-                try:
-                    db.rollback()
-                except Exception:
-                    pass
         if cancellation_token is None:
             await asyncio.sleep(1.5)
         else:
             await cancellation_token.sleep(1.5)
         return True
+    except CrawlCancellationRequested:
+        raise
     except Exception as exc:
-        logger.warning("WAF wait timed out or failed: %s", exc)
+        logger.warning("Manual verification wait timed out or failed: %s", exc)
 
     return True
 
@@ -406,6 +397,9 @@ def _apply_listing_runtime_plan(
     args.listing_runtime_plan = runtime_plan
     if runtime_plan is None:
         return
+    if getattr(runtime_plan, "listing_pacing", None) is not None:
+        args.listing_pacing = dict(runtime_plan.listing_pacing)
+        args.listing_concurrency = runtime_plan.listing_concurrency or 1
     args.category_ids = ",".join(
         target.classification_id for target in runtime_plan.targets
     )
@@ -750,7 +744,7 @@ async def _run_runtime_probe(
         page = runtime._page
         if page is not None:
             await _check_and_handle_waf_challenge(
-                page, headed=headed, crawl_job_id="", db=None
+                page, headed=headed, crawl_job_id=""
             )
         try:
             session_check = await runtime.check_session(listing_payload=listing_payload)
@@ -804,23 +798,6 @@ async def _fetch_detail_json_with_identifiers(
         encrypted_job_id=encrypted_job_id,
     )
     return dict(result or {})
-
-
-def _write_progress_event(
-    db, *, crawl_job_id: str, sequence_no: int, event_type: str, payload: dict
-) -> None:
-    """Write a CrawlJobEvent row visible to the frontend progress API."""
-    from app.models.crawl_job import CrawlJobEvent
-
-    evt = CrawlJobEvent(
-        crawl_job_id=crawl_job_id,
-        sequence_no=sequence_no,
-        event_type=event_type,
-        payload=payload,
-        emitted_by="offertoday-crawl",
-        created_at=datetime.now(timezone.utc),
-    )
-    db.add(evt)
 
 
 def _normalize_listing_category_ids(value: Any) -> list[int]:
@@ -942,47 +919,7 @@ _build_listing_staging_payload = build_offertoday_listing_staging_payload
 
 
 def _production_listing_observation_payload(observation) -> dict[str, Any]:
-    payload = listing_observation_to_payload(observation)
-    payload["non_job_cards_observed"] = int(
-        getattr(observation, "non_job_cards_observed", 0) or 0
-    )
-    response_url = str(getattr(observation, "response_url", "") or "").strip()
-    if response_url:
-        payload["response_url"] = response_url
-    for field_name in (
-        "distinct_job_id_count",
-        "new_job_id_count",
-        "duplicate_rate",
-        "consecutive_no_growth_pages",
-        "terminal_empty_count",
-        "stall_recovery_count",
-        "browser_loss_recovery_count",
-        "transition_reason",
-    ):
-        payload[field_name] = getattr(observation, field_name)
-    for field_name in (
-        "supplemental_identity_issues",
-        "supplemental_identity_conflicts",
-    ):
-        values = getattr(observation, field_name, ())
-        if values:
-            payload[field_name] = listing_observation_to_payload(values)
-    return payload
-
-
-def _production_listing_condition_outcome_payload(outcome) -> dict[str, Any]:
-    payload = listing_observation_to_payload(outcome)
-    for field_name in (
-        "observed_job_id_count",
-        "distinct_job_id_count",
-        "newly_contributed_job_id_count",
-        "duplicate_rate",
-        "stall_recovery_count",
-        "browser_loss_recovery_count",
-        "terminal_empty_count",
-    ):
-        payload[field_name] = getattr(outcome, field_name)
-    return payload
+    return listing_observation_to_payload(observation, runtime=True)
 
 
 class CrawlJobListingObservationSink:
@@ -993,7 +930,12 @@ class CrawlJobListingObservationSink:
         crawl_job_id,
         crawl_mode: str,
         cancellation_token=None,
+        runtime_plan: ListingRuntimePlan | None = None,
     ) -> None:
+        self.progress = (
+            OfferTodayListingProgress(crawl_runtime, crawl_job_id, runtime_plan)
+            if runtime_plan is not None else None
+        )
         self.crawl_runtime = crawl_runtime
         self.crawl_job_id = crawl_job_id
         self.crawl_mode = crawl_mode
@@ -1010,9 +952,11 @@ class CrawlJobListingObservationSink:
         page: int,
         attempt: int,
         max_attempts: int,
-    ) -> None:
+    ) -> bool:
         if self.cancellation_token is not None:
-            self.cancellation_token.raise_if_cancelled()
+            await run_worker_io(self.cancellation_token.raise_if_cancelled)
+        if self.progress is not None and not await run_worker_io(self.progress.reserve_request):
+            return False
         if condition.condition_id not in self._started_condition_ids:
             self._started_condition_ids.add(condition.condition_id)
             logger.info(
@@ -1044,8 +988,9 @@ class CrawlJobListingObservationSink:
                 max_attempts=max_attempts,
             )
         )
+        return True
 
-    async def record_page_attempt(self, observation) -> None:
+    async def record_page_attempt(self, observation) -> ListingPageSummary | None:
         self.page_attempt_count += 1
         if observation.classification == OfferTodayResponseKind.SUCCESS.value:
             self.successful_page_count += 1
@@ -1101,11 +1046,17 @@ class CrawlJobListingObservationSink:
                     stop_reason=observation.stop_reason,
                 )
             )
+        await run_worker_io(self._write_event, "crawl.listing_page_attempt", observation)
+        if self.progress and self.progress.durable:
+            return ListingPageSummary.from_observation(observation)
+        return None
+
+    def _write_event(self, event_type: str, evidence) -> None:
         self.crawl_runtime.write_progress_event(
             crawl_job_id=self.crawl_job_id,
             emitted_by="offertoday-crawl",
-            event_type="crawl.listing_page_attempt",
-            payload=_production_listing_observation_payload(observation),
+            event_type=event_type,
+            payload=_production_listing_observation_payload(evidence),
         )
 
     async def record_condition_outcome(self, outcome) -> None:
@@ -1116,12 +1067,7 @@ class CrawlJobListingObservationSink:
             if getattr(outcome, "is_partial", False)
             else "incomplete"
         )
-        self.crawl_runtime.write_progress_event(
-            crawl_job_id=self.crawl_job_id,
-            emitted_by="offertoday-crawl",
-            event_type=f"crawl.listing_condition_{suffix}",
-            payload=_production_listing_condition_outcome_payload(outcome),
-        )
+        await run_worker_io(self._write_event, f"crawl.listing_condition_{suffix}", outcome)
 
     def pop_success_latency_ms(self, *, condition_id: str, page: int) -> int:
         return self._success_latency_ms.pop((condition_id, page), 0)
@@ -1146,10 +1092,8 @@ class OfferTodayCrawlStagingSink(OfferTodayReconciledListingStagingSink):
         self.crawl_mode = crawl_mode
 
     async def stage_page(self, *, condition, page: int, rows) -> None:
-        rows_created_before = self.rows_created
-        skipped_before = self.skipped_existing
         persistence_started_at = time.perf_counter()
-        await super().stage_page(
+        batch = await super().stage_page(
             condition=condition,
             page=page,
             rows=rows,
@@ -1175,8 +1119,8 @@ class OfferTodayCrawlStagingSink(OfferTodayReconciledListingStagingSink):
                     0,
                 ),
                 job_ids=len(rows),
-                listings_staged=self.rows_created - rows_created_before,
-                jobs_skipped_existing=(self.skipped_existing - skipped_before),
+                listings_staged=batch.rows_created if batch else 0,
+                jobs_skipped_existing=batch.skipped_existing if batch else 0,
                 cumulative_pages=self.observation_sink.successful_page_count,
                 cumulative_job_ids=self.rows_seen,
                 cumulative_listings_staged=self.rows_created,
@@ -1362,6 +1306,7 @@ def _record_completed_keyword_evidence(
     crawl_runtime: CrawlJobRuntime,
     runtime_plan: ListingRuntimePlan | None,
     result,
+    history: ListingHistory,
 ) -> None:
     if runtime_plan is None:
         return
@@ -1370,12 +1315,15 @@ def _record_completed_keyword_evidence(
         return
     db = session_factory()
     try:
-        catalog = OfferTodayKeywordCatalog(db)
-        for target, outcome in zip(
-            runtime_plan.targets,
-            result.condition_outcomes,
-            strict=False,
-        ):
+        updates = []
+        by_condition = {
+            outcome.condition.condition_id: outcome for outcome in result.condition_outcomes
+        }
+        conditions = _build_request_listing_conditions("", keywords=[], runtime_plan=runtime_plan)
+        for target, condition in zip(runtime_plan.targets, conditions, strict=True):
+            outcome = by_condition.get(condition.condition_id)
+            if outcome is None:
+                continue
             parameters = target.query_target.parameters
             if (
                 not isinstance(parameters, OfferTodayAdaptiveQueryTargetParametersV1)
@@ -1384,13 +1332,22 @@ def _record_completed_keyword_evidence(
                 or parameters.normalized_keyword is None
             ):
                 continue
-            catalog.record_completed_execution_evidence(
+            updates.append(KeywordEvidence(
                 classification_id=parameters.top_level_classification_id,
                 normalized_keyword=parameters.normalized_keyword,
                 newly_contributed_job_ids=outcome.newly_contributed_job_id_count,
                 duplicate_rate=outcome.duplicate_rate,
-            )
-        db.commit()
+                run_at=(
+                    history.settled_at.get(condition.condition_id)
+                    if condition.condition_id in history.settled else None
+                ),
+            ))
+        if updates:
+            job = crawl_runtime.crawl_job_repository.lock_progress_row(db, runtime_plan.crawl_job_id)
+            if job.status != "running":
+                return
+            OfferTodayKeywordCatalog(db).record_completed_targets(updates)
+            db.commit()
     except Exception as exc:
         db.rollback()
         logger.warning(
@@ -1404,65 +1361,26 @@ def _record_completed_keyword_evidence(
         db.close()
 
 
-def _resolve_offertoday_listing_retry_policy(crawl_job_id: Any) -> ListingRetryPolicy:
-    if crawl_job_id:
-        try:
-            from app.database import SessionLocal
-            from app.services.scraper_pacing_settings_service import (
-                ScraperPacingSettingsService,
-            )
-
-            db = SessionLocal()
-            try:
-                cfg = ScraperPacingSettingsService(db).resolve(
-                    "offertoday",
-                    phase="listing",
-                )
-            finally:
-                db.close()
-            if cfg is not None:
-                return ListingRetryPolicy(
-                    max_attempts_per_page=3,
-                    retry_delays_seconds=(1.0, 2.0),
-                    page_delay_seconds=float(cfg.interval_min_seconds),
-                    page_delay_range_seconds=(
-                        float(cfg.interval_min_seconds),
-                        float(cfg.interval_max_seconds),
-                    ),
-                    burst_size=int(cfg.burst_size),
-                    burst_pause_seconds=float(cfg.burst_pause_seconds),
-                )
-        except Exception:  # noqa: BLE001
-            pass
+def _resolve_offertoday_listing_retry_policy(
+    pacing_payload: dict[str, Any] | None,
+) -> ListingRetryPolicy:
+    if pacing_payload is not None:
+        return ListingRetryPolicy(
+            max_attempts_per_page=3,
+            retry_delays_seconds=(1.0, 2.0),
+            page_delay_seconds=float(pacing_payload["interval_min_seconds"]),
+            page_delay_range_seconds=(
+                float(pacing_payload["interval_min_seconds"]),
+                float(pacing_payload["interval_max_seconds"]),
+            ),
+            burst_size=int(pacing_payload["burst_size"]),
+            burst_pause_seconds=float(pacing_payload["burst_pause_seconds"]),
+        )
     return ListingRetryPolicy(
         max_attempts_per_page=3,
         retry_delays_seconds=(1.0, 2.0),
         page_delay_seconds=1.5,
     )
-
-
-def _resolve_offertoday_listing_concurrency(args, crawl_job_id: Any) -> int:
-    override = getattr(args, "listing_concurrency", None)
-    if override is not None:
-        return clamp_worker_count(override, default=1)
-    if not crawl_job_id:
-        return 1
-    try:
-        from app.database import SessionLocal
-        from app.services.scraper_pacing_settings_service import (
-            ScraperPacingSettingsService,
-        )
-
-        db = SessionLocal()
-        try:
-            return ScraperPacingSettingsService(db).resolve_concurrency(
-                "offertoday",
-                phase="listing",
-            )
-        finally:
-            db.close()
-    except Exception:  # noqa: BLE001
-        return 1
 
 
 def _build_offertoday_worker_runtime(
@@ -1498,46 +1416,50 @@ def _build_offertoday_worker_runtime(
     )
 
 
-def _merge_offertoday_listing_results(
-    *,
-    conditions_count: int,
-    worker_results: Sequence[Any],
-):
-    merged_state = ListingRunState()
-    run_stop_reason: str | None = None
-    for part in worker_results:
-        merged_state.observations.extend(getattr(part, "observations", ()))
-        merged_state.outcomes.extend(getattr(part, "condition_outcomes", ()))
-        merged_state.gaps.extend(getattr(part, "gaps", ()))
-        for job_id in getattr(part, "ordered_job_ids", ()):
-            if job_id not in merged_state.ordered_job_id_set:
-                merged_state.ordered_job_id_set.add(job_id)
-                merged_state.ordered_job_ids.append(job_id)
-        merged_state.accepted_job_ids.update(getattr(part, "accepted_job_ids", ()))
-        merged_state.deferred_job_ids.update(getattr(part, "deferred_job_ids", ()))
-        merged_state.identity_conflicts.extend(
-            getattr(part, "identity_conflicts", ())
+@dataclass(frozen=True, slots=True)
+class _ListingPhaseInputs:
+    conditions: list[OfferTodayListingCondition]
+    pending: list[OfferTodayListingCondition]
+    observation_sink: CrawlJobListingObservationSink
+    staging_sink: OfferTodayCrawlStagingSink
+    history: ListingHistory
+
+
+async def _prepare_listing_phase(
+    args, crawl_runtime, crawl_job_id, conditions=None,
+) -> _ListingPhaseInputs:
+    cancellation_token = resolve_cancellation_token(args)
+    crawl_mode = "headed" if args.headed else "headless"
+    runtime_plan = getattr(args, "listing_runtime_plan", None)
+    if conditions is None:
+        conditions = _build_request_listing_conditions(
+            args.category_ids, keywords=normalize_offertoday_keywords(args.keywords),
+            runtime_plan=runtime_plan,
         )
-        merged_state.identity_issues.extend(getattr(part, "identity_issues", ()))
-        merged_state.supplemental_rows_observed += int(
-            getattr(part, "supplemental_rows_observed", 0) or 0
-        )
-        for sup_id in getattr(part, "supplemental_job_ids", ()):
-            if sup_id not in merged_state.supplemental_job_id_set:
-                merged_state.supplemental_job_id_set.add(sup_id)
-                merged_state.supplemental_job_ids.append(sup_id)
-        merged_state.supplemental_identity_issue_count += int(
-            getattr(part, "supplemental_identity_issue_count", 0) or 0
-        )
-        merged_state.capped_condition_ids.extend(
-            getattr(part, "capped_condition_ids", ())
-        )
-        if not part.is_complete and not part.is_partial and run_stop_reason is None:
-            run_stop_reason = str(part.stop_reason)
-    return build_listing_run_result(
-        conditions_count=conditions_count,
-        state=merged_state,
-        run_stop_reason=run_stop_reason,
+    observation_sink = CrawlJobListingObservationSink(
+        crawl_runtime=crawl_runtime,
+        crawl_job_id=crawl_job_id,
+        crawl_mode=crawl_mode,
+        cancellation_token=cancellation_token,
+        runtime_plan=runtime_plan,
+    )
+    staging_sink = OfferTodayCrawlStagingSink(
+        crawl_runtime=crawl_runtime,
+        crawl_job_id=crawl_job_id,
+        skip_existing=bool(args.skip_existing),
+        observation_sink=observation_sink,
+        crawl_mode=crawl_mode,
+    )
+    history = (
+        await run_worker_io(observation_sink.progress.restore, conditions, staging_sink)
+        if observation_sink.progress is not None else ListingHistory()
+    )
+    staging_sink.restored_identities = history.identities.keys()
+    observation_sink.page_attempt_count = history.attempts
+    observation_sink.successful_page_count = history.successful_pages
+    pending = [item for item in conditions if item.condition_id not in history.settled]
+    return _ListingPhaseInputs(
+        conditions, [] if history.exhausted else pending, observation_sink, staging_sink, history,
     )
 
 
@@ -1547,35 +1469,18 @@ async def _run_listing_phase(
     crawl_runtime,
     crawl_job_id,
     listing_runner=OfferTodayListingRunner,
+    *,
+    prepared: _ListingPhaseInputs | None = None,
 ) -> ProductionListingPhaseResult:
     cancellation_token = resolve_cancellation_token(args)
     phase_started_at = time.perf_counter()
     crawl_mode = "headed" if args.headed else "headless"
     category_ids = _parse_catalog_classification_ids(args.category_ids)
-    keywords = normalize_offertoday_keywords(args.keywords)
-    runtime_plan: ListingRuntimePlan | None = getattr(
-        args,
-        "listing_runtime_plan",
-        None,
-    )
-    conditions = _build_request_listing_conditions(
-        args.category_ids,
-        keywords=keywords,
-        runtime_plan=runtime_plan,
-    )
-    observation_sink = CrawlJobListingObservationSink(
-        crawl_runtime=crawl_runtime,
-        crawl_job_id=crawl_job_id,
-        crawl_mode=crawl_mode,
-        cancellation_token=cancellation_token,
-    )
-    staging_sink = OfferTodayCrawlStagingSink(
-        crawl_runtime=crawl_runtime,
-        crawl_job_id=crawl_job_id,
-        skip_existing=bool(args.skip_existing),
-        observation_sink=observation_sink,
-        crawl_mode=crawl_mode,
-    )
+    runtime_plan = getattr(args, "listing_runtime_plan", None)
+    inputs = prepared or await _prepare_listing_phase(args, crawl_runtime, crawl_job_id)
+    conditions, pending = inputs.conditions, inputs.pending
+    observation_sink, staging_sink = inputs.observation_sink, inputs.staging_sink
+    history = inputs.history
     runner = (
         listing_runner(browser_runtime)
         if isinstance(listing_runner, type)
@@ -1602,7 +1507,14 @@ async def _run_listing_phase(
         stall_no_growth_page_count=3,
         max_stall_restarts_per_condition=1,
     )
-    retry_policy = _resolve_offertoday_listing_retry_policy(crawl_job_id)
+    pacing_payload, concurrency = await run_worker_io(
+        resolve_listing_worker_settings,
+        "offertoday",
+        pacing_payload=getattr(args, "listing_pacing", None),
+        concurrency=getattr(args, "listing_concurrency", None),
+        crawl_job_id=crawl_job_id,
+    )
+    retry_policy = _resolve_offertoday_listing_retry_policy(pacing_payload)
     request_policy = (
         production_offertoday_listing_request_policy()
         if runtime_plan is None or runtime_uses_search_cursor
@@ -1614,24 +1526,22 @@ async def _run_listing_phase(
         else "cursor-terminal-empty-confirmation-v1"
     )
     requested_listing_concurrency = (
-        _resolve_offertoday_listing_concurrency(args, crawl_job_id)
+        concurrency
         if isinstance(browser_runtime, OfferTodayBrowserRuntime)
         and listing_runner is OfferTodayListingRunner
         else 1
     )
-    effective_listing_concurrency = (
-        min(requested_listing_concurrency, len(conditions))
-        if len(conditions) > 1
-        else 1
-    )
+    effective_listing_concurrency = max(1, min(requested_listing_concurrency, len(pending)))
     args._effective_listing_concurrency = effective_listing_concurrency
+    worker_results: list[Any] = []
 
     try:
-        cancellation_token.raise_if_cancelled()
-        await browser_runtime.require_healthy_session()
-        if effective_listing_concurrency <= 1:
+        await run_worker_io(cancellation_token.raise_if_cancelled)
+        if pending:
+            await browser_runtime.require_healthy_session()
+        if pending and effective_listing_concurrency <= 1:
             result = await runner.run(
-                conditions=conditions,
+                conditions=pending,
                 stop_policy=stop_policy,
                 retry_policy=retry_policy,
                 observation_sink=observation_sink,
@@ -1640,13 +1550,15 @@ async def _run_listing_phase(
                 request_policy=request_policy,
                 terminal_policy=terminal_policy,
             )
-        else:
+            worker_results.append(result)
+        elif pending:
             if args.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
                 base_profile = str(
                     getattr(args, "manual_action_browser_profile_path", "")
                     or settings.offertoday_headed_browser_user_data_dir
                 )
-                live_profiles = discover_reusable_worker_profiles(
+                live_profiles = await run_worker_io(
+                    discover_reusable_worker_profiles,
                     base_profile,
                     requested_workers=effective_listing_concurrency,
                 )
@@ -1664,13 +1576,15 @@ async def _run_listing_phase(
                 "Starting isolated OfferToday listing worker pool crawl_job_id=%s workers=%s conditions=%s",
                 crawl_job_id,
                 len(worker_slots),
-                len(conditions),
+                len(pending),
             )
             coordinator = IsolatedWorkerPoolCoordinator()
+            observation_sink.cancellation_token = CoordinatorCancellationToken(
+                cancellation_token, coordinator,
+            )
             cond_queue: asyncio.Queue[OfferTodayListingCondition] = asyncio.Queue()
-            for cond in conditions:
+            for cond in pending:
                 cond_queue.put_nowait(cond)
-            worker_results: list[Any] = []
 
             async def _ot_listing_worker(
                 worker_idx: int,
@@ -1748,22 +1662,32 @@ async def _run_listing_phase(
                     coordinator.signal_error(exc)
                     return
 
-            await asyncio.gather(
-                *(
-                    _ot_listing_worker(idx, override_profile)
-                    for idx, override_profile in worker_slots
-                )
-            )
+            await coordinator.run_slots(_ot_listing_worker, worker_slots)
             if coordinator.cancelled:
                 raise CrawlCancellationRequested()
             if coordinator.first_manual_action is not None:
                 raise coordinator.first_manual_action
             if coordinator.first_unexpected_error is not None:
                 raise coordinator.first_unexpected_error
-            result = _merge_offertoday_listing_results(
+
+        if history.has_progress or effective_listing_concurrency > 1 or not worker_results:
+            result = await run_worker_io(
+                _merge_offertoday_listing_results,
                 conditions_count=len(conditions),
+                conditions=conditions,
                 worker_results=worker_results,
+                history=history,
             )
+            deferred = {item for part in worker_results for item in part.identity_conflicts}
+            for conflict in result.identity_conflicts:
+                if conflict not in deferred:
+                    await staging_sink.defer_identity_conflict(
+                        job_ids=conflict.job_ids,
+                        encrypted_job_ids=conflict.encrypted_job_ids,
+                        reason=conflict.reason,
+                    )
+        else:
+            result = worker_results[0]
     except ManualActionRequiredError as exc:
         logger.warning(
             build_scrape_log_event(
@@ -1845,7 +1769,8 @@ async def _run_listing_phase(
         observation_sink=observation_sink,
     )
     evidence = _listing_result_evidence(result)
-    crawl_runtime.merge_metrics(
+    await run_worker_io(
+        crawl_runtime.merge_metrics,
         crawl_job_id=crawl_job_id,
         metrics_patch={
             "non_job_cards_observed": int(
@@ -1870,7 +1795,8 @@ async def _run_listing_phase(
                 evidence=evidence,
                 request_payload=request_payload,
             )
-            crawl_runtime.mark_manual_action_required(
+            await run_worker_io(
+                crawl_runtime.mark_manual_action_required,
                 crawl_job_id=crawl_job_id,
                 source_site="offertoday",
                 request_payload=request_payload,
@@ -1901,7 +1827,8 @@ async def _run_listing_phase(
                 failure_evidence["api_code"] = failure_evidence["code"]
                 if failure_evidence["code"] == 0:
                     del failure_evidence["code"]
-            crawl_runtime.mark_failed(
+            await run_worker_io(
+                crawl_runtime.mark_failed,
                 crawl_job_id=crawl_job_id,
                 source_site="offertoday",
                 error_message=f"OfferToday listing phase incomplete: {stop_reason}",
@@ -1934,17 +1861,21 @@ async def _run_listing_phase(
         )
         return execution
 
-    _record_completed_keyword_evidence(
+    await run_worker_io(
+        _record_completed_keyword_evidence,
         crawl_runtime=crawl_runtime,
         runtime_plan=runtime_plan,
         result=result,
+        history=history,
     )
     listing_metrics = _listing_metrics(result, staging_sink, runtime_plan)
-    crawl_runtime.merge_metrics(
+    await run_worker_io(
+        crawl_runtime.merge_metrics,
         crawl_job_id=crawl_job_id,
         metrics_patch=listing_metrics,
     )
-    crawl_runtime.write_progress_event(
+    await run_worker_io(
+        crawl_runtime.write_progress_event,
         crawl_job_id=crawl_job_id,
         emitted_by="offertoday-crawl",
         event_type="listing_completed",
@@ -1985,7 +1916,8 @@ async def _run_listing_phase(
     )
 
     if str(args.crawl_phase or "").strip().lower() == "full":
-        detail_load_result = crawl_runtime.load_detail_targets(
+        detail_load_result = await run_worker_io(
+            crawl_runtime.load_detail_targets,
             source_site="offertoday",
             request_payload={
                 "crawl_phase": "detail",
@@ -2005,7 +1937,8 @@ async def _run_listing_phase(
             observation_sink=observation_sink,
             detail_load_result=detail_load_result,
         )
-        crawl_runtime.merge_metrics(
+        await run_worker_io(
+            crawl_runtime.merge_metrics,
             crawl_job_id=crawl_job_id,
             metrics_patch={
                 "new_detail_targets": int(
@@ -2071,10 +2004,11 @@ async def _run_detail_phase(
     )
     try:
         if crawl_phase == "detail":
-            cancellation_token.raise_if_cancelled()
+            await run_worker_io(cancellation_token.raise_if_cancelled)
             await browser_runtime.require_healthy_session()
         if detail_load_result is None:
-            detail_load_result = crawl_runtime.load_detail_targets(
+            detail_load_result = await run_worker_io(
+                crawl_runtime.load_detail_targets,
                 source_site="offertoday",
                 request_payload=request_payload,
                 detail_crawl_job_id=crawl_job_id,
@@ -2171,7 +2105,8 @@ async def _run_detail_phase(
             > int(detail_load_result.target_rows)
         ),
     }
-    crawl_runtime.write_progress_event(
+    await run_worker_io(
+        crawl_runtime.write_progress_event,
         crawl_job_id=crawl_job_id,
         emitted_by="offertoday-crawl",
         event_type="crawl.detail_cohort_frozen",
@@ -2312,7 +2247,8 @@ async def _run_detail_phase(
                 dict(record) for record in detail_load_result.identity_conflict_evidence
             ],
         }
-        crawl_runtime.merge_metrics(
+        await run_worker_io(
+            crawl_runtime.merge_metrics,
             crawl_job_id=crawl_job_id,
             metrics_patch=build_metrics_patch(),
         )
@@ -2322,7 +2258,8 @@ async def _run_detail_phase(
             evidence=evidence,
             request_payload=request_payload,
         )
-        crawl_runtime.mark_manual_action_required(
+        await run_worker_io(
+            crawl_runtime.mark_manual_action_required,
             crawl_job_id=crawl_job_id,
             source_site="offertoday",
             request_payload=request_payload,
@@ -2349,7 +2286,7 @@ async def _run_detail_phase(
         )
 
     async def fetch_detail(*, job_id: str, encrypted_job_id: str):
-        cancellation_token.raise_if_cancelled()
+        await run_worker_io(cancellation_token.raise_if_cancelled)
         return await _fetch_detail_json_with_identifiers(
             browser_runtime,
             job_id=job_id,
@@ -2365,7 +2302,8 @@ async def _run_detail_phase(
         from app.repositories.company_repository import CompanyRepository
         from app.repositories.job_repository import JobRepository
 
-        detail_pacing_controller = build_detail_pacing_controller(
+        detail_pacing_controller = await run_worker_io(
+            build_detail_pacing_controller,
             request_payload=request_payload,
             crawl_job_id=crawl_job_id,
             crawl_runtime=crawl_runtime,
@@ -2415,7 +2353,7 @@ async def _run_detail_phase(
         worker_index: int = 1,
     ) -> dict[str, Any] | None:
         nonlocal jobs_created, jobs_updated, companies_created, companies_updated, processed_counter
-        active_token.raise_if_cancelled()
+        await run_worker_io(active_token.raise_if_cancelled)
         item_started_at = time.perf_counter()
         raw_source_job_id = str(runtime_target.get("source_job_id") or "").strip()
         logger.info(
@@ -2443,14 +2381,16 @@ async def _run_detail_phase(
             )
         except WorkerPoolStopped:
             if hasattr(crawl_runtime, "revert_detail_running_to_pending"):
-                crawl_runtime.revert_detail_running_to_pending(
+                await run_worker_io(
+                    crawl_runtime.revert_detail_running_to_pending,
                     listing_ids=target.listing_ids,
                     detail_crawl_job_id=crawl_job_id,
                 )
             raise
         except CrawlCancellationRequested:
             if hasattr(crawl_runtime, "revert_detail_running_to_pending"):
-                crawl_runtime.revert_detail_running_to_pending(
+                await run_worker_io(
+                    crawl_runtime.revert_detail_running_to_pending,
                     listing_ids=target.listing_ids,
                     detail_crawl_job_id=crawl_job_id,
                 )
@@ -2553,11 +2493,13 @@ async def _run_detail_phase(
         processed_counter += 1
         if processed_counter % 10 == 0:
             checkpoint_metrics = build_metrics_patch()
-            crawl_runtime.merge_metrics(
+            await run_worker_io(
+                crawl_runtime.merge_metrics,
                 crawl_job_id=crawl_job_id,
                 metrics_patch=checkpoint_metrics,
             )
-            crawl_runtime.write_progress_event(
+            await run_worker_io(
+                crawl_runtime.write_progress_event,
                 crawl_job_id=crawl_job_id,
                 emitted_by="offertoday-crawl",
                 event_type="crawl.detail_progress",
@@ -2607,11 +2549,13 @@ async def _run_detail_phase(
                         evidence=stop_info["evidence"],
                         request_payload=request_payload,
                     )
-                    crawl_runtime.merge_metrics(
+                    await run_worker_io(
+                        crawl_runtime.merge_metrics,
                         crawl_job_id=crawl_job_id,
                         metrics_patch=build_metrics_patch(),
                     )
-                    crawl_runtime.mark_manual_action_required(
+                    await run_worker_io(
+                        crawl_runtime.mark_manual_action_required,
                         crawl_job_id=crawl_job_id,
                         source_site="offertoday",
                         request_payload=request_payload,
@@ -2633,7 +2577,8 @@ async def _run_detail_phase(
                     getattr(args, "manual_action_browser_profile_path", "")
                     or settings.offertoday_headed_browser_user_data_dir
                 )
-                live_profiles = discover_reusable_worker_profiles(
+                live_profiles = await run_worker_io(
+                    discover_reusable_worker_profiles,
                     base_profile,
                     requested_workers=effective_detail_concurrency,
                 )
@@ -2672,7 +2617,8 @@ async def _run_detail_phase(
                     cancellation_token,
                     coordinator,
                 )
-                worker_pacing = build_detail_pacing_controller(
+                worker_pacing = await run_worker_io(
+                    build_detail_pacing_controller,
                     request_payload=request_payload,
                     crawl_job_id=crawl_job_id if worker_idx == 1 else None,
                     crawl_runtime=crawl_runtime,
@@ -2694,7 +2640,7 @@ async def _run_detail_phase(
 
                 async def _drain(active_runtime: OfferTodayBrowserRuntime) -> None:
                     async def _worker_fetch_detail(*, job_id: str, encrypted_job_id: str):
-                        worker_token.raise_if_cancelled()
+                        await run_worker_io(worker_token.raise_if_cancelled)
                         return await _fetch_detail_json_with_identifiers(
                             active_runtime,
                             job_id=job_id,
@@ -2757,12 +2703,7 @@ async def _run_detail_phase(
                     coordinator.signal_error(exc)
                     return
 
-            await asyncio.gather(
-                *(
-                    _ot_detail_worker(idx, override_profile)
-                    for idx, override_profile in worker_slots
-                )
-            )
+            await coordinator.run_slots(_ot_detail_worker, worker_slots)
             if coordinator.cancelled:
                 raise CrawlCancellationRequested()
             if first_stop_info:
@@ -2772,11 +2713,13 @@ async def _run_detail_phase(
                     evidence=first_stop_info["evidence"],
                     request_payload=request_payload,
                 )
-                crawl_runtime.merge_metrics(
+                await run_worker_io(
+                    crawl_runtime.merge_metrics,
                     crawl_job_id=crawl_job_id,
                     metrics_patch=build_metrics_patch(),
                 )
-                crawl_runtime.mark_manual_action_required(
+                await run_worker_io(
+                    crawl_runtime.mark_manual_action_required,
                     crawl_job_id=crawl_job_id,
                     source_site="offertoday",
                     request_payload=request_payload,
@@ -2811,7 +2754,8 @@ async def _run_detail_phase(
         }
         if finalize_crawl:
             try:
-                crawl_runtime.mark_completed(
+                await run_worker_io(
+                    crawl_runtime.mark_completed,
                     crawl_job_id=crawl_job_id,
                     source_site="offertoday",
                     payload=completed_payload,
@@ -2823,7 +2767,7 @@ async def _run_detail_phase(
         log_detail_done("completed")
         return phase_result
     finally:
-        await asyncio.to_thread(meilisearch_sync_buffer.flush)
+        await run_worker_io(meilisearch_sync_buffer.flush)
 
 
 async def _run_detail_recovery(
@@ -2866,7 +2810,8 @@ async def _run_detail_recovery(
             )
         assert runtime_segments is not None
         current_runtime_segment = next(runtime_segments, ())
-        current_load_result = crawl_runtime.load_detail_targets(
+        current_load_result = await run_worker_io(
+            crawl_runtime.load_detail_targets,
             source_site="offertoday",
             request_payload=request_payload,
             detail_crawl_job_id=crawl_job_id,
@@ -3031,7 +2976,8 @@ async def _run_detail_recovery(
         )
         versioned_snapshot_exhausted = False
         if detail_runtime_plan is None:
-            next_load_result = crawl_runtime.load_detail_targets(
+            next_load_result = await run_worker_io(
+                crawl_runtime.load_detail_targets,
                 source_site="offertoday",
                 request_payload=request_payload,
                 detail_crawl_job_id=crawl_job_id,
@@ -3045,7 +2991,8 @@ async def _run_detail_recovery(
                 next_segment = next(runtime_segments, None)
                 next_runtime_segment = next_segment or ()
             versioned_snapshot_exhausted = not next_runtime_segment
-            next_load_result = crawl_runtime.load_detail_targets(
+            next_load_result = await run_worker_io(
+                crawl_runtime.load_detail_targets,
                 source_site="offertoday",
                 request_payload=request_payload,
                 detail_crawl_job_id=crawl_job_id,
@@ -3057,11 +3004,13 @@ async def _run_detail_recovery(
                 backlog_result=next_load_result,
                 continuation_state="manual_action_required",
             )
-            crawl_runtime.merge_metrics(
+            await run_worker_io(
+                crawl_runtime.merge_metrics,
                 crawl_job_id=crawl_job_id,
                 metrics_patch=metrics,
             )
-            crawl_runtime.write_progress_event(
+            await run_worker_io(
+                crawl_runtime.write_progress_event,
                 crawl_job_id=crawl_job_id,
                 emitted_by="offertoday-crawl",
                 event_type="crawl.detail_segment",
@@ -3089,7 +3038,8 @@ async def _run_detail_recovery(
                 "OfferToday detail recovery stopped after a failed segment; "
                 f"{metrics['detail_backlog_failed']} failed targets remain."
             )
-            crawl_runtime.mark_failed(
+            await run_worker_io(
+                crawl_runtime.mark_failed,
                 crawl_job_id=crawl_job_id,
                 source_site="offertoday",
                 error_message=error_message,
@@ -3116,7 +3066,8 @@ async def _run_detail_recovery(
                 backlog_result=next_load_result,
                 continuation_state="completed",
             )
-            crawl_runtime.mark_completed(
+            await run_worker_io(
+                crawl_runtime.mark_completed,
                 crawl_job_id=crawl_job_id,
                 source_site="offertoday",
                 payload={
@@ -3141,11 +3092,13 @@ async def _run_detail_recovery(
             backlog_result=next_load_result,
             continuation_state="continuing",
         )
-        crawl_runtime.merge_metrics(
+        await run_worker_io(
+            crawl_runtime.merge_metrics,
             crawl_job_id=crawl_job_id,
             metrics_patch=continuing_metrics,
         )
-        crawl_runtime.write_progress_event(
+        await run_worker_io(
+            crawl_runtime.write_progress_event,
             crawl_job_id=crawl_job_id,
             emitted_by="offertoday-crawl",
             event_type="crawl.detail_segment",
@@ -3231,7 +3184,10 @@ def _acknowledge_cancelled_best_effort(args) -> None:
     try:
         CrawlJobCancellationService().acknowledge_cancelled(
             crawl_job_id=crawl_job_id,
-            execution_generation=getattr(args, "execution_generation", None) or None,
+            execution_generation=(
+                getattr(getattr(args, "cancellation_token", None), "execution_generation", None)
+                or getattr(args, "execution_generation", None) or None
+            ),
             emitted_by="offertoday-crawl",
         )
     except Exception:
@@ -3245,7 +3201,7 @@ def _acknowledge_cancelled_best_effort(args) -> None:
 async def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_argument_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    startup = _load_runtime_input(args.crawl_job_id)
+    startup = await run_worker_io(_load_runtime_input, args.crawl_job_id)
     _apply_request_payload_defaults(args, startup.request_payload)
     _apply_listing_runtime_plan(args, startup.listing_runtime_plan)
     _apply_detail_runtime_plan(args, startup.detail_runtime_plan)
@@ -3342,11 +3298,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
         listing_phase_completed=False,
     )
 
-    from app.database import SessionLocal
-    from app.models.crawl_job import CrawlJob
-    from app.models.job import Job
-
-    db = SessionLocal()
     crawl_runtime = CrawlJobRuntime()
     detail_ok = 0
     detail_fail = 0
@@ -3354,9 +3305,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
     if args.crawl_job_id:
         try:
-            args.cancellation_token.raise_if_cancelled()
+            await run_worker_io(args.cancellation_token.raise_if_cancelled)
         except CrawlCancellationRequested:
-            _acknowledge_cancelled_best_effort(args)
+            await run_worker_io(_acknowledge_cancelled_best_effort, args)
             logger.info(
                 build_scrape_log_event(
                     "SCRAPE_EXECUTOR_CANCELLED",
@@ -3366,37 +3317,35 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     crawl_mode="headed" if args.headed else "headless",
                 )
             )
-            db.close()
             return 0
         cj_id = args.crawl_job_id
-        cj = db.query(CrawlJob).filter(CrawlJob.id == cj_id).first()
-        if cj:
-            crawl_runtime.mark_started(
-                crawl_job_id=cj_id,
-                source_site="offertoday",
-                payload=(
-                    _build_runtime_request_payload(
-                        args,
-                        crawl_phase=crawl_phase,
-                        source_listing_crawl_job_id=None,
-                    )
-                    if crawl_phase == "listing"
-                    else {
-                        "phase": 2,
-                        "source_site": "offertoday",
-                    }
-                ),
-                metrics={
-                    "pages_processed": 0,
-                    "job_ids_collected": 0,
-                    "listings_staged": 0,
-                    "detail_pending": 0,
-                    "items_emitted": 0,
-                    "jobs_saved": 0,
-                    "search_families": search_families,
-                },
-            )
-            logger.info("Crawl job %s: running", cj_id)
+        await run_worker_io(
+            crawl_runtime.mark_started,
+            crawl_job_id=cj_id,
+            source_site="offertoday",
+            payload=(
+                _build_runtime_request_payload(
+                    args,
+                    crawl_phase=crawl_phase,
+                    source_listing_crawl_job_id=None,
+                )
+                if crawl_phase == "listing"
+                else {
+                    "phase": 2,
+                    "source_site": "offertoday",
+                }
+            ),
+            metrics={
+                "pages_processed": 0,
+                "job_ids_collected": 0,
+                "listings_staged": 0,
+                "detail_pending": 0,
+                "items_emitted": 0,
+                "jobs_saved": 0,
+                "search_families": search_families,
+            },
+        )
+        logger.info("Crawl job %s: running", cj_id)
     else:
         cj_id = str(uuid.uuid4())
 
@@ -3408,8 +3357,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
     search_family = ""
     listing_metrics: dict[str, Any] = {}
 
-    existing_count = db.query(Job).filter(Job.source_site == "offertoday").count()
-    logger.info("Existing OfferToday jobs in DB: %d", existing_count)
     logger.info(
         "OfferToday search space: tasks=%d families=%s max_pages_per_query=%d",
         len(listing_conditions),
@@ -3437,36 +3384,44 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 getattr(args, "manual_action_browser_profile_path", "") or None
             )
 
-        args.cancellation_token.raise_if_cancelled()
-        async with (
-            get_browser_worker_budget_coordinator().acquire_slot(
-                source_site="offertoday",
-                crawl_job_id=str(cj_id),
-                worker_index=1,
-                cancellation_token=args.cancellation_token,
-            ),
-            OfferTodayBrowserRuntime(
-                headed=args.headed,
-                auth_state_path=str(auth_state_path) if auth_state_path else None,
-                resume_strategy=args.resume_strategy,
-                browser_channel=reuse_browser_channel,
-                user_data_dir=reuse_browser_profile_path,
-                cancellation_token=args.cancellation_token,
-                lightweight_page_mode=bool(getattr(args, "lightweight_page_mode", False)),
-            ) as runtime,
-        ):
-            page = runtime._page
-            if page is None:
-                raise RuntimeError("OfferToday browser runtime did not create a page")
-
-            await _check_and_handle_waf_challenge(
-                page,
-                headed=args.headed,
-                crawl_job_id=cj_id,
-                db=db,
-                cancellation_token=args.cancellation_token,
-            )
-            logger.info("Warmup complete (url=%s)", page.url)
+        await run_worker_io(args.cancellation_token.raise_if_cancelled)
+        prepared = (
+            await _prepare_listing_phase(args, crawl_runtime, cj_id, listing_conditions)
+            if crawl_phase != "detail" else None
+        )
+        async with AsyncExitStack() as stack:
+            runtime = None
+            if crawl_phase != "listing" or (prepared is not None and prepared.pending):
+                await stack.enter_async_context(
+                    get_browser_worker_budget_coordinator().acquire_slot(
+                        source_site="offertoday",
+                        crawl_job_id=str(cj_id),
+                        worker_index=1,
+                        cancellation_token=args.cancellation_token,
+                    )
+                )
+                runtime = await stack.enter_async_context(
+                    OfferTodayBrowserRuntime(
+                        headed=args.headed,
+                        auth_state_path=str(auth_state_path) if auth_state_path else None,
+                        resume_strategy=args.resume_strategy,
+                        browser_channel=reuse_browser_channel,
+                        user_data_dir=reuse_browser_profile_path,
+                        cancellation_token=args.cancellation_token,
+                        lightweight_page_mode=bool(getattr(args, "lightweight_page_mode", False)),
+                    )
+                )
+                page = runtime._page
+                if page is None:
+                    raise RuntimeError("OfferToday browser runtime did not create a page")
+                await _check_and_handle_waf_challenge(
+                    page,
+                    headed=args.headed,
+                    crawl_job_id=cj_id,
+                    crawl_runtime=crawl_runtime if args.crawl_job_id else None,
+                    cancellation_token=args.cancellation_token,
+                )
+                logger.info("Warmup complete (url=%s)", page.url)
 
             listing_execution: ProductionListingPhaseResult | None = None
             if crawl_phase != "detail":
@@ -3475,6 +3430,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     browser_runtime=runtime,
                     crawl_runtime=crawl_runtime,
                     crawl_job_id=cj_id,
+                    prepared=prepared,
                 )
                 listing_result = listing_execution.listing_result
                 seen_ids.update(listing_result.ordered_job_ids)
@@ -3543,7 +3499,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 getattr(detail_load_result, "skipped_existing_rows", 0) or 0
             )
 
-            db.commit()
             logger.info(
                 "Listing done: %d pages, %d IDs found, %d staged, %d skipped existing",
                 page_count,
@@ -3608,7 +3563,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     return 1
 
         if args.crawl_job_id and crawl_phase == "listing":
-            crawl_runtime.mark_completed(
+            await run_worker_io(
+                crawl_runtime.mark_completed,
                 crawl_job_id=cj_id,
                 source_site="offertoday",
                 payload={
@@ -3684,7 +3640,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             logger.info("Crawl job %s: completed", cj_id)
 
     except CrawlCancellationRequested:
-        _acknowledge_cancelled_best_effort(args)
+        await run_worker_io(_acknowledge_cancelled_best_effort, args)
         logger.info(
             build_scrape_log_event(
                 "SCRAPE_EXECUTOR_CANCELLED",
@@ -3723,7 +3679,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 },
                 request_payload=request_payload,
             )
-            crawl_runtime.mark_manual_action_required(
+            await run_worker_io(
+                crawl_runtime.mark_manual_action_required,
                 crawl_job_id=cj_id,
                 source_site="offertoday",
                 request_payload=request_payload,
@@ -3751,7 +3708,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     blocked_url=exc.blocked_url,
                 )
             )
-            crawl_runtime.mark_manual_action_required(
+            await run_worker_io(
+                crawl_runtime.mark_manual_action_required,
                 crawl_job_id=cj_id,
                 source_site="offertoday",
                 request_payload=_build_runtime_request_payload(
@@ -3780,15 +3738,14 @@ async def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         if args.crawl_job_id:
-            crawl_runtime.mark_failed(
+            await run_worker_io(
+                crawl_runtime.mark_failed,
                 crawl_job_id=cj_id,
                 source_site="offertoday",
                 error_message=str(exc),
                 payload={"phase": 2 if crawl_phase == "detail" else 1},
             )
         return 1
-    finally:
-        db.close()
 
     logger.info(
         "Crawl done: pages=%d listings=%d ok=%d fail=%d",

@@ -10,10 +10,9 @@ from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import sessionmaker
 
 from app.api import jobs as jobs_api
-from app.database import Base, get_db
+from app.database import Base, build_application_session_factory, get_db
 from app.job_intelligence.source_attributes import SourceJobAttributes
 from app.models import Company, Job
 from app.models.source_job_attributes import (
@@ -109,7 +108,7 @@ def seed_catalog(db, *, repeats=10):
 
 @pytest.fixture()
 def catalog_context(catalog_engine, request):
-    db = sessionmaker(bind=catalog_engine, expire_on_commit=False)()
+    db = build_application_session_factory(catalog_engine, autoflush=True, expire_on_commit=False)()
     jobs = seed_catalog(db, repeats=getattr(request, "param", 10))
     app = FastAPI()
     app.include_router(jobs_api.router, prefix="/api")

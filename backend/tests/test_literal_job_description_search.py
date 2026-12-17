@@ -86,24 +86,25 @@ def literal_context(literal_engine, monkeypatch):
         db.close()
 
 
+# ADR 0006 includes title matches, even when the term is absent from the description.
 CASES = [
-    ("100%", {"Percent literal", "Percent boundary trap"}),
-    ("snake_case", {"Underscore literal"}),
+    ("100%", {"Percent literal", "Percent boundary trap", "Metadata snake_case 100%"}),
+    ("snake_case", {"Underscore literal", "Metadata snake_case 100%"}),
     (r"path\to", {"Backslash literal"}),
-    ("%", {"Percent literal", "Percent boundary trap", "Unicode literal"}),
-    ("_", {"Underscore literal", "Unicode literal", "Normalized punctuation"}),
+    ("%", {"Percent literal", "Percent boundary trap", "Unicode literal", "Metadata snake_case 100%"}),
+    ("_", {"Underscore literal", "Unicode literal", "Normalized punctuation", "Metadata snake_case 100%"}),
     ("\\", {"Backslash literal"}),
     ("資料_分析", {"Unicode literal"}),
     ("95%", {"Unicode literal"}),
-    ("=100%", {"Percent literal"}),
+    ("=100%", {"Percent literal", "Metadata snake_case 100%"}),
     ('"100% uptime"', {"Percent literal"}),
-    ("=snake_case", {"Underscore literal", "Underscore space"}),
-    ('"snake_case"', {"Underscore literal", "Underscore space"}),
+    ("=snake_case", {"Underscore literal", "Underscore space", "Metadata snake_case 100%"}),
+    ('"snake_case"', {"Underscore literal", "Underscore space", "Metadata snake_case 100%"}),
     ('"path\\to"', {"Backslash literal"}),
     ('"資料_分析"', {"Unicode literal", "Unicode decoy"}),
     ("=C++", {"Normalized punctuation"}),
     ("mixed-CASE", {"Normalized punctuation"}),
-    ("Python,snake_case", {"Underscore literal"}),
+    ("Python,snake_case", {"Underscore literal", "Metadata snake_case 100%"}),
     ("not-present%", set()),
 ]
 

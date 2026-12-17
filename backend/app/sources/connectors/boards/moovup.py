@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
+from weakref import WeakKeyDictionary
 
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     BaseSourceConnector,
@@ -18,7 +20,6 @@ from app.sources.connectors.base import (
     clean_text,
     detect_waf_or_block,
     html_to_text,
-    stable_slug_id,
 )
 
 MOOVUP_API_BASE = "https://api.moovup.com/v2"
@@ -196,6 +197,17 @@ def _format_moovup_employment(value: Any) -> str | None:
     return _EMPLOYMENT_DISPLAY.get(raw.lower(), raw)
 
 
+def _graphql_data(payload: Mapping[str, Any]) -> Mapping[str, Any]:
+    # GraphQL can report a failed resolver alongside HTTP 200 and partial
+    # data. Do not turn that into an empty final page or a successful detail.
+    if payload.get("errors"):
+        raise ValueError("Moovup GraphQL reported errors")
+    data = payload.get("data", payload)
+    if not isinstance(data, Mapping):
+        raise ValueError("Moovup GraphQL response is missing data")
+    return data
+
+
 def parse_moovup_search_payload(
     payload: Mapping[str, Any],
     *,
@@ -205,15 +217,10 @@ def parse_moovup_search_payload(
     classification_name: str | None = None,
 ) -> ListingPageResult:
     """Parse Moovup GraphQL job_search response into ListingPageResult."""
-    data = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
-    job_search = (
-        data.get("job_search")
-        if isinstance(data, Mapping) and isinstance(data.get("job_search"), Mapping)
-        else {}
-    )
-    items = job_search.get("result")
-    if not isinstance(items, list):
-        items = []
+    job_search = _graphql_data(payload).get("job_search")
+    if not isinstance(job_search, Mapping) or not isinstance(job_search.get("result"), list):
+        raise ValueError("Moovup GraphQL response is missing search results")
+    items = job_search["result"]
 
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
@@ -223,8 +230,8 @@ def parse_moovup_search_payload(
         title = clean_text(item.get("job_name"))
         if not title:
             continue
-        job_id = clean_text(item.get("_id")) or stable_slug_id("moovup", title)
-        if job_id in seen_ids:
+        job_id = clean_text(item.get("_id"))
+        if not job_id or job_id in seen_ids:
             continue
         seen_ids.add(job_id)
 
@@ -257,10 +264,13 @@ def parse_moovup_search_payload(
     raw_total = job_search.get("total")
     total_count = int(raw_total) if isinstance(raw_total, (int, float)) else None
     offset = max(0, (page - 1) * page_size)
+    if not cards and (items or (total_count is not None and total_count > offset)):
+        raise ValueError("Moovup returned no usable postings for a non-empty search page")
+    # Pagination advances by raw API slots, even when two cards have the same ID.
     if total_count is not None:
-        has_more = (offset + len(cards)) < total_count and bool(cards)
+        has_more = offset + len(items) < total_count and bool(cards)
     else:
-        has_more = len(cards) >= page_size
+        has_more = len(items) >= page_size
 
     return ListingPageResult(
         cards=cards,
@@ -278,19 +288,20 @@ def parse_moovup_detail_payload(
 ) -> JobDetailData:
     """Parse Moovup GraphQL get_jobs response into JobDetailData."""
     card = fallback_card or {}
-    data = payload.get("data") if isinstance(payload.get("data"), Mapping) else payload
-    jobs = data.get("get_jobs") if isinstance(data, Mapping) else None
-    item = (
-        jobs[0]
-        if isinstance(jobs, list) and jobs and isinstance(jobs[0], Mapping)
-        else (item_val if isinstance((item_val := data), Mapping) else {})
-    )
-
-    job_id = (
-        clean_text(item.get("_id"))
-        or clean_text(card.get("source_job_id"))
-        or stable_slug_id("moovup", source_url or item.get("job_name"))
-    )
+    data = _graphql_data(payload)
+    jobs = data.get("get_jobs", [data])
+    expected = str(card.get("source_job_id") or "").strip()
+    if not isinstance(jobs, list):
+        raise ValueError("Moovup GraphQL response is missing detail results")
+    matches = [
+        job for job in jobs
+        if isinstance(job, Mapping) and clean_text(job.get("_id"))
+        and (not expected or clean_text(job.get("_id")) == expected)
+    ]
+    if len(matches) != 1 or not clean_text(matches[0].get("job_name")):
+        raise ValueError("Moovup detail did not identify one matching posting")
+    item = matches[0]
+    job_id = str(item["_id"]).strip()
     resolved_url = (
         source_url
         or str(card.get("source_url") or "").strip()
@@ -359,7 +370,8 @@ class MoovupConnector(BaseSourceConnector):
     source_site = "moovup"
 
     def __init__(self, *, anonymous_token: str | None = None) -> None:
-        self._anonymous_token = anonymous_token
+        self._initial_token = anonymous_token
+        self._anonymous_tokens: WeakKeyDictionary[httpx.AsyncClient, str] = WeakKeyDictionary()
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -388,8 +400,9 @@ class MoovupConnector(BaseSourceConnector):
         *,
         force_refresh: bool = False,
     ) -> str:
-        if self._anonymous_token and not force_refresh:
-            return self._anonymous_token
+        cached = self._anonymous_tokens.get(client, self._initial_token)
+        if cached and not force_refresh:
+            return cached
         response = await client.post(
             MOOVUP_ANON_URL,
             json={},
@@ -406,7 +419,7 @@ class MoovupConnector(BaseSourceConnector):
         if blocked is not None:
             raise blocked
         response.raise_for_status()
-        payload = response.json()
+        payload = await run_worker_io(response.json)
         token = (
             str(payload.get("access_token") or payload.get("token") or "").strip()
             if isinstance(payload, Mapping)
@@ -414,7 +427,7 @@ class MoovupConnector(BaseSourceConnector):
         )
         if not token:
             raise RuntimeError("Moovup create-anonymous returned no access_token")
-        self._anonymous_token = token
+        self._anonymous_tokens[client] = token
         return token
 
     async def _post_graphql(
@@ -439,7 +452,7 @@ class MoovupConnector(BaseSourceConnector):
                 follow_redirects=True,
             )
             if response.status_code == 401 and attempt == 0:
-                self._anonymous_token = None
+                self._anonymous_tokens[client] = ""
                 continue
             blocked = detect_waf_or_block(
                 source_site=self.source_site,
@@ -451,7 +464,7 @@ class MoovupConnector(BaseSourceConnector):
             if blocked is not None:
                 raise blocked
             response.raise_for_status()
-            payload = response.json()
+            payload = await run_worker_io(response.json)
             if not isinstance(payload, Mapping):
                 raise RuntimeError("Moovup GraphQL returned non-mapping payload")
             return payload
@@ -492,7 +505,8 @@ class MoovupConnector(BaseSourceConnector):
             variables["term"] = search_term
 
         payload = await self._post_graphql(client, _MOOVUP_SEARCH_QUERY, variables)
-        return parse_moovup_search_payload(
+        return await run_worker_io(
+            parse_moovup_search_payload,
             payload,
             page=page_num,
             page_size=MOOVUP_PAGE_SIZE,
@@ -519,7 +533,8 @@ class MoovupConnector(BaseSourceConnector):
             _MOOVUP_DETAIL_QUERY,
             {"ids": [job_id]},
         )
-        return parse_moovup_detail_payload(
+        return await run_worker_io(
+            parse_moovup_detail_payload,
             payload,
             source_url=source_url or None,
             fallback_card=card,

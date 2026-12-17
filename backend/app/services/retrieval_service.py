@@ -23,6 +23,7 @@ from app.search.lexical_query import build_lexical_query
 from app.search.meilisearch_service import (
     MeilisearchSyncService,
     OnnxEmbeddingProvider,
+    SearchFilterTooBroad,
     _is_sqlite_session,
     get_meilisearch_service,
 )
@@ -151,14 +152,10 @@ class RetrievalService:
             )
 
         rows: list[tuple[Job, Company]] = []
-        if db_ids:
-            rows.extend(base_query.filter(Job.id.in_(list(dict.fromkeys(db_ids)))).all())
-        if raw_job_ids:
-            rows.extend(
-                base_query.filter(
-                    Job.job_id.in_(list(dict.fromkeys(raw_job_ids)))
-                ).all()
-            )
+        for column, values in ((Job.id, db_ids), (Job.job_id, raw_job_ids)):
+            unique = list(dict.fromkeys(values))
+            for start in range(0, len(unique), 1000):
+                rows.extend(base_query.filter(column.in_(unique[start : start + 1000])).all())
 
         by_db_id = {str(job.id): (job, company) for job, company in rows}
         by_job_id = {job.job_id: (job, company) for job, company in rows}
@@ -192,7 +189,9 @@ class RetrievalService:
             except CurrentTaxonomyReadError as exc:
                 raise HTTPException(status_code=422, detail=exc.context) from exc
             except MeilisearchError as exc:
-                if self._explicit_meilisearch_service is not None:
+                if self._explicit_meilisearch_service is not None and not isinstance(
+                    exc, SearchFilterTooBroad
+                ):
                     raise
                 logger.warning(
                     "Meilisearch facets failed; falling back to SQL facets: %s", exc
@@ -227,24 +226,25 @@ class RetrievalService:
                     if retrieval_mode in {"semantic", "hybrid"}
                     else None
                 )
-                use_fold_buffer = bool(
+                # Page 1 can borrow cards from page 2 after folding. Both must
+                # slice the same ordered, bounded input to avoid returning those
+                # cards twice. Larger pages stay page-local within the 100-hit cap.
+                fold_first_pair = bool(
                     fold_duplicates
                     and isinstance(meili, MeilisearchSyncService)
-                    and request.page == 1
-                    and request.page_size < 100
+                    and request.page <= 2
+                    and request.page_size <= 50
                 )
-                extra_hits = 12 if use_fold_buffer else 0
+                fetch_target = request.page_size * (2 if fold_first_pair else 1)
                 search_kwargs: dict[str, Any] = {
                     "retrieval_mode": retrieval_mode,
-                    "page": request.page,
-                    "page_size": request.page_size,
+                    "page": 1 if fold_first_pair else request.page,
+                    "page_size": fetch_target,
                     "include_facets": include_facets,
                     "query_vector": query_vector,
                 }
                 if sort_by != "relevance":
                     search_kwargs["sort_by"] = sort_by
-                if extra_hits > 0:
-                    search_kwargs["extra_hits"] = extra_hits
 
                 search_result = meili.search_scope(
                     self.db,
@@ -254,14 +254,9 @@ class RetrievalService:
                 hydrated_rows = self._hydrate_jobs_in_order(
                     search_result.hits, for_export=False
                 )
-                fetch_target = (
-                    min(request.page_size + extra_hits, 100)
-                    if extra_hits > 0
-                    else request.page_size
-                )
                 total = search_result.total
                 if (
-                    request.page == 1
+                    (request.page == 1 or fold_first_pair)
                     and len(search_result.hits) < fetch_target
                     and len(hydrated_rows) < len(search_result.hits)
                 ):
@@ -296,18 +291,20 @@ class RetrievalService:
                     result_limit=RANKED_RESULT_LIMIT if is_ranked else None,
                     ranked_candidate_count=ranked_candidate_count if is_ranked else None,
                     fold_duplicates=fold_duplicates,
+                    fold_first_pair=fold_first_pair,
                 )
             except CurrentTaxonomyReadError as exc:
                 raise HTTPException(status_code=422, detail=exc.context) from exc
             except MeilisearchError as exc:
-                if self._explicit_meilisearch_service is not None:
+                if self._explicit_meilisearch_service is not None and not isinstance(
+                    exc, SearchFilterTooBroad
+                ):
                     raise
                 logger.warning(
                     "Meilisearch search failed; falling back to SQL search: %s", exc
                 )
 
-        # Graceful SQL fallback ONLY when Meilisearch is disconnected/unconfigured
-        # (e.g. isolated SQLite unit tests).
+        # SQL also handles broad substring filters that exceed index query limits.
         if retrieval_mode == "lexical" or not query_text:
             query = build_lexical_query(self.db, request.scope)
             response_kwargs: dict[str, Any] = {
@@ -403,7 +400,9 @@ class RetrievalService:
             except CurrentTaxonomyReadError as exc:
                 raise HTTPException(status_code=422, detail=exc.context) from exc
             except MeilisearchError as exc:
-                if self._explicit_meilisearch_service is not None:
+                if self._explicit_meilisearch_service is not None and not isinstance(
+                    exc, SearchFilterTooBroad
+                ):
                     raise
                 logger.warning(
                     "Meilisearch CSV export failed; falling back to SQL export: %s",

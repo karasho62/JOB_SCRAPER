@@ -155,7 +155,7 @@ async def test_browser_runner_reuses_single_cdp_work_page_and_closes_only_if_oth
 
     monkeypatch.setattr(
         "app.sources.connectors.browser_runner.get_live_browser_registry",
-        lambda: SimpleNamespace(get=lambda _p: SimpleNamespace(debug_port=56663)),
+        lambda: SimpleNamespace(get=lambda _p: SimpleNamespace(debug_port=56663, status="live")),
     )
     monkeypatch.setattr(
         "app.sources.connectors.browser_runner.resolve_manual_action_cdp_connect_host",
@@ -364,6 +364,12 @@ def test_generic_flow_closed_verification_browser_on_resume_stays_manual_action(
             )
         )
     assert detail_exc.value.classification == "waf_challenge"
+    with issue356_session_factory() as db:
+        row = db.query(CrawlJobListing).filter_by(source_job_id="RW-999").one()
+        assert row.detail_status == "manual_action_required"
+        assert row.detail_attempts == 0
+        assert row.detail_completed_at is None
+        assert row.detail_error_message is None
 
 
 def test_generic_flow_404_410_resilience_and_deduped_listings_staged(

@@ -207,6 +207,7 @@ def test_enrich_job_atomically_persists_the_unified_result(
     db.refresh(job)
     assert failed["status"] == "error"
     assert "missing required sections: related_jobs" in failed["error"]
+    assert "This must never be persisted" not in failed["error"]
     assert job.ai_enriched_at.replace(tzinfo=None) == prior_enriched_at.replace(
         tzinfo=None
     )

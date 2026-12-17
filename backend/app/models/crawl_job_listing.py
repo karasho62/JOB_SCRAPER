@@ -29,9 +29,16 @@ class CrawlJobListing(Base):
             "created_at",
         ),
         Index(
-            "ix_crawl_job_listings_job_status",
+            "ix_crawl_job_listings_job_source_rank",
+            "crawl_job_id",
+            "source_site",
+            "listing_rank",
+        ),
+        Index(
+            "ix_crawl_job_listings_job_status_source",
             "crawl_job_id",
             "detail_status",
+            "source_site",
         ),
         Index(
             "ix_crawl_job_listings_source_job_created",

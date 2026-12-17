@@ -24,7 +24,7 @@ AUTHORITATIVE_SOURCE_WRITERS = {
     ),
     (
         "scripts/ctgoodjobs_standalone_crawl.py",
-        "_persist_ctgoodjobs_job",
+        "_persist_ctgoodjobs_job_sync",
         "project_source_attributes",
     ),
     (
@@ -77,7 +77,7 @@ def test_standalone_source_writers_project_between_job_upsert_and_commit():
         ),
         (
             BACKEND_ROOT / "scripts" / "ctgoodjobs_standalone_crawl.py",
-            "_persist_ctgoodjobs_job",
+            "_persist_ctgoodjobs_job_sync",
         ),
     )
 

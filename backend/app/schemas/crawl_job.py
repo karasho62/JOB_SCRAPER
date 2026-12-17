@@ -76,6 +76,7 @@ class CrawlTaskListItemSchema(BaseModel):
 
     crawl_job_id: str
     persisted_status: str
+    latest_event_sequence: int | None = Field(default=None, ge=0)
     status: str
     source_site: str
     crawl_mode: str | None = None

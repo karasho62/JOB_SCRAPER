@@ -9,6 +9,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -16,12 +17,12 @@ from app.sources.connectors.base import (
     ListingCard,
     ListingPageResult,
     clean_text,
-    extract_json_ld_job_postings,
     extract_main_description,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 CPJOBS_BASE_URL = "https://www.cpjobs.com"
 
@@ -225,10 +226,13 @@ def parse_cpjobs_detail_html(
     )
     fallback_title = clean_text(card.get("title")) or ""
 
-    postings = extract_json_ld_job_postings(raw_html)
-    if postings:
+    posting = select_detail_posting(
+        raw_html, card=card, source_url=source_url,
+        url_pattern=_CPJOBS_ID_SUFFIX_RE,
+    )
+    if posting:
         detail = parse_json_ld_to_detail(
-            postings[0],
+            posting,
             fallback_id=fallback_id,
             fallback_url=source_url,
             fallback_title=fallback_title,
@@ -329,7 +333,8 @@ class CPJobsConnector(BaseSourceConnector):
         page_num = max(1, int(page))
         params = {"page": page_num} if page_num > 1 else None
         raw_html, _final_url = await self.get_html(client, url, params=params)
-        return parse_cpjobs_listing_html(
+        return await run_worker_io(
+            parse_cpjobs_listing_html,
             raw_html,
             base_url=CPJOBS_BASE_URL,
             page=page_num,
@@ -351,7 +356,8 @@ class CPJobsConnector(BaseSourceConnector):
         if not source_url:
             raise ValueError("cpjobs card is missing source_url")
         raw_html, final_url = await self.get_html(client, source_url)
-        return parse_cpjobs_detail_html(
+        return await run_worker_io(
+            parse_cpjobs_detail_html,
             raw_html,
             source_url=final_url or source_url,
             fallback_card=card,

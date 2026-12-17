@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import random
 from collections.abc import Callable
 from typing import Any
 
+from app.utils.async_work import run_sync_step
 from app.services.crawl_cancellation_token import resolve_cancellation_token
-from app.services.scraper_pacing_settings_service import ResolvedDetailPacing
+from app.services.scraper_pacing_settings_service import (
+    ResolvedDetailPacing, ScraperPacingSettingsService, clamp_worker_concurrency,
+)
 
 
 class DetailPacingController:
@@ -28,7 +32,7 @@ class DetailPacingController:
         self.uniform = uniform
 
     async def before_attempt(self) -> int:
-        self.cancellation_token.raise_if_cancelled()
+        await run_sync_step(self.cancellation_token.raise_if_cancelled)
         if self.attempt_count > 0:
             if self.attempt_count % self.config.burst_size == 0:
                 delay = self.config.burst_pause_seconds
@@ -39,7 +43,7 @@ class DetailPacingController:
                 )
             if delay > 0:
                 await self.cancellation_token.sleep(delay)
-        self.cancellation_token.raise_if_cancelled()
+        await run_sync_step(self.cancellation_token.raise_if_cancelled)
         self.attempt_count += 1
         result = self.persist_attempt_count(self.attempt_count)
         if inspect.isawaitable(result):
@@ -80,9 +84,10 @@ def build_detail_pacing_controller(
         finally:
             db.close()
 
-    def persist(value: int) -> None:
+    async def persist(value: int) -> None:
         if crawl_job_id:
-            crawl_runtime.merge_metrics(
+            await run_sync_step(
+                crawl_runtime.merge_metrics,
                 crawl_job_id=crawl_job_id,
                 metrics_patch={"detail_attempt_count": value},
             )
@@ -93,6 +98,38 @@ def build_detail_pacing_controller(
         cancellation_owner=cancellation_owner,
         persist_attempt_count=persist,
     )
+
+
+def resolve_listing_worker_settings(
+    source_site: str,
+    *,
+    pacing_payload: dict[str, Any] | None,
+    concurrency: int | None,
+    crawl_job_id,
+    session_factory=None,
+) -> tuple[dict[str, Any] | None, int]:
+    """Keep frozen settings authoritative and fill missing legacy fields once."""
+    pacing = dict(pacing_payload) if isinstance(pacing_payload, dict) else None
+    if crawl_job_id and (pacing is None or concurrency is None):
+        if session_factory is None:
+            from app.database import SessionLocal
+
+            session_factory = SessionLocal
+        try:
+            db = session_factory()
+            try:
+                resolved = ScraperPacingSettingsService(db).resolve_listing(source_site)
+            finally:
+                db.close()
+            if pacing is None:
+                pacing = resolved.to_payload()
+            if concurrency is None:
+                concurrency = resolved.concurrency
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "Unable to load legacy listing settings for %s", source_site, exc_info=True,
+            )
+    return pacing, clamp_worker_concurrency(concurrency, default=1)
 
 
 def build_listing_pacing_controller(
@@ -113,10 +150,6 @@ def build_listing_pacing_controller(
             session_factory = SessionLocal
         db = session_factory()
         try:
-            from app.services.scraper_pacing_settings_service import (
-                ScraperPacingSettingsService,
-            )
-
             config = ScraperPacingSettingsService(db).resolve(
                 source_site,
                 phase="listing",

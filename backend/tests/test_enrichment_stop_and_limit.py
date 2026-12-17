@@ -280,6 +280,145 @@ def test_request_stop_is_cooperative_first_then_force_stops_and_settles_terminal
         ]
 
 
+@pytest.mark.parametrize("outcome", ["unreachable", "rejected", "accepted", "already_stopped", "now_stopped"])
+def test_force_stop_waits_for_confirmed_exit_without_holding_a_connection(sqlite_factory, outcome):
+    with sqlite_factory() as db:
+        run = _seed_run(db, _seed_jobs(db, 2), status="stopping",
+                        item_statuses=["running", "pending"], prefect_flow_run_id="flow")
+        key = run.id
+        connections = []
+
+        class Prefect:
+            cancelled = False
+
+            def get_flow_run_state_type(self, flow_id):
+                connections.append(db.in_transaction())
+                if outcome == "unreachable":
+                    raise TimeoutError
+                if outcome == "already_stopped" or (self.cancelled and outcome == "now_stopped"):
+                    return "CANCELLED"
+                return "RUNNING"
+
+            def cancel_flow_run(self, flow_id, *, message):
+                connections.append(db.in_transaction())
+                self.cancelled = True
+                if outcome == "unreachable":
+                    raise TimeoutError
+                return outcome == "accepted"
+
+        prefect = Prefect()
+        service = EnrichmentRunService(db, prefect_orchestrator=prefect)
+        result = service.request_stop(key)
+        db.commit()
+        assert connections and not any(connections)
+        assert prefect.cancelled == (outcome != "already_stopped")
+        if outcome in ("already_stopped", "now_stopped"):
+            assert result.status == "cancelled" and result.cancelled_items == 2
+        else:
+            assert result.status == "stopping"
+            assert [item.status for item in service.list_run_items(key)] == ["running", "pending"]
+            assert service.get_active_run().id == key
+            if outcome != "accepted":
+                assert "unconfirmed" in result.error_message.lower()
+
+
+@pytest.mark.parametrize("trigger", ["running", "stopping", "force", "slot"])
+def test_late_prefect_reply_cannot_stop_a_replacement_run(sqlite_factory, trigger):
+    with sqlite_factory() as db:
+        status = "running" if trigger == "running" else "stopping"
+        key = _seed_run(db, _seed_jobs(db, 1), status=status,
+                        item_statuses=["running"], prefect_flow_run_id="flow-1").id
+        connections = []
+
+        def replace():
+            with sqlite_factory.begin() as other:
+                other.get(EnrichmentRun, key).prefect_flow_run_id = "flow-2"
+
+        class Prefect:
+            cancelled = False
+
+            def get_flow_run_state_type(self, flow_id):
+                connections.append(db.in_transaction())
+                if trigger == "force":
+                    return "CANCELLED" if self.cancelled else "RUNNING"
+                replace()
+                return "FAILED"
+
+            def cancel_flow_run(self, flow_id, *, message):
+                connections.append(db.in_transaction())
+                self.cancelled = True
+                replace()
+                return False
+
+        service = EnrichmentRunService(db, prefect_orchestrator=Prefect())
+        if trigger == "slot":
+            with pytest.raises(ActiveEnrichmentRunError):
+                service._require_active_slot()
+        else:
+            service.request_stop(key)
+        db.commit()
+        assert connections and not any(connections)
+        run = service.get_run(key)
+        assert run.status == status and run.prefect_flow_run_id == "flow-2"
+        assert service.list_run_items(key)[0].status == "running"
+
+
+@pytest.mark.parametrize("transaction", ["implicit", "flushed", "explicit"])
+def test_terminal_reconciliation_keeps_caller_transactions_intact(sqlite_factory, transaction):
+    with sqlite_factory() as db:
+        key = _seed_run(db, _seed_jobs(db, 1), status="stopping",
+                        item_statuses=["running"], prefect_flow_run_id="flow").id
+        db.commit()
+        if transaction == "explicit":
+            db.begin()
+        run = db.get(EnrichmentRun, key)
+        if transaction == "flushed":
+            run.error_message = "private write"
+            db.flush()
+        connections = []
+
+        class Prefect:
+            def get_flow_run_state_type(self, flow_id):
+                connections.append(db.in_transaction())
+                return "FAILED"
+
+        service = EnrichmentRunService(db, prefect_orchestrator=Prefect())
+        assert service.reconcile_terminal_stopping_runs() == int(transaction == "implicit")
+        assert connections == ([False] if transaction == "implicit" else [])
+        if transaction != "implicit":
+            assert db.in_transaction()
+            db.rollback()
+            assert run.status == "stopping" and run.error_message is None
+
+
+def test_worker_cannot_claim_a_cancelled_run_from_identity_map(sqlite_factory):
+    with sqlite_factory() as db:
+        run = _seed_run(db, _seed_jobs(db, 1), status="pending")
+        key = run.id
+        assert run.status == "pending"
+        with sqlite_factory.begin() as other:
+            other.get(EnrichmentRun, key).status = "cancelled"
+        assert EnrichmentRunService(db).claim_run(key) is None
+        assert run.status == "cancelled"
+
+
+def test_cancel_uses_bulk_transition_and_preserves_settled_items(sqlite_factory, monkeypatch):
+    with sqlite_factory() as db:
+        run = _seed_run(db, _seed_jobs(db, 6), status="stopping", prefect_flow_run_id="flow",
+                        item_statuses=["completed", "failed", "excluded", "running", "pending", "cancelled"])
+        service = EnrichmentRunService(db, prefect_orchestrator=FakePrefectOrchestrator(states={"flow": "FAILED"}))
+        items = service.list_run_items(run.id)
+        started = items[3].started_at
+        monkeypatch.setattr(service, "list_run_items", lambda *_: pytest.fail("loaded the entire run"))
+        result = service.request_stop(run.id)
+        assert result.status == "cancelled"
+        assert (result.completed_items, result.failed_items, result.excluded_items, result.cancelled_items) == (1, 1, 1, 3)
+        assert [item.status for item in items] == ["completed", "failed", "excluded"] + ["cancelled"] * 3
+        assert items[3].started_at == started
+        assert items[4].started_at == items[4].completed_at == result.completed_at
+        assert items[5].error_message is None
+
+
 def test_request_stop_on_submitted_batch_run_cancels_immediately(sqlite_factory):
     with sqlite_factory() as db:
         jobs = _seed_jobs(db, count=2)
@@ -514,3 +653,83 @@ def test_batch_preflight_matches_single_job_inspect(sqlite_factory):
         for job in jobs:
             single = evidence.inspect(job)
             assert batch[job.id] == (single.supported, single.reason)
+
+
+@pytest.mark.asyncio
+async def test_job_claim_is_not_committed_before_runtime_settings_are_available(
+    sqlite_factory, monkeypatch
+):
+    with sqlite_factory() as db:
+        key = _seed_run(db, _seed_jobs(db, 1), status="pending").id
+        service = EnrichmentRunService(db)
+
+        def unavailable():
+            raise RuntimeError("cannot read job settings")
+
+        monkeypatch.setattr(service, "_resolve_run_concurrency", unavailable)
+        with pytest.raises(RuntimeError, match="cannot read job settings"):
+            await service.execute_run(key)
+        assert not db.in_transaction()
+    with sqlite_factory() as db:
+        run = db.get(EnrichmentRun, key)
+        assert run.status == "pending" and run.started_at is None
+        assert EnrichmentRunService(db).claim_run(key) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fatal", [True, False])
+async def test_provider_exception_does_not_persist_body_and_429_still_throttles(
+    sqlite_factory, monkeypatch, fatal
+):
+    from app.services.enrichment_run_service import AdaptiveConcurrencyController
+
+    class Provider:
+        async def enrich_job_id(self, _job_id):
+            error = RuntimeError("429 rate limit for private-test-job with private-api-key")
+            error.abort_run = fatal
+            raise error
+
+    throttles = []
+    monkeypatch.setattr(
+        AdaptiveConcurrencyController, "record_transient_failure",
+        lambda _self: throttles.append(True),
+    )
+    with sqlite_factory() as db:
+        key = _seed_run(db, _seed_jobs(db, 1), status="pending").id
+        service = EnrichmentRunService(db)
+        if fatal:
+            with pytest.raises(RuntimeError):
+                await service.execute_run(key, Provider())
+        else:
+            await service.execute_run(key, Provider())
+            assert throttles == [True]
+    with sqlite_factory() as db:
+        run = db.get(EnrichmentRun, key)
+        assert run.failed_items == 1
+        item = db.query(EnrichmentRunItem).filter_by(run_id=key).one()
+        assert "RuntimeError" in item.error_message
+        assert "private" not in f"{run.error_message} {item.error_message}"
+
+
+@pytest.mark.asyncio
+async def test_job_format_error_never_reintroduces_model_response_outside_output(
+    sqlite_factory, caplog, monkeypatch
+):
+    from app.ai.llm_client import LLMResponseFormatError
+    from app.services.ai_enrichment_service import AIEnrichmentService
+
+    def malformed(*_args):
+        raise LLMResponseFormatError(
+            provider_name="fixture", extracted_text="echoed-private-value",
+            raw_response='{"response":{"output":[],"instructions":"echoed-private-value"},'
+                         '"metadata":{"request":"echoed-private-value"}}',
+        )
+
+    with sqlite_factory() as db:
+        job = _seed_jobs(db, 1)[0]
+        db.commit()
+        service = AIEnrichmentService()
+        monkeypatch.setattr(service, "_prepare_job", malformed)
+        result = await service.enrich_job(job, db)
+    assert result["status"] == "error" and "body_sha256=" in result["error"]
+    assert "echoed-private-value" not in caplog.text + result["error"]

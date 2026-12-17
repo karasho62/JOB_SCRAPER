@@ -21,6 +21,7 @@ from app.config import DEFAULT_RUNTIME_DIR, settings
 from app.manual_actions.live_browser_registry import (
     LiveBrowserRegistry,
     get_live_browser_registry,
+    is_live_browser_session,
     normalize_browser_profile_path,
 )
 from app.scraper.manual_action import resolve_manual_action_cdp_connect_host
@@ -113,11 +114,20 @@ def resolve_linkedin_social_browser_profile_path() -> str | None:
                 / LINKEDIN_SOCIAL_PROFILE_DIR_NAME
             )
 
-    jobs_profile = resolve_linkedin_browser_profile_path()
-    if jobs_profile and normalize_browser_profile_path(str(candidate)) == normalize_browser_profile_path(
-        jobs_profile
-    ):
+    if candidate.name != LINKEDIN_SOCIAL_PROFILE_DIR_NAME:
+        if not candidate.name:
+            return None
         candidate = candidate.with_name(LINKEDIN_SOCIAL_PROFILE_DIR_NAME)
+    if ".." in candidate.parts:
+        return None
+    # A symlink or a custom Jobs profile must not alias the authenticated one.
+    for other in (
+        resolve_linkedin_browser_profile_path(),
+        settings.jobsdb_headed_browser_user_data_dir,
+        settings.offertoday_headed_browser_user_data_dir,
+    ):
+        if other and candidate.expanduser().resolve() == Path(other).expanduser().resolve():
+            return None
     return str(candidate)
 
 
@@ -233,16 +243,27 @@ def find_linkedin_social_live_session(
 ):
     """Locate the isolated LinkedIn Social browser session across container/host path aliases."""
     resolved = profile_path or resolve_linkedin_social_browser_profile_path()
-    if resolved:
-        exact = registry.get(resolved)
-        if exact is not None:
-            return exact
+    if not resolved or _profile_basename(resolved) != LINKEDIN_SOCIAL_PROFILE_DIR_NAME:
+        return None
+    exact = registry.get(resolved)
+    if exact is not None:
+        return exact
 
+    def mounted_suffix(path: str) -> tuple[str, ...] | None:
+        parts = PureWindowsPath(normalize_browser_profile_path(path)).parts
+        if ".." in parts:
+            return None
+        for marker in (".host_browser_profiles", "runtime"):
+            if marker in parts:
+                return parts[parts.index(marker):]
+        return None
+
+    suffix = mounted_suffix(resolved)
+    if not suffix:
+        return None
     candidates = [
-        session
-        for session in registry.list_sessions()
-        if _profile_basename(session.browser_profile_path)
-        == LINKEDIN_SOCIAL_PROFILE_DIR_NAME
+        session for session in registry.list_sessions()
+        if mounted_suffix(session.browser_profile_path) == suffix
     ]
     if not candidates:
         return None
@@ -282,8 +303,7 @@ def probe_linkedin_social_browser_status(
 
     active_registry = registry or get_live_browser_registry()
     session = find_linkedin_social_live_session(active_registry, resolved_profile)
-    debug_port = int(getattr(session, "debug_port", 0) or 0) if session is not None else 0
-    if session is None or debug_port <= 0:
+    if not is_live_browser_session(session):
         return LinkedInSocialSessionStatus(
             status="browser_closed",
             available=False,
@@ -296,6 +316,7 @@ def probe_linkedin_social_browser_status(
             message="Isolated LinkedIn Social browser is not open. Launch it to sign in before capturing.",
         )
 
+    debug_port = session.debug_port
     raw_host = cdp_host or settings.manual_action_cdp_host or settings.manual_action_helper_host
     connect_host = resolve_manual_action_cdp_connect_host(raw_host)
     fetcher = cdp_json_fetcher or (lambda url: _fetch_cdp_json(url, timeout_s=timeout_s))

@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from app.crawl_cancellation import expected_flow_owner
 from app.crawl_phases import resolve_crawl_phase
 from app.database import SessionLocal
 from app.models.crawl_dispatch_plan import (
@@ -12,6 +13,7 @@ from app.models.crawl_dispatch_plan import (
     CrawlDispatchPlanTargetRow,
 )
 from app.models.crawl_job_listing import CrawlJobListing
+from app.repositories.crawl_job_execution_repository import latest_execution_generation
 from app.repositories.crawl_job_repository import CrawlJobRepository
 from app.utils.time import utc_now
 
@@ -46,10 +48,18 @@ class CrawlJobCancellationService:
             )
             if crawl_job is None:
                 return False
+            owner = expected_flow_owner(crawl_job.id)
+            if owner and owner != crawl_job.prefect_flow_run_id:
+                return False
             if crawl_job.status == "cancelled":
                 return True
             if crawl_job.status != "cancelling":
                 return False
+
+            if execution_generation:
+                latest = db.scalar(latest_execution_generation(crawl_job.id))
+                if latest is None or str(latest) != str(execution_generation):
+                    return False
 
             timestamp = utc_now()
             recovered_records = self.release_running_detail_rows(
@@ -103,10 +113,10 @@ class CrawlJobCancellationService:
                 )
 
                 get_browser_worker_budget_coordinator().release_all_for_crawl_job_sync(
-                    str(crawl_job.id)
+                    payload["crawl_job_id"]
                 )
             except Exception:  # noqa: BLE001
-                pass
+                logger.warning("Unable to release browser slots for cancelled job %s", crawl_job_id, exc_info=True)
             return True
         except Exception:
             db.rollback()

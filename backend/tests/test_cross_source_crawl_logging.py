@@ -136,6 +136,10 @@ class _FakeRuntime:
 
 
 class _OneTargetRuntime(_FakeRuntime):
+    @staticmethod
+    def session_factory():
+        return _FakeDb()
+
     def __init__(self, *, source_site: str) -> None:
         super().__init__()
         listing_payload = {
@@ -163,6 +167,7 @@ class _OneTargetRuntime(_FakeRuntime):
             }
         ]
         self.detail_transitions: list[str] = []
+        self.published_identities = []
 
     def load_detail_targets(self, **_kwargs):
         return self.targets
@@ -170,7 +175,8 @@ class _OneTargetRuntime(_FakeRuntime):
     def mark_detail_running(self, **_kwargs):
         self.detail_transitions.append("running")
 
-    def mark_detail_completed(self, **_kwargs):
+    def transition_detail_completed(self, _db, **_kwargs):
+        self.published_identities.append(_kwargs["published_identity"])
         self.detail_transitions.append("completed")
 
     def mark_detail_failed(self, **_kwargs):
@@ -771,7 +777,7 @@ async def test_jobsdb_every_detail_target_has_start_result_and_done(
 
     class FakeJobRepository:
         def upsert_source_job(self, *_args, **_kwargs):
-            return SimpleNamespace(id="published-1"), "created"
+            return SimpleNamespace(id="published-1", source_site="jobsdb", source_job_id="job-1"), "created"
 
     monkeypatch.setattr(jobsdb_crawl, "SessionLocal", _FakeDb)
     monkeypatch.setattr(jobsdb_crawl, "_detail_scraper_context", fake_detail_context)
@@ -802,6 +808,7 @@ async def test_jobsdb_every_detail_target_has_start_result_and_done(
 
     messages = _messages(caplog)
     assert result["completed"] == 1
+    assert runtime.published_identities == [("jobsdb", "job-1")]
     assert projection_calls == [
         (
             "published-1",
@@ -918,6 +925,7 @@ async def test_ctgoodjobs_every_detail_target_has_start_result_and_done(
     )
 
     async def fake_persist(**_kwargs):
+        _kwargs["publication"].complete(None, "published-1")
         return "published-1"
 
     monkeypatch.setattr(
@@ -1002,7 +1010,16 @@ async def test_ctgoodjobs_persist_uses_current_projection_contract(monkeypatch) 
     assert projection_calls == [("published-1", canonical)]
 
 
-def test_job_location_uses_unbounded_text_storage() -> None:
+@pytest.fixture
+def location_engine():
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def test_job_location_uses_unbounded_text_storage(location_engine) -> None:
     assert isinstance(Job.__table__.c.location.type, Text)
 
     metadata = MetaData()
@@ -1011,27 +1028,25 @@ def test_job_location_uses_unbounded_text_storage() -> None:
         metadata,
         Column("location", Job.__table__.c.location.type, nullable=True),
     )
-    engine = create_engine("sqlite:///:memory:")
-    metadata.create_all(engine)
+    metadata.create_all(location_engine)
     location = "Hong Kong multi-location evidence; " * 20
     assert len(location) > 255
-    with engine.begin() as connection:
+    with location_engine.begin() as connection:
         connection.execute(table.insert().values(location=location))
         persisted = connection.execute(table.select()).scalar_one()
 
     assert persisted == location
 
 
-def test_ctgoodjobs_rejects_location_exceeding_deployed_column_limit() -> None:
+def test_ctgoodjobs_rejects_location_exceeding_deployed_column_limit(location_engine) -> None:
     metadata = MetaData()
     Table(
         "jobs",
         metadata,
         Column("location", String(255), nullable=True),
     )
-    engine = create_engine("sqlite:///:memory:")
-    metadata.create_all(engine)
-    db = SimpleNamespace(get_bind=lambda: engine)
+    metadata.create_all(location_engine)
+    db = SimpleNamespace(get_bind=lambda: location_engine)
     location = "Hong Kong multi-location evidence; " * 20
 
     with pytest.raises(InvalidIngestPayloadError) as exc_info:
@@ -1047,16 +1062,15 @@ def test_ctgoodjobs_rejects_location_exceeding_deployed_column_limit() -> None:
     assert location not in str(exc_info.value)
 
 
-def test_ctgoodjobs_accepts_long_location_when_deployed_column_is_text() -> None:
+def test_ctgoodjobs_accepts_long_location_when_deployed_column_is_text(location_engine) -> None:
     metadata = MetaData()
     Table(
         "jobs",
         metadata,
         Column("location", Text, nullable=True),
     )
-    engine = create_engine("sqlite:///:memory:")
-    metadata.create_all(engine)
-    db = SimpleNamespace(get_bind=lambda: engine)
+    metadata.create_all(location_engine)
+    db = SimpleNamespace(get_bind=lambda: location_engine)
 
     ctgoodjobs_crawl._validate_ctgoodjobs_storage_contract(
         db,
@@ -1102,6 +1116,7 @@ async def test_ctgoodjobs_storage_contract_rejection_continues_later_target(
                 "Persistence value exceeds deployed storage contract: "
                 "field=location limit=255 value_length=300",
             )
+        _kwargs["publication"].complete(None, "published-2")
         return "published-2"
 
     monkeypatch.setattr(ctgoodjobs_crawl, "_persist_ctgoodjobs_job", persist_sequence)
@@ -1533,6 +1548,7 @@ async def test_ctgoodjobs_success_resets_content_anomaly_guard(monkeypatch) -> N
                 "missing_company_identity",
                 "Missing source company id and company name for source_site=ctgoodjobs",
             )
+        _kwargs["publication"].complete(None, "published-2")
         return "published-2"
 
     monkeypatch.setattr(ctgoodjobs_crawl, "_persist_ctgoodjobs_job", persist_sequence)
@@ -1583,6 +1599,7 @@ async def test_ctgoodjobs_terminal_unavailable_continues_to_next_target(
     )
 
     async def fake_persist(**_kwargs):
+        _kwargs["publication"].complete(None, "published-2")
         return "published-2"
 
     monkeypatch.setattr(ctgoodjobs_crawl, "_persist_ctgoodjobs_job", fake_persist)

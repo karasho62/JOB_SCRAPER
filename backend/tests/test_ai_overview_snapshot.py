@@ -9,10 +9,9 @@ import pytest
 from sqlalchemy import create_engine, event, inspect, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import InvalidRequestError
-from sqlalchemy.orm import sessionmaker
 
 from app.api import ai as ai_api
-from app.database import Base, get_db
+from app.database import Base, build_application_session_factory, get_db
 from app.models import EnrichmentRun, EnrichmentRunItem
 from app.services.enrichment_run_service import EnrichmentRunService
 from tests.db_test_helpers import bootstrap_database
@@ -30,7 +29,7 @@ def overview_database():
     engine = create_engine(database_url)
     bootstrap_database(db_engine=engine)
     try:
-        yield sessionmaker(bind=engine, expire_on_commit=False)
+        yield build_application_session_factory(engine, autoflush=True, expire_on_commit=False)
     finally:
         Base.metadata.drop_all(engine)
         engine.dispose()

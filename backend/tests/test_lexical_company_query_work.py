@@ -128,12 +128,15 @@ def original_query(db, search_scope):
 
 class OriginalFacets(JobSearchFacets):
     def build(self, search_scope):
-        # Keep the original three independent aggregate reads as this oracle;
+        # Use six independent aggregate reads as the reference for the shared CTE.
         # inheriting the optimized build would make parity checks tautological.
         return JobSearchFacetsSchema(
             sources=self._source_options(search_scope),
             employment_types=self._employment_type_options(search_scope),
             source_classifications=self._source_classification_options(search_scope),
+            countries=self._country_options(search_scope),
+            company_industries=self._company_industry_options(search_scope),
+            employer_kinds=self._employer_kind_options(search_scope),
         )
 
     def _candidate_job_ids(self, search_scope, *, without_fields):
@@ -161,7 +164,7 @@ def capture_sql(db):
         event.remove(db.bind, "before_cursor_execute", capture)
 
 
-def test_facets_never_join_or_materialize_companies(lexical_context):
+def test_facets_share_one_scalar_employer_join_without_materializing_companies(lexical_context):
     db, client = lexical_context
     loaded = []
 
@@ -182,8 +185,10 @@ def test_facets_never_join_or_materialize_companies(lexical_context):
         event.remove(db, "loaded_as_persistent", load)
     assert result.status_code == 200, result.text
     candidate_reads = [sql for sql in statements if " AS job_id" in sql]
-    assert len(candidate_reads) == 3
-    assert all("companies" not in sql for sql in candidate_reads)
+    assert len(candidate_reads) == 1
+    assert candidate_reads[0].count("JOIN companies") == 1
+    assert "companies.ai_description" not in candidate_reads[0]
+    assert "companies.website" not in candidate_reads[0]
     assert Company not in loaded
 
 
@@ -224,9 +229,9 @@ def test_filtered_facets_share_description_and_keep_distinct_job_counts(
         option.id: option.count for option in actual.source_classifications
     }
     assert classifications["jobsdb:root"] == classifications["jobsdb:shared"] == 12
-    assert len(statements) == 3
+    assert len(statements) == 4
     assert sum(sql.count("jobs.description ILIKE") for sql in statements) == 1
-    assert all("companies" not in sql for sql in statements)
+    assert sum(sql.count("JOIN companies") for sql in statements) == 1
 
 
 @pytest.mark.parametrize(
@@ -237,15 +242,15 @@ def test_filtered_facets_share_description_and_keep_distinct_job_counts(
         (("", {"employment_type_codes": ["contract"]}),),
     ],
 )
-def test_unfiltered_common_scope_keeps_original_aggregate_path(lexical_context, layers):
+def test_unfiltered_common_scope_also_uses_one_aggregate_statement(lexical_context, layers):
     db, _client = lexical_context
     selected = scope(*layers)
     expected = OriginalFacets(db).build(selected)
     with capture_sql(db) as statements:
         actual = JobSearchFacets(db).build(selected)
     assert actual == expected
-    assert len(statements) == 5
-    assert all("facet_common_jobs" not in sql for sql in statements)
+    assert len(statements) == 4
+    assert sum("facet_common_jobs" in sql for sql in statements) == 1
 
 
 @pytest.mark.parametrize("endpoint", ["/api/jobs/search", "/api/jobs/search/export"])

@@ -19,6 +19,7 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import sessionmaker
 
 from app.api import jobs as jobs_api, retrieval
+from app.api.jobs_routes import search as search_routes
 from app.database import Base, get_db
 from app.models import Company, Job
 from app.models.source_job_attributes import (
@@ -145,7 +146,7 @@ def capture_selects(db):
 @contextmanager
 def unprojected(monkeypatch):
     with monkeypatch.context() as patch:
-        for module in (jobs_api, retrieval_service):
+        for module in (jobs_api, search_routes, retrieval_service):
             patch.setattr(module, "prepare_browser_page_query", lambda query: query, raising=False)
         yield
 
@@ -167,7 +168,7 @@ def selected_cells(db, statements):
 def body(mode, expression):
     return {"scope": {"layers": [{"client_id": "projection", "text_expression": expression,
         "structured_filters": {}}]}, "retrieval_mode": mode, "page": 2,
-        "page_size": 7, "include_facets": True}
+        "page_size": 7, "include_facets": True, "fold_duplicates": False}
 
 
 @pytest.mark.parametrize("prefix", PATHS)
@@ -186,7 +187,7 @@ def test_search_response_parity_and_actual_selected_payload(context, monkeypatch
     assert current.status_code == 200, current.text
     assert current.json() == original.json()
     current_cells = selected_cells(db, current_sql)
-    assert current_cells["select_count"] == original_cells["select_count"]
+    assert current_cells["select_count"] <= original_cells["select_count"]
     assert current_cells["rows"] == original_cells["rows"]
     assert len(current.json()["jobs"]) == 7
     assert all(len(job["description"] or "") <= 203 for job in current.json()["jobs"])

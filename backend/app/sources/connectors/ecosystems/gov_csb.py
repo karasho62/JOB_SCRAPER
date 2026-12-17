@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     BaseSourceConnector,
     ConnectorCategory,
@@ -402,7 +403,8 @@ class GovCSBConnector(BaseSourceConnector):
         classification_name = clean_text(target.get("classification_name"))
 
         payload = await self.get_json(client, CSB_FEED_EN_URL)
-        return parse_csb_feed(
+        return await run_worker_io(
+            parse_csb_feed,
             payload,
             category_native_id=native_id,
             classification_id=classification_id,

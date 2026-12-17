@@ -28,9 +28,14 @@ from urllib.parse import unquote, urljoin, urlsplit
 import httpx
 
 from app.config import settings
+from app.leads.cdp_session import (
+    find_linkedin_social_live_session,
+    resolve_linkedin_social_browser_profile_path,
+)
+from app.utils.async_work import run_sync_step
+from app.manual_actions.live_browser_registry import normalize_browser_profile_path
 from app.scraper.manual_action import resolve_manual_action_cdp_connect_host
 from app.scraper.proxy_rotation import SourceProxyRuntime, build_source_proxy_runtime
-from app.sources.linkedin.request import resolve_linkedin_browser_profile_path
 
 logger = logging.getLogger(__name__)
 
@@ -378,17 +383,18 @@ async def fetch_public_post_via_live_browser(
         )
         return None, "disallowed_url"
 
-    from app.manual_actions.live_browser_registry import get_live_browser_registry
+    from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
 
-    resolved_profile = profile_path or resolve_linkedin_browser_profile_path()
-    if not resolved_profile:
-        return None, "no_live_browser"
-    session = get_live_browser_registry().get(resolved_profile)
-    if (
-        session is None
-        or str(getattr(session, "status", "")).lower() != "live"
-        or int(getattr(session, "debug_port", 0) or 0) <= 0
+    resolved_profile = resolve_linkedin_social_browser_profile_path()
+    if not resolved_profile or (
+        profile_path and normalize_browser_profile_path(profile_path)
+        != normalize_browser_profile_path(resolved_profile)
     ):
+        return None, "no_live_browser"
+    session = await run_sync_step(
+        lambda: find_linkedin_social_live_session(get_live_browser_registry(), resolved_profile)
+    )
+    if not is_live_browser_session(session):
         return None, "no_live_browser"
 
     cdp_host = settings.manual_action_cdp_host or settings.manual_action_helper_host
@@ -397,22 +403,27 @@ async def fetch_public_post_via_live_browser(
     try:
         from playwright.async_api import async_playwright
 
-        async with async_playwright() as pw:
+        from app.leads.cdp_provider import _exclusive_social_tab
+        from app.manual_actions.browser_tabs import linkedin_tab
+
+        async with _exclusive_social_tab(resolved_profile), async_playwright() as pw:
             browser = await pw.chromium.connect_over_cdp(
                 f"http://{cdp_connect_host}:{session.debug_port}"
             )
             context = browser.contexts[0] if browser.contexts else None
             if context is None:
                 return None, "live_browser_no_context"
-            page = await context.new_page()
+            reused = linkedin_tab(context, "social")
+            page = reused if reused is not None else await context.new_page()
             try:
                 result = await _navigate_public_post(page, validated_url, timeout_ms)
                 if isinstance(result, str):
                     return None, result
                 status_code, final_url, html = result
             finally:
-                with suppress(Exception):
-                    await page.close()
+                if reused is None:
+                    with suppress(Exception):
+                        await page.close()
     except Exception as exc:  # noqa: BLE001
         logger.debug(
             "Live browser CDP post hydration unavailable for %s: %s",

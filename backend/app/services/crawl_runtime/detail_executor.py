@@ -13,15 +13,12 @@ from app.crawl_control.detail_runtime import (
     detail_row_runtime_identity_fingerprint,
 )
 from app.crawl_control.errors import DispatchPlanStaleError
-from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository
+from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository, ListingIdentityMismatch
 from app.repositories.crawl_job_repository import CrawlJobRepository
 from app.repositories.job_repository import JobRepository
+from app.crawl_cancellation import require_active_worker
 from app.services.crawl_runtime.listing_executor import ordered_distinct_values
-from app.services.crawl_runtime.progress_reporter import (
-    CrawlProgressReporter,
-    count_live_future_eligible,
-    count_runtime_plan_remaining,
-)
+from app.services.crawl_runtime.progress_reporter import CrawlProgressReporter
 from app.sources.offertoday.detail_identity import (
     OfferTodayDetailIdentity,
     OfferTodayIdentityError,
@@ -325,6 +322,7 @@ class CrawlDetailExecutor:
                     detail_runtime_plan=detail_runtime_plan,
                     runtime_targets=selected_runtime_targets,
                     detail_crawl_job_id=detail_crawl_job_id,
+                    include_detail_payload=False,
                 )
                 source_job_ids_present = False
                 source_job_ids = None
@@ -405,6 +403,7 @@ class CrawlDetailExecutor:
                             detail_crawl_job_id if payload.get("is_resume") else None
                         ),
                         limit=None,
+                        include_detail_payload=False,
                     )
                     if source_job_ids is None or source_job_ids
                     else []
@@ -418,6 +417,9 @@ class CrawlDetailExecutor:
             conflict_reason_by_job: dict[str, str] = {}
             provenance_upgrades: tuple[dict[str, str], ...] = ()
             if normalized_source == "offertoday" and selected_rows:
+                history, observations = self.crawl_job_listing_repository.detail_identity_evidence(
+                    db, source_job_ids=groups, crawl_jobs=self.crawl_job_repository,
+                )
                 (
                     _resolved_identity_by_row_id,
                     authoritative_identity_by_job,
@@ -426,12 +428,8 @@ class CrawlDetailExecutor:
                     conflict_reason_by_job,
                     provenance_upgrades,
                 ) = audit_offertoday_detail_identities(
-                    identity_history=self.crawl_job_listing_repository.list_offertoday_identity_history(
-                        db
-                    ),
-                    identity_observations=self.crawl_job_repository.list_offertoday_listing_identity_observations(
-                        db
-                    ),
+                    identity_history=history,
+                    identity_observations=observations,
                     selected_rows=selected_rows,
                     groups=groups,
                 )
@@ -445,56 +443,18 @@ class CrawlDetailExecutor:
                     authoritative_identity_by_job=authoritative_identity_by_job,
                     route_to_job_ids=route_to_job_ids,
                 )
-                evidence_by_source_job_id = {
-                    evidence["source_job_id"]: evidence
-                    for evidence in conflict_evidence
-                }
-                for source_job_id in sorted(identity_conflict_ids):
-                    evidence = evidence_by_source_job_id[source_job_id]
-                    for row in groups[source_job_id]:
-                        self.crawl_job_listing_repository.mark_detail_identity_conflict(
-                            db,
-                            listing_id=row.id,
-                            detail_crawl_job_id=detail_crawl_job_id,
-                            error_message=(
-                                "OfferToday jobId/encryptJobId mapping conflict: "
-                                f"{evidence['reason']}"
-                            ),
-                            auto_commit=False,
-                        )
-
-                self.crawl_job_repository.append_event(
-                    db,
-                    crawl_job_id=detail_crawl_job_id,
-                    event_type="crawl.detail_identity_conflict",
-                    payload={"conflicts": conflict_evidence},
-                    emitted_by="crawl-runtime",
-                    auto_commit=False,
-                )
-
             eligible_groups = {
                 source_job_id: rows
                 for source_job_id, rows in groups.items()
                 if source_job_id not in identity_conflict_ids
             }
 
-            if provenance_upgrades:
-                self.crawl_job_repository.append_event(
-                    db,
-                    crawl_job_id=detail_crawl_job_id,
-                    event_type="crawl.detail_identity_provenance_upgraded",
-                    payload={
-                        "upgrades": [dict(item) for item in provenance_upgrades]
-                    },
-                    emitted_by="crawl-runtime",
-                    auto_commit=False,
-                )
-
             existing_jobs_by_source_id = (
                 self.job_repository.list_existing_jobs_by_source_ids(
                     db,
                     source_site=normalized_source,
                     source_job_ids=list(eligible_groups),
+                    for_reconciliation=True,
                     raise_on_error=True,
                 )
                 if eligible_groups
@@ -510,16 +470,6 @@ class CrawlDetailExecutor:
                 if existing_job is not None:
                     for row in rows:
                         before_status = str(getattr(row, "detail_status", "") or "")
-                        self.crawl_job_listing_repository.mark_detail_completed(
-                            db,
-                            listing_id=row.id,
-                            detail_crawl_job_id=detail_crawl_job_id,
-                            detail_payload=dict(
-                                getattr(existing_job, "raw_data", None) or {}
-                            ),
-                            published_job_id=getattr(existing_job, "id", None),
-                            auto_commit=False,
-                        )
                         reconciled_rows += 1
                         reconciliation_records.append(
                             {
@@ -553,10 +503,9 @@ class CrawlDetailExecutor:
                         "source_url": authoritative.source_url,
                         "source_classification_id": authoritative.source_classification_id,
                         "source_classification_name": authoritative.source_classification_name,
+                        # A new attempt is based on the frozen listing. The
+                        # previous response stays in the staging row for audit.
                         "listing_payload": authoritative_listing_payload,
-                        "detail_payload": dict(
-                            getattr(authoritative, "detail_payload", None) or {}
-                        ),
                         "identity": (
                             authoritative_identity_by_job[source_job_id]
                             if normalized_source == "offertoday"
@@ -588,6 +537,61 @@ class CrawlDetailExecutor:
             repair_detail_targets = sum(
                 target["detail_target_kind"] == "repair" for target in targets
             )
+            locked_detail_job = self.crawl_job_repository.lock_progress_row(db, detail_crawl_job_id)
+            require_active_worker(getattr(locked_detail_job, "status", None), detail_crawl_job_id)
+            # Recheck the link under the same lock as reconciliation. A
+            # dispatched worker must never fall back to the mutable backlog.
+            if (
+                locked_detail_job.source_site != normalized_source
+                or locked_detail_job.dispatch_plan_id != getattr(detail_runtime_plan, "dispatch_plan_id", None)
+                or locked_detail_job.dispatch_plan_fingerprint
+                != getattr(detail_runtime_plan, "dispatch_plan_fingerprint", None)
+            ):
+                raise DispatchPlanStaleError(
+                    "Current crawl job differs from the supplied detail plan",
+                    plan_id=locked_detail_job.dispatch_plan_id,
+                    reason="detail_runtime_authority_mismatch",
+                )
+
+            resolved_rows = [
+                row
+                for source_job_id, rows in groups.items()
+                if source_job_id in identity_conflict_ids or source_job_id in existing_jobs_by_source_id
+                for row in rows
+            ]
+            if resolved_rows:
+                self.crawl_job_listing_repository.reconcile_detail_candidates(
+                    db,
+                    detail_crawl_job_id=detail_crawl_job_id,
+                    rows=resolved_rows,
+                    published_jobs=existing_jobs_by_source_id,
+                    conflict_errors={
+                        key: f"OfferToday jobId/encryptJobId mapping conflict: {reason}"
+                        for key, reason in conflict_reason_by_job.items()
+                    },
+                )
+            if conflict_evidence:
+                self.crawl_job_repository.append_event(
+                    db,
+                    crawl_job_id=detail_crawl_job_id,
+                    event_type="crawl.detail_identity_conflict",
+                    payload={"conflicts": conflict_evidence},
+                    emitted_by="crawl-runtime",
+                    auto_commit=False,
+                )
+
+            if provenance_upgrades:
+                self.crawl_job_repository.append_event(
+                    db,
+                    crawl_job_id=detail_crawl_job_id,
+                    event_type="crawl.detail_identity_provenance_upgraded",
+                    payload={
+                        "upgrades": [dict(item) for item in provenance_upgrades]
+                    },
+                    emitted_by="crawl-runtime",
+                    auto_commit=False,
+                )
+
             if reconciliation_records:
                 self.crawl_job_repository.append_event(
                     db,
@@ -598,68 +602,26 @@ class CrawlDetailExecutor:
                     auto_commit=False,
                 )
 
-            if source_listing_crawl_job_id is not None:
-                self.progress_reporter.sync_listing_metrics(
-                    db,
-                    crawl_job_id=source_listing_crawl_job_id,
-                    source_site=normalized_source,
-                    skipped_existing_delta=0,
+            affected_batches = {row.crawl_job_id for row in resolved_rows}
+            if source_listing_crawl_job_id is not None and not affected_batches:
+                # This is a single-batch scope. Resolved ORM rows already
+                # provide its UUID, even if a CLI passed the scope as text.
+                affected_batches.add(source_listing_crawl_job_id)
+            if affected_batches:
+                self.progress_reporter.sync_listing_batches(
+                    db, source_site=normalized_source, crawl_job_ids=affected_batches,
                 )
-            snapshot_target_count_value = (
-                detail_runtime_plan.selected_target_count
-                if detail_runtime_plan is not None
-                else len(targets)
-            )
-            snapshot_remaining_target_count_value = (
-                count_runtime_plan_remaining(
-                    self.crawl_job_listing_repository,
-                    db,
-                    detail_runtime_plan=detail_runtime_plan,
-                    detail_crawl_job_id=detail_crawl_job_id,
-                )
-                if detail_runtime_plan is not None
-                else len(targets)
-            )
-            live_future_eligible_target_count_value = (
-                count_live_future_eligible(
-                    self.crawl_job_listing_repository,
-                    db,
-                    detail_runtime_plan=detail_runtime_plan,
-                )
-                if detail_runtime_plan is not None
-                else 0
-            )
-            snapshot_cutoff_at_value = (
-                detail_runtime_plan.snapshot_cutoff_at.isoformat()
-                if detail_runtime_plan is not None
-                else None
-            )
-            self.progress_reporter.sync_detail_run_metrics(
+            progress = self.progress_reporter.sync_detail_run_metrics(
                 db,
                 detail_crawl_job_id=detail_crawl_job_id,
                 source_site=normalized_source,
+                locked_detail_job=locked_detail_job,
                 selected_rows=len(selected_rows),
                 skipped_existing_rows=reconciled_rows,
                 target_rows=len(targets),
                 distinct_selected_ids=len(groups),
                 reconciled_rows=reconciled_rows,
                 duplicate_rows=len(selected_rows) - len(groups),
-                snapshot_target_count=(
-                    snapshot_target_count_value
-                    if detail_runtime_plan is not None
-                    else None
-                ),
-                snapshot_remaining_target_count=(
-                    snapshot_remaining_target_count_value
-                    if detail_runtime_plan is not None
-                    else None
-                ),
-                live_future_eligible_target_count=(
-                    live_future_eligible_target_count_value
-                    if detail_runtime_plan is not None
-                    else None
-                ),
-                snapshot_cutoff_at=snapshot_cutoff_at_value,
             )
             fetch_cohort_source_job_ids = tuple(
                 target["source_job_id"] for target in targets
@@ -686,12 +648,14 @@ class CrawlDetailExecutor:
                 eligible_pending_rows=eligible_pending_rows,
                 eligible_failed_rows=eligible_failed_rows,
                 eligible_manual_action_rows=eligible_manual_action_rows,
-                snapshot_target_count=snapshot_target_count_value,
-                snapshot_remaining_target_count=snapshot_remaining_target_count_value,
-                live_future_eligible_target_count=(
-                    live_future_eligible_target_count_value
+                snapshot_target_count=progress.get("detail_snapshot_target_count", len(targets)),
+                snapshot_remaining_target_count=progress.get(
+                    "detail_snapshot_remaining_count", len(targets),
                 ),
-                snapshot_cutoff_at=snapshot_cutoff_at_value,
+                live_future_eligible_target_count=progress.get(
+                    "detail_live_future_eligible_count", 0,
+                ),
+                snapshot_cutoff_at=progress.get("detail_snapshot_cutoff_at"),
             )
         except Exception:
             db.rollback()
@@ -706,6 +670,7 @@ class CrawlDetailExecutor:
         detail_runtime_plan: DetailRuntimePlan,
         runtime_targets: tuple[DetailRuntimeTarget, ...],
         detail_crawl_job_id,
+        include_detail_payload: bool = True,
     ) -> list[Any]:
         requested_listing_ids = tuple(
             listing_id
@@ -717,6 +682,7 @@ class CrawlDetailExecutor:
             for row in self.crawl_job_listing_repository.list_by_ids(
                 db,
                 listing_ids=requested_listing_ids,
+                include_detail_payload=include_detail_payload,
             )
         }
         if len(rows_by_id) != len(requested_listing_ids):
@@ -768,8 +734,8 @@ class CrawlDetailExecutor:
                     else None
                 )
                 if (
-                    detail_row_eligibility_fingerprint(row) != eligibility_fingerprint
-                    and row_owner != current_owner
+                    row_owner != current_owner
+                    and detail_row_eligibility_fingerprint(row) != eligibility_fingerprint
                 ):
                     raise DispatchPlanStaleError(
                         "Frozen detail target eligibility changed before execution",
@@ -802,6 +768,26 @@ class CrawlDetailExecutor:
                 selected_rows.extend(target_rows)
         return selected_rows
 
+    def _transition_group(
+        self, db, *, listing_ids, detail_crawl_job_id, status, **outcome,
+    ):
+        # Cancellation and recovery lock the detail job before its members.
+        # Use that same order, including when siblings span listing batches.
+        detail_job = self.crawl_job_repository.lock_progress_row(db, detail_crawl_job_id)
+        require_active_worker(getattr(detail_job, "status", None), detail_crawl_job_id)
+        identity = outcome.get("published_identity")
+        if identity is not None and identity[0] != detail_job.source_site:
+            raise ListingIdentityMismatch("Detail source differs from the current crawl job")
+        listings = self.crawl_job_listing_repository.transition_detail_group(
+            db, listing_ids=listing_ids, detail_crawl_job_id=detail_crawl_job_id,
+            status=status, locked_job=detail_job, **outcome,
+        )
+        self.progress_reporter.sync_detail_group_transition_metrics(
+            db, listings=listings, detail_crawl_job_id=detail_crawl_job_id,
+            locked_detail_job=detail_job,
+        )
+        return listings
+
     def transition_detail_running(
         self,
         db,
@@ -814,19 +800,9 @@ class CrawlDetailExecutor:
             listing_id=listing_id,
             listing_ids=listing_ids,
         )
-        listings = tuple(
-            self.crawl_job_listing_repository.mark_detail_running(
-                db,
-                listing_id=current_listing_id,
-                detail_crawl_job_id=detail_crawl_job_id,
-                auto_commit=False,
-            )
-            for current_listing_id in normalized_listing_ids
-        )
-        self.progress_reporter.sync_detail_group_transition_metrics(
-            db,
-            listings=listings,
-            detail_crawl_job_id=detail_crawl_job_id,
+        listings = self._transition_group(
+            db, listing_ids=normalized_listing_ids, detail_crawl_job_id=detail_crawl_job_id,
+            status="running",
         )
         return listings[0] if len(listings) == 1 else listings
 
@@ -838,24 +814,13 @@ class CrawlDetailExecutor:
         detail_crawl_job_id,
         detail_payload: dict[str, Any],
         published_job_id=None,
+        published_identity: tuple[str, str] | None = None,
     ):
-        listings = tuple(
-            self.crawl_job_listing_repository.mark_detail_completed(
-                db,
-                listing_id=listing_id,
-                detail_crawl_job_id=detail_crawl_job_id,
-                detail_payload=detail_payload,
-                published_job_id=published_job_id,
-                auto_commit=False,
-            )
-            for listing_id in listing_ids
+        return self._transition_group(
+            db, listing_ids=listing_ids, detail_crawl_job_id=detail_crawl_job_id,
+            status="completed", detail_payload=detail_payload, published_job_id=published_job_id,
+            published_identity=published_identity,
         )
-        self.progress_reporter.sync_detail_group_transition_metrics(
-            db,
-            listings=listings,
-            detail_crawl_job_id=detail_crawl_job_id,
-        )
-        return listings
 
     def transition_detail_outcome(
         self,
@@ -871,24 +836,13 @@ class CrawlDetailExecutor:
         if status is not None and detail_status is not None and status != detail_status:
             raise ValueError("Conflicting detail outcome status values")
         requested_status = status if status is not None else detail_status
-        listings = tuple(
-            self.crawl_job_listing_repository.mark_detail_outcome(
-                db,
-                listing_id=listing_id,
-                detail_crawl_job_id=detail_crawl_job_id,
-                status=requested_status,
-                error_message=error_message,
-                detail_payload=detail_payload,
-                auto_commit=False,
-            )
-            for listing_id in listing_ids
+        normalized = str(requested_status or "").strip().lower()
+        if normalized not in self.crawl_job_listing_repository.DETAIL_OUTCOME_STATUSES:
+            raise ValueError(f"Unsupported detail outcome status {requested_status!r}")
+        return self._transition_group(
+            db, listing_ids=listing_ids, detail_crawl_job_id=detail_crawl_job_id,
+            status=normalized, error_message=error_message, detail_payload=detail_payload,
         )
-        self.progress_reporter.sync_detail_group_transition_metrics(
-            db,
-            listings=listings,
-            detail_crawl_job_id=detail_crawl_job_id,
-        )
-        return listings
 
     def mark_detail_running(
         self,

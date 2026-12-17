@@ -1074,3 +1074,56 @@ async def test_http_agencies_raise_source_blocked_on_cloudflare_challenge(
             await connector.fetch_listing_page(client, {"native_id": "all"}, page=1)
         assert exc_info.value.source_site == connector.source_site
         assert exc_info.value.classification == "waf_challenge"
+
+
+@pytest.mark.asyncio
+async def test_hays_deep_resume_uses_only_current_client_cursor_and_stops_at_end():
+    connector = HaysHKConnector()
+    target = {"native_id": "Technology"}
+    calls = []
+
+    def handle(request):
+        key = request.headers["x-test"]
+        if request.method == "GET":
+            calls.append((key, 1))
+            html = _build_hays_ssr_html().replace("fake-session-123", f"session-{key}")
+            return httpx.Response(200, text=html)
+        assert request.headers["x-session"] == f"session-{key}"
+        number = int(json.loads(request.content)["pageToken"].rsplit("_", 1)[1])
+        calls.append((key, number))
+        return httpx.Response(200, json={"data": {"result": {
+            "jobs": [{"title": f"QA page {number}", "trackingUrl": f"https://example.test/{number}"}],
+            "nextPageToken": f"TOKEN_{number+1}" if number < 5 else None,
+        }}})
+
+    def client(key):
+        return httpx.AsyncClient(transport=httpx.MockTransport(handle), headers={"X-Test": key})
+
+    async with client("a") as a, client("b") as b:
+        assert (await connector.fetch_listing_page(a, target, page=1)).has_more
+        fourth = await connector.fetch_listing_page(b, target, page=4)
+        assert fourth.cards[0].title == "QA page 4"
+        assert (await connector.fetch_listing_page(a, target, page=2)).cards[0].title == "QA page 2"
+        assert not (await connector.fetch_listing_page(b, target, page=5)).has_more
+        assert not (await connector.fetch_listing_page(b, target, page=6)).cards
+    assert calls == [("a", 1), ("b", 1), ("b", 2), ("b", 3), ("b", 4), ("a", 2), ("b", 5)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["repeated", "missing_jobs"])
+async def test_hays_rejects_stalled_cursor_or_broken_pagination_instead_of_empty_page(broken):
+    calls = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, text=_build_hays_ssr_html())
+        calls.append(request)
+        result = {"nextPageToken": "NEXT_TOKEN_PAGE_2"}
+        if broken == "repeated":
+            result["jobs"] = [{"title": "QA"}]
+        return httpx.Response(200, json={"data": {"result": result}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError, match="Hays pagination"):
+            await HaysHKConnector().fetch_listing_page(client, {"native_id": "Technology"}, page=4)
+    assert len(calls) == 1

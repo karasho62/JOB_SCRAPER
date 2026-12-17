@@ -407,7 +407,8 @@ def test_classification_catalog_and_registry_caches_eliminate_repeat_sql_and_iso
             assert entries_1[0]["label"] == "Information & Communication Technology"
             assert entries_1[0]["count"] == 5
             first_sql_count = len(statements)
-            assert first_sql_count >= 2
+            assert first_sql_count <= 2
+            assert sum("JOIN source_classifications" in sql for sql in statements) == 1
 
             # Second call: warm cache -> ZERO SQL statements executed!
             statements.clear()
@@ -428,7 +429,8 @@ def test_classification_catalog_and_registry_caches_eliminate_repeat_sql_and_iso
             entries_3 = meili_module.build_source_classification_facet_entries(
                 db1, counts={"jobsdb:6281": 3}
             )
-            assert len(statements) >= 2
+            assert len(statements) == 1
+            assert "JOIN source_classifications" in statements[0]
             assert entries_3[0]["count"] == 3
 
             # Uncommitted flush mutation bypasses cache immediately (test_classification_facet_catalog parity)
@@ -972,7 +974,8 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
         def fake_search(_q, params):
             hpp = int(params.get("hitsPerPage", 20))
             recorded_hits_per_page.append(hpp)
-            return {"hits": all_hits[:hpp], "totalHits": len(all_hits)}
+            offset = (int(params.get("page", 1)) - 1) * hpp
+            return {"hits": all_hits[offset:offset + hpp], "totalHits": len(all_hits)}
 
         service._client = SimpleNamespace(
             index=lambda _name: SimpleNamespace(search=fake_search)
@@ -1021,6 +1024,33 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
         assert [j.job_id for j in res.jobs] == ["jobsdb:1", "jobsdb:2", "jobsdb:3"]
         assert len(res.jobs[0].alternate_sources) == 1
         assert res.total == 4
+        # The last raw hit already filled page 1. A direct page 2 request
+        # cannot show it a second time.
+        next_page = RetrievalService(db, meilisearch_service=service).search(
+            req.model_copy(update={"page": 2})
+        )
+        assert next_page.jobs == []
+
+        extra = [
+            Job(
+                id=uuid4(), job_id=f"jobsdb:{i}", source_site="jobsdb",
+                source_job_id=str(i), company_id=comp_a.id, title=f"Distinct role {i}",
+            )
+            for i in range(4, 11)
+        ]
+        db.add_all(extra)
+        db.commit()
+        all_hits.extend({"db_id": str(job.id), "job_id": job.job_id} for job in extra)
+        pages = [
+            RetrievalService(db, meilisearch_service=service).search(
+                req.model_copy(update={"page": number})
+            )
+            for number in range(1, 5)
+        ]
+        assert [len(page.jobs) for page in pages] == [3, 2, 3, 2]
+        assert [j.job_id for page in pages for j in page.jobs] == [f"jobsdb:{i}" for i in range(1, 11)]
+        assert all(page.total == 11 and page.total_pages == 4 for page in pages)
+        assert max(recorded_hits_per_page) <= 2 * req.page_size
     finally:
         db.close()
         engine.dispose()

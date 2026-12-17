@@ -19,6 +19,7 @@ from app.config import settings
 from app.manual_actions.live_browser_registry import get_live_browser_registry
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.categories import JOBSDB_CATEGORIES, get_category_by_id, get_category_name
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.log_events import build_scrape_log_event
 from app.scraper.manual_action import (
     ManualActionRequiredError,
@@ -72,6 +73,21 @@ class JobsDBListingPaginationInconsistentError(RuntimeError):
             f"total_pages={total_pages} "
             f"pages_scraped={pages_scraped}"
         )
+
+
+def _listing_page_data(payload: Any, *, page: int) -> tuple[int, list[dict[str, Any]]]:
+    """Only an explicit zero with a valid collection proves a category is empty."""
+    count = payload.get("totalCount") if isinstance(payload, dict) else None
+    jobs = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(count, str) and count.isascii() and count.isdecimal() and len(count) <= 12:
+        count = int(count)
+    if type(count) is not int or count < 0 or not isinstance(jobs, list) or (not count and jobs):
+        raise ValueError(f"Invalid listing response on page {page}: expected totalCount and data")
+    for job in jobs:
+        identity = job.get("id") if isinstance(job, dict) else None
+        if type(identity) not in (int, str) or not str(identity or "").strip():
+            raise ValueError(f"Invalid listing response on page {page}: missing job identifier")
+    return count, jobs
 
 
 class _VerifiedBrowserCDPListingClient:
@@ -832,6 +848,7 @@ class CategoryListScraper:
         page_sink: ListingPageSink | None = None,
         on_page_start: ListingPageStartSink | None = None,
         start_page: int = 1,
+        completed_pages: frozenset[int] = frozenset(),
     ) -> dict[str, Any]:
         """
         Scrape all job IDs from a category.
@@ -840,7 +857,8 @@ class CategoryListScraper:
             classification_id: The category ID to scrape
             max_pages: Optional limit on pages to scrape
             on_progress: Optional callback(current_page, total_pages, jobs_found)
-            start_page: 1-based page number to start/resume from (used in browser-page mode)
+            start_page: First missing page in the category.
+            completed_pages: Durable pages to skip, including a sparse reverse walk.
 
         Returns:
             Dict with job_ids, total_count, pages_scraped, category info
@@ -850,6 +868,8 @@ class CategoryListScraper:
         page = 1
         total_count = 0
         pages_scraped = 0
+        remaining_limit: int | None = None
+        inconsistent_empty = False
         category_name = get_category_name(classification_id) or f"Category {classification_id}"
         logger.info(
             build_scrape_log_event(
@@ -866,7 +886,7 @@ class CategoryListScraper:
         is_browser_page_mode = False
         async with self._open_listing_client() as client:
             is_browser_page_mode = hasattr(client, "fetch_category_page")
-            if is_browser_page_mode and max_pages and initial_page > max_pages:
+            if max_pages and initial_page > max_pages:
                 return {
                     "classification_id": classification_id,
                     "category_name": category_name,
@@ -874,7 +894,7 @@ class CategoryListScraper:
                     "total_count": 0,
                     "pages_scraped": 0,
                 }
-            first_fetch_page = initial_page if is_browser_page_mode else 1
+            first_fetch_page = initial_page if (is_browser_page_mode or completed_pages) else 1
             if is_browser_page_mode and on_page_start is not None:
                 await on_page_start(
                     category_id=classification_id,
@@ -884,10 +904,10 @@ class CategoryListScraper:
                 )
             # First request to get total count (and resume page directly in browser-page mode)
             if before_request is not None:
-                before_request()
+                await run_worker_io(before_request)
             result = await self.fetch_page(classification_id, first_fetch_page, client)
             first_page_result = result
-            total_count = result.get("totalCount", 0)
+            total_count, probe_jobs = _listing_page_data(result, page=first_fetch_page)
 
             if total_count == 0:
                 return {
@@ -906,17 +926,38 @@ class CategoryListScraper:
             if max_pages:
                 total_pages = min(total_pages, max_pages)
 
+            if (
+                first_fetch_page > total_pages and not probe_jobs
+                and all(previous in completed_pages for previous in range(1, first_fetch_page))
+            ):
+                # The source shrank since the previous worker saved the prefix.
+                # Record the confirmed terminal request, never an unvisited gap.
+                if page_sink is not None:
+                    await page_sink(
+                        category_id=classification_id, category_name=category_name,
+                        page=first_fetch_page, total_pages=first_fetch_page, jobs=[],
+                    )
+                return {
+                    "classification_id": classification_id,
+                    "category_name": category_name,
+                    "job_ids": [],
+                    "total_count": total_count,
+                    "pages_scraped": 1,
+                }
+
             if is_browser_page_mode:
                 # Browser-page mode: walk forward from `initial_page` (page 1 or resumed
                 # checkpoint page) so progress stages immediately and never jumps back to page 1.
                 page = first_fetch_page
-                jobs = first_page_result.get("data", [])
-                if page_sink is not None:
+                jobs = probe_jobs
+                # No cards despite a positive count is a manual-recovery
+                # condition below. It must not leave a completed checkpoint.
+                if page_sink is not None and jobs:
                     await page_sink(
                         category_id=classification_id,
                         category_name=category_name,
                         page=page,
-                        total_pages=total_pages,
+                        total_pages=total_pages if result.get("hasNextPage", True) else page,
                         jobs=list(jobs),
                     )
                 pages_scraped += 1
@@ -927,6 +968,8 @@ class CategoryListScraper:
                 has_next = first_page_result.get("hasNextPage", True)
                 while page < total_pages and jobs and has_next:
                     page += 1
+                    if page in completed_pages:
+                        continue
                     if (
                         self.burst_size > 0
                         and self.burst_pause_seconds > 0
@@ -953,16 +996,21 @@ class CategoryListScraper:
                             total_pages=total_pages,
                         )
                     if before_request is not None:
-                        before_request()
+                        await run_worker_io(before_request)
                     result = await self.fetch_page(classification_id, page, client)
-                    jobs = result.get("data", [])
+                    current_count, jobs = _listing_page_data(result, page=page)
                     has_next = result.get("hasNextPage", True)
+                    if not jobs and has_next and current_count > (page - 1) * effective_page_size:
+                        # An empty interior page cannot close the category.
+                        raise JobsDBListingPaginationInconsistentError(
+                            total_count=current_count, total_pages=total_pages, pages_scraped=pages_scraped + 1,
+                        )
                     if page_sink is not None:
                         await page_sink(
                             category_id=classification_id,
                             category_name=category_name,
                             page=page,
-                            total_pages=total_pages,
+                            total_pages=total_pages if jobs and has_next else page,
                             jobs=list(jobs),
                         )
                     pages_scraped += 1
@@ -972,105 +1020,75 @@ class CategoryListScraper:
                     if on_progress:
                         on_progress(page, total_pages, len(job_ids))
             else:
-                # Start from last page and iterate backwards
-                page = total_pages
-                if on_page_start is not None:
-                    await on_page_start(
-                        category_id=classification_id,
-                        category_name=category_name,
-                        page=page,
-                        total_pages=total_pages,
-                    )
-                if page == 1 and self.reuse_first_page:
-                    result = first_page_result
-                else:
-                    if before_request is not None:
-                        before_request()
-                    result = await self.fetch_page(classification_id, page, client)
-                jobs = result.get("data", [])
-                if page_sink is not None:
-                    await page_sink(
-                        category_id=classification_id,
-                        category_name=category_name,
-                        page=page,
-                        total_pages=total_pages,
-                        jobs=list(jobs),
-                    )
-                pages_scraped += 1
-                job_ids.extend([job["id"] for job in jobs])
+                # The first probe is for the lowest missing page. On resume
+                # a previous reverse walk may already have saved the tail.
+                probe_staged = False
+                async def stage_reverse(current: int, count: int, cards: list[dict[str, Any]]) -> None:
+                    nonlocal inconsistent_empty, remaining_limit
+                    if not cards:
+                        if count > (current - 1) * effective_page_size:
+                            # Preserve any valid siblings, but never close a gap
+                            # that was advertised as containing results.
+                            inconsistent_empty = True
+                            return
+                        if not probe_jobs and not job_ids:
+                            return
+                        # Tail drift is distinct from an empty interior page.
+                        # Restrict the next pass to pages the later response
+                        # still advertises, bounded by the current walk.
+                        limit = (count + effective_page_size - 1) // effective_page_size
+                        remaining_limit = min(remaining_limit or total_pages, limit or current - 1)
+                    if page_sink is not None:
+                        await page_sink(
+                            category_id=classification_id, category_name=category_name,
+                            page=current, total_pages=max(current, remaining_limit or total_pages),
+                            jobs=list(cards),
+                        )
 
-                if on_progress:
-                    on_progress(page, total_pages, len(job_ids))
-
-                # Continue with remaining pages in reverse order
-                while page > 1:
-                    page -= 1
-
-                    # Rate limiting
-                    delay = random.uniform(self.min_delay, self.max_delay)
-                    await effective_sleep(delay)
-
+                for page in range(total_pages, first_fetch_page - 1, -1):
+                    if page in completed_pages:
+                        continue
+                    cached = page == first_fetch_page and self.reuse_first_page
+                    if pages_scraped and not cached:
+                        await effective_sleep(random.uniform(self.min_delay, self.max_delay))
                     if on_page_start is not None:
                         await on_page_start(
-                            category_id=classification_id,
-                            category_name=category_name,
-                            page=page,
-                            total_pages=total_pages,
+                            category_id=classification_id, category_name=category_name,
+                            page=page, total_pages=total_pages,
                         )
-                    if page == 1 and self.reuse_first_page:
+                    if cached:
                         result = first_page_result
                     else:
                         if before_request is not None:
-                            before_request()
+                            await run_worker_io(before_request)
                         result = await self.fetch_page(classification_id, page, client)
-                    jobs = result.get("data", [])
-
-                    if page_sink is not None:
-                        await page_sink(
-                            category_id=classification_id,
-                            category_name=category_name,
-                            page=page,
-                            total_pages=total_pages,
-                            jobs=list(jobs),
-                        )
+                    current_count, jobs = _listing_page_data(result, page=page)
+                    await stage_reverse(page, current_count, jobs)
                     pages_scraped += 1
-
-                    if not jobs:
+                    probe_staged |= page == first_fetch_page
+                    job_ids.extend(job["id"] for job in jobs)
+                    if on_progress:
+                        on_progress(page, total_pages, len(job_ids))
+                    if not jobs and pages_scraped > 1:
                         break
 
-                    job_ids.extend([job["id"] for job in jobs])
-
-                    if on_progress:
-                        on_progress(page, total_pages, len(job_ids))
-
-                # JobsDB's totalCount can drift between requests. When an inflated
-                # tail becomes empty, the reverse walk exits before reaching the
-                # already-fetched first page. Preserve that confirmed first-page
-                # work without spending another request-budget claim.
-                if page > 1 and self.reuse_first_page:
-                    page = 1
+                # An inflated total can make the tail empty. Keep the verified
+                # probe without charging an extra request or dropping its cards.
+                if not probe_staged and self.reuse_first_page:
+                    page = first_fetch_page
                     if on_page_start is not None:
                         await on_page_start(
-                            category_id=classification_id,
-                            category_name=category_name,
-                            page=page,
-                            total_pages=total_pages,
+                            category_id=classification_id, category_name=category_name,
+                            page=page, total_pages=total_pages,
                         )
-                    jobs = first_page_result.get("data", [])
-                    if page_sink is not None:
-                        await page_sink(
-                            category_id=classification_id,
-                            category_name=category_name,
-                            page=page,
-                            total_pages=total_pages,
-                            jobs=list(jobs),
-                        )
+                    jobs = probe_jobs
+                    await stage_reverse(page, total_count, jobs)
                     pages_scraped += 1
-                    job_ids.extend([job["id"] for job in jobs])
+                    job_ids.extend(job["id"] for job in jobs)
                     if on_progress:
                         on_progress(page, total_pages, len(job_ids))
 
-        if total_count > 0 and not job_ids:
+        if total_count > 0 and (not job_ids or inconsistent_empty):
             if (
                 is_browser_page_mode
                 or self.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER
@@ -1118,6 +1136,7 @@ class CategoryListScraper:
             "job_ids": job_ids,
             "total_count": total_count,
             "pages_scraped": pages_scraped,
+            **({"remaining_page_limit": remaining_limit} if remaining_limit else {}),
             "scraped_at": utc_now().isoformat(),
         }
 

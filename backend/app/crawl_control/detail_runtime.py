@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import groupby
 from typing import Any, Iterator
 from uuid import UUID
 
@@ -17,6 +19,7 @@ from app.crawl_control.dispatch_plan_contracts import (
     DispatchPlanTargetV1,
     ExecutionAuthorityV1,
     ExecutionResumeContextV1,
+    fingerprint_dispatch_targets,
 )
 from app.crawl_control.errors import (
     BacklogSafetyCapExceededError,
@@ -165,43 +168,35 @@ class DetailBacklogSnapshotBuilder:
         if settings.backlog_snapshot is not None:
             raise ValueError("Detail Dispatch Plan backlog is already frozen")
 
-        query_args = self._query_args(content)
-        rows = self.repository.list_detail_candidates(
+        requested_cap = (
+            settings.limit.detail_run_cap if settings.limit.kind != "entire_snapshot" else None
+        )
+        eligible_target_count = 0
+        selected = []
+        rows = self.repository.detail_snapshot_rows(
             db,
             source_site=content.source_site,
-            statuses=None,
             eligible_at_or_before=cutoff_at,
-            limit=None,
-            **query_args,
+            target_limit=min(requested_cap or self.absolute_safety_cap, self.absolute_safety_cap),
+            **self._query_args(content),
         )
-        grouped_rows = self._group_rows(rows)
-        eligible_target_count = len(grouped_rows)
-        if settings.limit.kind == "entire_snapshot":
-            selected_target_count = eligible_target_count
-        else:
-            selected_target_count = min(
-                eligible_target_count,
-                settings.limit.detail_run_cap,
-            )
-        if selected_target_count > self.absolute_safety_cap:
-            raise BacklogSafetyCapExceededError(
-                eligible_target_count=eligible_target_count,
-                selected_target_count=selected_target_count,
-                absolute_safety_cap=self.absolute_safety_cap,
-            )
-
-        selected_groups = tuple(grouped_rows.items())[:selected_target_count]
-        targets = tuple(
-            self._target(
-                content.source_site,
-                source_job_id=source_job_id,
-                rows=target_rows,
-                selection_order=selection_order,
-            )
-            for selection_order, (source_job_id, target_rows) in enumerate(
-                selected_groups
-            )
-        )
+        with closing(rows):
+            for (source_job_id, total), group in groupby(rows, key=lambda entry: entry[:2]):
+                eligible_target_count = total
+                selected_count = total if requested_cap is None else min(requested_cap, total)
+                if selected_count > self.absolute_safety_cap:
+                    raise BacklogSafetyCapExceededError(
+                        eligible_target_count=total,
+                        selected_target_count=selected_count,
+                        absolute_safety_cap=self.absolute_safety_cap,
+                    )
+                selected.append(self._target(
+                    content.source_site,
+                    source_job_id=source_job_id,
+                    rows=tuple(row for _, _, row in group),
+                    selection_order=len(selected),
+                ))
+        targets = tuple(selected)
         membership_fingerprint = detail_membership_fingerprint(targets)
         snapshot = DetailBacklogSnapshotV1(
             cutoff_at=cutoff_at,
@@ -238,15 +233,12 @@ class DetailBacklogSnapshotBuilder:
             raise ValueError("Only detail configurations have a backlog preview")
         if settings.backlog_snapshot is not None:
             raise ValueError("Automation review cannot consume a frozen snapshot")
-        rows = self.repository.list_detail_candidates(
+        eligible_target_count = self.repository.count_eligible_detail_targets(
             db,
             source_site=content.source_site,
-            statuses=None,
             eligible_at_or_before=eligible_at_or_before,
-            limit=None,
             **self._query_args(content),
         )
-        eligible_target_count = len(self._group_rows(rows))
         selected_target_count = (
             eligible_target_count
             if settings.limit.kind == "entire_snapshot"
@@ -290,20 +282,6 @@ class DetailBacklogSnapshotBuilder:
                 selected.classification_id
                 for selected in content.resolved_scope.selected_classifications
             ),
-        }
-
-    @staticmethod
-    def _group_rows(
-        rows: list[CrawlJobListing],
-    ) -> dict[str, tuple[CrawlJobListing, ...]]:
-        groups: dict[str, list[CrawlJobListing]] = {}
-        for row in rows:
-            source_job_id = str(row.source_job_id or "").strip()
-            if source_job_id:
-                groups.setdefault(source_job_id, []).append(row)
-        return {
-            source_job_id: tuple(group)
-            for source_job_id, group in groups.items()
         }
 
     @staticmethod
@@ -352,9 +330,7 @@ class DetailBacklogSnapshotBuilder:
 def detail_membership_fingerprint(
     targets: tuple[DispatchPlanTargetV1, ...],
 ) -> str:
-    return payload_fingerprint(
-        [target.model_dump(mode="json") for target in targets]
-    )
+    return fingerprint_dispatch_targets(targets)
 
 
 def build_detail_runtime_plan(

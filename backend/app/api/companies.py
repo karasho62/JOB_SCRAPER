@@ -1,7 +1,7 @@
 from collections import defaultdict
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import case, exists, func, inspect as sa_inspect, or_
+from sqlalchemy import and_, case, exists, func, or_
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from uuid import UUID
@@ -13,7 +13,7 @@ from app.data.company_industries import (
     get_industry_seed,
     get_industry_tree,
 )
-from app.database import get_db
+from app.database import get_db, runtime_table_names
 from app.workflows.prefect_runtime import build_prefect_flow_run_url
 from app.job_intelligence.product_read_model import JobIntelligenceProductReadModel
 from app.models import CanonicalEmployer, Company, CompanyIndustry, Job
@@ -29,10 +29,15 @@ from app.services.canonical_employer_service import (
     update_employer_classification,
 )
 from app.services.company_enrichment_service import CompanyEnrichmentService
+from app.services.company_queries import (
+    company_profile_options,
+    description_present,
+    ranked_employers,
+)
 from app.services.company_enrichment_run_service import CompanyEnrichmentRunService
 from app.services.source_sites import SOURCE_DEFAULT_COUNTRY_CODES
 from app.utils.company_descriptions import (
-    company_description_present_clause,
+    effective_company_description,
     has_company_description,
 )
 from app.utils.async_work import run_sync_step
@@ -55,160 +60,57 @@ def _build_company_canonical_payloads(
         return {}
 
     company_ids = [company.id for company in companies]
-    inspector = sa_inspect(db.connection())
-    has_ce = bool(inspector.has_table(CanonicalEmployer.__tablename__))
-    has_ci = bool(inspector.has_table(CompanyIndustry.__tablename__))
-    has_jobs = bool(inspector.has_table(Job.__tablename__))
-
-    source_by_company_id: dict[UUID, str | None] = {}
-    canonical_id_by_company_id: dict[UUID, UUID | None] = {}
-    for cid, source_site, canonical_employer_id in (
-        db.query(Company.id, Company.source_site, Company.canonical_employer_id)
-        .filter(Company.id.in_(company_ids))
-        .all()
-    ):
-        source_by_company_id[cid] = source_site
-        canonical_id_by_company_id[cid] = canonical_employer_id
+    tables = runtime_table_names(db)
+    has_ce = CanonicalEmployer.__tablename__ in tables
+    has_ci = CompanyIndustry.__tablename__ in tables
+    has_jobs = Job.__tablename__ in tables
 
     canonical_ids = {
-        ce_id for ce_id in canonical_id_by_company_id.values() if ce_id is not None
+        company.canonical_employer_id for company in companies
+        if company.canonical_employer_id is not None
     }
-    employers_by_id: dict[UUID, CanonicalEmployer] = {}
-    sibling_company_ids_by_ce: dict[UUID, set[UUID]] = defaultdict(set)
-    siblings_by_ce: dict[
-        UUID,
-        list[tuple[UUID, str | None, str, str | None, str | None, str | None]],
-    ] = defaultdict(list)
-    grouped_sources_by_ce: dict[UUID, set[str]] = defaultdict(set)
+    columns = (
+        Company.id,
+        Company.company_id,
+        Company.name,
+        Company.source_site,
+        Company.location,
+        Company.website,
+        Company.canonical_employer_id,
+    )
+    # One aggregate for the page and all live siblings. Never join descriptions
+    # to jobs here, as they would be transferred once per country.
+    members = db.query(*columns).filter(
+        Company.is_deleted.is_(False),
+        or_(Company.id.in_(company_ids), Company.canonical_employer_id.in_(canonical_ids)),
+    )
+    if has_jobs:
+        members = (
+            members.outerjoin(Job, and_(Job.company_id == Company.id, Job.is_deleted.is_(False)))
+            .add_columns(Job.country_code, func.count(Job.id).label("job_count"))
+            .group_by(*columns, Job.country_code)
+        )
 
-    if has_ce and canonical_ids:
-        for employer in (
-            db.query(CanonicalEmployer)
-            .filter(CanonicalEmployer.id.in_(canonical_ids))
-            .all()
-        ):
-            employers_by_id[employer.id] = employer
-
-        for (
-            sib_id,
-            sib_company_id,
-            sib_name,
-            sib_ce_id,
-            sib_source,
-            sib_location,
-            sib_website,
-        ) in (
-            db.query(
-                Company.id,
-                Company.company_id,
-                Company.name,
-                Company.canonical_employer_id,
-                Company.source_site,
-                Company.location,
-                Company.website,
-            )
-            .filter(
-                Company.canonical_employer_id.in_(canonical_ids),
-                Company.is_deleted.is_(False),
-            )
-            .all()
-        ):
-            if sib_ce_id is not None:
-                sibling_company_ids_by_ce[sib_ce_id].add(sib_id)
-                siblings_by_ce[sib_ce_id].append(
-                    (
-                        sib_id,
-                        sib_company_id,
-                        sib_name,
-                        sib_source,
-                        sib_location,
-                        sib_website,
-                    )
-                )
-                if sib_source:
-                    grouped_sources_by_ce[sib_ce_id].add(str(sib_source))
-
-    industry_codes = {
-        employer.primary_industry_code
-        for employer in employers_by_id.values()
-        if employer.primary_industry_code
-    }
-    industries_by_code: dict[str, tuple[str, str]] = {}
-    if has_ci and industry_codes:
-        for code, name_en, name_zh_hk in (
-            db.query(
-                CompanyIndustry.code,
-                CompanyIndustry.name_en,
-                CompanyIndustry.name_zh_hk,
-            )
-            .filter(CompanyIndustry.code.in_(industry_codes))
-            .all()
-        ):
-            industries_by_code[code] = (name_en, name_zh_hk)
-    for code in industry_codes:
-        if code not in industries_by_code:
-            seed = get_industry_seed(code)
-            if seed is not None:
-                industries_by_code[code] = (seed.name_en, seed.name_zh_hk)
-
-    all_query_company_ids: set[UUID] = set(company_ids)
-    for sib_ids in sibling_company_ids_by_ce.values():
-        all_query_company_ids.update(sib_ids)
-
-    job_counts_by_company: dict[UUID, int] = defaultdict(int)
+    sibling_rows_by_group: dict[UUID, dict[UUID, tuple]] = defaultdict(dict)
     countries_by_company: dict[UUID, set[str]] = defaultdict(set)
-    if has_jobs and all_query_company_ids:
-        for cid, country_code, count_value in (
-            db.query(Job.company_id, Job.country_code, func.count(Job.id))
-            .filter(
-                Job.company_id.in_(all_query_company_ids),
-                Job.is_deleted.is_(False),
-            )
-            .group_by(Job.company_id, Job.country_code)
-            .all()
-        ):
-            job_counts_by_company[cid] += int(count_value or 0)
-            if country_code:
-                countries_by_company[cid].add(str(country_code).upper())
+    job_counts_by_company: dict[UUID, int] = defaultdict(int)
+    for member in members:
+        group_id = member.canonical_employer_id or member.id
+        sibling_rows_by_group[group_id][member.id] = tuple(member[:6])
+        if has_jobs:
+            job_counts_by_company[member.id] += member.job_count
+            if member.country_code:
+                countries_by_company[member.id].add(member.country_code.upper())
 
     enriched: dict[UUID, dict[str, object]] = {}
     for company in companies:
-        source_site = source_by_company_id.get(company.id)
-        ce_id = canonical_id_by_company_id.get(company.id)
-        employer = employers_by_id.get(ce_id) if ce_id is not None else None
-
-        if ce_id is not None and sibling_company_ids_by_ce.get(ce_id):
-            member_ids = sibling_company_ids_by_ce[ce_id]
-            grouped_sources = sorted(grouped_sources_by_ce.get(ce_id, set()))
-        else:
-            member_ids = {company.id}
-            grouped_sources = [str(source_site)] if source_site else []
-
+        source_site = company.source_site
+        ce_id = company.canonical_employer_id
+        employer = company.canonical_employer if has_ce and ce_id else None
+        sibling_rows = sibling_rows_by_group[ce_id or company.id].values()
         countries: set[str] = set()
+        grouped_sources = sorted({str(row[3]) for row in sibling_rows if row[3]})
         total_jobs = 0
-        for member_id in member_ids:
-            total_jobs += job_counts_by_company.get(member_id, 0)
-            countries.update(countries_by_company.get(member_id, set()))
-        if not countries:
-            for src in grouped_sources:
-                inferred = SOURCE_DEFAULT_COUNTRY_CODES.get(src)
-                if inferred:
-                    countries.add(inferred)
-
-        sibling_rows = (
-            siblings_by_ce.get(ce_id, [])
-            if ce_id is not None and sibling_company_ids_by_ce.get(ce_id)
-            else [
-                (
-                    company.id,
-                    company.company_id,
-                    company.name,
-                    source_site,
-                    company.location,
-                    company.website,
-                )
-            ]
-        )
         linked_companies: list[dict[str, object]] = []
         for (
             sib_id,
@@ -219,6 +121,8 @@ def _build_company_canonical_payloads(
             sib_website,
         ) in sibling_rows:
             sib_countries = sorted(countries_by_company.get(sib_id, set()))
+            total_jobs += job_counts_by_company[sib_id]
+            countries.update(sib_countries)
             sib_country = (
                 sib_countries[0]
                 if sib_countries
@@ -228,6 +132,8 @@ def _build_company_canonical_payloads(
                     else None
                 )
             )
+            if sib_country:
+                countries.add(sib_country)
             linked_companies.append(
                 {
                     "id": sib_id,
@@ -249,8 +155,17 @@ def _build_company_canonical_payloads(
         )
 
         industry_code = employer.primary_industry_code if employer is not None else None
-        label_pair = industries_by_code.get(industry_code) if industry_code else None
+        industry = employer.primary_industry if has_ci and employer is not None else None
+        if industry is None and industry_code:
+            industry = get_industry_seed(industry_code)
+        description_owner = (
+            employer
+            if employer is not None and has_company_description(employer.ai_description)
+            else company
+        )
         enriched[company.id] = {
+            "ai_description": description_owner.ai_description,
+            "ai_description_updated_at": description_owner.ai_description_updated_at,
             "source_site": source_site,
             "canonical_employer_id": employer.id if employer is not None else None,
             "canonical_employer_name": (
@@ -258,8 +173,8 @@ def _build_company_canonical_payloads(
             ),
             "employer_kind": employer.employer_kind if employer is not None else "direct",
             "primary_industry_code": industry_code,
-            "primary_industry_label": label_pair[0] if label_pair else None,
-            "primary_industry_label_zh_hk": label_pair[1] if label_pair else None,
+            "primary_industry_label": industry.name_en if industry else None,
+            "primary_industry_label_zh_hk": industry.name_zh_hk if industry else None,
             "industry_override_by_operator": (
                 bool(employer.industry_override_by_operator)
                 if employer is not None
@@ -287,8 +202,8 @@ def _company_product_response(
 ) -> CompanyProductSchema:
     payload = CompanySchema.model_validate(company).model_dump(mode="python")
     payload.update(
-        product_payload
-        or JobIntelligenceProductReadModel(db).get_company_detail(company.id)
+        product_payload if product_payload is not None
+        else JobIntelligenceProductReadModel(db).get_company_detail(company.id)
     )
     payload.update(
         canonical_payload
@@ -512,7 +427,7 @@ def create_company_enrichment_run(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     service = CompanyEnrichmentRunService(db)
-    active_run = service.get_active_run()
+    active_run = service.lock_active_slot_for_dispatch()
     if active_run is not None:
         return _serialize_run(active_run, db)
 
@@ -549,7 +464,7 @@ def retry_failed_company_enrichment_run(
     db: Session = Depends(get_db),
 ):
     service = CompanyEnrichmentRunService(db)
-    active_run = service.get_active_run()
+    active_run = service.lock_active_slot_for_dispatch()
     if active_run is not None:
         return _serialize_run(active_run, db)
     original = service.get_run(run_id)
@@ -615,6 +530,9 @@ def get_company_enrichment_run_items(
                 "id": item.id,
                 "run_id": item.run_id,
                 "company_id": str(item.company_id),
+                "canonical_employer_id": (
+                    str(item.canonical_employer_id) if item.canonical_employer_id else None
+                ),
                 "position": item.position,
                 "status": item.status,
                 "error_message": item.error_message,
@@ -650,50 +568,32 @@ def list_companies(
     effective_status = (
         status if status is not None else ("all" if projection == "lookup" else "pending")
     )
-    ai_missing_clause = ~company_description_present_clause(Company.ai_description)
-    query = (
-        db.query(Company.id, Company.name, Company.location)
-        if projection == "lookup"
-        else db.query(Company)
-    )
-    query = query.filter(Company.is_deleted.is_(False))
-    if q:
-        query = query.filter(
-            Company.name.ilike(f"%{escape_like_literal(q)}%", escape="\\")
-        )
-    if effective_status == "pending":
-        query = query.filter(ai_missing_clause)
-    elif effective_status == "ready":
-        query = query.filter(~ai_missing_clause)
-    elif effective_status != "all":
+    if effective_status not in {"all", "pending", "ready"}:
         raise HTTPException(status_code=422, detail="Unsupported company status filter")
-
-    if employer_kind is not None or (industry_code and industry_code.strip()):
-        query = query.outerjoin(
-            CanonicalEmployer,
-            Company.canonical_employer_id == CanonicalEmployer.id,
+    has_employers = CanonicalEmployer.__tablename__ in runtime_table_names(db)
+    matches = []
+    if q:
+        pattern = f"%{escape_like_literal(q)}%"
+        name_match = Company.name.ilike(pattern, escape="\\")
+        if projection != "lookup" and has_employers:
+            name_match = or_(name_match, CanonicalEmployer.canonical_name.ilike(pattern, escape="\\"))
+        matches.append(name_match)
+    if employer_kind == "direct" and has_employers:
+        matches.append(or_(
+            CanonicalEmployer.employer_kind == "direct",
+            Company.canonical_employer_id.is_(None),
+        ))
+    elif employer_kind == "agency":
+        matches.append(CanonicalEmployer.employer_kind == "agency" if has_employers else False)
+    if industry_code and industry_code.strip():
+        matching_codes = get_industry_code_with_descendants(industry_code.strip())
+        matches.append(
+            CanonicalEmployer.primary_industry_code.in_(matching_codes) if has_employers else False
         )
-        if employer_kind == "direct":
-            query = query.filter(
-                or_(
-                    CanonicalEmployer.employer_kind == "direct",
-                    Company.canonical_employer_id.is_(None),
-                )
-            )
-        elif employer_kind == "agency":
-            query = query.filter(CanonicalEmployer.employer_kind == "agency")
-
-        if industry_code and industry_code.strip():
-            matching_codes = get_industry_code_with_descendants(industry_code.strip())
-            query = query.filter(
-                CanonicalEmployer.primary_industry_code.in_(matching_codes)
-            )
-
     if country_code and country_code.strip():
         normalized_country = country_code.strip().upper()
         default_sources = [
-            src
-            for src, country in SOURCE_DEFAULT_COUNTRY_CODES.items()
+            src for src, country in SOURCE_DEFAULT_COUNTRY_CODES.items()
             if country == normalized_country
         ]
         has_matching_job = exists().where(
@@ -701,43 +601,47 @@ def list_companies(
             Job.is_deleted.is_(False),
             Job.country_code == normalized_country,
         )
-        has_any_job = exists().where(
-            Job.company_id == Company.id,
-            Job.is_deleted.is_(False),
-        )
         if default_sources:
-            query = query.filter(
-                or_(
-                    has_matching_job,
-                    (~has_any_job) & Company.source_site.in_(default_sources),
-                )
+            has_any_job = exists().where(
+                Job.company_id == Company.id, Job.is_deleted.is_(False)
             )
+            matches.append(or_(
+                has_matching_job, (~has_any_job) & Company.source_site.in_(default_sources)
+            ))
         else:
-            query = query.filter(has_matching_job)
+            matches.append(has_matching_job)
 
-    sort_pending_first = case((ai_missing_clause, 0), else_=1)
-    if effective_status == "all":
-        ordering = (
-            sort_pending_first.asc(),
-            Company.created_at.desc(),
-            Company.id.desc(),
+    if projection == "lookup":
+        # A manual Job must retain the selected Source Company identity.
+        query = db.query(Company.id, Company.name, Company.location)
+        if has_employers:
+            query = query.outerjoin(CanonicalEmployer, Company.canonical_employer_id == CanonicalEmployer.id)
+        query = query.filter(Company.is_deleted.is_(False), *matches)
+        pending = ~description_present(db)
+    else:
+        groups = ranked_employers(db, matches=tuple(matches))
+        query = (
+            db.query(Company, func.count().over().label("total"))
+            .join(groups, Company.id == groups.c.company_id)
+            .options(*company_profile_options(db))
         )
-    else:
-        # Pending/Ready predicates make the pending-first key constant. Keep
-        # it out of those plans so their status-specific partial indexes can
-        # provide the existing created/id order directly.
-        ordering = (Company.created_at.desc(), Company.id.desc())
-    companies = (
-        query.order_by(*ordering)
-        .offset(current_offset)
-        .limit(page_size)
-        .all()
-    )
+        pending = groups.c.missing == 1
 
-    if len(companies) < page_size and not (page > 1 and len(companies) == 0):
-        total = current_offset + len(companies)
+    ordering = (Company.created_at.desc(), Company.id.desc())
+    if effective_status == "all":
+        ordering = (case((pending, 0), else_=1), *ordering)
     else:
-        total = query.count()
+        query = query.filter(pending if effective_status == "pending" else ~pending)
+    rows = query.order_by(*ordering).offset(current_offset).limit(page_size).all()
+    if projection == "lookup":
+        companies = rows
+        if len(rows) < page_size and (page == 1 or rows):
+            total = current_offset + len(rows)
+        else:
+            total = query.count()
+    else:
+        companies = [row[0] for row in rows]
+        total = rows[0].total if rows else (query.count() if current_offset else 0)
     total_pages = (total + page_size - 1) // page_size if total else 0
 
     page_metadata = {
@@ -776,7 +680,7 @@ def list_companies(
 @router.get("/{company_id}", response_model=CompanyProductSchema)
 def get_company(company_id: UUID, db: Session = Depends(get_db)):
     """Get a specific company by ID."""
-    company = db.query(Company).filter(
+    company = db.query(Company).options(*company_profile_options(db)).filter(
         Company.id == company_id, Company.is_deleted.is_(False)
     ).first()
     if not company:
@@ -943,6 +847,7 @@ def _prepare_batch_companies(db, requested_ids):
     _ensure_legacy_company_ready()
     companies = (
         db.query(Company)
+        .options(*company_profile_options(db))
         .filter(
             Company.id.in_(requested_ids),
             Company.is_deleted.is_(False),
@@ -955,10 +860,8 @@ def _prepare_batch_companies(db, requested_ids):
     if len(ordered_companies) != len(requested_ids):
         raise HTTPException(status_code=404, detail="One or more companies were not found")
 
-    pending_companies = [
-        company
-        for company in ordered_companies
-        if not has_company_description(company.ai_description)
-    ]
-
-    return pending_companies
+    pending = {}
+    for company in ordered_companies:
+        if not has_company_description(effective_company_description(company)):
+            pending.setdefault(company.canonical_employer_id or company.id, company)
+    return list(pending.values())

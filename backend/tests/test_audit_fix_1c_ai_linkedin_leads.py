@@ -704,13 +704,13 @@ async def test_company_batch_flow_and_poll_respect_operator_overrides_and_never_
             db.commit()
             assert run is not None
             assert run.total_items == 1
-            queued_company_id = run_service.list_run_items(run.id)[0].company_id
+            assert run_service.list_run_items(run.id)[0].canonical_employer_id == employer.id
             run_id = run.id
             comp_hk_id, comp_sg_id, employer_id = comp_hk.id, comp_sg.id, employer.id
 
         adapter = MockBatchAdapter(
             responses={
-                str(queued_company_id): {
+                str(employer_id): {
                     "ai_description": "HSBC is a global banking and financial services group.",
                     "employer_kind": "agency",  # Must NOT override operator lock!
                     "primary_industry_code": "banking_retail_commercial",
@@ -761,6 +761,7 @@ async def test_company_batch_flow_and_poll_respect_operator_overrides_and_never_
 @pytest.mark.asyncio
 async def test_company_run_init_error_commits_failed_and_sibling_mirror_commits(monkeypatch):
     engine, factory = _make_sqlite_engine(
+        AppRuntimeSettings.__table__,
         CompanyIndustry.__table__,
         CanonicalEmployer.__table__,
         Company.__table__,

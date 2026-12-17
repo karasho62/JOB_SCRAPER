@@ -8,6 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
+from tests.db_test_helpers import COMPANY_TABLES
 from app.database import Base
 from app.models.company import Company
 from app.models.job import Job
@@ -35,7 +36,7 @@ def db():
     with engine.begin() as connection:
         connection.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     tables = (
-        Company.__table__,
+        *COMPANY_TABLES,
         EmploymentType.__table__,
         Job.__table__,
         JobEmploymentType.__table__,

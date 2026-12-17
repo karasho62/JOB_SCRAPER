@@ -195,6 +195,13 @@ def _event(payload, event_type="listing_completed"):
     )
 
 
+def test_snapshot_without_an_event_collection_uses_saved_page_counts() -> None:
+    job = _crawl_job(metrics={"listing_pages_requested": 9})
+    snapshot = build_crawl_task_snapshot(job, latest_event=None, now=NOW)
+    assert snapshot["latest_event_sequence"] == 0
+    assert snapshot["listing_pages_requested"] == 9
+
+
 @pytest.mark.parametrize("source_site", ["jobsdb", "ctgoodjobs", "offertoday"])
 @pytest.mark.parametrize(
     ("status", "event_type", "payload"),

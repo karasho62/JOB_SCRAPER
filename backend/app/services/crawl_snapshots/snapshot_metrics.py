@@ -417,6 +417,14 @@ def extract_snapshot_metrics(
         if normalized_source_site == "offertoday"
         else metrics.get("ingest_items_seen", metrics.get("jobs_saved", 0))
     )
+    if metrics.get("detail_snapshot_cutoff_at") and any(
+        key in metrics for key in ("ingest_jobs_created", "ingest_jobs_updated", "ingest_jobs_skipped")
+    ):
+        # A settled item may have been an existing job. Until the completion
+        # event arrives, count only writes committed by this detail run.
+        jobs_saved_fallback = _to_int(metrics.get("ingest_jobs_created")) + _to_int(
+            metrics.get("ingest_jobs_updated")
+        )
     jobs_saved = _to_int(event_payload.get("jobs_saved", jobs_saved_fallback))
     ingest_items_failed = _to_int(
         event_payload.get("ingest_items_failed", metrics.get("ingest_items_failed", 0))
@@ -753,7 +761,7 @@ def extract_snapshot_metrics(
 
     page_event_keys: set[tuple[Any, Any]] = set()
     page_event_fallback_count = 0
-    for ev in events:
+    for ev in events or ():
         if getattr(ev, "event_type", None) != "crawl.page_processed":
             continue
         ev_payload = ev.payload if isinstance(getattr(ev, "payload", None), dict) else {}
@@ -762,7 +770,9 @@ def extract_snapshot_metrics(
             page_event_keys.add((ev_payload.get("category_id"), ev_page))
         else:
             page_event_fallback_count += 1
+    request_summary = getattr(crawl_job, "listing_request_summary", None) or {}
     listing_pages_requested = _max_count(
+        request_summary.get("pages_requested"),
         len(page_event_keys) + page_event_fallback_count,
         event_payload.get("pages_processed"),
         listing_completed_payload.get("pages_processed"),

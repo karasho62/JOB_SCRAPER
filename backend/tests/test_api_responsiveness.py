@@ -92,10 +92,13 @@ async def test_slow_synchronous_reads_do_not_block_other_requests(monkeypatch, p
 @pytest.mark.parametrize("batch", [False, True])
 async def test_company_runtime_construction_wait_does_not_block_other_requests(monkeypatch, batch):
     identity = uuid4()
-    company = SimpleNamespace(id=identity, ai_description=None)
+    company = SimpleNamespace(id=identity, ai_description=None, canonical_employer_id=None)
     entered, release, expired = Event(), Event(), Event()
 
     class Query:
+        def options(self, *_args):
+            return self
+
         def filter(self, *_args):
             return self
 
@@ -123,7 +126,10 @@ async def test_company_runtime_construction_wait_does_not_block_other_requests(m
     monkeypatch.setattr(companies_api, "ensure_profile_runtime_ready", lambda _scope: None)
     app = FastAPI()
     app.include_router(companies_router, prefix="/api")
-    app.dependency_overrides[get_db] = lambda: SimpleNamespace(query=lambda *_args: Query())
+    app.dependency_overrides[get_db] = lambda: SimpleNamespace(
+        query=lambda *_args: Query(),
+        info={"migrated_schema": True},
+    )
 
     @app.get("/ping")
     async def ping():

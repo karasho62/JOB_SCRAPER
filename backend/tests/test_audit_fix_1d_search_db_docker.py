@@ -388,8 +388,9 @@ def test_company_id_expansion_source_sites_single_sided_salary_and_cross_layer_c
         assert wild_sql_ids == {"jobstreet_sg:101"}
         wild_meili, impossible_wild = build_meilisearch_filter(wild_scope, db=db)
         assert not impossible_wild
-        assert str(job_sg_min_only.id) in (wild_meili or "")
-        assert str(job_other.id) not in (wild_meili or "")
+        assert "location IN" in (wild_meili or "")
+        assert job_sg_min_only.location in (wild_meili or "")
+        assert job_other.location not in (wild_meili or "")
     finally:
         db.close()
         engine.dispose()

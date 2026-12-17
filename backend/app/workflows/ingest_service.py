@@ -5,30 +5,36 @@ from __future__ import annotations
 import hashlib
 import logging
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.database import SessionLocal
 from app.job_intelligence.source_attributes import (
     SourceJobAttributeEvidence,
     SourceJobAttributes,
 )
+from app.models.company import Company
 from app.repositories.company_repository import CompanyRepository
-from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository
+from app.repositories.crawl_job_listing_repository import (
+    CrawlJobListingRepository,
+    ListingIdentityMismatch,
+)
 from app.repositories.crawl_job_repository import CrawlJobRepository
 from app.repositories.job_repository import JobRepository
 from app.scraper.log_events import build_scrape_log_event
 from app.search.meilisearch_service import (
     schedule_post_commit_job_sync,
-    sync_job_id_best_effort,
+    suppress_post_commit_meilisearch_sync,
 )
 from app.services.source_classification_registry import (
     ObservedSourceClassification,
     SourceClassificationRegistry,
 )
+from app.sources.registry import get_source_spec
 from app.utils.data_mapper import parse_listing_date, parse_salary_range
 from app.utils.salary_currency import (
     resolve_default_country_code,
@@ -41,7 +47,6 @@ from app.utils.source_identity import (
     normalize_source_site,
     strip_source_prefix,
 )
-from app.workers.event_types import INGEST_ITEM_SETTLED_EVENT_TYPE
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +108,14 @@ class JobIngestService:
         *,
         crawl_job_id: str | uuid.UUID | None = None,
         listing_id: str | uuid.UUID | None = None,
+        complete_listing_ids: Sequence[str | uuid.UUID] = (),
+        attempt_started_at: datetime | None = None,
+        detail_payload: dict[str, Any] | None = None,
         skip_existing: bool | None = None,
         sync_meilisearch: bool = True,
         auto_commit: bool = False,
         emitted_by: str = "prefect-ingest-task",
+        prepared_company: Company | None = None,
     ) -> IngestActionResult:
         """Persist one canonical crawled job, company, and source-attribute projection."""
         normalized_crawl_job_id = str(crawl_job_id) if crawl_job_id else None
@@ -117,23 +126,40 @@ class JobIngestService:
         effective_skip_existing = (
             bool(skip_existing)
             if skip_existing is not None
-            else self._resolve_skip_existing(db, crawl_job_id=normalized_crawl_job_id)
+            else self._resolve_skip_existing(db, crawl_job_id=normalized_crawl_job_id, source_site=source_site)
         )
 
         company_data = self._build_company_data(canonical_job)
-        company, _company_action = self.company_repository.upsert_company(
-            db,
-            company_data,
-            auto_commit=False,
-        )
+        if prepared_company is None:
+            company, _company_action = self.company_repository.upsert_company(
+                db, company_data, auto_commit=False,
+            )
+        else:
+            # A caller may already have locked and classified this company in
+            # the same transaction. Never reuse a detached or unrelated row.
+            company = prepared_company
+            if (
+                object_session(company) is not db
+                or company.id is None
+                or company.is_deleted
+                or company.source_site != source_site
+                or company.source_company_id != company_data["source_company_id"]
+            ):
+                raise InvalidIngestPayloadError(
+                    "company_identity_mismatch",
+                    "Prepared company does not match the source job",
+                )
 
         job_data = self._build_job_data(canonical_job, company.id)
-        job, job_action = self.job_repository.upsert_source_job(
-            db,
-            job_data,
-            skip_existing=effective_skip_existing,
-            auto_commit=False,
-        )
+        # Ingestion owns the Job notification after projecting every attribute.
+        # Do not also enqueue the intermediate description (or break bulk opt-out).
+        with suppress_post_commit_meilisearch_sync(db):
+            job, job_action = self.job_repository.upsert_source_job(
+                db,
+                job_data,
+                skip_existing=effective_skip_existing,
+                auto_commit=False,
+            )
         if job_action == "created":
             projected_fields = (
                 "country_code",
@@ -155,24 +181,7 @@ class JobIngestService:
                 db.flush()
 
         self.project_source_attributes(db, job, canonical_job)
-        if normalized_listing_id is not None:
-            self.crawl_job_listing_repository.attach_published_job(
-                db,
-                listing_id=uuid.UUID(normalized_listing_id),
-                published_job_id=job.id,
-                auto_commit=False,
-            )
-            logger.debug(
-                build_scrape_log_event(
-                    "SCRAPE_INGEST_ATTACH_LISTING",
-                    source=source_site,
-                    crawl_job_id=normalized_crawl_job_id,
-                    listing_id=normalized_listing_id,
-                    source_job_id=source_job_id,
-                    job_id=str(job.id),
-                )
-            )
-
+        owner = None
         if normalized_crawl_job_id is not None:
             metrics_delta = {
                 "ingest_items_seen": 1,
@@ -184,17 +193,11 @@ class JobIngestService:
                 "skipped": "ingest_jobs_skipped",
             }[job_action]
             metrics_delta[metrics_key] = 1
-            self.crawl_job_repository.increment_metrics(
+            owner = self.crawl_job_repository.increment_metrics(
                 db,
                 crawl_job_id=uuid.UUID(normalized_crawl_job_id),
                 metrics_delta=metrics_delta,
-                auto_commit=False,
-            )
-            self.crawl_job_repository.append_event(
-                db,
-                crawl_job_id=uuid.UUID(normalized_crawl_job_id),
-                event_type=INGEST_ITEM_SETTLED_EVENT_TYPE,
-                payload={
+                settled_item={
                     "source_site": source_site,
                     "source_job_id": source_job_id,
                     "job_id": str(job.id),
@@ -203,6 +206,39 @@ class JobIngestService:
                 emitted_by=emitted_by,
                 auto_commit=False,
             )
+            if owner.source_site != source_site:
+                raise InvalidIngestPayloadError(
+                    "crawl_source_mismatch", "Ingest source differs from the current crawl job",
+                )
+
+        # increment_metrics already holds the job lock. Cancellation and the
+        # worker now acquire the same locks in the same order. Publish the
+        # primary and its frozen siblings in a single guarded update.
+        if normalized_listing_id is not None or complete_listing_ids:
+            primary = uuid.UUID(normalized_listing_id) if normalized_listing_id else None
+            rows = {uuid.UUID(str(key)) for key in complete_listing_ids}
+            if not primary or (rows and primary not in rows):
+                raise InvalidIngestPayloadError(
+                    "listing_identity_mismatch", "The primary listing is missing from the detail group",
+                )
+            owner_id = uuid.UUID(normalized_crawl_job_id) if normalized_crawl_job_id else None
+            updates = {"published_job_id": job.id}
+            if rows:
+                updates.update(self.crawl_job_listing_repository.detail_completion_fields(
+                    owner_id, attempt_started_at,
+                ))
+                if owner_id is not None:
+                    updates["last_detail_crawl_job_id"] = owner_id
+                if detail_payload is not None:
+                    updates["detail_payload"] = detail_payload
+            try:
+                self.crawl_job_listing_repository.update_owned_detail_rows(
+                    db, listing_ids=rows or {primary}, detail_crawl_job_id=owner_id,
+                    updates=updates, identity=(source_site, source_job_id),
+                    attempt_started_at=attempt_started_at, locked_job=owner,
+                )
+            except ListingIdentityMismatch as exc:
+                raise InvalidIngestPayloadError("listing_identity_mismatch", str(exc)) from exc
 
         result = IngestActionResult(
             action=job_action,
@@ -213,13 +249,11 @@ class JobIngestService:
             source_site=source_site,
             source_job_id=source_job_id,
         )
+        if sync_meilisearch:
+            schedule_post_commit_job_sync(db, job.id)
         if auto_commit:
             db.commit()
-            if sync_meilisearch:
-                sync_job_id_best_effort(db, result.job_id)
             logger.info(_build_ingest_result_log_message(result))
-        elif sync_meilisearch:
-            schedule_post_commit_job_sync(db, job.id)
         return result
 
     def ingest_payload(
@@ -244,7 +278,7 @@ class JobIngestService:
                         canonical_job,
                         crawl_job_id=crawl_job_id,
                         listing_id=listing_id,
-                        sync_meilisearch=False,
+                        sync_meilisearch=sync_meilisearch,
                         auto_commit=False,
                     )
             except InvalidIngestPayloadError as exc:
@@ -262,8 +296,6 @@ class JobIngestService:
 
             if owns_session:
                 session.commit()
-            if sync_meilisearch:
-                sync_job_id_best_effort(session, result.job_id)
             logger.info(_build_ingest_result_log_message(result))
             return result
         except Exception:
@@ -291,7 +323,7 @@ class JobIngestService:
                 source_attribute_payload
             )
             self._observe_source_classifications(db, job.id, source_attribute_evidence)
-            return SourceJobAttributes(db).project(job.id, source_attribute_evidence)
+            SourceJobAttributes(db).project(job.id, source_attribute_evidence, load_view=False)
         except (KeyError, TypeError, ValueError) as exc:
             raise InvalidIngestPayloadError(
                 "invalid_source_attribute_evidence",
@@ -301,6 +333,7 @@ class JobIngestService:
     @staticmethod
     def _observe_source_classifications(db: Session, job_id, evidence) -> None:
         registry = SourceClassificationRegistry(db)
+        paths = []
         for path in evidence.classification_paths:
             observations: list[ObservedSourceClassification] = []
             parent_by_depth: dict[int, str] = {}
@@ -325,33 +358,31 @@ class JobIngestService:
                     for depth, identity in parent_by_depth.items()
                     if depth <= node.native_depth
                 }
-            registry.observe_path(job_id, evidence.source_site, observations)
+            paths.append(observations)
+        registry.observe_paths(job_id, evidence.source_site, paths)
 
     def _resolve_skip_existing(
         self,
         db: Session,
         *,
         crawl_job_id: str | None,
+        source_site: str,
     ) -> bool:
         if not crawl_job_id:
             return False
-
         try:
-            crawl_job = self.crawl_job_repository.get_crawl_job_by_id(
-                db, uuid.UUID(str(crawl_job_id))
+            owner_id = uuid.UUID(crawl_job_id)
+        except ValueError as exc:
+            raise InvalidIngestPayloadError("unknown_crawl_job", "Invalid crawl job ID") from exc
+        policy = self.crawl_job_repository.get_ingest_policy(db, owner_id)
+        if policy is None:
+            raise InvalidIngestPayloadError("unknown_crawl_job", "Crawl job not found")
+        owner_site, skip_existing = policy
+        if owner_site != source_site:
+            raise InvalidIngestPayloadError(
+                "crawl_source_mismatch", "Ingest source differs from the current crawl job",
             )
-        except ValueError:
-            return False
-
-        if crawl_job is None:
-            return False
-
-        request_payload = (
-            crawl_job.request_payload
-            if isinstance(crawl_job.request_payload, dict)
-            else {}
-        )
-        return bool(request_payload.get("skip_existing"))
+        return skip_existing
 
     @staticmethod
     def _extract_canonical_job_payload(
@@ -376,7 +407,7 @@ class JobIngestService:
         )
 
     def _validate_canonical_job(self, canonical_job: dict[str, Any]) -> None:
-        source_site = normalize_source_site(canonical_job.get("source_site"))
+        source_site = str(canonical_job.get("source_site") or "").strip()
         source_job_id = str(canonical_job.get("source_job_id") or "").strip()
         if not source_site:
             raise InvalidIngestPayloadError(
@@ -409,6 +440,11 @@ class JobIngestService:
             canonical_job.get("raw_data"),
         )
         company_name = str(canonical_job.get("company_name") or "").strip()
+        spec = get_source_spec(source_site)
+        if spec is not None and spec.is_agency and spec.canonical_agency_name:
+            # Client identifiers embedded in an agency advert are not employer IDs.
+            source_company_id = "agency"
+            company_name = spec.canonical_agency_name
         if not source_company_id:
             if not company_name:
                 raise InvalidIngestPayloadError(
@@ -454,8 +490,10 @@ class JobIngestService:
         exc: InvalidIngestPayloadError,
     ) -> None:
         crawl_job_id = payload.get("crawl_job_id")
-        if not crawl_job_id:
+        if not crawl_job_id or exc.reason in {"crawl_source_mismatch", "unknown_crawl_job"}:
             return
+        job = payload["job"] if isinstance(payload.get("job"), dict) else payload
+        source_site = normalize_source_site(job.get("source_site") or payload.get("source_site"))
 
         safe_reason = (
             "".join(ch if ch.isalnum() else "_" for ch in exc.reason).strip("_")
@@ -465,23 +503,16 @@ class JobIngestService:
             self.crawl_job_repository.increment_metrics(
                 db,
                 crawl_job_id=uuid.UUID(str(crawl_job_id)),
+                expected_source_site=source_site,
                 metrics_delta={
                     "ingest_items_failed": 1,
                     "ingest_items_settled": 1,
                     "ingest_dead_lettered": 1,
                     f"ingest_failure_{safe_reason}": 1,
                 },
-                auto_commit=False,
-            )
-            self.crawl_job_repository.append_event(
-                db,
-                crawl_job_id=uuid.UUID(str(crawl_job_id)),
-                event_type=INGEST_ITEM_SETTLED_EVENT_TYPE,
-                payload={
-                    "source_site": payload.get("source_site"),
-                    "source_job_id": (payload.get("job") or {}).get("source_job_id")
-                    if isinstance(payload.get("job"), dict)
-                    else payload.get("source_job_id"),
+                settled_item={
+                    "source_site": source_site,
+                    "source_job_id": job.get("source_job_id"),
                     "action": "rejected",
                     "reason": exc.reason,
                 },
@@ -490,7 +521,7 @@ class JobIngestService:
             )
         except ValueError:
             logger.warning(
-                "could not attach ingest failure to missing crawl_job_id=%s",
+                "could not attach ingest failure to crawl_job_id=%s",
                 crawl_job_id,
             )
 

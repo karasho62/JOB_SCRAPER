@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
+from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     ConnectorCategory,
@@ -19,7 +20,7 @@ from app.sources.connectors.base import (
     detect_waf_or_block,
     html_to_text,
     normalize_url,
-    stable_slug_id,
+    require_job_rows,
 )
 
 ADECCO_BASE_URL = "https://www.adecco.com"
@@ -163,24 +164,15 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         target_native_id: str,
         target_label: str,
     ) -> ListingPageResult:
-        raw_jobs = data.get("jobs")
-        jobs = raw_jobs if isinstance(raw_jobs, list) else []
+        jobs = require_job_rows(data, "jobs", self.source_site)
         cards: list[ListingCard] = []
         seen_ids: set[str] = set()
 
         for item in jobs:
-            if not isinstance(item, Mapping):
-                continue
             title = clean_text(item.get("jobTitle") or item.get("jobName"))
-            if not title:
-                continue
-
-            raw_id = clean_text(item.get("jobId")) or clean_text(item.get("externalReference"))
-            source_job_id = raw_id or stable_slug_id(
-                self.source_site,
-                title,
-                item.get("jobDescriptionUrl"),
-            )
+            source_job_id = clean_text(item.get("jobId")) or clean_text(item.get("externalReference"))
+            if not title or not source_job_id:
+                raise ValueError("Adecco listing is missing a title or job ID")
             if source_job_id in seen_ids:
                 continue
             seen_ids.add(source_job_id)
@@ -251,6 +243,8 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         offset = max(0, (max(1, int(page)) - 1) * ADECCO_PAGE_SIZE)
 
         if not cards:
+            if total_count is not None and total_count > offset:
+                raise ValueError("Adecco returned an empty intermediate page")
             has_more = False
         elif total_count is not None:
             has_more = (offset + len(jobs)) < total_count
@@ -316,10 +310,9 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         if blocked is not None:
             raise blocked
         response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, Mapping):
-            return ListingPageResult(cards=[], has_more=False)
-        return self.parse_listing_response(
+        data = await run_worker_io(response.json)
+        return await run_worker_io(
+            self.parse_listing_response,
             data,
             page=page_num,
             target_native_id=native_id,
@@ -336,16 +329,16 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         fallback_url = str(
             card.get("source_url") or card.get("canonical_job_url") or ""
         ).strip()
-        fallback_title = clean_text(card.get("title")) or ""
-
-        source_job_id = (
-            clean_text(data.get("jobId"))
-            or clean_text(data.get("externalReference"))
-            or fallback_id
-        )
+        job_id = clean_text(data.get("jobId"))
+        reference = clean_text(data.get("externalReference"))
+        title = clean_text(data.get("jobName") or data.get("jobTitle"))
+        if data.get("success") is False or not title or not (job_id or reference):
+            raise ValueError("Adecco returned an invalid job detail")
+        if fallback_id and fallback_id not in (job_id, reference):
+            raise ValueError("Adecco detail returned a different job ID")
+        source_job_id = fallback_id or job_id or reference
         raw_url = clean_text(data.get("jobDescriptionUrl") or data.get("jobUrl"))
         source_url = normalize_url(raw_url, ADECCO_BASE_URL) if raw_url else fallback_url
-        title = clean_text(data.get("jobName") or data.get("jobTitle")) or fallback_title
         description = (
             html_to_text(str(data.get("jobDescription") or ""))
             or html_to_text(str(data.get("clientJobDescription") or ""))
@@ -427,4 +420,4 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         )
         if not isinstance(data, Mapping):
             raise ValueError(f"Unexpected Adecco detail payload for {source_job_id}")
-        return self.parse_detail_response(data, card=card)
+        return await run_worker_io(self.parse_detail_response, data, card=card)

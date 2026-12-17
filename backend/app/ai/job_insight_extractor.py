@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 class JobInsightValidationError(ValueError):
-    """The provider returned JSON that violates the unified Job contract."""
+    """Local contract violation. Use only fixed names and indexes, never input values."""
 
 
 @dataclass(frozen=True)

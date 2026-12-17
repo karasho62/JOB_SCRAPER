@@ -48,16 +48,16 @@ def _http_error(exc: OfferTodayKeywordCatalogError) -> HTTPException:
 def list_keyword_packs(
     db: Session = Depends(get_db),
 ) -> OfferTodayKeywordPackListV1:
-    catalog = OfferTodayKeywordCatalog(db)
-    items = tuple(OfferTodayKeywordEntryV1.model_validate(item) for item in catalog.list_entries())
+    snapshot = OfferTodayKeywordCatalog(db).snapshot(include_evidence=True)
+    items = tuple(OfferTodayKeywordEntryV1.model_validate(item) for item in snapshot.items)
     enabled_counts = Counter(
         item.classification_id for item in items if item.enabled
     )
     return OfferTodayKeywordPackListV1(
         items=items,
         enabled_counts=dict(sorted(enabled_counts.items())),
-        catalog_fingerprint=catalog.catalog_fingerprint(),
-        catalog_updated_at=catalog.catalog_updated_at(),
+        catalog_fingerprint=snapshot.fingerprint,
+        catalog_updated_at=snapshot.updated_at,
     )
 
 

@@ -12,6 +12,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
+from tests.db_test_helpers import COMPANY_TABLES
 from app.api.internal_recommendations import router as recommendations_router
 from app.database import Base, get_db
 from app.models.company import Company
@@ -77,7 +78,7 @@ def related_db():
     with engine.begin() as connection:
         connection.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
     tables = [
-        Company.__table__,
+        *COMPANY_TABLES,
         Job.__table__,
         ManualJobEvidence.__table__,
         JobSourceAttributeProjection.__table__,
