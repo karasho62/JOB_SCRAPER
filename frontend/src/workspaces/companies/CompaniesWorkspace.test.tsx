@@ -1,5 +1,6 @@
 import * as React from 'react';
 import {
+  act,
   render,
   screen,
   waitFor,
@@ -17,6 +18,7 @@ import {
   useSearch,
 } from '@tanstack/react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CompaniesListResponse } from './types';
 import { CompaniesWorkspace } from './CompaniesWorkspace';
 
 interface MockJsonResponseOptions {
@@ -458,15 +460,17 @@ describe('CompaniesWorkspace', () => {
           unknown
         >;
         patchCalls.push({ url: url.pathname, body });
-        return jsonResponse({
-          ...companies[0],
-          employer_kind: body.employer_kind,
-          primary_industry_code: body.primary_industry_code,
-          primary_industry_label: 'Digital Payments & Wallets',
-          primary_industry_label_zh_hk: '電子支付與錢包',
-          industry_override_by_operator: true,
-          employer_kind_override_by_operator: true,
-        });
+        for (const row of companies) {
+          if (row.canonical_employer_id !== 'ce-acme-cloud') continue;
+          Object.assign(row, {
+            ...body,
+            primary_industry_label: 'Digital Payments & Wallets',
+            primary_industry_label_zh_hk: '電子支付與錢包',
+            industry_override_by_operator: true,
+            employer_kind_override_by_operator: true,
+          });
+        }
+        return jsonResponse(companies[0]);
       }
 
       return jsonResponse({}, { status: 404 });
@@ -1123,6 +1127,21 @@ describe('CompaniesWorkspace', () => {
       within(dialog).getByLabelText('Employer Kind'),
       'agency',
     );
+    // An enrichment poll can refresh the company while the operator edits.
+    act(() => {
+      queryClient.setQueriesData<CompaniesListResponse>(
+        { queryKey: ['companies', 'list'] },
+        (old) => old && ({
+          ...old,
+          items: old.items.map((company) => ({
+            ...company,
+            ai_description: 'Updated while editing',
+          })),
+        }),
+      );
+    });
+    await within(dialog).findByText('Updated while editing');
+    expect(within(dialog).getByLabelText('Employer Kind')).toHaveValue('agency');
     await user.click(
       within(dialog).getByRole('button', { name: /Save Classification/i }),
     );
@@ -1131,12 +1150,13 @@ describe('CompaniesWorkspace', () => {
     expect(patchBodies[0]).toEqual({ employer_kind: 'agency' });
     expect(patchBodies[0]).not.toHaveProperty('primary_industry_code');
 
+    expect(invalidatedKeys).toContain(JSON.stringify(['companies', 'list']));
     expect(invalidatedKeys).toContain(JSON.stringify(['jobs', 'search']));
     expect(invalidatedKeys).toContain(JSON.stringify(['jobs', 'detail']));
     expect(invalidatedKeys).toContain(JSON.stringify(['overview', 'facets']));
 
     // Navigating back to /companies (clearing all params) closes drawer and resets filters
-    await router.navigate({ to: '/companies', search: {} });
+    await act(async () => { await router.navigate({ to: '/companies', search: {} }); });
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });

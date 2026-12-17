@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { previewDeadline, useDeadline } from './useDeadline';
 import {
   AlertCircle,
   AlertTriangle,
@@ -34,16 +35,15 @@ import {
   formatStatusLabel,
   type MultiSourceBacklogSummaryRowV1,
   type MultiSourceLaunchDispatchItemV1,
-  type MultiSourceLaunchDispatchResponseV1,
   type MultiSourceLaunchDispatchResultRowV1,
   type MultiSourceLaunchPreviewRequestV1,
-  type MultiSourceLaunchPreviewResponseV1,
   type MultiSourceLaunchPreviewRowV1,
   type MultiSourceLaunchSourceSpecV1,
   type StatusBadgeVariant,
 } from './types';
 import {
   useMultiSourceBacklogSummaryQuery,
+  useMultiSourceDispatchPending,
   useMultiSourceLaunchDispatchMutation,
   useMultiSourceLaunchPreviewMutation,
 } from './useCollectionQueries';
@@ -120,6 +120,8 @@ function formatDispatchStatusLabel(
   switch (status) {
     case 'dispatched':
       return 'Dispatched';
+    case 'unconfirmed':
+      return 'Unconfirmed';
     case 'skipped_conflict':
       return 'Skipped: Active Run';
     case 'failed':
@@ -133,6 +135,7 @@ function getDispatchStatusBadgeVariant(
   switch (status) {
     case 'dispatched':
       return 'success';
+    case 'unconfirmed':
     case 'skipped_conflict':
       return 'warning';
     case 'failed':
@@ -166,19 +169,31 @@ export function MultiSourceLaunchDialog({
   const backlogSummaryQuery = useMultiSourceBacklogSummaryQuery(open);
   const previewMutation = useMultiSourceLaunchPreviewMutation();
   const dispatchMutation = useMultiSourceLaunchDispatchMutation();
+  const dispatchPending =
+    useMultiSourceDispatchPending() || dispatchMutation.isPending;
+  const previewRef = React.useRef<HTMLDivElement>(null);
+  const outcomeRef = React.useRef<HTMLDivElement>(null);
+  const errorRef = React.useRef<HTMLDivElement>(null);
 
   const [phase, setPhase] = React.useState<LaunchPhase>('detail');
-  const [drafts, setDrafts] = React.useState<
-    Record<string, SourceLaunchDraft>
-  >({});
-  const [previewResult, setPreviewResult] =
-    React.useState<MultiSourceLaunchPreviewResponseV1 | null>(null);
-  const [dispatchResult, setDispatchResult] =
-    React.useState<MultiSourceLaunchDispatchResponseV1 | null>(null);
+  const [drafts, setDrafts] = React.useState<Record<string, SourceLaunchDraft>>(
+    {},
+  );
+  const previewResult = previewMutation.data;
+  const dispatchResult = dispatchMutation.data;
+  const deadline = (previewResult?.rows ?? []).reduce(
+    (earliest, row) =>
+      row.status === 'ready'
+        ? Math.min(earliest, previewDeadline(row.expires_at))
+        : earliest,
+    Infinity,
+  );
+  const { expired, hasExpired } = useDeadline(deadline);
   const [validationError, setValidationError] = React.useState<string | null>(
     null,
   );
-  const [requestError, setRequestError] = React.useState<string | null>(null);
+  const error = dispatchMutation.error ?? previewMutation.error;
+  const requestError = error ? extractErrorInfo(error).message : null;
 
   const backlogSummary = backlogSummaryQuery.data ?? null;
   const summarySources = React.useMemo(
@@ -189,19 +204,39 @@ export function MultiSourceLaunchDialog({
   const { reset: resetPreviewMutation } = previewMutation;
   const { reset: resetDispatchMutation } = dispatchMutation;
 
-  // Reset transient workflow state whenever dialog closes
+  // Hiding an in-flight launch should keep its receipt available on reopen,
+  // even if the server responds while the dialog is hidden.
+  const wasOpen = React.useRef(open);
   React.useEffect(() => {
-    if (!open) {
+    const closing = wasOpen.current && !open;
+    wasOpen.current = open;
+    if (closing && !dispatchMutation.isPending) {
       setPhase('detail');
       setDrafts({});
-      setPreviewResult(null);
-      setDispatchResult(null);
       setValidationError(null);
-      setRequestError(null);
       resetPreviewMutation();
       resetDispatchMutation();
     }
-  }, [open, resetPreviewMutation, resetDispatchMutation]);
+  }, [
+    open,
+    dispatchMutation.isPending,
+    resetPreviewMutation,
+    resetDispatchMutation,
+  ]);
+
+  React.useEffect(() => {
+    if (!open) return;
+    const section =
+      validationError || requestError
+        ? errorRef.current
+        : dispatchResult
+          ? outcomeRef.current
+          : previewResult
+            ? previewRef.current
+            : null;
+    section?.focus({ preventScroll: true });
+    section?.scrollIntoView?.({ block: 'start' });
+  }, [open, validationError, requestError, dispatchResult, previewResult]);
 
   // Seed drafts for newly loaded sources without overwriting operator edits
   React.useEffect(() => {
@@ -219,12 +254,21 @@ export function MultiSourceLaunchDialog({
     });
   }, [open, summarySources]);
 
-  const showDetailControls = phase === 'detail' || phase === 'listing_and_detail';
+  const showDetailControls =
+    phase === 'detail' || phase === 'listing_and_detail';
   const showListingControls =
     phase === 'listing' || phase === 'listing_and_detail';
 
   const getDraft = (row: MultiSourceBacklogSummaryRowV1): SourceLaunchDraft =>
     drafts[row.source_site] ?? buildDefaultDraft(row);
+
+  const invalidatePreview = () => {
+    // Detach from pending previews as well as completed ones. A late reply
+    // must not enable dispatch after the selected sources or caps change.
+    resetPreviewMutation();
+    resetDispatchMutation();
+    setValidationError(null);
+  };
 
   const updateSourceDraft = (
     row: MultiSourceBacklogSummaryRowV1,
@@ -237,18 +281,12 @@ export function MultiSourceLaunchDialog({
         ...patch,
       },
     }));
-    setPreviewResult(null);
-    setDispatchResult(null);
-    setValidationError(null);
-    setRequestError(null);
+    invalidatePreview();
   };
 
   const handlePhaseChange = (nextPhase: LaunchPhase) => {
     setPhase(nextPhase);
-    setPreviewResult(null);
-    setDispatchResult(null);
-    setValidationError(null);
-    setRequestError(null);
+    invalidatePreview();
   };
 
   const handleSelectAllBacklogged = () => {
@@ -263,10 +301,7 @@ export function MultiSourceLaunchDialog({
       }
       return next;
     });
-    setPreviewResult(null);
-    setDispatchResult(null);
-    setValidationError(null);
-    setRequestError(null);
+    invalidatePreview();
   };
 
   const handleSelectAllHttpOnly = () => {
@@ -281,10 +316,7 @@ export function MultiSourceLaunchDialog({
       }
       return next;
     });
-    setPreviewResult(null);
-    setDispatchResult(null);
-    setValidationError(null);
-    setRequestError(null);
+    invalidatePreview();
   };
 
   const handleClearSelection = () => {
@@ -299,10 +331,7 @@ export function MultiSourceLaunchDialog({
       }
       return next;
     });
-    setPreviewResult(null);
-    setDispatchResult(null);
-    setValidationError(null);
-    setRequestError(null);
+    invalidatePreview();
   };
 
   const handleToggleGroupSelection = (
@@ -320,10 +349,7 @@ export function MultiSourceLaunchDialog({
       }
       return next;
     });
-    setPreviewResult(null);
-    setDispatchResult(null);
-    setValidationError(null);
-    setRequestError(null);
+    invalidatePreview();
   };
 
   const groupedSummarySources = React.useMemo(
@@ -366,10 +392,9 @@ export function MultiSourceLaunchDialog({
     [previewResult],
   );
 
-  const handlePreview = async () => {
-    setValidationError(null);
-    setRequestError(null);
-    setDispatchResult(null);
+  const handlePreview = () => {
+    if (dispatchPending) return;
+    invalidatePreview();
 
     if (selectedRows.length === 0) {
       setValidationError('Select at least one Source to preview launch plans.');
@@ -424,28 +449,20 @@ export function MultiSourceLaunchDialog({
       specs.push(spec);
     }
 
-    try {
-      const preview = await previewMutation.mutateAsync({
-        phase,
-        sources: specs,
-      });
-      setPreviewResult(preview);
-    } catch (error) {
-      setRequestError(extractErrorInfo(error).message);
-    }
+    previewMutation.mutate({ phase, sources: specs });
   };
 
-  const handleDispatch = async () => {
-    if (!previewResult || readyDispatchItems.length === 0) return;
-    setRequestError(null);
-    try {
-      const result = await dispatchMutation.mutateAsync({
-        items: readyDispatchItems,
-      });
-      setDispatchResult(result);
-    } catch (error) {
-      setRequestError(extractErrorInfo(error).message);
-    }
+  const handleDispatch = () => {
+    if (
+      !previewResult ||
+      !dispatchMutation.isIdle ||
+      dispatchPending ||
+      hasExpired() ||
+      readyDispatchItems.length === 0 ||
+      readyDispatchItems.length !== previewResult.ready_count
+    )
+      return;
+    dispatchMutation.mutate({ items: readyDispatchItems });
   };
 
   const summaryError = backlogSummaryQuery.error
@@ -454,31 +471,30 @@ export function MultiSourceLaunchDialog({
 
   const previewExceedsBudget = Boolean(
     previewResult &&
-      (previewResult.total_browser_slots_requested >
-        previewResult.global_browser_worker_budget ||
-        previewResult.total_browser_slots_requested +
-          previewResult.active_browser_workers >
-          previewResult.global_browser_worker_budget),
+    (previewResult.total_browser_slots_requested >
+      previewResult.global_browser_worker_budget ||
+      previewResult.total_browser_slots_requested +
+        previewResult.active_browser_workers >
+        previewResult.global_browser_worker_budget),
   );
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[85vh] max-w-4xl overflow-y-auto">
+      <DialogContent className="max-h-[90dvh] min-w-0 max-w-4xl grid-cols-[minmax(0,1fr)] overflow-y-auto overscroll-contain [overflow-wrap:anywhere] max-sm:gap-3 max-sm:p-3">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
+          <DialogTitle className="flex items-center gap-2 pr-9">
             <Layers className="h-4 w-4 text-brand" aria-hidden="true" />
             <span>Multi-Source Launch</span>
           </DialogTitle>
           <DialogDescription>
-            Prepare, review, and dispatch independent single-Source Dispatch
-            Plans concurrently. Each Source keeps its own Crawl Scope and
-            independent pause, recovery, and cancellation lifecycle.
+            Preview plans together. You can pause, resume, or cancel each source
+            independently.
           </DialogDescription>
         </DialogHeader>
 
         {/* Live Global Browser Worker Budget Bar */}
         {backlogSummary && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-surface-0/70 px-3 py-2 text-xs">
+          <div className="flex items-center justify-between gap-2 rounded-md border border-border-subtle bg-surface-0/70 px-3 py-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-medium text-ink-primary">
                 Global Browser Worker Budget
@@ -514,26 +530,43 @@ export function MultiSourceLaunchDialog({
 
         {(summaryError || validationError || requestError) && (
           <div
+            ref={errorRef}
+            tabIndex={-1}
             role="alert"
             className="flex items-center gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-xs text-status-danger"
           >
             <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{summaryError ?? validationError ?? requestError}</span>
+            <span>
+              {validationError ?? requestError ?? summaryError}
+              {dispatchMutation.isError &&
+                ' Check Crawl Runs before preparing another batch.'}
+            </span>
           </div>
         )}
 
         {dispatchResult ? (
           /* Dispatch Partial-Skip / Outcome Summary View */
           <div
+            tabIndex={-1}
+            ref={outcomeRef}
+            role="region"
             aria-label="Multi-Source Launch Dispatch Summary"
-            className="flex flex-col gap-3"
+            className="flex min-w-0 flex-col gap-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-surface-0/70 p-3">
-              <div className="flex items-center gap-2">
-                <CheckCircle2
-                  className="h-4 w-4 text-status-success"
-                  aria-hidden="true"
-                />
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                {dispatchResult.failed_count > 0 ||
+                dispatchResult.unconfirmed_count > 0 ? (
+                  <AlertTriangle
+                    className="h-4 w-4 shrink-0 text-status-warning"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <CheckCircle2
+                    className="h-4 w-4 shrink-0 text-status-success"
+                    aria-hidden="true"
+                  />
+                )}
                 <span className="text-sm font-semibold text-ink-primary">
                   Multi-Source Launch Dispatch Summary
                 </span>
@@ -542,6 +575,11 @@ export function MultiSourceLaunchDialog({
                 <Badge variant="success">
                   Dispatched: {dispatchResult.dispatched_count}
                 </Badge>
+                {dispatchResult.unconfirmed_count > 0 && (
+                  <Badge variant="warning">
+                    Unconfirmed: {dispatchResult.unconfirmed_count}
+                  </Badge>
+                )}
                 <Badge
                   variant={
                     dispatchResult.skipped_count > 0 ? 'warning' : 'secondary'
@@ -561,16 +599,14 @@ export function MultiSourceLaunchDialog({
 
             {previewResult && previewResult.skipped_count > 0 && (
               <p className="text-xs text-ink-secondary">
-                {previewResult.skipped_count} Source plan
-                {previewResult.skipped_count === 1 ? '' : 's'} skipped during
-                preview (active run or empty backlog) were excluded from
-                dispatch.
+                Preview excluded {previewResult.skipped_count} source
+                {previewResult.skipped_count === 1 ? '' : 's'} from dispatch.
               </p>
             )}
 
             <div className="overflow-x-auto rounded-md border border-border-subtle bg-surface-0/50">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
+              <table className="w-full border-collapse text-left text-xs max-lg:block">
+                <thead className="max-lg:sr-only">
                   <tr className="border-b border-border-subtle text-ink-muted">
                     <th className="px-3 py-2 font-medium">Source</th>
                     <th className="px-3 py-2 font-medium">Outcome</th>
@@ -578,28 +614,35 @@ export function MultiSourceLaunchDialog({
                     <th className="px-3 py-2 text-right font-medium">Action</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-border-subtle">
+                <tbody className="divide-y divide-border-subtle max-lg:block">
                   {dispatchResult.results.map((row) => (
-                    <tr key={`${row.source_site}:${row.plan_id}`}>
-                      <td className="px-3 py-2.5 font-medium text-ink-primary">
+                    <tr
+                      className="max-lg:grid max-lg:grid-cols-[minmax(0,1fr)] max-lg:gap-1.5 max-lg:p-3"
+                      key={`${row.source_site}:${row.plan_id}`}
+                    >
+                      <td className="min-w-0 lg:px-3 lg:py-2.5 font-medium text-ink-primary">
                         {formatSourceLabel(row.source_site, sourceCatalog)}
                       </td>
-                      <td className="px-3 py-2.5">
+                      <td className="min-w-0 lg:px-3 lg:py-2.5">
                         <Badge
                           variant={getDispatchStatusBadgeVariant(row.status)}
                         >
                           {formatDispatchStatusLabel(row.status)}
                         </Badge>
                       </td>
-                      <td className="px-3 py-2.5 text-ink-secondary">
+                      <td className="min-w-0 lg:px-3 lg:py-2.5 text-ink-secondary">
                         {row.reason ||
                           (row.status === 'dispatched'
                             ? 'Independent Crawl Run queued.'
-                            : '—')}
+                            : row.status === 'unconfirmed'
+                              ? 'Check this run before launching another one.'
+                              : '—')}
                       </td>
-                      <td className="px-3 py-2.5 text-right">
+                      <td className="min-w-0 lg:px-3 lg:py-2.5 lg:text-right">
                         {row.crawl_job_id ? (
                           <Button
+                            aria-label={`Inspect Run for ${formatSourceLabel(row.source_site, sourceCatalog)}`}
+                            className="max-sm:w-full"
                             size="sm"
                             variant="secondary"
                             onClick={() => {
@@ -610,7 +653,9 @@ export function MultiSourceLaunchDialog({
                             Inspect Run
                           </Button>
                         ) : (
-                          <span className="text-ink-muted">—</span>
+                          <span className="text-ink-muted max-lg:hidden">
+                            —
+                          </span>
                         )}
                       </td>
                     </tr>
@@ -619,7 +664,7 @@ export function MultiSourceLaunchDialog({
               </table>
             </div>
 
-            <DialogFooter>
+            <DialogFooter className="sm:flex-wrap">
               <Button
                 variant="secondary"
                 onClick={() => {
@@ -628,12 +673,7 @@ export function MultiSourceLaunchDialog({
                     resetDrafts[row.source_site] = buildDefaultDraft(row);
                   }
                   setDrafts(resetDrafts);
-                  setDispatchResult(null);
-                  setPreviewResult(null);
-                  setValidationError(null);
-                  setRequestError(null);
-                  previewMutation.reset();
-                  dispatchMutation.reset();
+                  invalidatePreview();
                   void backlogSummaryQuery.refetch();
                 }}
               >
@@ -647,297 +687,325 @@ export function MultiSourceLaunchDialog({
         ) : (
           /* Configure & Preview View */
           <>
-            {/* Phase Selector & Quick Select */}
-            <div className="flex flex-wrap items-end justify-between gap-3">
-              <label className="grid w-full max-w-xs gap-1 text-xs font-medium text-ink-secondary">
-                <span>Launch Phase</span>
-                <NativeSelect
-                  aria-label="Launch Phase"
-                  value={phase}
-                  onChange={(e) =>
-                    handlePhaseChange(e.target.value as LaunchPhase)
-                  }
-                >
-                  <option value="detail">Detail Backlog Only</option>
-                  <option value="listing">Listing Only</option>
-                  <option value="listing_and_detail">Listing + Detail</option>
-                </NativeSelect>
-              </label>
+            <fieldset className="contents" disabled={dispatchPending}>
+              {/* Phase Selector & Quick Select */}
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <label className="grid w-full min-w-0 max-w-xs gap-1 text-xs font-medium text-ink-secondary">
+                  <span>Launch Phase</span>
+                  <NativeSelect
+                    aria-label="Launch Phase"
+                    value={phase}
+                    onChange={(e) =>
+                      handlePhaseChange(e.target.value as LaunchPhase)
+                    }
+                  >
+                    <option value="detail">Detail Backlog Only</option>
+                    <option value="listing">Listing Only</option>
+                    <option value="listing_and_detail">Listing + Detail</option>
+                  </NativeSelect>
+                </label>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="secondary">
-                  {selectedRows.length} selected
-                </Badge>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={summarySources.length === 0 || eligibleBacklogCount === 0}
-                  onClick={handleSelectAllBacklogged}
-                  title={
-                    phase === 'listing'
-                      ? 'Backlogged source selection applies to Detail or Listing + Detail phases'
-                      : `Select all Sources with pending detail backlog and no active detail run conflict (${eligibleBacklogCount} eligible)`
-                  }
-                >
-                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                  Select All Backlogged Sources
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={httpOnlyCount === 0}
-                  onClick={handleSelectAllHttpOnly}
-                  title={`Select all HTTP-only Sources requiring 0 browser slots (${httpOnlyCount} available)`}
-                >
-                  <Zap className="h-3.5 w-3.5" aria-hidden="true" />
-                  Select All HTTP-only
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={selectedRows.length === 0}
-                  onClick={handleClearSelection}
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                  Clear
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="secondary">
+                    {selectedRows.length} selected
+                  </Badge>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={
+                      summarySources.length === 0 || eligibleBacklogCount === 0
+                    }
+                    onClick={handleSelectAllBacklogged}
+                    title={
+                      phase === 'listing'
+                        ? 'Backlogged source selection applies to Detail or Listing + Detail phases'
+                        : `Select all Sources with pending detail backlog and no active detail run conflict (${eligibleBacklogCount} eligible)`
+                    }
+                  >
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    Select All Backlogged Sources
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={httpOnlyCount === 0}
+                    onClick={handleSelectAllHttpOnly}
+                    title={`Select all HTTP-only Sources requiring 0 browser slots (${httpOnlyCount} available)`}
+                  >
+                    <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                    Select All HTTP-only
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={selectedRows.length === 0}
+                    onClick={handleClearSelection}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    Clear
+                  </Button>
+                </div>
               </div>
-            </div>
 
-            {/* Per-Source Configuration Table (Grouped by Source Group) */}
-            {backlogSummaryQuery.isLoading && !backlogSummary ? (
-              <div className="flex items-center gap-2 rounded-md border border-border-subtle bg-surface-0/60 p-5 text-sm text-ink-secondary">
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                <span>Loading Source backlogs…</span>
-              </div>
-            ) : (
-              <div className="max-h-[46vh] overflow-auto rounded-md border border-border-subtle bg-surface-0/50">
-                <table className="w-full border-collapse text-left text-xs">
-                  <thead className="sticky top-0 z-10 bg-surface-1">
-                    <tr className="border-b border-border-subtle text-ink-muted">
-                      <th className="px-3 py-2 font-medium">Source</th>
-                      <th className="px-3 py-2 font-medium">Backlog &amp; State</th>
-                      <th className="px-3 py-2 font-medium">Crawl Mode</th>
-                      {showDetailControls && (
-                        <th className="px-3 py-2 font-medium">Detail Cap</th>
-                      )}
-                      {showListingControls && (
-                        <th className="px-3 py-2 font-medium">Max Pages</th>
-                      )}
-                      <th className="px-3 py-2 font-medium">Browser Slots</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-border-subtle">
-                    {groupedSummarySources.map((group) => {
-                      const groupSelectedCount = group.items.filter(
-                        (item) => getDraft(item).selected,
-                      ).length;
-                      const allGroupSelected =
-                        group.items.length > 0 &&
-                        groupSelectedCount === group.items.length;
+              {/* Per-Source Configuration Table (Grouped by Source Group) */}
+              {backlogSummaryQuery.isLoading && !backlogSummary ? (
+                <div className="flex items-center gap-2 rounded-md border border-border-subtle bg-surface-0/60 p-5 text-sm text-ink-secondary">
+                  <Loader2
+                    className="h-4 w-4 animate-spin"
+                    aria-hidden="true"
+                  />
+                  <span>Loading Source backlogs…</span>
+                </div>
+              ) : (
+                <div className="max-h-[46dvh] overflow-auto rounded-md border border-border-subtle bg-surface-0/50">
+                  <table className="w-full border-collapse text-left text-xs max-lg:block">
+                    <thead className="top-0 z-10 bg-surface-1 max-lg:sr-only lg:sticky">
+                      <tr className="border-b border-border-subtle text-ink-muted">
+                        <th className="px-3 py-2 font-medium">Source</th>
+                        <th className="px-3 py-2 font-medium">
+                          Backlog &amp; State
+                        </th>
+                        <th className="px-3 py-2 font-medium">Crawl Mode</th>
+                        {showDetailControls && (
+                          <th className="px-3 py-2 font-medium">Detail Cap</th>
+                        )}
+                        {showListingControls && (
+                          <th className="px-3 py-2 font-medium">Max Pages</th>
+                        )}
+                        <th className="px-3 py-2 font-medium">Browser Slots</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border-subtle max-lg:block">
+                      {groupedSummarySources.map((group) => {
+                        const groupSelectedCount = group.items.filter(
+                          (item) => getDraft(item).selected,
+                        ).length;
+                        const allGroupSelected =
+                          group.items.length > 0 &&
+                          groupSelectedCount === group.items.length;
 
-                      return (
-                        <React.Fragment key={group.key}>
-                          <tr
-                            data-source-group={group.key}
-                            className="bg-surface-2/65"
-                          >
-                            <td
-                              colSpan={tableColumnCount}
-                              className="px-3 py-1.5"
+                        return (
+                          <React.Fragment key={group.key}>
+                            <tr
+                              data-source-group={group.key}
+                              className="bg-surface-2/65 max-lg:block"
                             >
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-primary">
-                                    {group.label}
-                                  </span>
-                                  <Badge variant="secondary">
-                                    {groupSelectedCount > 0
-                                      ? `${groupSelectedCount} / ${group.items.length}`
-                                      : `${group.items.length}`}
-                                  </Badge>
-                                </div>
-                                <Button
-                                  size="sm"
-                                  variant="ghost"
-                                  aria-label={
-                                    allGroupSelected
-                                      ? `Deselect ${group.label}`
-                                      : `Select ${group.label}`
-                                  }
-                                  onClick={() =>
-                                    handleToggleGroupSelection(
-                                      group.items,
-                                      !allGroupSelected,
-                                    )
-                                  }
-                                  className="h-6 min-h-6 px-2 text-[11px]"
-                                >
-                                  {allGroupSelected
-                                    ? 'Deselect Group'
-                                    : 'Select Group'}
-                                </Button>
-                              </div>
-                            </td>
-                          </tr>
-                          {group.items.map((row) => {
-                            const draft = getDraft(row);
-                            const catalogEntry = getSourceEntry(
-                              row.source_site,
-                              sourceCatalog,
-                            );
-                            const isAgency =
-                              row.is_agency ?? catalogEntry?.isAgency ?? false;
-                            const payloadHydratesDetail =
-                              row.payload_hydrates_detail ??
-                              catalogEntry?.payloadHydratesDetail ??
-                              false;
-
-                            return (
-                              <tr
-                                key={row.source_site}
-                                className={
-                                  draft.selected
-                                    ? 'bg-brand/5'
-                                    : 'hover:bg-surface-2/30'
-                                }
+                              <td
+                                colSpan={tableColumnCount}
+                                className="px-3 py-1.5 max-lg:block"
                               >
-                                <td className="px-3 py-2 align-middle">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <label className="flex cursor-pointer items-center gap-2 font-medium text-ink-primary">
-                                      <input
-                                        type="checkbox"
-                                        aria-label={`Select ${row.label}`}
-                                        checked={draft.selected}
-                                        onChange={(e) =>
-                                          updateSourceDraft(row, {
-                                            selected: e.target.checked,
-                                          })
-                                        }
-                                        className="h-4 w-4 accent-brand"
-                                      />
-                                      <span>{row.label}</span>
-                                    </label>
-                                    {isAgency && (
-                                      <Badge variant="outline">Agency</Badge>
-                                    )}
-                                    {payloadHydratesDetail && (
-                                      <Badge variant="secondary">
-                                        Feed-Hydrated
-                                      </Badge>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="px-3 py-2 align-middle">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <Badge
-                                      variant={
-                                        row.pending_detail_count > 0
-                                          ? 'default'
-                                          : 'secondary'
-                                      }
-                                    >
-                                      {row.pending_detail_count} pending
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                    <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-primary">
+                                      {group.label}
+                                    </span>
+                                    <Badge variant="secondary">
+                                      {groupSelectedCount > 0
+                                        ? `${groupSelectedCount} / ${group.items.length}`
+                                        : `${group.items.length}`}
                                     </Badge>
-                                    {row.has_active_detail_conflict && (
-                                      <Badge variant="warning">
-                                        Active Detail Conflict
-                                      </Badge>
-                                    )}
                                   </div>
-                                </td>
-                                <td className="px-3 py-2 align-middle">
-                                  <NativeSelect
-                                    aria-label={`${row.label} Crawl Mode`}
-                                    value={draft.crawlMode}
-                                    onChange={(e) =>
-                                      updateSourceDraft(row, {
-                                        crawlMode: e.target.value as
-                                          | 'headless'
-                                          | 'headed',
-                                      })
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    aria-label={
+                                      allGroupSelected
+                                        ? `Deselect ${group.label}`
+                                        : `Select ${group.label}`
                                     }
-                                    className="h-8 min-w-28 text-xs"
+                                    onClick={() =>
+                                      handleToggleGroupSelection(
+                                        group.items,
+                                        !allGroupSelected,
+                                      )
+                                    }
+                                    className="h-6 min-h-6 px-2 text-[11px] max-lg:min-h-8"
                                   >
-                                    {row.supported_crawl_modes.map((mode) => (
-                                      <option key={mode} value={mode}>
-                                        {formatStatusLabel(mode)}
-                                      </option>
-                                    ))}
-                                  </NativeSelect>
-                                </td>
-                                {showDetailControls && (
-                                  <td className="px-3 py-2 align-middle">
-                                    <Input
-                                      type="number"
-                                      min={1}
-                                      max={100000}
-                                      step={1}
-                                      placeholder="All"
-                                      aria-label={`${row.label} Detail Cap`}
-                                      value={draft.detailRunCap}
-                                      onChange={(e) =>
-                                        updateSourceDraft(row, {
-                                          detailRunCap: e.target.value,
-                                        })
-                                      }
-                                      className="h-8 w-24 text-xs"
-                                    />
-                                  </td>
-                                )}
-                                {showListingControls && (
-                                  <td className="px-3 py-2 align-middle">
-                                    <Input
-                                      type="number"
-                                      min={1}
-                                      max={100}
-                                      step={1}
-                                      aria-label={`${row.label} Max Pages`}
-                                      value={draft.maxPages}
-                                      onChange={(e) =>
-                                        updateSourceDraft(row, {
-                                          maxPages: e.target.value,
-                                        })
-                                      }
-                                      className="h-8 w-24 text-xs"
-                                    />
-                                  </td>
-                                )}
-                                <td className="px-3 py-2 align-middle">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <Badge
-                                      variant={
-                                        row.is_browser_backed
-                                          ? 'outline'
-                                          : 'secondary'
-                                      }
-                                    >
-                                      {formatSourceSlotLabel(row, phase)}
-                                    </Badge>
-                                    {row.is_browser_backed &&
-                                      row.lightweight_page_mode && (
-                                        <Badge variant="outline">
-                                          Lightweight
+                                    {allGroupSelected
+                                      ? 'Deselect Group'
+                                      : 'Select Group'}
+                                  </Button>
+                                </div>
+                              </td>
+                            </tr>
+                            {group.items.map((row) => {
+                              const draft = getDraft(row);
+                              const catalogEntry = getSourceEntry(
+                                row.source_site,
+                                sourceCatalog,
+                              );
+                              const isAgency =
+                                row.is_agency ??
+                                catalogEntry?.isAgency ??
+                                false;
+                              const payloadHydratesDetail =
+                                row.payload_hydrates_detail ??
+                                catalogEntry?.payloadHydratesDetail ??
+                                false;
+
+                              return (
+                                <tr
+                                  key={row.source_site}
+                                  className={`max-lg:grid max-lg:grid-cols-2 max-lg:gap-2 max-lg:p-3 sm:max-lg:grid-cols-3 ${draft.selected ? 'bg-brand/5' : 'hover:bg-surface-2/30'}`}
+                                >
+                                  <td className="min-w-0 align-middle lg:px-3 lg:py-2 max-lg:col-span-full">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <label className="flex cursor-pointer items-center gap-2 font-medium text-ink-primary">
+                                        <input
+                                          type="checkbox"
+                                          aria-label={`Select ${row.label}`}
+                                          checked={draft.selected}
+                                          onChange={(e) =>
+                                            updateSourceDraft(row, {
+                                              selected: e.target.checked,
+                                            })
+                                          }
+                                          className="h-4 w-4 shrink-0 accent-brand max-lg:h-5 max-lg:w-5"
+                                        />
+                                        <span>{row.label}</span>
+                                      </label>
+                                      {isAgency && (
+                                        <Badge variant="outline">Agency</Badge>
+                                      )}
+                                      {payloadHydratesDetail && (
+                                        <Badge variant="secondary">
+                                          Feed-Hydrated
                                         </Badge>
                                       )}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </React.Fragment>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                                    </div>
+                                  </td>
+                                  <td className="min-w-0 align-middle lg:px-3 lg:py-2 max-lg:col-span-full">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <Badge
+                                        variant={
+                                          row.pending_detail_count > 0
+                                            ? 'default'
+                                            : 'secondary'
+                                        }
+                                      >
+                                        {row.pending_detail_count} pending
+                                      </Badge>
+                                      {row.has_active_detail_conflict && (
+                                        <Badge variant="warning">
+                                          Active Detail Conflict
+                                        </Badge>
+                                      )}
+                                    </div>
+                                  </td>
+                                  <td className="min-w-0 align-middle lg:px-3 lg:py-2">
+                                    <span
+                                      aria-hidden="true"
+                                      className="mb-1 block font-medium text-ink-secondary lg:hidden"
+                                    >
+                                      Crawl Mode
+                                    </span>
+                                    <NativeSelect
+                                      aria-label={`${row.label} Crawl Mode`}
+                                      value={draft.crawlMode}
+                                      onChange={(e) =>
+                                        updateSourceDraft(row, {
+                                          crawlMode: e.target.value as
+                                            | 'headless'
+                                            | 'headed',
+                                        })
+                                      }
+                                      className="h-8 min-w-0 text-xs max-lg:h-10 lg:min-w-28"
+                                    >
+                                      {row.supported_crawl_modes.map((mode) => (
+                                        <option key={mode} value={mode}>
+                                          {formatStatusLabel(mode)}
+                                        </option>
+                                      ))}
+                                    </NativeSelect>
+                                  </td>
+                                  {showDetailControls && (
+                                    <td className="min-w-0 align-middle lg:px-3 lg:py-2">
+                                      <span
+                                        aria-hidden="true"
+                                        className="mb-1 block font-medium text-ink-secondary lg:hidden"
+                                      >
+                                        Detail Cap
+                                      </span>
+                                      <Input
+                                        type="number"
+                                        min={1}
+                                        max={100000}
+                                        step={1}
+                                        placeholder="All"
+                                        aria-label={`${row.label} Detail Cap`}
+                                        value={draft.detailRunCap}
+                                        onChange={(e) =>
+                                          updateSourceDraft(row, {
+                                            detailRunCap: e.target.value,
+                                          })
+                                        }
+                                        className="h-8 min-w-0 text-xs max-lg:h-10 lg:w-24"
+                                      />
+                                    </td>
+                                  )}
+                                  {showListingControls && (
+                                    <td className="min-w-0 align-middle lg:px-3 lg:py-2">
+                                      <span
+                                        aria-hidden="true"
+                                        className="mb-1 block font-medium text-ink-secondary lg:hidden"
+                                      >
+                                        Max Pages
+                                      </span>
+                                      <Input
+                                        type="number"
+                                        min={1}
+                                        max={100}
+                                        step={1}
+                                        aria-label={`${row.label} Max Pages`}
+                                        value={draft.maxPages}
+                                        onChange={(e) =>
+                                          updateSourceDraft(row, {
+                                            maxPages: e.target.value,
+                                          })
+                                        }
+                                        className="h-8 min-w-0 text-xs max-lg:h-10 lg:w-24"
+                                      />
+                                    </td>
+                                  )}
+                                  <td className="min-w-0 align-middle lg:px-3 lg:py-2 max-lg:col-span-full">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <Badge
+                                        variant={
+                                          row.is_browser_backed
+                                            ? 'outline'
+                                            : 'secondary'
+                                        }
+                                      >
+                                        {formatSourceSlotLabel(row, phase)}
+                                      </Badge>
+                                      {row.is_browser_backed &&
+                                        row.lightweight_page_mode && (
+                                          <Badge variant="outline">
+                                            Lightweight
+                                          </Badge>
+                                        )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </fieldset>
 
             {/* Preview Results Section */}
             {previewResult && (
               <div
+                tabIndex={-1}
+                ref={previewRef}
+                role="region"
                 aria-label="Multi-Source Launch Preview Results"
-                className="flex flex-col gap-3 rounded-lg border border-border-strong bg-surface-0/75 p-3.5"
+                className="flex min-w-0 flex-col gap-3 rounded-lg border border-border-strong bg-surface-0/75 p-3.5 max-sm:p-2"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -953,8 +1021,11 @@ export function MultiSourceLaunchDialog({
                       </Badge>
                     )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                    <Badge variant="outline">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+                    <Badge
+                      className="max-w-full whitespace-normal"
+                      variant="outline"
+                    >
                       Total Browser Slots Requested:{' '}
                       {previewResult.total_browser_slots_requested}
                     </Badge>
@@ -981,20 +1052,15 @@ export function MultiSourceLaunchDialog({
                       aria-hidden="true"
                     />
                     <span>
-                      Total browser slots requested (
-                      {previewResult.total_browser_slots_requested}) with active
-                      browser workers ({previewResult.active_browser_workers})
-                      exceeds the Global Browser Worker Budget (
-                      {previewResult.global_browser_worker_budget}). Extra
-                      browser-backed Isolated Crawl Workers will queue
-                      elastically and start automatically as capacity frees.
+                      {previewResult.active_browser_workers} of {previewResult.global_browser_worker_budget} browser slots are active.
+                      Extra workers will queue and start as slots become available.
                     </span>
                   </div>
                 )}
 
                 <div className="overflow-x-auto rounded-md border border-border-subtle bg-surface-1">
-                  <table className="w-full border-collapse text-left text-xs">
-                    <thead>
+                  <table className="w-full border-collapse text-left text-xs max-lg:block">
+                    <thead className="max-lg:sr-only">
                       <tr className="border-b border-border-subtle text-ink-muted">
                         <th className="px-3 py-2 font-medium">
                           Source &amp; Phase
@@ -1007,12 +1073,13 @@ export function MultiSourceLaunchDialog({
                         <th className="px-3 py-2 font-medium">Reason</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-border-subtle">
+                    <tbody className="divide-y divide-border-subtle max-lg:block">
                       {previewResult.rows.map((row, idx) => (
                         <tr
+                          className="max-lg:grid max-lg:grid-cols-[minmax(0,1fr)] max-lg:gap-1.5 max-lg:p-3"
                           key={`${row.source_site}:${row.crawl_phase}:${idx}`}
                         >
-                          <td className="px-3 py-2.5">
+                          <td className="min-w-0 lg:px-3 lg:py-2.5">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-medium text-ink-primary">
                                 {formatSourceLabel(
@@ -1032,14 +1099,14 @@ export function MultiSourceLaunchDialog({
                                 )}
                             </div>
                           </td>
-                          <td className="px-3 py-2.5">
+                          <td className="min-w-0 lg:px-3 lg:py-2.5">
                             <Badge
                               variant={getPreviewStatusBadgeVariant(row.status)}
                             >
                               {formatPreviewStatusLabel(row.status)}
                             </Badge>
                           </td>
-                          <td className="px-3 py-2.5 text-ink-secondary">
+                          <td className="min-w-0 lg:px-3 lg:py-2.5 text-ink-secondary">
                             {row.crawl_phase === 'detail' ? (
                               <span>
                                 {row.selected_target_count} /{' '}
@@ -1062,12 +1129,12 @@ export function MultiSourceLaunchDialog({
                               </span>
                             )}
                           </td>
-                          <td className="px-3 py-2.5 text-ink-secondary">
+                          <td className="min-w-0 lg:px-3 lg:py-2.5 text-ink-secondary">
                             {!row.is_browser_backed
                               ? 'HTTP-only (0 slots)'
                               : `${row.browser_slots_requested} ${row.browser_slots_requested === 1 ? 'slot' : 'slots'}`}
                           </td>
-                          <td className="px-3 py-2.5 text-ink-secondary">
+                          <td className="min-w-0 lg:px-3 lg:py-2.5 text-ink-secondary">
                             {row.reason ||
                               (row.status === 'ready'
                                 ? 'Independent Dispatch Plan ready.'
@@ -1081,18 +1148,38 @@ export function MultiSourceLaunchDialog({
               </div>
             )}
 
-            <DialogFooter>
+            {dispatchPending && (
+              <p role="status" className="text-xs text-ink-secondary">
+                Dispatch in progress. You can hide this dialog and check Crawl
+                Runs.
+              </p>
+            )}
+            {previewResult &&
+              expired &&
+              !dispatchPending &&
+              dispatchMutation.isIdle && (
+                <p role="alert" className="text-xs text-status-warning">
+                  A plan expired. Preview launch plans again before dispatching.
+                </p>
+              )}
+            {previewResult &&
+              readyDispatchItems.length !== previewResult.ready_count && (
+                <p role="alert" className="text-xs text-status-warning">
+                  The preview is incomplete. Preview launch plans again.
+                </p>
+              )}
+            <DialogFooter className="sm:flex-wrap">
               <Button variant="secondary" onClick={() => onOpenChange(false)}>
-                Cancel
+                {dispatchPending ? 'Hide' : 'Cancel'}
               </Button>
               <Button
                 variant="secondary"
                 disabled={
                   selectedRows.length === 0 ||
                   previewMutation.isPending ||
-                  dispatchMutation.isPending
+                  dispatchPending
                 }
-                onClick={() => void handlePreview()}
+                onClick={handlePreview}
               >
                 {previewMutation.isPending && (
                   <Loader2
@@ -1106,14 +1193,17 @@ export function MultiSourceLaunchDialog({
                 <Button
                   variant="primary"
                   disabled={
+                    !dispatchMutation.isIdle ||
+                    expired ||
+                    readyDispatchItems.length !== previewResult.ready_count ||
                     previewResult.ready_count === 0 ||
                     readyDispatchItems.length === 0 ||
                     previewMutation.isPending ||
-                    dispatchMutation.isPending
+                    dispatchPending
                   }
-                  onClick={() => void handleDispatch()}
+                  onClick={handleDispatch}
                 >
-                  {dispatchMutation.isPending ? (
+                  {dispatchPending ? (
                     <Loader2
                       className="h-3.5 w-3.5 animate-spin"
                       aria-hidden="true"

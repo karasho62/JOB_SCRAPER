@@ -1,3 +1,4 @@
+import { getSafeHttpUrl } from '@/lib/externalUrl';
 import * as React from 'react';
 import {
   AlertCircle,
@@ -68,6 +69,7 @@ export function EmployerEnrichmentTab({
   const [notice, setNotice] = React.useState<string | null>(null);
 
   const currentRun = currentRunQuery.data ?? null;
+  const prefectUrl = getSafeHttpUrl(currentRun?.prefect_ui_url);
   const active = isActiveCompanyRun(currentRun);
   const itemsQuery = useCompanyRunItemsQuery(currentRun?.id ?? null, showItems);
 
@@ -424,9 +426,9 @@ export function EmployerEnrichmentTab({
                     <dt className="text-ink-muted">Prefect Flow Run</dt>
                     <dd className="flex items-center gap-2 font-mono text-ink-primary">
                       <span>{currentRun.prefect_flow_run_id}</span>
-                      {currentRun.prefect_ui_url && (
+                      {prefectUrl && (
                         <a
-                          href={currentRun.prefect_ui_url}
+                          href={prefectUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 font-sans text-brand hover:underline"

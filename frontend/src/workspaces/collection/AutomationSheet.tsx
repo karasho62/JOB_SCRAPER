@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { previewDeadline, useDeadline } from './useDeadline';
 import { AlertCircle, CheckCircle2, Loader2, Play, CalendarClock } from 'lucide-react';
 import {
   Badge,
@@ -23,10 +24,8 @@ import {
   type ActiveSourceSite,
   type AuthoredCrawlScope,
   type AutomationConfiguration,
-  type AutomationReview,
   type AutomationRow,
   type DetailSettings,
-  type DispatchPlanPreparation,
   type DynamicSourceSite,
   type ListingSettings,
   type OneOffRunRequest,
@@ -61,6 +60,9 @@ export interface AutomationSheetProps {
   onClose: () => void;
   onDispatched?: (crawlJobId: string) => void;
 }
+
+// ListingSettingsV1 and StopAfterDetailLimitV1 share this technical ceiling.
+const MAX_RUN_CAP = 1_000_000_000;
 
 const CRON_PRESETS = [
   { label: 'Daily at 04:00', value: '0 4 * * *' },
@@ -119,10 +121,13 @@ export function AutomationSheet({
   const [validationError, setValidationError] = React.useState<string | null>(
     null,
   );
-  const [reviewResult, setReviewResult] =
-    React.useState<AutomationReview | null>(null);
-  const [preparedPlan, setPreparedPlan] =
-    React.useState<DispatchPlanPreparation | null>(null);
+  // A mutation observer can detach from an obsolete request. A separate copy
+  // of its response would let a late result authorize a different draft.
+  const reviewResult = reviewMutation.data;
+  const preparedPlan = preparePlanMutation.data;
+  const { expired, hasExpired } = useDeadline(
+    previewDeadline(preparedPlan?.plan.expires_at),
+  );
   const userEditedRef = React.useRef(false);
   const lastSyncedCatalogKeyRef = React.useRef<string | null>(null);
 
@@ -134,7 +139,11 @@ export function AutomationSheet({
     [classificationsQuery.data],
   );
 
-  // Reset form state whenever the sheet closes, opens, or changes target
+  const targetId =
+    target?.kind === 'run_saved' ? target.automation.automation_id : editAutomationId;
+  const targetKey = target ? [target.kind, sourceSite, targetId].join(':') : null;
+
+  // A refreshed projection of the same automation is still the same editing session.
   React.useEffect(() => {
     reviewMutation.reset();
     createMutation.reset();
@@ -142,8 +151,6 @@ export function AutomationSheet({
     preparePlanMutation.reset();
     dispatchPlanMutation.reset();
     setValidationError(null);
-    setReviewResult(null);
-    setPreparedPlan(null);
     userEditedRef.current = false;
 
     if (!target) {
@@ -211,7 +218,7 @@ export function AutomationSheet({
       setInitialState('paused');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target]);
+  }, [targetKey]);
 
   // Re-sync source-metadata defaults if live sourceCatalog loads while sheet is open
   React.useEffect(() => {
@@ -238,7 +245,7 @@ export function AutomationSheet({
 
   // Hydrate edit fields once full automation detail loads
   React.useEffect(() => {
-    if (target?.kind !== 'edit') return;
+    if (target?.kind !== 'edit' || userEditedRef.current) return;
     const detail = automationDetailQuery.data;
     if (!detail || detail.snapshot.automation_id !== target.automationId) return;
     const cfg = detail.snapshot.configuration;
@@ -304,8 +311,11 @@ export function AutomationSheet({
   const invalidatePreview = () => {
     userEditedRef.current = true;
     setValidationError(null);
-    if (reviewResult) setReviewResult(null);
-    if (preparedPlan) setPreparedPlan(null);
+    if (!reviewMutation.isIdle) reviewMutation.reset();
+    if (!preparePlanMutation.isIdle) preparePlanMutation.reset();
+    if (createMutation.isError) createMutation.reset();
+    if (updateMutation.isError) updateMutation.reset();
+    if (dispatchPlanMutation.isError) dispatchPlanMutation.reset();
   };
 
   const toggleClassification = (classificationId: string) => {
@@ -362,14 +372,14 @@ export function AutomationSheet({
     detail_settings: DetailSettings | null;
   } | null => {
     if (phase === 'listing') {
-      const parsedDepth = Number.parseInt(pageDepth, 10);
-      const parsedCap = Number.parseInt(runPageCap, 10);
+      const parsedDepth = Number(pageDepth);
+      const parsedCap = Number(runPageCap);
       if (!Number.isSafeInteger(parsedDepth) || parsedDepth < 1) {
         setValidationError('Page depth must be a positive whole number.');
         return null;
       }
-      if (!Number.isSafeInteger(parsedCap) || parsedCap < 1) {
-        setValidationError('Run page cap must be a positive whole number.');
+      if (!Number.isSafeInteger(parsedCap) || parsedCap < 1 || parsedCap > MAX_RUN_CAP) {
+        setValidationError('Run page cap must be a whole number from 1 to 1,000,000,000.');
         return null;
       }
       return {
@@ -393,9 +403,9 @@ export function AutomationSheet({
     if (limitKind === 'entire_snapshot') {
       limit = { kind: 'entire_snapshot' };
     } else {
-      const parsedCap = Number.parseInt(detailRunCap, 10);
-      if (!Number.isSafeInteger(parsedCap) || parsedCap < 1) {
-        setValidationError('Detail run cap must be a positive whole number.');
+      const parsedCap = Number(detailRunCap);
+      if (!Number.isSafeInteger(parsedCap) || parsedCap < 1 || parsedCap > MAX_RUN_CAP) {
+        setValidationError('Detail run cap must be a whole number from 1 to 1,000,000,000.');
         return null;
       }
       limit = { kind: 'stop_after', detail_run_cap: parsedCap };
@@ -438,61 +448,45 @@ export function AutomationSheet({
     };
   };
 
-  const handleReviewSchedule = async () => {
+  const handleReviewSchedule = () => {
     setValidationError(null);
     const configuration = buildAutomationConfig();
     if (!configuration) return;
-    try {
-      const review = await reviewMutation.mutateAsync({
-        configuration,
-        ...(target?.kind === 'edit'
-          ? { automation_id: target.automationId }
-          : {}),
-      });
-      setReviewResult(review);
-    } catch {
-      // Error surfaced via reviewMutation.error
-    }
+    userEditedRef.current = true;
+    reviewMutation.mutate({
+      configuration,
+      ...(target?.kind === 'edit'
+        ? { automation_id: target.automationId }
+        : {}),
+    });
   };
 
-  const handleSaveSchedule = async () => {
+  const handleSaveSchedule = () => {
     if (!target || !reviewResult) return;
     const configuration = buildAutomationConfig();
     if (!configuration) return;
-    try {
-      if (target.kind === 'create') {
-        await createMutation.mutateAsync({
-          configuration,
-          initial_state: initialState,
-          review_fingerprint: reviewResult.input_fingerprint,
-        });
-      } else if (target.kind === 'edit') {
-        await updateMutation.mutateAsync({
-          automationId: target.automationId,
-          payload: {
-            configuration,
-            review_fingerprint: reviewResult.input_fingerprint,
-          },
-        });
-      }
-      onClose();
-    } catch {
-      // Error surfaced via mutation state
+    const reviewed = { configuration, review_fingerprint: reviewResult.input_fingerprint };
+    if (target.kind === 'create') {
+      createMutation.mutate(
+        { ...reviewed, initial_state: initialState },
+        { onSuccess: () => onClose() },
+      );
+    } else if (target.kind === 'edit') {
+      updateMutation.mutate(
+        { automationId: target.automationId, payload: reviewed },
+        { onSuccess: () => onClose() },
+      );
     }
   };
 
-  const handlePrepareOneOff = async () => {
+  const handlePrepareOneOff = () => {
     setValidationError(null);
+    dispatchPlanMutation.reset();
     if (target?.kind === 'run_saved') {
-      try {
-        const prepared = await preparePlanMutation.mutateAsync({
-          kind: 'saved_automation',
-          automation_id: target.automation.automation_id,
-        });
-        setPreparedPlan(prepared);
-      } catch {
-        // Error surfaced via preparePlanMutation.error
-      }
+      preparePlanMutation.mutate({
+        kind: 'saved_automation',
+        automation_id: target.automation.automation_id,
+      });
       return;
     }
 
@@ -500,33 +494,23 @@ export function AutomationSheet({
     if (!scope) return;
     const exec = buildExecutionSettings(scope);
     if (!exec) return;
-    const payload: OneOffRunRequest = {
-      kind: 'one_off',
-      scope,
-      listing_settings: exec.listing_settings,
-      detail_settings: exec.detail_settings,
-    };
-    try {
-      const prepared = await preparePlanMutation.mutateAsync(payload);
-      setPreparedPlan(prepared);
-    } catch {
-      // Error surfaced via preparePlanMutation.error
-    }
+    userEditedRef.current = true;
+    const payload: OneOffRunRequest = { kind: 'one_off', scope, ...exec };
+    preparePlanMutation.mutate(payload);
   };
 
-  const handleDispatchPrepared = async () => {
-    if (!preparedPlan) return;
-    try {
-      const dispatched = await dispatchPlanMutation.mutateAsync({
-        planId: preparedPlan.plan.plan_id,
-        expectedPlanFingerprint: preparedPlan.plan.plan_fingerprint,
-        confirmationToken: preparedPlan.confirmation_token ?? null,
-      });
-      onClose();
-      onDispatched?.(dispatched.run.crawl_job_id);
-    } catch {
-      // Error surfaced via dispatchPlanMutation.error
-    }
+  const handleDispatchPrepared = () => {
+    if (!preparedPlan || !dispatchPlanMutation.isIdle || hasExpired()) return;
+    dispatchPlanMutation.mutate({
+      planId: preparedPlan.plan.plan_id,
+      expectedPlanFingerprint: preparedPlan.plan.plan_fingerprint,
+      confirmationToken: preparedPlan.confirmation_token ?? null,
+    }, {
+      onSuccess: (dispatched) => {
+        onClose();
+        onDispatched?.(dispatched.run.crawl_job_id);
+      },
+    });
   };
 
   const isEditDetailLoading =
@@ -649,7 +633,10 @@ export function AutomationSheet({
               </p>
             </div>
           ) : (
-            <>
+            <fieldset
+              className="flex min-w-0 flex-col gap-4"
+              disabled={createMutation.isPending || updateMutation.isPending || dispatchPlanMutation.isPending}
+            >
               {isScheduleFlow && (
                 <div className="grid gap-3">
                   <label className="grid gap-1.5 text-xs font-medium text-ink-secondary">
@@ -824,6 +811,7 @@ export function AutomationSheet({
                     <Input
                       type="number"
                       min={1}
+                      max={MAX_RUN_CAP}
                       value={runPageCap}
                       onChange={(e) => {
                         setRunPageCap(e.target.value);
@@ -878,6 +866,7 @@ export function AutomationSheet({
                       <Input
                         type="number"
                         min={1}
+                        max={MAX_RUN_CAP}
                         value={detailRunCap}
                         onChange={(e) => {
                           setDetailRunCap(e.target.value);
@@ -943,6 +932,7 @@ export function AutomationSheet({
                         aria-label="Initial State"
                         value={initialState}
                         onChange={(e) => {
+                          invalidatePreview();
                           setInitialState(
                             e.target.value as 'paused' | 'active',
                           );
@@ -955,7 +945,7 @@ export function AutomationSheet({
                   )}
                 </div>
               )}
-            </>
+            </fieldset>
           )}
 
           {/* Review Result Card (Schedule Flow) */}
@@ -975,6 +965,15 @@ export function AutomationSheet({
                   {reviewResult.readiness.status}
                 </Badge>
               </div>
+              {dispatchPlanMutation.isError ? (
+                <p role="alert" className="mt-2 text-status-warning">
+                  Check Crawl Runs before preparing another plan.
+                </p>
+              ) : expired && dispatchPlanMutation.isIdle ? (
+                <p role="alert" className="mt-2 text-status-warning">
+                  This plan expired. Prepare a new plan to dispatch.
+                </p>
+              ) : null}
               <dl className="mt-2 grid grid-cols-2 gap-2 text-ink-secondary">
                 <div>
                   <dt className="text-ink-muted">Cadence</dt>
@@ -999,6 +998,12 @@ export function AutomationSheet({
                     <dt className="text-ink-muted">Estimated Max Pages</dt>
                     <dd className="text-ink-primary">
                       {reviewResult.listing_workload.estimated_max_pages}
+                      <span className="ml-1 text-ink-muted">
+                        (limit {Math.min(
+                          reviewResult.listing_workload.run_page_cap,
+                          reviewResult.listing_workload.system_run_page_cap,
+                        )})
+                      </span>
                     </dd>
                   </div>
                 )}
@@ -1037,6 +1042,15 @@ export function AutomationSheet({
                   {preparedPlan.plan.readiness.status}
                 </Badge>
               </div>
+              {dispatchPlanMutation.isError ? (
+                <p role="alert" className="mt-2 text-status-warning">
+                  Check Crawl Runs before preparing another plan.
+                </p>
+              ) : expired && dispatchPlanMutation.isIdle ? (
+                <p role="alert" className="mt-2 text-status-warning">
+                  This plan expired. Prepare a new plan to dispatch.
+                </p>
+              ) : null}
               <dl className="mt-2 grid grid-cols-2 gap-2 text-ink-secondary">
                 <div>
                   <dt className="text-ink-muted">Query Targets</dt>
@@ -1145,6 +1159,8 @@ export function AutomationSheet({
                 disabled={
                   isSubmitting ||
                   !preparedPlan ||
+                  !dispatchPlanMutation.isIdle ||
+                  expired ||
                   preparedPlan.plan.readiness.status === 'blocked'
                 }
               >

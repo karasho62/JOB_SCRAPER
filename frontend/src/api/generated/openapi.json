@@ -2949,6 +2949,18 @@
               }
             ]
           },
+          "latest_event_sequence": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Event Sequence"
+          },
           "lightweight_page_mode": {
             "anyOf": [
               {
@@ -2997,6 +3009,28 @@
             "minLength": 1,
             "title": "Persisted Status",
             "type": "string"
+          },
+          "prefect_flow_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefect Flow Run Id"
+          },
+          "prefect_ui_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prefect Ui Url"
           },
           "queued_at": {
             "format": "date-time",
@@ -3239,6 +3273,18 @@
               }
             ],
             "title": "Issue Stage"
+          },
+          "latest_event_sequence": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latest Event Sequence"
           },
           "latest_issue_text": {
             "anyOf": [
@@ -8477,6 +8523,18 @@
             "title": "Estimated Max Pages",
             "type": "integer"
           },
+          "page_attempts": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Attempts"
+          },
           "page_depth": {
             "minimum": 1.0,
             "title": "Page Depth",
@@ -8486,6 +8544,18 @@
             "minimum": 0.0,
             "title": "Pages Requested",
             "type": "integer"
+          },
+          "pages_succeeded": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Succeeded"
           },
           "query_target_count": {
             "minimum": 1.0,
@@ -8626,6 +8696,18 @@
           "resume_supported": {
             "title": "Resume Supported",
             "type": "boolean"
+          },
+          "retry_after_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry After Utc"
           },
           "source_site": {
             "enum": [
@@ -9286,6 +9368,12 @@
             "minimum": 0.0,
             "title": "Skipped Count",
             "type": "integer"
+          },
+          "unconfirmed_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Unconfirmed Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -9367,6 +9455,7 @@
           "status": {
             "enum": [
               "dispatched",
+              "unconfirmed",
               "skipped_conflict",
               "failed"
             ],
@@ -15149,6 +15238,7 @@
     },
     "/api/crawl-jobs/{crawl_job_id}/events": {
       "get": {
+        "description": "Read the ordered tail. The optional summary omits raw audit and page data.",
         "operationId": "list_crawl_job_events_api_crawl_jobs__crawl_job_id__events_get",
         "parameters": [
           {
@@ -15171,6 +15261,20 @@
               "minimum": 1,
               "title": "Limit",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "view",
+            "required": false,
+            "schema": {
+              "default": "full",
+              "enum": [
+                "full",
+                "summary"
+              ],
+              "title": "View",
+              "type": "string"
             }
           }
         ],

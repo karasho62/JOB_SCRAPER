@@ -7,7 +7,7 @@ import {
   createRouter,
   Outlet,
 } from '@tanstack/react-router';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ManualJobExitContext } from './manualJobExitGuard';
@@ -1327,12 +1327,14 @@ describe('JobsWorkspace', () => {
     ).toBeInTheDocument();
 
     // Navigating to /jobs?job_id=<JOB_2> updates selected job preview
-    await router.navigate({
-      to: '/jobs',
-      search: {
-        company_id: JOB_1_SUMMARY.company_id ?? undefined,
-        job_id: JOB_2_SOCIAL_SUMMARY.id,
-      },
+    await act(async () => {
+      await router.navigate({
+        to: '/jobs',
+        search: {
+          company_id: JOB_1_SUMMARY.company_id ?? undefined,
+          job_id: JOB_2_SOCIAL_SUMMARY.id,
+        },
+      });
     });
     expect(
       await within(detailPane).findByRole('heading', {
@@ -1499,7 +1501,7 @@ describe('JobsWorkspace', () => {
     });
 
     // Browser Back restores fold_duplicates=false and mode
-    router.history.back();
+    await act(async () => { router.history.back(); });
     await waitFor(() => {
       expect(
         screen.getByRole('switch', { name: 'Fold Duplicate Sources' }),
@@ -1593,7 +1595,7 @@ describe('JobsWorkspace', () => {
     // Typing in search box does NOT fire search even after >300ms
     const searchInput = screen.getByRole('textbox', { name: 'Search jobs' });
     await user.type(searchInput, 'Kubernetes');
-    await new Promise((resolve) => setTimeout(resolve, 320));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 320)); });
     expect(api.searchCalls.length).toBe(initialCalls);
     expect(searchButton).toHaveAttribute('data-dirty', 'true');
     expect(applyButton).toBeEnabled();
@@ -1766,7 +1768,7 @@ describe('JobsWorkspace', () => {
     await within(detailPane).findByRole('heading', {
       name: 'Staff Python Platform Engineer',
     });
-    await new Promise((resolve) => setTimeout(resolve, 180));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 180)); });
 
     expect(
       api.detailCalls.filter((id) => id === JOB_1_SUMMARY.id).length,

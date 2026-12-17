@@ -1,3 +1,4 @@
+import { getSafeHttpUrl } from '@/lib/externalUrl';
 import * as React from 'react';
 import {
   AlertCircle,
@@ -581,6 +582,7 @@ export function JobEnrichmentTab({
         ) : (
           <div className="flex flex-col gap-3">
             {runs.map((run: JobEnrichmentRun) => {
+              const prefectUrl = getSafeHttpUrl(run.prefect_ui_url);
               const statusMeta = getRunStatusMeta(run.status);
               const modeMeta = formatRunMode(run.execution_mode);
               const active = isActiveJobRun(run);
@@ -707,9 +709,9 @@ export function JobEnrichmentTab({
                           <dt className="text-ink-muted">Prefect Flow Run</dt>
                           <dd className="flex items-center gap-2 font-mono text-ink-primary">
                             <span>{run.prefect_flow_run_id}</span>
-                            {run.prefect_ui_url && (
+                            {prefectUrl && (
                               <a
-                                href={run.prefect_ui_url}
+                                href={prefectUrl}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="inline-flex items-center gap-1 font-sans text-brand hover:underline"
@@ -724,12 +726,12 @@ export function JobEnrichmentTab({
                           </dd>
                         </>
                       )}
-                      {!run.prefect_flow_run_id && run.prefect_ui_url && (
+                      {!run.prefect_flow_run_id && prefectUrl && (
                         <>
                           <dt className="text-ink-muted">Prefect Run</dt>
                           <dd>
                             <a
-                              href={run.prefect_ui_url}
+                              href={prefectUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex items-center gap-1 text-brand hover:underline"

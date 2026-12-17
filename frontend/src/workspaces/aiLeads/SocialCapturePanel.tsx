@@ -1,3 +1,4 @@
+import { getSafeHttpUrl } from '@/lib/externalUrl';
 import * as React from 'react';
 import {
   AlertCircle,
@@ -662,6 +663,7 @@ export function SocialCapturePanel() {
   }
 
   const latestRun = runsPayload?.items?.[0] ?? null;
+  const latestPrefectUrl = getSafeHttpUrl(latestRun?.prefect_ui_url);
   const hasActiveRun = Boolean(
     runsPayload?.items?.some((run) => isActiveSocialCaptureRun(run)),
   );
@@ -713,7 +715,7 @@ export function SocialCapturePanel() {
         if (response.triggered) {
           setNotice({
             message: `Watchlist capture queued on crawler pool (${response.run.provider}).`,
-            prefectUrl: response.prefect_ui_url ?? null,
+            prefectUrl: getSafeHttpUrl(response.prefect_ui_url),
           });
         } else if (response.execution === 'inline') {
           setNotice({
@@ -760,7 +762,7 @@ export function SocialCapturePanel() {
           if (response.triggered) {
             setNotice({
               message: `Queued triage retry for ${failedPostsCount} failed post(s).`,
-              prefectUrl: response.prefect_ui_url ?? null,
+              prefectUrl: getSafeHttpUrl(response.prefect_ui_url),
             });
           } else {
             setNotice({
@@ -995,9 +997,9 @@ export function SocialCapturePanel() {
                 Retry {failedPostsCount} Failed Triage
               </Button>
             )}
-            {latestRun?.prefect_ui_url && (
+            {latestPrefectUrl && (
               <a
-                href={latestRun.prefect_ui_url}
+                href={latestPrefectUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 font-medium text-brand hover:underline"

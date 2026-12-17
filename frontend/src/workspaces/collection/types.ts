@@ -1,3 +1,4 @@
+import { getSafeHttpUrl } from '@/lib/externalUrl';
 import { ApiRequestError } from '@/api/client';
 import type { components } from '@/api/generated/schema';
 import {
@@ -215,10 +216,14 @@ export type CrawlTaskListItem =
     total_jobs?: number | null;
   };
 
+export function listingPageLimit(
+  workload: Pick<NonNullable<CrawlTaskListItem['listing_workload']>, 'estimated_max_pages' | 'run_page_cap'>,
+) {
+  return Math.min(workload.estimated_max_pages, workload.run_page_cap);
+}
+
 export type CrawlTaskDetailProjection =
   components['schemas']['CrawlTaskDetailProjectionV1'] & {
-    prefect_flow_run_id?: string | null;
-    prefect_ui_url?: string | null;
     failure_event_sequence?: number | null;
   };
 
@@ -450,7 +455,7 @@ export function resolvePrefectUrl(
   prefectUiUrl: string | null | undefined,
   prefectFlowRunId: string | null | undefined,
 ): string | null {
-  const trimmedUrl = prefectUiUrl?.trim();
+  const trimmedUrl = getSafeHttpUrl(prefectUiUrl);
   if (trimmedUrl) return trimmedUrl;
   const trimmedId = prefectFlowRunId?.trim();
   if (trimmedId) {

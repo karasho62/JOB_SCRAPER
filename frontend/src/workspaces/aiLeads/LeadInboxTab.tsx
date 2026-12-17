@@ -1,3 +1,4 @@
+import { getSafeHttpUrl } from '@/lib/externalUrl';
 import * as React from 'react';
 import {
   AlertCircle,
@@ -831,7 +832,7 @@ export function LeadInboxTab() {
         onSuccess: (response) => {
           setCollectionNotice({
             message: formatTriageFeedback(response),
-            prefectUrl: response.prefect_ui_url ?? null,
+            prefectUrl: getSafeHttpUrl(response.prefect_ui_url),
           });
         },
       },
@@ -949,16 +950,16 @@ export function LeadInboxTab() {
 
         {/* LinkedIn Hiring Posts Discovery & Direct Import Toolbar */}
         <div className="flex flex-col gap-2.5 border-t border-border-subtle pt-3">
-          <div className="flex flex-col gap-2 md:flex-row md:items-center">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               id="leads-triage-query"
               aria-label="Discovery Query"
               value={triageQuery}
               onChange={(event) => setTriageQuery(event.target.value)}
               placeholder="Optional LinkedIn post discovery query (leave blank to triage pending posts)..."
-              className="flex-1"
+              className="min-w-0 flex-[1_1_16rem]"
             />
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex max-w-full flex-wrap items-center gap-2">
               <div className="w-44 shrink-0">
                 <NativeSelect
                   id="leads-triage-provider"
@@ -1103,6 +1104,8 @@ export function LeadInboxTab() {
           {leads.map((lead) => {
             const salary = formatLeadSalary(lead);
             const evidence = lead.hiring_contact_evidence;
+            const authorUrl = getSafeHttpUrl(evidence?.author_profile_url);
+            const sourceUrl = getSafeHttpUrl(evidence?.post_url);
             const confidencePct = formatConfidencePercent(lead.confidence);
             const isHighConfidence = lead.confidence >= 0.9;
             const isPending = lead.status === 'pending_review';
@@ -1230,9 +1233,9 @@ export function LeadInboxTab() {
                             className="h-3.5 w-3.5 text-ink-muted"
                             aria-hidden="true"
                           />
-                          {evidence.author_profile_url ? (
+                          {authorUrl ? (
                             <a
-                              href={evidence.author_profile_url}
+                              href={authorUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="text-brand hover:underline"
@@ -1247,9 +1250,9 @@ export function LeadInboxTab() {
                       {evidence.author_headline && (
                         <span>{evidence.author_headline}</span>
                       )}
-                      {evidence.post_url && (
+                      {sourceUrl && (
                         <a
-                          href={evidence.post_url}
+                          href={sourceUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="inline-flex items-center gap-1 text-brand hover:underline"
@@ -1283,6 +1286,14 @@ export function LeadInboxTab() {
                         const sourceLabel = formatSourceSiteLabel(
                           match.source_site,
                         );
+                        const postingUrl = getSafeHttpUrl(match.url);
+                        if (!match.existing_job_id && !postingUrl) {
+                          return (
+                            <span key={match.source_site + ':' + match.source_job_id}>
+                              {sourceLabel} #{match.source_job_id}
+                            </span>
+                          );
+                        }
                         return match.existing_job_id ? (
                           <a
                             key={`${match.source_site}:${match.source_job_id}`}
@@ -1301,7 +1312,7 @@ export function LeadInboxTab() {
                         ) : (
                           <a
                             key={`${match.source_site}:${match.source_job_id}`}
-                            href={match.url}
+                            href={postingUrl ?? undefined}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-1 px-2 py-0.5 text-[11px] font-medium text-brand hover:underline"

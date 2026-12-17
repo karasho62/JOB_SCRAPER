@@ -794,7 +794,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List Crawl Job Events */
+        /**
+         * List Crawl Job Events
+         * @description Read the ordered tail. The optional summary omits raw audit and page data.
+         */
         get: operations["list_crawl_job_events_api_crawl_jobs__crawl_job_id__events_get"];
         put?: never;
         post?: never;
@@ -2981,6 +2984,8 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             issue?: components["schemas"]["CrawlTaskIssueProjectionV1"] | null;
+            /** Latest Event Sequence */
+            latest_event_sequence?: number | null;
             /** Lightweight Page Mode */
             lightweight_page_mode?: boolean | null;
             listing_recovery?: components["schemas"]["ListingRecoveryProjectionV1"] | null;
@@ -2989,6 +2994,10 @@ export interface components {
             operator_state?: string | null;
             /** Persisted Status */
             persisted_status: string;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
             /**
              * Queued At
              * Format: date-time
@@ -3045,6 +3054,8 @@ export interface components {
             issue_code?: string | null;
             /** Issue Stage */
             issue_stage?: string | null;
+            /** Latest Event Sequence */
+            latest_event_sequence?: number | null;
             /** Latest Issue Text */
             latest_issue_text?: string | null;
             /** Listing Capped Classification Ids */
@@ -4656,10 +4667,14 @@ export interface components {
         ListingWorkloadProjectionV1: {
             /** Estimated Max Pages */
             estimated_max_pages: number;
+            /** Page Attempts */
+            page_attempts?: number | null;
             /** Page Depth */
             page_depth: number;
             /** Pages Requested */
             pages_requested: number;
+            /** Pages Succeeded */
+            pages_succeeded?: number | null;
             /** Query Target Count */
             query_target_count: number;
             /** Run Page Cap */
@@ -4700,6 +4715,8 @@ export interface components {
             resume_strategies: ("fresh_profile" | "reuse_open_browser")[];
             /** Resume Supported */
             resume_supported: boolean;
+            /** Retry After Utc */
+            retry_after_utc?: string | null;
             /**
              * Source Site
              * @enum {string}
@@ -4882,6 +4899,11 @@ export interface components {
             results: components["schemas"]["MultiSourceLaunchDispatchResultRowV1"][];
             /** Skipped Count */
             skipped_count: number;
+            /**
+             * Unconfirmed Count
+             * @default 0
+             */
+            unconfirmed_count: number;
         };
         /** MultiSourceLaunchDispatchResultRowV1 */
         MultiSourceLaunchDispatchResultRowV1: {
@@ -4903,7 +4925,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "dispatched" | "skipped_conflict" | "failed";
+            status: "dispatched" | "unconfirmed" | "skipped_conflict" | "failed";
         };
         /** MultiSourceLaunchPreviewRequestV1 */
         MultiSourceLaunchPreviewRequestV1: {
@@ -7493,6 +7515,7 @@ export interface operations {
         parameters: {
             query?: {
                 limit?: number;
+                view?: "full" | "summary";
             };
             header?: never;
             path: {

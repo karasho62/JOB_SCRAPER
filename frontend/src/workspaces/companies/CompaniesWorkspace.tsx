@@ -544,7 +544,7 @@ export function CompaniesWorkspace({
             <div
               role="status"
               aria-live="polite"
-              className="inline-flex items-center gap-2 rounded-full border border-brand/35 bg-brand/15 px-3 py-1.5 text-xs font-medium text-brand"
+              className="inline-flex max-w-full items-center gap-2 rounded-xl border border-brand/35 wrap-anywhere bg-brand/15 px-3 py-1.5 text-xs font-medium text-brand"
             >
               <Loader2
                 className="h-3.5 w-3.5 animate-spin shrink-0"
@@ -599,7 +599,7 @@ export function CompaniesWorkspace({
             </span>
           )}
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto">
             <label
               htmlFor="companies-enrich-batch-size"
               className="text-xs font-medium text-ink-secondary"
@@ -623,6 +623,7 @@ export function CompaniesWorkspace({
             <Button
               variant="primary"
               size="md"
+              className="h-auto min-h-10 flex-1 whitespace-normal sm:min-h-9 sm:flex-none"
               disabled={runIsActive || startEnrichmentMutation.isPending}
               onClick={() => void handleStartEnrichmentRun()}
             >
@@ -740,7 +741,10 @@ export function CompaniesWorkspace({
               setPage(1);
             }}
           >
-            <TabsList aria-label="Description status">
+            <TabsList
+              aria-label="Description status"
+              className="grid w-full grid-cols-[auto_auto_1fr] items-stretch sm:inline-flex sm:w-fit"
+            >
               <TabsTrigger value="all">All</TabsTrigger>
               <TabsTrigger value="ready">Enriched</TabsTrigger>
               <TabsTrigger value="pending">Needs Description</TabsTrigger>
@@ -973,7 +977,7 @@ export function CompaniesWorkspace({
                       <button
                         type="button"
                         onClick={() => handleOpenEmployer(employer)}
-                        className="border-0 bg-transparent p-0 text-left text-base font-semibold text-ink-primary transition-colors hover:text-brand focus-visible:outline-none focus-visible:underline cursor-pointer"
+                        className="max-w-full border-0 bg-transparent p-0 text-left text-base font-semibold wrap-anywhere text-ink-primary transition-colors hover:text-brand focus-visible:outline-none focus-visible:underline cursor-pointer"
                       >
                         {employer.name}
                       </button>
@@ -1006,7 +1010,12 @@ export function CompaniesWorkspace({
                     {/* 2-level Industry & location metadata */}
                     <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
                       {industryText ? (
-                        <Badge variant="secondary">{industryText}</Badge>
+                        <Badge
+                          variant="secondary"
+                          className="max-w-full rounded-lg whitespace-normal wrap-anywhere"
+                        >
+                          {industryText}
+                        </Badge>
                       ) : (
                         <span className="text-ink-muted">
                           Unclassified industry
@@ -1030,7 +1039,7 @@ export function CompaniesWorkspace({
                       )}
 
                       {employer.locations.length > 0 && (
-                        <span className="inline-flex items-center gap-1 text-ink-muted">
+                        <span className="inline-flex max-w-full items-center gap-1 wrap-anywhere text-ink-muted">
                           <MapPin className="h-3 w-3" aria-hidden="true" />
                           {employer.locations.slice(0, 2).join(' · ')}
                         </span>
@@ -1142,7 +1151,7 @@ export function CompaniesWorkspace({
           {totalPages > 1 && (
             <nav
               aria-label="Companies pagination"
-              className="flex items-center justify-between border-t border-border-subtle pt-3 text-sm text-ink-secondary"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3 text-sm text-ink-secondary"
             >
               <span>
                 Page {page} of {totalPages} ({totalCount} total)

@@ -1,5 +1,7 @@
 import * as React from 'react';
 import {
+  act,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -262,6 +264,79 @@ describe('SettingsWorkspace', () => {
     ).toBeInTheDocument();
   });
 
+  it('preserves new edits during a save and clears only the submitted key', async () => {
+    const user = userEvent.setup();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const saves: Array<Record<string, unknown>> = [];
+    const settings = makeSampleAiSettings();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/capabilities')) return jsonResponse(makeSampleCapabilities());
+      if (init?.method === 'PUT') {
+        const payload = JSON.parse(String(init.body));
+        saves.push(payload);
+        await pending;
+        settings.persisted_config.anthropic.model = payload.anthropic_model;
+      }
+      return jsonResponse(settings);
+    });
+    const { queryClient } = renderSettingsWorkspace({ initialSection: 'llm' });
+    const card = within(await screen.findByRole('form', { name: /Jobs AI Profile Configuration/i }));
+    const model = card.getByLabelText('Model');
+    const secret = card.getByLabelText('API Key');
+    const save = card.getByRole('button', { name: 'Save' });
+    fireEvent.change(model, { target: { value: 'first-draft' } });
+    fireEvent.change(secret, { target: { value: 'first-synthetic-key' } });
+    await user.click(save);
+    await waitFor(() => expect(saves).toHaveLength(1));
+    fireEvent.change(model, { target: { value: 'latest-draft' } });
+    fireEvent.change(secret, { target: { value: 'second-synthetic-key' } });
+    await act(async () => { release(); });
+    expect(await card.findByText(/Newer edits are still unsaved/i)).toBeVisible();
+    expect(model).toHaveValue('latest-draft');
+    expect(secret).toHaveValue('second-synthetic-key');
+    await user.click(save);
+    await card.findByText('Jobs AI Profile settings saved.');
+    expect(saves[1]).toMatchObject({
+      anthropic_model: 'latest-draft', anthropic_api_key: 'second-synthetic-key',
+    });
+    expect(secret).toHaveValue('');
+    await waitFor(() => expect(queryClient.getMutationCache().getAll()).toHaveLength(0));
+    const refreshed = makeSampleAiSettings();
+    refreshed.persisted_config.anthropic.model = 'updated-externally';
+    await act(async () => { queryClient.setQueryData(['settings', 'ai'], refreshed); });
+    await waitFor(() => expect(model).toHaveValue('updated-externally'));
+  });
+
+  it('discards a late test result when switching providers and never moves the draft key', async () => {
+    const user = userEvent.setup();
+    let reply!: () => void;
+    const pending = new Promise<void>((resolve) => { reply = resolve; });
+    const checked = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/capabilities')) return jsonResponse(makeSampleCapabilities());
+      if (init?.method === 'POST') {
+        checked();
+        await pending;
+        return jsonResponse({ ok: true, scope: 'jobs', model: 'old-model', latency_ms: 8 });
+      }
+      return jsonResponse(makeSampleAiSettings());
+    });
+    const { queryClient } = renderSettingsWorkspace({ initialSection: 'llm' });
+    const card = within(await screen.findByRole('form', { name: /Jobs AI Profile Configuration/i }));
+    fireEvent.change(card.getByLabelText('API Key'), { target: { value: 'synthetic-test-input' } });
+    await user.click(card.getByRole('button', { name: /Show API key/i }));
+    await user.click(card.getByRole('button', { name: 'Test Connection' }));
+    await waitFor(() => expect(checked).toHaveBeenCalledOnce());
+    await user.selectOptions(card.getByLabelText('Provider'), 'gemini');
+    expect(card.getByLabelText('API Key')).toHaveValue('');
+    expect(card.getByLabelText('API Key')).toHaveAttribute('type', 'password');
+    await act(async () => { reply(); });
+    await waitFor(() => expect(queryClient.getMutationCache().getAll()).toHaveLength(0));
+    expect(card.queryByText(/Connection verified/)).not.toBeInTheDocument();
+    expect(card.getByLabelText('Provider')).toHaveValue('gemini');
+  });
+
   it('displays Proxy Policy routing rules & lease health and falls back to /api/capabilities on 404', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = new URL(
@@ -329,7 +404,7 @@ describe('SettingsWorkspace', () => {
     const prefectLink = screen.getByRole('link', {
       name: /Open Prefect Web UI/i,
     });
-    expect(prefectLink).toHaveAttribute('href', 'http://localhost:4200');
+    expect(prefectLink).toHaveProperty('href', 'http://localhost:4200/');
 
     // Switch to Lead Inbox Policy section
     await user.click(screen.getByRole('tab', { name: /Lead Inbox Policy/i }));

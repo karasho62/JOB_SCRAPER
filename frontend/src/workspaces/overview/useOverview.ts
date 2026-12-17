@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiPath } from '@/api/base';
-import { HEAVY_API_TIMEOUT_MS, apiFetchJson } from '@/api/client';
+import { apiFetchJson } from '@/api/client';
+import { fetchAiOverview, fetchLeadPage, resourceKeys } from '@/api/workspaceQueries';
 import type {
   DashboardSkillStats,
   JobSearchFacets,
@@ -13,11 +14,11 @@ import type {
 export const overviewKeys = {
   all: ['overview'] as const,
   stats: () => ['overview', 'stats'] as const,
-  ai: () => ['overview', 'ai'] as const,
+  ai: resourceKeys.aiOverview,
   skills: () => ['overview', 'skills'] as const,
   facets: () => ['overview', 'facets'] as const,
-  manualCrawlTasks: () => ['overview', 'manual-crawl-tasks'] as const,
-  pendingLeads: () => ['overview', 'pending-leads'] as const,
+  manualCrawlTasks: resourceKeys.manualCrawlTasks,
+  pendingLeads: () => resourceKeys.leads('pending_review', 1, 5),
 };
 
 export function useOverviewStatsQuery() {
@@ -35,12 +36,7 @@ export function useOverviewStatsQuery() {
 export function useOverviewAiQuery() {
   return useQuery<OverviewAiSummary>({
     queryKey: overviewKeys.ai(),
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(apiPath('/ai/overview'), {
-        signal,
-        timeoutMs: HEAVY_API_TIMEOUT_MS,
-      })) as OverviewAiSummary;
-    },
+    queryFn: ({ signal }) => fetchAiOverview(signal),
     retry: false,
   });
 }
@@ -119,28 +115,7 @@ export function useManualActionCrawlTasksQuery() {
 export function usePendingLeadsSummaryQuery() {
   return useQuery<LeadListSummary>({
     queryKey: overviewKeys.pendingLeads(),
-    queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(
-        apiPath('/leads?status=pending_review&page_size=5'),
-        { signal },
-      )) as LeadListSummary | null;
-      const items = Array.isArray(payload?.items) ? payload.items : [];
-      return {
-        items,
-        total:
-          typeof payload?.total === 'number' ? payload.total : items.length,
-        page: typeof payload?.page === 'number' ? payload.page : 1,
-        page_size: typeof payload?.page_size === 'number' ? payload.page_size : 5,
-        counts_by_status: payload?.counts_by_status ?? {
-          pending_review: items.length,
-          promoted: 0,
-          dismissed: 0,
-        },
-        auto_promote_high_confidence_leads: Boolean(
-          payload?.auto_promote_high_confidence_leads ?? false,
-        ),
-      };
-    },
+    queryFn: ({ signal }) => fetchLeadPage('pending_review', 1, 5, signal),
     retry: false,
   });
 }
