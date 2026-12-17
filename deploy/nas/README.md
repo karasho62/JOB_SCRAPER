@@ -16,21 +16,38 @@ Develop, test, and run E2E suites on your local development machine and GitHub A
 
 | Script | Purpose | Common Usage |
 | :--- | :--- | :--- |
-| `deploy/nas/deploy.sh` | Safe pull, pre-deploy snapshot (keep 3), rebuild/restart, and smoke check | `./deploy/nas/deploy.sh` / `--dry-run` / `--branch main` / `--force` |
+| `deploy/nas/deploy.sh` | Safe pull, pre-deploy snapshot (keep 3), rebuild/restart, and smoke check | `./deploy/nas/deploy.sh` / `--dry-run` / `--branch main` / `--redeploy` |
 | `deploy/nas/backup.sh` | Atomic compressed `pg_dump`, `pg_restore -l` integrity verification, rolling retention | `./deploy/nas/backup.sh --bucket daily --keep 3` |
 | `deploy/nas/smoke.sh` | 10-second read-only health, auth (`401`), API, Prefect, and loopback port audit | `./deploy/nas/smoke.sh` |
 | `deploy/nas/rollback.sh` | Detached rollback to previous good commit (optional clean DB restore with `pre-rollback` safety snapshot) | `./deploy/nas/rollback.sh` / `--restore-db <dump> --yes` |
 
-> Note: `--no-build` recreates containers (`--force-recreate`) to reload bind-mounted backend Python changes quickly, but rebuilding `web-gateway` (default behavior without `--no-build`) is required whenever `frontend/` changes.
+### Preparing the NAS
+
+Merge the keys from `deploy/nas/.env.nas.example` into the NAS-only `.env`. Set distinct production values for `POSTGRES_PASSWORD`, `MEILISEARCH_MASTER_KEY` and `APP_SECRET_KEY`. Use URL-safe database passwords and a Meilisearch key of at least 16 bytes. Keep the original application key so existing encrypted credentials stay readable. Changing a Compose variable does not rotate a password in an existing PostgreSQL data volume. Coordinate any required database credential change with the database owner before deploying. Generate the bcrypt entry for `deploy/nas/auth.caddy` using the example and keep the file private (mode 600).
+
+Set `NAS_UID` and `NAS_GID` to the account that owns that file and `backend/runtime` (defaults 1000 and 1000). During the first non-root upgrade, verify write access to existing runtime data and the Hugging Face cache volume for that account. Preserve browser profiles and cached models. Python and migration sources are mounted read-only. The gateway must be able to read its authentication file.
+
+Run `docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet` to check interpolation without printing secrets. The first rollout of these scripts starts with the previous checkout's deployment code. Verify the settings and permissions before that rollout.
+
+### Deployment and recovery
+
+Deploy and rollback build the target commit from a temporary Git archive. The archive keeps the project directory name so Compose resolves the same image names. Allow disk space in `TMPDIR` for a clean checkout. Compose reads the existing NAS environment file directly. A build failure leaves the live source tree and running containers untouched.
+
+- `--no-build` reloads bind-mounted Python changes. It runs migration and flow registration separately, then recreates the API and both workers. Image, gateway or Compose changes require a normal build. If a build was interrupted before verification, the next attempt must also rebuild. A successful smoke check clears the `.deploy-image-build` marker.
+- A verified unchanged commit skips backups and restarts. Use `--redeploy` for configuration-only changes. During retries `.deploy-pending` keeps the original code and backup together. A successful smoke check publishes `LAST_GOOD_COMMIT` to `.deploy-state` and clears the pending file.
+- A code-only rollback requires the target to recognize the live Alembic revision. With `--restore-db`, reserve room for a second database and the safety dump. The script restores and checks a temporary database before stopping application writers. It swaps database names in one transaction and retains the former database as `jobsdb_before_rollback_*`. The Prefect database stays separate.
+- After a database swap, migrations and a full Meilisearch reindex must finish before the application resumes writes. If either fails, inspect the reported recovery database, migrations and index before restarting. Account for retained databases in the NAS disk budget and review them after verification.
 
 ### Active Task Guard
 
-`deploy.sh` and `rollback.sh` share a concurrency lock (`.deploy.lock`) and check both Prefect (`RUNNING`/`PENDING`/`CANCELLING` flow runs) and PostgreSQL (`crawl_jobs`, `enrichment_runs`, `company_enrichment_runs`) before restarting containers. If active work is found, they abort with exit code `2` so running crawls or AI batches are never interrupted mid-flight. Pass `--force` only when you intentionally want to override.
+The Actions run SHA identifies the workflow version. Check the NAS checkout and the last smoke-verified commit in the preflight log to see what reached the host. These are reported even if active work blocks the remote fetch. A pending deployment or unverified image build means the checkout alone cannot tell you which code the running containers use. Older state files report the verified commit as `unrecorded` until the first successful smoke check.
+
+Deployment and rollback share a lock. They check running, pending and cancelling Prefect flows, the crawl, enrichment, company enrichment and social capture queues, and unexpired browser slots. Waiting AI runs count toward the queue. Checks run before preparation, between the build and checkout, and before restarting services. A crawl waiting on manual action is reported separately. Active work or unavailable status returns exit code 2. Allow the work to finish before retrying. An explicit `--force` can override confirmed active work only. These are point-in-time checks, so keep new submissions and scheduled runs outside the maintenance window.
 
 ### Hotfix Playbook
 
 1. **Inspect logs on NAS** (read-only): `docker compose -f docker-compose.yml -f docker-compose.nas.yml logs --tail 100 backend-api`.
-2. **Stop bleeding first (if needed)**: roll back on NAS with `./deploy/nas/rollback.sh --force` (add `--restore-db <pre-deploy-dump> --yes` only if a migration broke data; a safety backup is stored under `~/backups/pre-rollback/` so `pre-deploy/` dumps are never pruned).
+2. **Roll back when needed** with `./deploy/nas/rollback.sh`. Add `--restore-db <pre-deploy-dump> --yes` only after confirming the snapshot and acceptable data loss. Retention keeps the newest dumps plus any snapshots still referenced by the verified or pending deployment and the input being restored. The safety backup goes to `~/backups/pre-rollback/`.
 3. **Fix properly on your dev machine**: patch code, add a regression test, commit & push, then run `./deploy/nas/deploy.sh --branch <branch>` on NAS.
 
 ## Scheduled Backups & Anti-Sleep Hardening

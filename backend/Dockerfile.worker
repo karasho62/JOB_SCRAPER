@@ -13,6 +13,16 @@ RUN uv sync --frozen --no-install-project --no-cache --no-dev --group onnx
 
 COPY . .
 
+# Match the NAS runtime owner without depending on base-image account names.
+ARG APP_UID=1000
+ARG APP_GID=1000
+ENV HOME=/home/scraper \
+    PYTHONDONTWRITEBYTECODE=1
+RUN test "$APP_UID" -gt 0 && test "$APP_GID" -gt 0 && \
+    mkdir -p "$HOME" /app/runtime /cache/huggingface && \
+    chown "$APP_UID:$APP_GID" "$HOME" /app/runtime /cache/huggingface
+USER ${APP_UID}:${APP_GID}
+
 ENV WORKER_NAME=worker
 
 CMD ["python", "-c", "import os, time; print(f'Starting {os.environ.get(\"WORKER_NAME\", \"worker\")}'); time.sleep(3600)"]

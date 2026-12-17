@@ -25,7 +25,7 @@ Usage: deploy/nas/backup.sh [options]
 
 Options:
   --bucket <name>       Backup subdirectory bucket (default: daily; e.g. daily, pre-deploy, pre-rollback, manual)
-  --keep <N>            Maximum number of dumps to retain in this bucket (default: 3)
+  --keep <N>            Newest dumps to retain, plus referenced recovery points (default: 3)
   --backup-root <dir>   Root directory for backups (default: $NAS_BACKUP_ROOT or ~/backups)
   --container <name>    PostgreSQL container name (default: postgres-db)
   --db-user <user>      PostgreSQL user (default: admin)
@@ -144,23 +144,33 @@ TMP_FILE=""
 SIZE_HUMAN="$(ls -lh "$FINAL_FILE" | awk '{print $5}')"
 echo "[backup] Verified backup saved: ${FINAL_FILE} (${SIZE_HUMAN})"
 
-# Prune old backups ONLY after the new backup is verified and committed,
-# explicitly exempting FINAL_FILE so same-second mtime ties can never delete the new dump.
-others=()
-while IFS= read -r f; do
-  [[ -n "$f" && "$f" != "$FINAL_FILE" ]] && others+=("$f")
-done < <(ls -1t "${BUCKET_DIR}/${PG_DB}-${BUCKET}-"*.dump 2>/dev/null || true)
+# Never rotate out a verified rollback point, an in-progress recovery point,
+# or the input to an explicit restore from the pre-rollback bucket. Keep these
+# in addition to the requested rolling window until their references change.
+verified="$(nas_read_state_var "$BACKUP_ROOT/.deploy-state" PRE_DEPLOY_DUMP)"
+pending="$(nas_read_state_var "$BACKUP_ROOT/.deploy-pending" PRE_DEPLOY_DUMP)"
+restore_input="${NAS_PRESERVE_DUMP:-}"
+python3 - "$FINAL_FILE" "${PG_DB}-${BUCKET}-" "$KEEP" "$verified" "$pending" "$restore_input" <<'PYTHON'
+from pathlib import Path
+import sys
 
-MAX_OTHERS=$((KEEP - 1))
-TOTAL_OTHERS="${#others[@]}"
-PRUNED=0
-if [[ "$TOTAL_OTHERS" -gt "$MAX_OTHERS" ]]; then
-  for ((i = MAX_OTHERS; i < TOTAL_OTHERS; i++)); do
-    rm -f "${others[$i]}"
-    PRUNED=$((PRUNED + 1))
-  done
-fi
-
-RETAINED=$((1 + TOTAL_OTHERS - PRUNED))
-echo "[backup] Retention check (${BUCKET}): kept ${RETAINED}/${KEEP}, pruned ${PRUNED}"
+final = Path(sys.argv[1])
+prefix, keep = sys.argv[2], int(sys.argv[3])
+protected = {Path(path).resolve() for path in sys.argv[4:] if path}
+others = [
+    path for path in final.parent.iterdir()
+    if path != final and path.name.startswith(prefix) and path.suffix == ".dump"
+    and not path.is_symlink() and path.is_file()
+]
+others.sort(key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True)
+pinned = pruned = 0
+for candidate in others[keep - 1:]:
+    if candidate.resolve() in protected:
+        pinned += 1
+    else:
+        candidate.unlink()
+        pruned += 1
+print(f"[backup] Retention check ({final.parent.name}): kept {len(others) + 1 - pruned}, "
+      f"including {pinned} pinned outside the latest {keep}, pruned {pruned}")
+PYTHON
 echo "BACKUP_FILE=${FINAL_FILE}"

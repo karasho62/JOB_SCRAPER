@@ -7,7 +7,7 @@
 #   - Guards against interrupting active Prefect flows, crawl jobs, or AI enrichment runs (--force overrides)
 #   - Takes a verified rolling-3 pre-deploy Postgres snapshot before updating (--skip-backup overrides)
 #   - Fast-forwards directly to the previewed fetched commit (no mid-deploy commit drift)
-#   - Records rollback state in ~/backups/.deploy-state after git update succeeds
+#   - Publishes the rollback point only after a successful smoke check
 #   - Waits for containers + Prefect work pools READY, runs smoke.sh, and prints rollback command on failure
 #
 # Usage:
@@ -27,6 +27,7 @@ FORCE=0
 SKIP_BACKUP=0
 NO_BUILD=0
 DRY_RUN=0
+REDEPLOY=0
 PRE_DEPLOY_KEEP=3
 HEALTH_WAIT_SECONDS="${NAS_DEPLOY_HEALTH_WAIT_SECONDS:-180}"
 
@@ -40,6 +41,7 @@ Options:
   --skip-backup         Skip pre-deploy PostgreSQL snapshot
   --no-build            Skip Docker image rebuild and recreate containers (--force-recreate;
                         reloads bind-mounted backend Python only; frontend SPA requires a build)
+  --redeploy            Reapply the same commit after a configuration-only change
   --dry-run             Fetch and preview incoming changes + active task check without modifying anything
   --backup-root <dir>   Root directory for backups and deploy state (default: ~/backups)
   -h, --help            Show this help message
@@ -63,6 +65,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-build)
       NO_BUILD=1
+      shift
+      ;;
+    --redeploy)
+      REDEPLOY=1
       shift
       ;;
     --dry-run)
@@ -128,21 +134,15 @@ if [[ -z "$TARGET_BRANCH" ]]; then
   fi
   TARGET_BRANCH="$CURRENT_BRANCH"
 fi
-PREV_COMMIT="$(git rev-parse HEAD)"
+INITIAL_COMMIT="$(git rev-parse HEAD)"
+PREV_COMMIT="$INITIAL_COMMIT"
 PREV_BRANCH="${CURRENT_BRANCH:-DETACHED}"
 
 # 3. Active task guard (Prefect API + PostgreSQL crawl/enrichment tables)
+nas_report_release "$BACKUP_ROOT" "$INITIAL_COMMIT" "$CURRENT_BRANCH"
+echo "[deploy] Requested branch: origin/$TARGET_BRANCH"
 echo "[deploy] Checking for active crawl / AI enrichment / Prefect tasks..."
-if ! nas_check_active_tasks; then
-  if [[ "$FORCE" -eq 1 ]]; then
-    echo "[deploy] WARNING: Active tasks detected, continuing because --force was specified." >&2
-  else
-    echo "ERROR: Deployment aborted to avoid interrupting active tasks. Re-run with --force to override." >&2
-    exit 2
-  fi
-else
-  echo "[deploy] No blocking active tasks detected."
-fi
+nas_require_idle "$FORCE"
 
 # 4. Fetch remote once & validate fast-forward feasibility before mutating anything
 echo "[deploy] Fetching origin (target branch: ${TARGET_BRANCH})..."
@@ -161,7 +161,6 @@ if git show-ref --verify --quiet "refs/heads/${TARGET_BRANCH}"; then
   fi
 fi
 
-echo "[deploy] Current commit: ${PREV_COMMIT:0:8} (${PREV_BRANCH})"
 echo "[deploy] Target  commit: ${TARGET_COMMIT:0:8} (origin/${TARGET_BRANCH})"
 
 if [[ "$PREV_COMMIT" != "$TARGET_COMMIT" ]]; then
@@ -176,25 +175,62 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-# 5. Pre-flight check for required NAS local secret files
-if [[ ! -f "${REPO_DIR}/.env" ]]; then
-  echo "ERROR: Missing ${REPO_DIR}/.env on NAS." >&2
-  exit 1
+STATE_FILE="${BACKUP_ROOT}/.deploy-state"
+PENDING_FILE="${BACKUP_ROOT}/.deploy-pending"
+BUILD_MARKER="${BACKUP_ROOT}/.deploy-image-build"
+LAST_GOOD="$(nas_read_state_var "$STATE_FILE" LAST_GOOD_COMMIT)"
+if [[ "$PREV_COMMIT" == "$TARGET_COMMIT" && "$CURRENT_BRANCH" == "$TARGET_BRANCH" &&
+      ! -f "$PENDING_FILE" && ! -f "$BUILD_MARKER" && "$REDEPLOY" == 0 && "$LAST_GOOD" == "$TARGET_COMMIT" ]]; then
+  echo "[deploy] Already verified at target commit. Skipping backup and restart."
+  exit 0
 fi
-if [[ ! -f "${REPO_DIR}/deploy/nas/auth.caddy" ]]; then
-  echo "ERROR: Missing ${REPO_DIR}/deploy/nas/auth.caddy on NAS." >&2
-  exit 1
-fi
+nas_validate_secrets "$REPO_DIR"
+# Create the writable bind as the NAS account, before Docker can create it as root.
+mkdir -p "$REPO_DIR/backend/runtime"
+COMPOSE_CMD=(docker compose -f "$REPO_DIR/docker-compose.yml" -f "$REPO_DIR/docker-compose.nas.yml")
 
-# 6. Pre-deploy backup (rolling keep=3)
+# An interrupted deploy may already have advanced HEAD and migrated the DB.
+# Preserve the original recovery pair through retries, including a newer hotfix.
 PRE_DEPLOY_DUMP=""
-if [[ "$SKIP_BACKUP" -eq 0 ]]; then
+if [[ -f "$PENDING_FILE" ]]; then
+  PREV_COMMIT="$(nas_read_state_var "$PENDING_FILE" PREV_COMMIT)"
+  PREV_BRANCH="$(nas_read_state_var "$PENDING_FILE" PREV_BRANCH)"
+  PRE_DEPLOY_DUMP="$(nas_read_state_var "$PENDING_FILE" PRE_DEPLOY_DUMP)"
+  if [[ ! "$PREV_COMMIT" =~ ^[[:xdigit:]]{40}$ ]] || ! git cat-file -e "$PREV_COMMIT^{commit}" ||
+      [[ -n "$PRE_DEPLOY_DUMP" && ! -s "$PRE_DEPLOY_DUMP" ]]; then
+    echo "ERROR: Pending rollback point is missing or invalid. Check $PENDING_FILE." >&2
+    exit 1
+  fi
+  echo "[deploy] Retaining the recovery point from the previous attempt."
+elif [[ -n "$LAST_GOOD" ]]; then
+  PREV_COMMIT="$LAST_GOOD"
+  PREV_BRANCH="$(nas_read_state_var "$STATE_FILE" TARGET_BRANCH)"
+fi
+if [[ "$NO_BUILD" == 1 ]]; then
+  nas_check_no_build "$PREV_COMMIT" "$TARGET_COMMIT" "$BUILD_MARKER"
+else
+  nas_build_target "$REPO_DIR" "$TARGET_COMMIT" "$BUILD_MARKER"
+  # Do not rotate backups or touch the live source tree if work arrived.
+  nas_require_idle "$FORCE"
+fi
+if [[ -z "$PRE_DEPLOY_DUMP" && "$SKIP_BACKUP" == 0 ]]; then
   backup_out="$("${SCRIPT_DIR}/backup.sh" --bucket pre-deploy --keep "$PRE_DEPLOY_KEEP" --backup-root "$BACKUP_ROOT")"
   echo "$backup_out"
   PRE_DEPLOY_DUMP="$(echo "$backup_out" | awk 'index($0, "BACKUP_FILE=") == 1 { print substr($0, 13) }' | tail -n 1)"
-else
-  echo "[deploy] Skipping pre-deploy backup (--skip-backup)."
+  if [[ ! -s "$PRE_DEPLOY_DUMP" ]]; then
+    echo "ERROR: No verified pre-deploy dump was produced." >&2
+    exit 1
+  fi
 fi
+nas_confirm_checkout "$INITIAL_COMMIT" "$CURRENT_BRANCH"
+nas_require_idle "$FORCE"
+nas_write_state "$PENDING_FILE" <<EOF
+PREV_COMMIT=$PREV_COMMIT
+PREV_BRANCH=$PREV_BRANCH
+TARGET_COMMIT=$TARGET_COMMIT
+TARGET_BRANCH=$TARGET_BRANCH
+PRE_DEPLOY_DUMP=$PRE_DEPLOY_DUMP
+EOF
 
 # 7. Fast-forward directly to the previewed TARGET_COMMIT (no second fetch)
 if [[ "$CURRENT_BRANCH" != "$TARGET_BRANCH" ]]; then
@@ -209,31 +245,14 @@ else
 fi
 NEW_COMMIT="$(git rev-parse HEAD)"
 
-# 8. Persist rollback state AFTER git update succeeds
-STATE_FILE="${BACKUP_ROOT}/.deploy-state"
-(
-  umask 077
-  cat > "$STATE_FILE" <<EOF
-PREV_COMMIT=${PREV_COMMIT}
-PREV_BRANCH=${PREV_BRANCH}
-TARGET_BRANCH=${TARGET_BRANCH}
-PRE_DEPLOY_DUMP=${PRE_DEPLOY_DUMP}
-DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-EOF
-)
-chmod 600 "$STATE_FILE"
-
-# 9. Bring up NAS production stack
-COMPOSE_CMD=(docker compose -f "${REPO_DIR}/docker-compose.yml" -f "${REPO_DIR}/docker-compose.nas.yml")
-UP_ARGS=(up -d)
-if [[ "$NO_BUILD" -eq 0 ]]; then
-  UP_ARGS+=(--build)
+# Re-check the resolved config and task state immediately before restart.
+nas_validate_secrets "$REPO_DIR"
+nas_require_idle "$FORCE"
+if [[ "$NO_BUILD" == 0 ]]; then
+  "${COMPOSE_CMD[@]}" up -d --no-build
 else
-  UP_ARGS+=(--force-recreate)
+  nas_reload_apps "${COMPOSE_CMD[@]}"
 fi
-
-echo "[deploy] Running: ${COMPOSE_CMD[*]} ${UP_ARGS[*]}"
-"${COMPOSE_CMD[@]}" "${UP_ARGS[@]}"
 
 echo "[deploy] Waiting for core containers healthy and Prefect work pools READY (timeout ${HEALTH_WAIT_SECONDS}s)..."
 if ! nas_wait_for_stack_ready "$HEALTH_WAIT_SECONDS"; then
@@ -248,15 +267,27 @@ if ! "${SCRIPT_DIR}/smoke.sh" --repo-dir "$REPO_DIR"; then
   echo "============================================================" >&2
   echo "ERROR: Post-deploy smoke verification FAILED!" >&2
   echo "Rollback code only:" >&2
-  echo "  ${SCRIPT_DIR}/rollback.sh --commit ${PREV_COMMIT} --force" >&2
+  echo "  ${SCRIPT_DIR}/rollback.sh --commit ${PREV_COMMIT}" >&2
   if [[ -n "$PRE_DEPLOY_DUMP" ]]; then
     echo "Rollback code + restore pre-deploy DB snapshot:" >&2
-    echo "  ${SCRIPT_DIR}/rollback.sh --commit ${PREV_COMMIT} --restore-db '${PRE_DEPLOY_DUMP}' --yes --force" >&2
+    echo "  ${SCRIPT_DIR}/rollback.sh --commit ${PREV_COMMIT} --restore-db '${PRE_DEPLOY_DUMP}' --yes" >&2
   fi
   echo "============================================================" >&2
   exit 1
 fi
 
+# Only a verified deployment may replace the last known good state.
+if [[ "$LAST_GOOD" != "$NEW_COMMIT" ]]; then
+  nas_write_state "$STATE_FILE" <<EOF
+LAST_GOOD_COMMIT=$NEW_COMMIT
+PREV_COMMIT=$PREV_COMMIT
+PREV_BRANCH=$PREV_BRANCH
+TARGET_BRANCH=$TARGET_BRANCH
+PRE_DEPLOY_DUMP=$PRE_DEPLOY_DUMP
+DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+EOF
+fi
+rm -f "$PENDING_FILE" "$BUILD_MARKER"
 ELAPSED=$(( $(date +%s) - START_TS ))
 echo ""
 echo "[deploy] SUCCESS (${ELAPSED}s): ${PREV_COMMIT:0:8} -> ${NEW_COMMIT:0:8} on '${TARGET_BRANCH}'"
