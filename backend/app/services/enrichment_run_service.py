@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import uuid
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
@@ -1217,6 +1218,17 @@ class EnrichmentRunService:
         return True, None
 
     @staticmethod
+    def _safe_non_negative_int(value: Any) -> int:
+        if value is None or isinstance(value, bool):
+            return 0
+        if isinstance(value, float) and not math.isfinite(value):
+            return 0
+        try:
+            return max(int(value), 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    @staticmethod
     def _evaluate_crawl_auto_pending_gate(
         run: EnrichmentRun,
         *,
@@ -1242,16 +1254,28 @@ class EnrichmentRunService:
             }
 
         metrics = dict(resolved_crawl_job.metrics or {})
-        items_emitted = int(metrics.get("items_emitted") or 0)
-        ingest_items_seen = int(metrics.get("ingest_items_seen") or 0)
-        ingest_items_failed = int(metrics.get("ingest_items_failed") or 0)
-        ingest_dead_lettered = int(metrics.get("ingest_dead_lettered") or 0)
-        effective_ingest_items_seen = max(ingest_items_seen, int(run.total_items or 0))
+        items_emitted = EnrichmentRunService._safe_non_negative_int(
+            metrics.get("items_emitted")
+        )
+        ingest_items_seen = EnrichmentRunService._safe_non_negative_int(
+            metrics.get("ingest_items_seen")
+        )
+        ingest_items_failed = EnrichmentRunService._safe_non_negative_int(
+            metrics.get("ingest_items_failed")
+        )
+        ingest_dead_lettered = EnrichmentRunService._safe_non_negative_int(
+            metrics.get("ingest_dead_lettered")
+        )
+        effective_ingest_items_seen = max(
+            ingest_items_seen,
+            EnrichmentRunService._safe_non_negative_int(run.total_items),
+        )
         ingest_items_settled = effective_ingest_items_seen + max(
             ingest_items_failed, ingest_dead_lettered
         )
-        if settled_event_count > 0:
-            ingest_items_settled = max(ingest_items_settled, int(settled_event_count))
+        safe_settled = EnrichmentRunService._safe_non_negative_int(settled_event_count)
+        if safe_settled > 0:
+            ingest_items_settled = max(ingest_items_settled, safe_settled)
         if items_emitted > 0 and ingest_items_settled < items_emitted:
             return {
                 "reason": "waiting_for_ingest_settle",
