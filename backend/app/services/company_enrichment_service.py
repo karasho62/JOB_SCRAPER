@@ -27,6 +27,7 @@ from app.data.company_industries import (
 from app.database import SessionLocal, runtime_table_names
 from app.models import CanonicalEmployer, Company, CompanyIndustry, Job
 from app.services.canonical_employer_service import (
+    map_source_industry_label_to_code,
     resolve_or_create_canonical_employer,
 )
 from app.utils.async_work import run_sync_step
@@ -203,6 +204,33 @@ class CompanyEnrichmentService:
             existing = db.get(CompanyIndustry, code)
         return code if existing is not None else None
 
+    @staticmethod
+    def _refine_l1_industry_code(
+        code: str,
+        company,
+        description: str,
+        *,
+        employer_kind: str,
+    ) -> str:
+        """Specialize broad L1 technology_software outputs into supported L2 sub-facets."""
+        if code != "technology_software":
+            return code
+        allowed_children = {
+            child.code
+            for child in COMPANY_INDUSTRY_CHILDREN_BY_PARENT.get("technology_software", ())
+        }
+        for hint in (
+            getattr(company, "industry", None),
+            description,
+            getattr(company, "name", None),
+        ):
+            candidate = map_source_industry_label_to_code(
+                hint, employer_kind=employer_kind
+            )
+            if candidate in allowed_children:
+                return candidate
+        return code
+
     def _stage_description(
         self,
         company,
@@ -259,9 +287,13 @@ class CompanyEnrichmentService:
                         and profile.primary_industry_code
                         and is_valid_industry_code(profile.primary_industry_code)
                     ):
-                        seeded_code = self._ensure_seeded_industry(
-                            db, profile.primary_industry_code
+                        refined_code = self._refine_l1_industry_code(
+                            profile.primary_industry_code,
+                            company,
+                            description,
+                            employer_kind=employer.employer_kind or profile.employer_kind,
                         )
+                        seeded_code = self._ensure_seeded_industry(db, refined_code)
                         if seeded_code is not None:
                             employer.primary_industry_code = seeded_code
 
@@ -600,12 +632,13 @@ class CompanyEnrichmentService:
             "Do not describe your search process or say that you are checking sources. Do not invent facts.\n"
             '- "employer_kind": "agency" if this organization is a recruitment/staffing/headhunting agency '
             'hiring on behalf of third-party clients, otherwise "direct".\n'
-            '- "primary_industry_code": the single best matching Level-2 (or Level-1) code from the '
-            "Company Industry Taxonomy below, or null if truly indeterminate.\n"
+            '- "primary_industry_code": the single best matching Level-2 sub-sector code from the '
+            "Company Industry Taxonomy below (avoid Level-1 parent codes like technology_software "
+            "whenever a Level-2 sub-sector applies, or null if truly indeterminate).\n"
             '- "confidence": float between 0.0 and 1.0.\n\n'
             f"{search_guidance}"
             "If search results are sparse, stay conservative and only state what is supported.\n\n"
-            "Allowed Company Industry Taxonomy codes (prefer Level-2 codes when supported):\n"
+            "Allowed Company Industry Taxonomy codes (always choose a specific Level-2 code when supported):\n"
             f"{_INDUSTRY_TAXONOMY_PROMPT_BLOCK}\n"
         )
 
@@ -762,8 +795,9 @@ class CompanyEnrichmentService:
             "Do not describe your search process or say that you are checking sources. Do not invent facts.\n"
             '- "employer_kind": "agency" if this organization is a recruitment/staffing/headhunting agency '
             'hiring on behalf of third-party clients, otherwise "direct".\n'
-            '- "primary_industry_code": the single best matching Level-2 (or Level-1) code from the '
-            "Company Industry Taxonomy below, or null if truly indeterminate.\n"
+            '- "primary_industry_code": the single best matching Level-2 sub-sector code from the '
+            "Company Industry Taxonomy below (avoid Level-1 parent codes like technology_software "
+            "whenever a Level-2 sub-sector applies, or null if truly indeterminate).\n"
             '- "confidence": float between 0.0 and 1.0.\n\n'
             f"{search_guidance}"
             "If search results are sparse, stay conservative and only state what is supported.\n\n"
@@ -772,6 +806,6 @@ class CompanyEnrichmentService:
             f"Source Industry Labels: {', '.join(source_industry_labels) or 'Unknown'}\n"
             f"Location(s): {', '.join(locations) or 'Unknown'}\n"
             f"Recent jobs:\n{jobs_context}\n\n"
-            "Allowed Company Industry Taxonomy codes (prefer Level-2 codes when supported):\n"
+            "Allowed Company Industry Taxonomy codes (always choose a specific Level-2 code when supported):\n"
             f"{_INDUSTRY_TAXONOMY_PROMPT_BLOCK}\n"
         )

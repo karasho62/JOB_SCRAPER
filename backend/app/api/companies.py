@@ -606,7 +606,8 @@ def list_companies(
                 Job.company_id == Company.id, Job.is_deleted.is_(False)
             )
             matches.append(or_(
-                has_matching_job, (~has_any_job) & Company.source_site.in_(default_sources)
+                has_matching_job,
+                Company.source_site.in_(default_sources) & (~has_any_job),
             ))
         else:
             matches.append(has_matching_job)
