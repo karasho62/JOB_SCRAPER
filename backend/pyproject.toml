@@ -89,10 +89,10 @@ warn_unused_configs = true
 warn_unused_ignores = true
 warn_redundant_casts = true
 
-# Hardened packages enforced with strict body checking and zero errors.
-# Expand this list package-by-package as Wave 7 progresses (Issue #439).
+# Production, script, and research packages enforced with strict body checking and zero errors (Issue #519).
+# Test modules (`tests.*`) remain exempt here pending gradual test-typing hardening.
 [[tool.mypy.overrides]]
-module = ["app.utils.*", "app.schemas.*"]
+module = ["app.*", "scripts.*", "research.*"]
 check_untyped_defs = true
 warn_return_any = true
 

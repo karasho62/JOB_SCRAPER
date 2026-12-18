@@ -949,7 +949,7 @@ async def test_ai_enrichment_service_reuses_identical_enrichment_and_defers_meil
                 raise AssertionError("LLM must not be invoked when identical enrichment is reused")
 
         service = AIEnrichmentService()
-        service.insight_extractor = _FailIfCalledExtractor()
+        service.insight_extractor = cast(Any, _FailIfCalledExtractor())
         buffer = BatchedMeilisearchSyncBuffer(
             batch_size=50,
             sync_fn=lambda _db, batch: buffered_batches.append(list(batch)),
