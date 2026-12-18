@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextvars
 import re
 from datetime import date
-from typing import Any, List, Literal, Optional
+from typing import Any, List, Literal, Optional, Sequence
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -45,6 +45,7 @@ from app.models.source_job_attributes import (
     JobSourceClassificationPath,
 )
 from app.schemas import JobSchema
+from app.search.experience_bounds import experience_levels_matching_window
 from app.schemas.job import AlternateJobSourceSchema
 from app.schemas.job_search import (
     JOB_ORIGIN_LABELS,
@@ -137,13 +138,23 @@ def _validate_scope_expressions(request: JobSearchRequestSchema) -> None:
             raise HTTPException(status_code=422, detail=exc.to_dict()) from exc
 
 
-def _build_location_hierarchy(raw_locations: List[str]) -> List[LocationHierarchyItem]:
+def _build_location_hierarchy(
+    raw_locations: Sequence[str | tuple[str, str | None, str | None]],
+) -> List[LocationHierarchyItem]:
     districts_by_region: dict[str, set[str]] = {
         region: set() for region in REGION_ORDER
     }
 
-    for raw_location in raw_locations:
-        normalized = normalize_location(raw_location)
+    for entry in raw_locations:
+        if isinstance(entry, str):
+            raw_location, country_code, source_site = entry, None, None
+        else:
+            raw_location, country_code, source_site = entry[0], entry[1], entry[2]
+        normalized = normalize_location(
+            raw_location,
+            country_code=country_code,
+            source_site=source_site,
+        )
         if normalized.region not in districts_by_region:
             districts_by_region[normalized.region] = set()
         if normalized.district:
@@ -361,12 +372,12 @@ def _experience_windows_overlap_clause(query_window, job_window, job_level_colum
     """
     Build an overlap clause between a query window and a job window.
 
-    Semantics (kept intentionally identical to prior inline implementation):
-    - If any experience filter is active, treat `not_specified` + null bounds as a
-      virtual `[0, 1]` interval.
-    - Otherwise exclude jobs with both min/max unspecified.
-    - For query lower bound: job.max is NULL OR job.max >= query.from
-    - For query upper bound: job.min is NULL OR job.min <= query.to
+    Semantics:
+    - Jobs with explicit numeric bounds (`min` or `max` non-NULL) match when
+      their inclusive `[min, max]` interval overlaps `[query_from, query_to]`.
+    - Jobs with both numeric bounds NULL participate via canonical seniority
+      fallback bounds (including virtual `[0, 1]` for `"not_specified"`),
+      while genuinely unknown (`experience_level IS NULL`) jobs remain excluded.
     """
     query_from, query_to = query_window
     job_min_years, job_max_years = job_window
@@ -374,50 +385,39 @@ def _experience_windows_overlap_clause(query_window, job_window, job_level_colum
         job_min_years.is_not(None),
         job_max_years.is_not(None),
     )
-    unspecified_entry_level = and_(
-        job_level_column == "not_specified",
+    no_explicit_bounds = and_(
         job_min_years.is_(None),
         job_max_years.is_(None),
     )
+    matching_levels = experience_levels_matching_window(query_from, query_to)
 
-    clauses = [
-        or_(
-            has_explicit_bounds,
-            unspecified_entry_level,
-        )
-    ]
-
+    explicit_clauses = [has_explicit_bounds]
     if query_from is not None:
-        clauses.append(
+        explicit_clauses.append(
             or_(
-                and_(
-                    has_explicit_bounds,
-                    or_(
-                        job_max_years.is_(None),
-                        job_max_years >= query_from,
-                    ),
-                ),
-                and_(
-                    unspecified_entry_level,
-                    query_from <= 1,
-                ),
+                job_max_years.is_(None),
+                job_max_years >= query_from,
             )
         )
     if query_to is not None:
-        clauses.append(
+        explicit_clauses.append(
             or_(
-                and_(
-                    has_explicit_bounds,
-                    or_(
-                        job_min_years.is_(None),
-                        job_min_years <= query_to,
-                    ),
-                ),
-                unspecified_entry_level,
+                job_min_years.is_(None),
+                job_min_years <= query_to,
             )
         )
+    explicit_branch = and_(*explicit_clauses)
 
-    return and_(*clauses)
+    if not matching_levels:
+        return explicit_branch
+
+    return or_(
+        explicit_branch,
+        and_(
+            no_explicit_bounds,
+            job_level_column.in_(matching_levels),
+        ),
+    )
 
 
 def _normalize_code_list(values: Optional[List[str]]) -> tuple[str, ...]:
@@ -1620,8 +1620,8 @@ def get_filter_options(
     include_all_employment_types: bool = False,
 ):
     """Get retained filter metadata or the complete Manual authoring registry."""
-    locations = (
-        db.query(Job.location)
+    location_rows = (
+        db.query(Job.location, Job.country_code, Job.source_site)
         .filter(Job.is_deleted.is_(False), Job.location.isnot(None), Job.location != "")
         .distinct()
         .order_by(Job.location.asc())
@@ -1653,12 +1653,12 @@ def get_filter_options(
             for entry in build_source_classification_facet_entries(db)
         ]
 
-    raw_locations = [loc[0] for loc in locations if loc[0]]
+    raw_locations = list(dict.fromkeys(row[0] for row in location_rows if row[0]))
 
     return FilterOptionsResponse(
         locations=raw_locations,
         regions=REGION_ORDER,
-        location_hierarchy=_build_location_hierarchy(raw_locations),
+        location_hierarchy=_build_location_hierarchy(location_rows),
         employment_types=[
             EmploymentTypeOption(
                 code=item.code,
