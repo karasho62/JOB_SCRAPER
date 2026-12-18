@@ -600,37 +600,30 @@ def test_lightweight_page_mode_gating_and_route_blocking() -> None:
         assert await install_async_lightweight_routes(_FakeAsyncContext()) is True
         async_handler = async_handlers[0]
 
-        for rtype in ("image", "media", "font"):
+        def _make_route(target_type: str) -> tuple[Any, list[str], list[str]]:
             aborted: list[str] = []
             continued: list[str] = []
 
             class _Route:
-                request = SimpleNamespace(resource_type=rtype)
+                request = SimpleNamespace(resource_type=target_type)
 
-                async def abort(self):
-                    aborted.append(rtype)
+                async def abort(self) -> None:
+                    aborted.append(target_type)
 
-                async def continue_(self):
-                    continued.append(rtype)
+                async def continue_(self) -> None:
+                    continued.append(target_type)
 
-            await async_handler(_Route())
+            return _Route(), aborted, continued
+
+        for rtype in ("image", "media", "font"):
+            route_obj, aborted, continued = _make_route(rtype)
+            await async_handler(route_obj)
             assert aborted == [rtype]
             assert continued == []
 
         for rtype in ("document", "script", "xhr", "fetch", "stylesheet"):
-            aborted = []
-            continued = []
-
-            class _RouteOk:
-                request = SimpleNamespace(resource_type=rtype)
-
-                async def abort(self):
-                    aborted.append(rtype)
-
-                async def continue_(self):
-                    continued.append(rtype)
-
-            await async_handler(_RouteOk())
+            route_obj, aborted, continued = _make_route(rtype)
+            await async_handler(route_obj)
             assert aborted == []
             assert continued == [rtype]
 

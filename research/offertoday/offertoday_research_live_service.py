@@ -787,7 +787,12 @@ class OfferTodayResearchLiveService:
                     rcd_type=BAKEOFF_RCD_TYPE,
                 )
 
-                async def run_with_transport(transport) -> ListingRunResult:
+                async def run_with_transport(
+                    transport,
+                    *,
+                    condition: OfferTodayListingCondition = condition,
+                    policy: Any = policy,
+                ) -> ListingRunResult:
                     runner = self._runner_factory(
                         transport,
                         sleep=self._sleep,

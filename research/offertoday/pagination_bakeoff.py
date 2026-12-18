@@ -648,7 +648,7 @@ def _validated_recorded_repeat(payload: Mapping[str, Any]) -> dict[str, Any]:
         "identity_conflict_count",
         "observations",
     }
-    for expected, execution in zip(expected_order, executions):
+    for expected, execution in zip(expected_order, executions, strict=False):
         if not isinstance(execution, dict) or set(execution) != expected_execution_keys:
             raise ValueError("pagination execution payload is invalid")
         if (

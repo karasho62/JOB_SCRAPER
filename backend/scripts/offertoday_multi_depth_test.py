@@ -154,7 +154,7 @@ class MultiDepthTestRunner:
             # Run all categories at this depth with concurrency control
             sem = asyncio.Semaphore(MAX_CONCURRENT)
 
-            async def bounded_crawl(cat_id):
+            async def bounded_crawl(cat_id, *, sem=sem, depth=depth):
                 async with sem:
                     return await self.run_single_crawl(cat_id, depth)
 

@@ -66,7 +66,7 @@ async def test_bad_result_does_not_commit_false_end_of_results(source):
     assert await fetch(source, lambda **kwargs: []) == []
     for response in (None, "not a table", [None], [{"unknown_field": 1}]):
         with pytest.raises(ValueError, match="JobSpy"):
-            await fetch(source, lambda **kwargs: response)
+            await fetch(source, lambda payload=response, **kwargs: payload)
 
 
 @pytest.mark.parametrize("source", ["indeed", "glassdoor", "linkedin"])

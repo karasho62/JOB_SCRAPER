@@ -1067,7 +1067,7 @@ def test_enrichment_run_incremental_counters_skip_group_by_per_item() -> None:
 
 @pytest.mark.asyncio
 async def test_aimd_adaptive_concurrency_throttles_and_recovers() -> None:
-    controller_cls = getattr(run_service_mod, "AdaptiveConcurrencyController")
+    controller_cls = run_service_mod.AdaptiveConcurrencyController
     ctrl = controller_cls(max_concurrency=6, min_concurrency=2, success_window=3)
     assert ctrl.current_limit == 6
 

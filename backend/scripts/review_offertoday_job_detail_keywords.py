@@ -955,7 +955,7 @@ def _discovery_terms(value: str, *, include_phrases: bool) -> set[str]:
     if include_phrases:
         terms.update(
             f"{first} {second}"
-            for first, second in zip(tokens, tokens[1:])
+            for first, second in zip(tokens, tokens[1:], strict=False)
             if first not in _DISCOVERY_STOPWORDS
             and second not in _DISCOVERY_STOPWORDS
         )

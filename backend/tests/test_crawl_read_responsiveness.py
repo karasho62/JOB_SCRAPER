@@ -47,7 +47,7 @@ def seed_crawl_reads(db):
     content = _listing_content(_classification_fixture())
     for index in range(12):
         queued = now + timedelta(seconds=index)
-        service = DispatchPlanService(db, clock=lambda: queued)
+        service = DispatchPlanService(db, clock=lambda ts=queued: ts)
         preparation = service.prepare(
             content, readiness=_ready(queued), prepared_by="owned-read-fixture"
         )

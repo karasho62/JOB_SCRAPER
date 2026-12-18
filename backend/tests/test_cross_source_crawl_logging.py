@@ -1372,7 +1372,7 @@ async def test_jobsdb_detail_ip_block_stops_before_later_target(
     )
 
     with caplog.at_level("INFO", logger="jobsdb-crawl"):
-        with pytest.raises(Exception):
+        with pytest.raises(ManualActionRequiredError):
             await jobsdb_crawl.run_detail_phase(args, cast(CrawlJobRuntime, runtime))
 
     assert scraper.calls == 1
