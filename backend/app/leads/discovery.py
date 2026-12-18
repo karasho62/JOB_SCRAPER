@@ -18,7 +18,7 @@ import json
 import logging
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import inspect
@@ -103,50 +103,64 @@ _MAX_PUBLIC_POST_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 
 
-def validate_linkedin_post_url(url: str | None) -> str:
-    """Validate that a public LinkedIn post URL strictly targets ``https://[*.]linkedin.com[:443]``.
+_RESERVED_INTERNAL_TLDS = frozenset({"localhost", "local", "internal", "arpa"})
 
-    Used by both API input validation and discovery/CDP hydration as SSRF defense-in-depth.
-    """
+
+def _normalized_hostname(url: str) -> str:
+    raw_host = (urlsplit(url).hostname or "").lower()
+    return raw_host[:-1] if raw_host.endswith(".") else raw_host
+
+
+def _extract_location_header(headers: Mapping[str, str] | None) -> str | None:
+    if not headers:
+        return None
+    for key, value in headers.items():
+        if str(key).lower() == "location":
+            return value
+    return None
+
+
+def validate_public_https_url(url: str | None, *, label: str = "URL") -> str:
+    """Validate that ``url`` is an ``https://`` URL targeting a public multi-label hostname."""
     if not isinstance(url, str):
-        raise ValueError("LinkedIn post URL must be a string")
+        raise ValueError(f"{label} must be a string")
     cleaned = url.strip()
     if not cleaned:
-        raise ValueError("LinkedIn post URL must not be empty")
+        raise ValueError(f"{label} must not be empty")
     if _URL_DISALLOWED_CHARS_RE.search(cleaned):
         raise ValueError(
-            "LinkedIn post URL contains disallowed whitespace, control characters, or backslashes"
+            f"{label} contains disallowed whitespace, control characters, or backslashes"
         )
 
     parsed = urlsplit(cleaned)
     if parsed.scheme.lower() != "https":
-        raise ValueError("LinkedIn post URL must use the https scheme")
+        raise ValueError(f"{label} must use the https scheme")
     if not parsed.netloc:
-        raise ValueError("LinkedIn post URL must include a host")
+        raise ValueError(f"{label} must include a host")
     if (
         parsed.username is not None
         or parsed.password is not None
         or "@" in parsed.netloc
     ):
-        raise ValueError("LinkedIn post URL must not include userinfo credentials")
+        raise ValueError(f"{label} must not include userinfo credentials")
 
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError("LinkedIn post URL specifies an invalid port") from exc
+        raise ValueError(f"{label} specifies an invalid port") from exc
     if port is not None and port != 443:
-        raise ValueError("LinkedIn post URL must not specify a non-443 port")
+        raise ValueError(f"{label} must not specify a non-443 port")
 
     if "[" in parsed.netloc or "]" in parsed.netloc:
-        raise ValueError("LinkedIn post URL must not use an IP literal host")
+        raise ValueError(f"{label} must not use an IP literal host")
     if ":" in parsed.netloc:
         _, raw_port = parsed.netloc.rsplit(":", 1)
         if raw_port != "443":
-            raise ValueError("LinkedIn post URL must not specify a non-443 port")
+            raise ValueError(f"{label} must not specify a non-443 port")
 
     raw_host = (parsed.hostname or "").lower()
     if not raw_host:
-        raise ValueError("LinkedIn post URL must include a hostname")
+        raise ValueError(f"{label} must include a hostname")
 
     normalized_host = raw_host[:-1] if raw_host.endswith(".") else raw_host
     if (
@@ -155,19 +169,31 @@ def validate_linkedin_post_url(url: str | None) -> str:
         or normalized_host.endswith(".")
         or ".." in normalized_host
     ):
-        raise ValueError("LinkedIn post URL has an invalid hostname")
+        raise ValueError(f"{label} has an invalid hostname")
 
     try:
         ipaddress.ip_address(normalized_host)
     except ValueError:
         pass
     else:
-        raise ValueError("LinkedIn post URL must not use an IP literal host")
+        raise ValueError(f"{label} must not use an IP literal host")
 
     labels = normalized_host.split(".")
-    if not all(_DNS_LABEL_RE.fullmatch(label) for label in labels):
-        raise ValueError("LinkedIn post URL contains invalid hostname characters")
+    if len(labels) < 2 or not all(_DNS_LABEL_RE.fullmatch(label) for label in labels):
+        raise ValueError(f"{label} contains invalid or non-public hostname characters")
+    if labels[-1] in _RESERVED_INTERNAL_TLDS:
+        raise ValueError(f"{label} must not target an internal hostname")
 
+    return cleaned
+
+
+def validate_linkedin_post_url(url: str | None) -> str:
+    """Validate that a public LinkedIn post URL strictly targets ``https://[*.]linkedin.com[:443]``.
+
+    Used by both API input validation and discovery/CDP hydration as SSRF defense-in-depth.
+    """
+    cleaned = validate_public_https_url(url, label="LinkedIn post URL")
+    normalized_host = _normalized_hostname(cleaned)
     if normalized_host != "linkedin.com" and not normalized_host.endswith(
         ".linkedin.com"
     ):
@@ -294,18 +320,24 @@ async def _navigate_public_post(
     async def guard_navigation(route: Any) -> None:
         nonlocal redirect_error, next_url, redirects
         request = route.request
-        if not request.is_navigation_request() or (
-            getattr(request, "frame", None) != getattr(page, "main_frame", None)
-        ):
+        if not request.is_navigation_request():
             await route.continue_()
             return
 
+        is_main_frame = getattr(request, "frame", None) == getattr(page, "main_frame", None)
         if not is_allowed_linkedin_post_url(request.url):
-            redirect_error = "disallowed_redirect_url"
+            if is_main_frame:
+                redirect_error = "disallowed_redirect_url"
+            await route.abort("blockedbyclient")
+            return
+        if not is_main_frame:
+            # Block subframe navigations (e.g. embedded iframes) so they cannot trigger
+            # unvalidated redirects or outbound requests while hydrating a public post.
             await route.abort("blockedbyclient")
             return
         if not hasattr(route, "fetch"):
-            await route.continue_()
+            redirect_error = "live_browser_route_fetch_unavailable"
+            await route.abort("blockedbyclient")
             return
 
         try:
@@ -317,10 +349,13 @@ async def _navigate_public_post(
         try:
             location = None
             if 300 <= upstream.status < 400:
-                location = upstream.headers.get("location") or upstream.headers.get("Location")
-            if location:
+                location = _extract_location_header(getattr(upstream, "headers", None))
+            if location and location.strip():
+                candidate_url: str | None = None
                 try:
-                    next_url = validate_linkedin_post_url(urljoin(request.url, location.strip()))
+                    candidate_url = validate_linkedin_post_url(
+                        urljoin(request.url, location.strip())
+                    )
                 except ValueError:
                     redirect_error = "disallowed_redirect_url"
                 redirects += 1
@@ -330,6 +365,15 @@ async def _navigate_public_post(
                     await route.abort("blockedbyclient")
                     return
 
+                blocked_redirect, block_reason = is_linkedin_post_blocked(
+                    upstream.status, candidate_url or "", ""
+                )
+                if blocked_redirect:
+                    redirect_error = block_reason or "authwall"
+                    await route.abort("blockedbyclient")
+                    return
+
+                next_url = candidate_url
                 # Chromium auto-continues subsequent hops without a new route callback.
                 # Finish this navigation inertly and start a routed GET for the target.
                 await route.fulfill(
@@ -410,20 +454,25 @@ async def fetch_public_post_via_live_browser(
             browser = await pw.chromium.connect_over_cdp(
                 f"http://{cdp_connect_host}:{session.debug_port}"
             )
-            context = browser.contexts[0] if browser.contexts else None
-            if context is None:
-                return None, "live_browser_no_context"
-            reused = linkedin_tab(context, "social")
-            page = reused if reused is not None else await context.new_page()
             try:
-                result = await _navigate_public_post(page, validated_url, timeout_ms)
-                if isinstance(result, str):
-                    return None, result
-                status_code, final_url, html = result
+                context = browser.contexts[0] if browser.contexts else None
+                if context is None:
+                    return None, "live_browser_no_context"
+                reused = linkedin_tab(context, "social")
+                page = reused if reused is not None else await context.new_page()
+                try:
+                    result = await _navigate_public_post(page, validated_url, timeout_ms)
+                    if isinstance(result, str):
+                        return None, result
+                    status_code, final_url, html = result
+                finally:
+                    if reused is None:
+                        with suppress(Exception):
+                            await page.close()
             finally:
-                if reused is None:
+                if hasattr(browser, "close"):
                     with suppress(Exception):
-                        await page.close()
+                        await browser.close()
     except Exception as exc:  # noqa: BLE001
         logger.debug(
             "Live browser CDP post hydration unavailable for %s: %s",
@@ -767,7 +816,7 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
             if response.status_code not in _REDIRECT_STATUS_CODES:
                 return response, None, False
 
-            location = response.headers.get("location")
+            location = _extract_location_header(response.headers)
             if not location or not location.strip():
                 return response, None, False
 
@@ -960,16 +1009,18 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
             cdp_result = self._cdp_post_fetcher(validated_url)
             if inspect.isawaitable(cdp_result):
                 cdp_result = await cdp_result
-            cdp_parsed, _cdp_err = cdp_result
+            cdp_parsed, cdp_err = cdp_result
         else:
-            cdp_parsed, _cdp_err = await fetch_public_post_via_live_browser(
+            cdp_parsed, cdp_err = await fetch_public_post_via_live_browser(
                 validated_url
             )
         if cdp_parsed is not None:
             cdp_parsed["_hydration_mode"] = "live_browser_cdp"
             return cdp_parsed, None
 
-        return None, last_reason
+        if cdp_err in {"disallowed_url", "disallowed_redirect_url", "too_many_redirects"}:
+            return None, cdp_err
+        return None, last_reason or cdp_err
 
     async def discover(
         self,
@@ -1273,4 +1324,5 @@ __all__ = [
     "is_linkedin_post_blocked",
     "parse_linkedin_post_json_ld",
     "validate_linkedin_post_url",
+    "validate_public_https_url",
 ]

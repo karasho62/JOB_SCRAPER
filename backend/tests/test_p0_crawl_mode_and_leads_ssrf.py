@@ -812,3 +812,232 @@ async def test_public_post_metrics_use_detail_page_stage(status, body, metric):
     stage = runtime.metrics_snapshot()["proxy_metrics_by_stage"]["detail_page"]
     assert stage["proxy_requests_total"] == 1
     assert stage[f"proxy_requests_{metric}"] == 1
+
+
+@pytest.mark.asyncio
+async def test_live_browser_blocks_subframe_ssrf_and_missing_route_fetch(live_post_page):
+    start_url = "https://www.linkedin.com/posts/subframe-test"
+    page = live_post_page
+    subframe = object()
+    sub_route = AsyncMock()
+    sub_route.request = SimpleNamespace(
+        is_navigation_request=lambda: True,
+        frame=subframe,
+        url="http://127.0.0.1:8000/internal",
+    )
+    main_route = SimpleNamespace(
+        request=SimpleNamespace(
+            is_navigation_request=lambda: True,
+            frame=page.main_frame,
+            url=start_url,
+        ),
+        continue_=AsyncMock(),
+        abort=AsyncMock(),
+    )
+
+    async def goto(url, **kwargs):
+        page.url = url
+        handler = page.route.await_args.args[1]
+        await handler(sub_route)
+        await handler(main_route)
+        if main_route.abort.called:
+            raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+        return SimpleNamespace(status=200)
+
+    page.goto.side_effect = goto
+
+    parsed, reason = await fetch_public_post_via_live_browser(start_url)
+    assert parsed is None
+    assert reason == "live_browser_route_fetch_unavailable"
+    sub_route.abort.assert_awaited_once_with("blockedbyclient")
+    sub_route.continue_.assert_not_called()
+    main_route.abort.assert_awaited_once_with("blockedbyclient")
+    main_route.continue_.assert_not_called()
+    page.content.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_live_browser_ignores_blank_location_and_short_circuits_authwall_redirect(
+    live_post_page,
+):
+    start_url = "https://www.linkedin.com/posts/short"
+    page = live_post_page
+
+    # 1) Whitespace-only Location header on 302 fulfills without looping
+    blank_route = AsyncMock()
+
+    async def goto_blank(url, **kwargs):
+        page.url = url
+        handler = page.route.await_args.args[1]
+        blank_route.request = SimpleNamespace(
+            is_navigation_request=lambda: True, frame=page.main_frame, url=url
+        )
+        blank_route.fetch.return_value = SimpleNamespace(status=302, headers={"location": "   "})
+        await handler(blank_route)
+        return SimpleNamespace(status=200)
+
+    page.goto.side_effect = goto_blank
+    parsed, reason = await fetch_public_post_via_live_browser(start_url)
+    assert reason is None
+    assert parsed is not None
+    assert parsed["raw_text"] == "Hiring in HK"
+    blank_route.fulfill.assert_awaited_once_with(response=blank_route.fetch.return_value)
+
+    # 2) Uppercase LOCATION -> /authwall short-circuits before issuing a second goto
+    page.route.reset_mock()
+    page.unroute.reset_mock()
+    page.content.reset_mock()
+    page.goto.reset_mock()
+    authwall_route = AsyncMock()
+
+    async def goto_authwall(url, **kwargs):
+        page.url = url
+        handler = page.route.await_args.args[1]
+        authwall_route.request = SimpleNamespace(
+            is_navigation_request=lambda: True, frame=page.main_frame, url=url
+        )
+        authwall_route.fetch.return_value = SimpleNamespace(
+            status=302, headers={"LOCATION": "https://www.linkedin.com/authwall"}
+        )
+        await handler(authwall_route)
+        raise RuntimeError("net::ERR_BLOCKED_BY_CLIENT")
+
+    page.goto.side_effect = goto_authwall
+    parsed_aw, reason_aw = await fetch_public_post_via_live_browser(start_url)
+    assert parsed_aw is None
+    assert reason_aw == "authwall"
+    assert page.goto.await_count == 1
+    authwall_route.abort.assert_awaited_once_with("blockedbyclient")
+    page.content.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_live_browser_closes_cdp_browser_handle_on_exit(monkeypatch):
+    from app.manual_actions import live_browser_registry
+
+    session = SimpleNamespace(status="live", debug_port=9222)
+    registry = SimpleNamespace(get=lambda _: session)
+    monkeypatch.setattr(live_browser_registry, "get_live_browser_registry", lambda: registry)
+    browser = SimpleNamespace(contexts=[], close=AsyncMock())
+    playwright = MagicMock()
+    playwright.__aenter__.return_value.chromium.connect_over_cdp = AsyncMock(return_value=browser)
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: playwright)
+
+    parsed, reason = await fetch_public_post_via_live_browser(
+        "https://www.linkedin.com/posts/hiring-activity-123"
+    )
+    assert parsed is None
+    assert reason == "live_browser_no_context"
+    browser.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fetch_public_post_json_ld_preserves_terminal_cdp_ssrf_error():
+    def _authwall_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "/authwall"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_authwall_handler)
+    ) as post_client:
+        provider = SerperBraveSerpProvider(
+            provider="serper",
+            serper_api_key="key",
+            proxy_runtime=SourceProxyRuntime(
+                source_site="linkedin", mode="direct", enabled=False
+            ),
+            post_http_client=post_client,
+            max_attempts=1,
+            cdp_post_fetcher=lambda _url: (None, "disallowed_redirect_url"),
+        )
+        parsed, reason = await provider.fetch_public_post_json_ld(
+            "https://www.linkedin.com/posts/alice_hiring-activity-7000001-Ab"
+        )
+
+    assert parsed is None
+    assert reason == "disallowed_redirect_url"
+
+
+@pytest.mark.parametrize(
+    "bad_payload",
+    [
+        {
+            "post_url": "manual://pasted-hiring-post",
+            "raw_text": "   \n\t  ",
+        },
+        {
+            "post_url": "manual://pasted-hiring-post",
+            "raw_text": "Hiring Python engineer in HK",
+            "author_profile_url": "javascript:alert(1)",
+        },
+        {
+            "post_url": "manual://pasted-hiring-post",
+            "raw_text": "Hiring Python engineer in HK",
+            "author_profile_url": "http://127.0.0.1:8000/profile",
+        },
+        {
+            "post_url": "manual://pasted-hiring-post",
+            "raw_text": "Hiring Python engineer in HK",
+            "image_urls": ["http://169.254.169.254/latest/meta-data/"],
+        },
+        {
+            "post_url": "manual://pasted-hiring-post",
+            "raw_text": "Hiring Python engineer in HK",
+            "image_urls": ["https://postgres-db/poster.png"],
+        },
+    ],
+)
+def test_ingest_posts_rejects_disallowed_author_image_urls_and_blank_paste(
+    bad_payload: dict,
+):
+    engine, factory = _make_leads_sqlite_session_factory()
+    try:
+        app = FastAPI()
+        app.include_router(leads_api.router, prefix="/api")
+
+        def override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_db
+        client = TestClient(app)
+
+        resp = client.post(
+            "/api/leads/ingest-posts",
+            json={"posts": [bad_payload], "run_triage": False},
+        )
+        assert resp.status_code == 422, resp.text
+    finally:
+        engine.dispose()
+
+
+def test_ingest_posts_accepts_valid_author_profile_and_image_urls():
+    engine, factory = _make_leads_sqlite_session_factory()
+    try:
+        app = FastAPI()
+        app.include_router(leads_api.router, prefix="/api")
+
+        def override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_db
+        client = TestClient(app)
+
+        resp = client.post(
+            "/api/leads/ingest-posts",
+            json={
+                "posts": [
+                    {
+                        "post_url": "manual://pasted-hiring-post",
+                        "raw_text": "Hiring Staff Engineer in HK",
+                        "author_profile_url": "https://www.linkedin.com/in/alice-hiring",
+                        "image_urls": ["https://media.licdn.com/dms/image/poster.jpg"],
+                    }
+                ],
+                "run_triage": False,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["ingested_count"] == 1
+    finally:
+        engine.dispose()

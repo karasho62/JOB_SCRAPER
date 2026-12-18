@@ -29,6 +29,7 @@ from app.leads.discovery import (
     extract_activity_urn,
     is_allowed_linkedin_post_url,
     validate_linkedin_post_url,
+    validate_public_https_url,
 )
 from app.leads.promotion_service import LeadPromotionError, LeadPromotionService
 from app.leads.triage_service import (
@@ -114,8 +115,25 @@ class ManualSocialPostIngestItem(BaseModel):
             raise ValueError("post_url must not be empty")
         if cleaned_url == _MANUAL_PASTED_POST_URL and str(self.raw_text or "").strip():
             self.post_url = cleaned_url
-            return self
-        self.post_url = validate_linkedin_post_url(cleaned_url)
+        else:
+            self.post_url = validate_linkedin_post_url(cleaned_url)
+
+        if self.author_profile_url is not None:
+            cleaned_profile = self.author_profile_url.strip()
+            self.author_profile_url = (
+                validate_public_https_url(cleaned_profile, label="author_profile_url")
+                if cleaned_profile
+                else None
+            )
+
+        validated_images: list[str] = []
+        for raw_img in self.image_urls or ():
+            cleaned_img = str(raw_img or "").strip()
+            if cleaned_img:
+                validated_images.append(
+                    validate_public_https_url(cleaned_img, label="image_urls item")
+                )
+        self.image_urls = validated_images
         return self
 
 
@@ -825,11 +843,7 @@ async def ingest_manual_social_posts(
         author_name = str(item.author_name or "").strip() or None
         author_headline = str(item.author_headline or "").strip() or None
         author_profile_url = str(item.author_profile_url or "").strip() or None
-        image_urls = [
-            str(u).strip()
-            for u in (item.image_urls or [])
-            if isinstance(u, str) and str(u).strip().startswith(("http://", "https://"))
-        ]
+        image_urls = list(item.image_urls or [])
         hydration_mode = "operator_submitted"
         blocked_reason: str | None = None
 
