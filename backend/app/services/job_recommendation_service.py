@@ -4,7 +4,7 @@ import logging
 import math
 import re
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from meilisearch.errors import MeilisearchError
@@ -136,7 +136,7 @@ def _cosine_similarity(lhs: list[float] | None, rhs: list[float] | None) -> floa
         or not math.isfinite(rhs_magnitude)
     ):
         return 0.0
-    score = numerator / (lhs_magnitude * rhs_magnitude)
+    score = float(numerator / (lhs_magnitude * rhs_magnitude))
     if not math.isfinite(score):
         return 0.0
     return max(-1.0, min(1.0, score))
@@ -473,7 +473,8 @@ class JobRecommendationService:
         return recommendations
 
     def _load_job(self, job_id: UUID) -> Job | None:
-        return (
+        return cast(
+            Job | None,
             self.db.query(Job)
             .options(
                 load_only(
@@ -488,7 +489,7 @@ class JobRecommendationService:
                 )
             )
             .filter(Job.id == job_id, Job.is_deleted.is_(False))
-            .one_or_none()
+            .one_or_none(),
         )
 
     def _fetch_similar_hits(

@@ -8,7 +8,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import case, func, or_
@@ -134,9 +134,12 @@ class CompanyEnrichmentService:
             await self._generate_from_prompt(prepared.prompt, web_search_enabled)
             if prepared.prompt is not None else None
         )
-        return await run_sync_step(
-            self._publish_description, company, db, prepared, generated,
-            meilisearch_sync_buffer=meilisearch_sync_buffer,
+        return cast(
+            dict[Any, Any],
+            await run_sync_step(
+                self._publish_description, company, db, prepared, generated,
+                meilisearch_sync_buffer=meilisearch_sync_buffer,
+            ),
         )
 
     async def enrich_canonical_employer(
@@ -473,7 +476,10 @@ class CompanyEnrichmentService:
         )
 
         async with _optional_async_lock(db_semaphore):
-            return await _run_sync_with_db_retry(_publish_phase, prepared, generated)
+            return cast(
+                dict[Any, Any],
+                await _run_sync_with_db_retry(_publish_phase, prepared, generated),
+            )
 
     async def enrich_company_descriptions(
         self,
@@ -496,9 +502,12 @@ class CompanyEnrichmentService:
                 generated[item.company_id] = await self._generate_from_prompt(
                     item.prompt, web_search_enabled,
                 )
-        return await run_sync_step(
-            self._publish_batch, companies, db, prepared, generated,
-            meilisearch_sync_buffer=meilisearch_sync_buffer,
+        return cast(
+            dict[Any, Any],
+            await run_sync_step(
+                self._publish_batch, companies, db, prepared, generated,
+                meilisearch_sync_buffer=meilisearch_sync_buffer,
+            ),
         )
 
     @staticmethod

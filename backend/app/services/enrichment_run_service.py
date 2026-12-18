@@ -11,6 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional, TypedDict, TypeVar, cast
 from sqlalchemy import String, and_, case, cast, exists, func, insert, or_, text, true
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, aliased, defer
+from sqlalchemy.sql import ColumnElement
 
 from app.ai.llm_client import safe_llm_error_message
 from app.database import runtime_table_names
@@ -348,7 +349,7 @@ class EnrichmentRunService:
         is_postgresql = bind is not None and bind.dialect.name == "postgresql"
         source_hash_expr = (
             source_enrichment_input_fingerprint_expression(
-                JobSourceAttributeProjection.evidence_hash
+                typing_cast(ColumnElement[str], JobSourceAttributeProjection.evidence_hash)
             )
             if is_postgresql
             else JobSourceAttributeProjection.evidence_hash
@@ -725,7 +726,7 @@ class EnrichmentRunService:
         )
         if limit is not None:
             query = query.limit(limit)
-        return query.all()
+        return typing_cast(list[Job], query.all())
 
     def _preflight_jobs(
         self,
@@ -2203,7 +2204,7 @@ class EnrichmentRunService:
                     _prepare_phase,
                 )
             if early_result is not None:
-                return early_result
+                return typing_cast(dict[str, object], early_result)
 
             enrichment_input, inputs, reused = prep_state
             if reused is not None:
@@ -2288,7 +2289,7 @@ class EnrichmentRunService:
             await db_step(self.db.rollback)
             raise
         if context is None:
-            return existing
+            return typing_cast(EnrichmentRun, existing)
         items, concurrency = context
         service = enrichment_service or get_ai_enrichment_service()
         is_builtin_service = isinstance(service, AIEnrichmentService)
@@ -2411,7 +2412,9 @@ class EnrichmentRunService:
 
         try:
             await gather_workers(*(worker() for _ in range(concurrency)))
-            return await db_step(self._finalize_execution, run_id)
+            return typing_cast(
+                EnrichmentRun, await db_step(self._finalize_execution, run_id)
+            )
         except asyncio.CancelledError:
             await await_owned(
                 asyncio.create_task(db_step(self._handle_cancelled_execution, run_id))

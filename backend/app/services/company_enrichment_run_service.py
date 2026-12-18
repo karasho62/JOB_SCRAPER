@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import uuid
 from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, List, Optional, TypeVar, cast
 
 from sqlalchemy import and_, case, func, or_, select, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 from sqlalchemy.orm.exc import NoResultFound
 
 from app.ai.llm_client import safe_llm_error_message
@@ -21,6 +21,8 @@ from app.utils.async_work import gather_workers, run_sync_step
 from app.utils.time import utc_now_naive
 from app.services.company_queries import ranked_employers
 from app.workflows.prefect_runtime import PrefectOrchestrator
+
+_RowT = TypeVar("_RowT")
 
 ACTIVE_RUN_STATUSES = ("pending", "running")
 TERMINAL_RUN_STATUSES = ("completed", "completed_with_failures", "failed")
@@ -111,7 +113,9 @@ class CompanyEnrichmentRunService:
             .first()
         )
 
-    def _current_run_query(self, query):
+    def _current_run_query(
+        self, query: Query[_RowT]
+    ) -> Query[_RowT]:
         current_statuses = ACTIVE_RUN_STATUSES + TERMINAL_RUN_STATUSES
         status_priority = case(
             (CompanyEnrichmentRun.status.in_(ACTIVE_RUN_STATUSES), 0),
@@ -232,7 +236,9 @@ class CompanyEnrichmentRunService:
             CompanyEnrichmentRun, run_id, populate_existing=True, with_for_update=True,
         )
 
-    def _claim_pending(self, run_id: str):
+    def _claim_pending(
+        self, run_id: str
+    ) -> tuple[CompanyEnrichmentRun, list[CompanyEnrichmentRunItem]] | None:
         run = self._lock_run(run_id)
         if (
             run is None
@@ -614,7 +620,7 @@ class CompanyEnrichmentRunService:
             await db_step(self.db.rollback)
             raise
         if context is None:
-            return existing
+            return cast(CompanyEnrichmentRun, existing)
         item_queue: asyncio.Queue[CompanyEnrichmentRunItem] = asyncio.Queue()
         for item in context.items:
             item_queue.put_nowait(item)
@@ -720,7 +726,9 @@ class CompanyEnrichmentRunService:
                         item_queue.task_done()
 
             await gather_workers(*(worker() for _ in range(context.concurrency)))
-            return await db_step(self._finalize_execution, run_id)
+            return cast(
+                CompanyEnrichmentRun, await db_step(self._finalize_execution, run_id)
+            )
         except asyncio.CancelledError:
             await db_step(self.db.rollback)
             raise
@@ -734,7 +742,7 @@ class CompanyEnrichmentRunService:
             failed_run = await db_step(_fail_and_commit)
             if failed_run is None:
                 raise NoResultFound(f"Company Enrichment run not found: {run_id}")
-            return failed_run
+            return cast(CompanyEnrichmentRun, failed_run)
         finally:
             await run_sync_step(sync_buffer.flush)
 
