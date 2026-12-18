@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import suppress
 import base64
 import inspect
 import json
@@ -18,7 +19,7 @@ import threading
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import SessionLocal
+from app.manual_actions.browser_tabs import page_is_closed
 from app.manual_actions.live_browser_registry import (
     LiveBrowserRegistry,
     get_live_browser_registry,
@@ -65,6 +67,35 @@ class LinkedInSocialBrowserActionRequest(BaseModel):
 
 
 OPTIONAL_LINKEDIN_SOCIAL_BODY = Body(default=None)
+
+
+_CONTROL_OR_WHITESPACE_RE = re.compile(r"[\x00-\x1f\x7f\s]")
+
+
+def _validate_manual_action_url(raw_url: str) -> str:
+    cleaned = str(raw_url or "").strip()
+    if (
+        not cleaned
+        or cleaned.startswith("-")
+        or _CONTROL_OR_WHITESPACE_RE.search(cleaned)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Manual action blocked_url must be a valid http(s) URL",
+        )
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Manual action blocked_url must be a valid http(s) URL",
+        ) from exc
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        raise HTTPException(
+            status_code=409,
+            detail="Manual action blocked_url must be a valid http(s) URL",
+        )
+    return cleaned
 
 
 def reserve_remote_debugging_port() -> int:
@@ -451,6 +482,7 @@ def launch_browser_process(
     port_reserver: Callable[[], int] = reserve_remote_debugging_port,
     process_launcher: Callable[..., subprocess.Popen] = subprocess.Popen,
 ) -> dict[str, Any]:
+    validated_url = _validate_manual_action_url(blocked_url)
     host_profile_path = _resolve_host_browser_profile_path(browser_profile_path)
     _require_host_browser_profile_parent(host_profile_path)
     executable_path = _resolve_browser_executable(
@@ -475,7 +507,7 @@ def launch_browser_process(
             "source_site": source_site,
             "browser_channel": browser_channel,
             "browser_profile_path": browser_profile_path,
-            "blocked_url": blocked_url,
+            "blocked_url": validated_url,
             "debug_port": debug_port,
         },
     )
@@ -489,7 +521,7 @@ def launch_browser_process(
             "--no-first-run",
             "--no-default-browser-check",
             "--new-window",
-            blocked_url,
+            validated_url,
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -500,7 +532,7 @@ def launch_browser_process(
     session = registry.register(
         browser_channel=browser_channel,
         browser_profile_path=browser_profile_path,
-        blocked_url=blocked_url,
+        blocked_url=validated_url,
         debug_port=debug_port,
         status="live",
     )
@@ -530,6 +562,7 @@ def capture_manual_action_screenshot(
 ) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright
 
+    validated_url = _validate_manual_action_url(blocked_url)
     registry = live_browser_registry or get_live_browser_registry()
     selected_strategy = str(resume_strategy or "").strip() or RESUME_STRATEGY_FRESH_PROFILE
     playwright = sync_playwright().start()
@@ -561,6 +594,9 @@ def capture_manual_action_screenshot(
                         "debug_port": live_session.debug_port,
                     },
                 )
+                browser = None
+                page = None
+                created_page = False
                 try:
                     browser = playwright.chromium.connect_over_cdp(
                         f"http://127.0.0.1:{live_session.debug_port}"
@@ -568,8 +604,20 @@ def capture_manual_action_screenshot(
                     context = browser.contexts[0] if browser.contexts else None
                     if context is None:
                         raise RuntimeError("Attached browser exposes no reusable context")
-                    page = context.pages[0] if context.pages else context.new_page()
-                    page.goto(blocked_url, wait_until="domcontentloaded", timeout=30_000)
+                    open_page = next(
+                        (
+                            candidate
+                            for candidate in (getattr(context, "pages", ()) or ())
+                            if not page_is_closed(candidate)
+                        ),
+                        None,
+                    )
+                    if open_page is None:
+                        page = context.new_page()
+                        created_page = True
+                    else:
+                        page = open_page
+                    page.goto(validated_url, wait_until="domcontentloaded", timeout=30_000)
                     page.wait_for_timeout(1500)
                     screenshot_bytes = page.screenshot(type="png", full_page=True)
                     logger.info(
@@ -595,6 +643,13 @@ def capture_manual_action_screenshot(
                             "error": str(exc),
                         },
                     )
+                finally:
+                    if created_page and page is not None:
+                        with suppress(Exception):
+                            page.close()
+                    if browser is not None and hasattr(browser, "close"):
+                        with suppress(Exception):
+                            browser.close()
 
             logger.info(
                 "manual_action_screenshot_fallback_selected",
@@ -620,7 +675,7 @@ def capture_manual_action_screenshot(
         context = playwright.chromium.launch_persistent_context(**launch_kwargs)
         try:
             page = context.pages[0] if context.pages else context.new_page()
-            page.goto(blocked_url, wait_until="domcontentloaded", timeout=30_000)
+            page.goto(validated_url, wait_until="domcontentloaded", timeout=30_000)
             screenshot_bytes = page.screenshot(type="png", full_page=True)
         finally:
             context.close()
@@ -697,8 +752,8 @@ def _list_browser_processes(
     except ImportError:
         psutil = None
 
+    processes: list[dict[str, Any]] = []
     if psutil is not None:
-        processes = []
         psutil_incomplete = False
         for process in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
@@ -724,7 +779,7 @@ def _list_browser_processes(
                     "command_line": shlex.join(cmdline_tokens),
                 }
             )
-        if processes or not psutil_incomplete:
+        if not psutil_incomplete:
             return processes
 
     try:
@@ -736,11 +791,11 @@ def _list_browser_processes(
         )
     except OSError:
         logger.warning("POSIX browser process listing failed due to OSError")
-        return []
+        return processes
     if result.returncode != 0 or not (result.stdout or "").strip():
-        return []
+        return processes
 
-    processes = []
+    seen_pids = {int(proc["pid"]) for proc in processes}
     for raw_line in result.stdout.splitlines():
         line = raw_line.strip()
         if not line:
@@ -784,8 +839,9 @@ def _list_browser_processes(
                     cmdline_tokens = shlex.split(args_str)
                 except ValueError:
                     cmdline_tokens = args_str.split()
-        if matched_name is None:
+        if matched_name is None or pid in seen_pids:
             continue
+        seen_pids.add(pid)
         processes.append(
             {
                 "pid": pid,
@@ -962,8 +1018,11 @@ def _open_url_in_live_browser_session(
     blocked_url: str,
 ) -> bool:
     debug_port = getattr(session, "debug_port", None)
-    target_url = str(blocked_url or "").strip()
-    if not debug_port or not target_url:
+    if not debug_port:
+        return False
+    try:
+        target_url = _validate_manual_action_url(blocked_url)
+    except HTTPException:
         return False
     encoded_url = quote(target_url, safe=":/?#[]@!$&'()*+,;=%")
     endpoint = f"http://127.0.0.1:{int(debug_port)}/json/new?{encoded_url}"
@@ -1109,11 +1168,11 @@ def build_host_manual_action_helper_app(
         if wait_message := server_wait_message(manual_action):
             raise HTTPException(status_code=409, detail=wait_message)
 
-        blocked_url = str(manual_action.get("blocked_url") or "").strip()
+        blocked_url = _validate_manual_action_url(str(manual_action.get("blocked_url") or ""))
         browser_channel = str(manual_action.get("browser_channel") or "").strip()
         browser_profile_path = str(manual_action.get("browser_profile_path") or "").strip()
         source_site = str(manual_action.get("source_site") or "").strip().lower() or None
-        if not blocked_url or not browser_channel or not browser_profile_path:
+        if not browser_channel or not browser_profile_path:
             raise HTTPException(status_code=409, detail="Manual action is missing browser launch fields")
         requested_workers = clamp_worker_count(
             request.worker_count or manual_action.get("worker_count"),
@@ -1180,6 +1239,12 @@ def build_host_manual_action_helper_app(
                 browser_profile_path=slot_profile,
                 reachability_probe=session_reachability_probe,
             )
+            if ready_session is None:
+                stale_session = live_browser_registry.mark_stale(slot_profile)
+                if stale_session is not None:
+                    launch_payload = stale_session.to_dict()
+                else:
+                    launch_payload["status"] = "stale"
             sessions_payload.append(
                 ready_session.to_dict() if ready_session is not None else launch_payload
             )
@@ -1293,11 +1358,11 @@ def build_host_manual_action_helper_app(
         if wait_message := server_wait_message(manual_action):
             raise HTTPException(status_code=409, detail=wait_message)
 
-        blocked_url = str(manual_action.get("blocked_url") or "").strip()
+        blocked_url = _validate_manual_action_url(str(manual_action.get("blocked_url") or ""))
         browser_channel = str(manual_action.get("browser_channel") or "").strip()
         browser_profile_path = str(manual_action.get("browser_profile_path") or "").strip()
         source_site = str(manual_action.get("source_site") or "").strip().lower() or None
-        if not blocked_url or not browser_channel or not browser_profile_path:
+        if not browser_channel or not browser_profile_path:
             raise HTTPException(status_code=409, detail="Manual action is missing screenshot capture fields")
         screenshot_kwargs: dict[str, Any] = {
             "browser_channel": browser_channel,
@@ -1412,11 +1477,13 @@ def build_host_manual_action_helper_app(
                 blocked_url=LINKEDIN_SOCIAL_ENTRY_URL,
                 launch_result=launch_result,
             )
-            _wait_for_live_browser_session_ready(
+            ready_social = _wait_for_live_browser_session_ready(
                 registry=live_browser_registry,
                 browser_profile_path=browser_profile_path,
                 reachability_probe=session_reachability_probe,
             )
+            if ready_social is None:
+                live_browser_registry.mark_stale(browser_profile_path)
 
         status_snapshot = probe_linkedin_social_browser_status(
             registry=live_browser_registry,
