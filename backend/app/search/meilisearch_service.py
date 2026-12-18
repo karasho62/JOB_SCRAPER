@@ -806,6 +806,59 @@ class OnnxEmbeddingProvider:
         self._input_names: frozenset[str] = frozenset()
         self._lock = Lock()
 
+    @staticmethod
+    def _download_hub_file(
+        hf_hub_download: Callable[..., str],
+        *,
+        repo_id: str,
+        filename: str,
+        local_files_only: bool,
+    ) -> str:
+        try:
+            return hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                local_files_only=local_files_only,
+            )
+        except TypeError:
+            if not local_files_only:
+                raise
+            return hf_hub_download(repo_id=repo_id, filename=filename)
+
+    @staticmethod
+    def _is_hf_offline() -> bool:
+        return os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+
+    def _resolve_hub_asset(
+        self,
+        hf_hub_download: Callable[..., str],
+        filenames: Sequence[str],
+    ) -> str:
+        last_error: Exception | None = None
+        for local_only in ((True,) if self._is_hf_offline() else (True, False)):
+            for filename in filenames:
+                try:
+                    return self._download_hub_file(
+                        hf_hub_download,
+                        repo_id=self.model_name,
+                        filename=filename,
+                        local_files_only=local_only,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+        raise RuntimeError(
+            f"Unable to download ONNX assets for '{self.model_name}' "
+            f"from candidates {tuple(filenames)}"
+        ) from last_error
+
+    def warm_up(self) -> None:
+        """Eagerly load tokenizer and ONNX Runtime session (used during API startup)."""
+        self._ensure_loaded()
+
     def _ensure_loaded(self) -> tuple[Any, Any, frozenset[str]]:
         runtime = self._runtime
         if runtime is not None:
@@ -823,9 +876,9 @@ class OnnxEmbeddingProvider:
                         "(onnxruntime, tokenizers, huggingface-hub, numpy)."
                     ) from exc
 
-                tokenizer_path = hf_hub_download(
-                    repo_id=self.model_name,
-                    filename="tokenizer.json",
+                tokenizer_path = self._resolve_hub_asset(
+                    hf_hub_download,
+                    ("tokenizer.json",),
                 )
                 tokenizer = Tokenizer.from_file(tokenizer_path)
                 tokenizer.enable_truncation(max_length=self.max_length)
@@ -839,22 +892,7 @@ class OnnxEmbeddingProvider:
                 tokenizer.enable_padding(pad_id=pad_id, pad_token=pad_token)
 
                 candidates = self._resolve_model_candidates()
-                model_path: str | None = None
-                last_error: Exception | None = None
-                for candidate in candidates:
-                    try:
-                        model_path = hf_hub_download(
-                            repo_id=self.model_name,
-                            filename=candidate,
-                        )
-                        break
-                    except Exception as exc:  # noqa: BLE001
-                        last_error = exc
-                if model_path is None:
-                    raise RuntimeError(
-                        f"Unable to download ONNX model for '{self.model_name}' "
-                        f"from candidates {candidates}"
-                    ) from last_error
+                model_path = self._resolve_hub_asset(hf_hub_download, candidates)
 
                 session_kwargs: dict[str, Any] = {
                     "providers": ["CPUExecutionProvider"],
@@ -1621,6 +1659,20 @@ class MeilisearchSyncService:
                     )
             return self._vector_provider
         return None
+
+    def preload_vector_provider(self) -> bool:
+        """Warm up local vector embedding runtime during startup when configured."""
+        if not self.uses_user_provided_embedder:
+            return False
+        provider = self.get_vector_provider()
+        if provider is None:
+            return False
+        warm_up = getattr(provider, "warm_up", None)
+        if callable(warm_up):
+            warm_up()
+        elif hasattr(provider, "embed_query"):
+            provider.embed_query("warmup")
+        return True
 
     def is_available(self, *, force_check: bool = False) -> bool:
         """Share a short health sample across concurrent reads and crawl flushes."""
@@ -2486,7 +2538,19 @@ class MeilisearchSyncService:
         if vector is None and self.uses_user_provided_embedder:
             provider = self.get_vector_provider()
             if provider is not None:
-                vector = provider.embed_query(semantic_text)
+                try:
+                    vector = provider.embed_query(semantic_text)
+                except (RuntimeError, OSError) as exc:
+                    if self._vector_provider is not None and self.embedding_backend != "onnx":
+                        raise
+                    logger.warning(
+                        "Local vector query embedding failed; degrading search to lexical mode: %s",
+                        exc,
+                    )
+                    query_text = _prepare_meilisearch_query_text(
+                        extract_meilisearch_query_text(scope)
+                    )
+                    return query_text, filter_expr, False, "lexical", None
 
         lexical_query = (
             _prepare_meilisearch_query_text(semantic_text)

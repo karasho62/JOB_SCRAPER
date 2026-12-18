@@ -1391,3 +1391,196 @@ def test_sorted_hybrid_uses_threshold_and_sorted_semantic_sorts_topk_pool_nulls_
         db.close()
         engine.dispose()
 
+
+def test_onnx_embedding_provider_prefers_local_cache_before_network(
+    monkeypatch, tmp_path
+) -> None:
+    model_file = tmp_path / "model_cached.onnx"
+    tokenizer_file = tmp_path / "tokenizer.json"
+    model_file.write_bytes(b"fake")
+    tokenizer_file.write_text("{}", encoding="utf-8")
+
+    attempts: list[tuple[str, bool]] = []
+
+    def fake_hf_hub_download(*, repo_id: str, filename: str, local_files_only: bool = False):
+        del repo_id
+        attempts.append((filename, local_files_only))
+        if not local_files_only:
+            raise AssertionError("Should not touch network when assets are cached locally")
+        if filename == "tokenizer.json":
+            return str(tokenizer_file)
+        if filename == "onnx/model.onnx":
+            return str(model_file)
+        raise FileNotFoundError(filename)
+
+    class FakeTokenizer:
+        @classmethod
+        def from_file(cls, _path: str):
+            return cls()
+
+        def token_to_id(self, _tok: str):
+            return 0
+
+        def enable_truncation(self, **_kwargs):
+            pass
+
+        def enable_padding(self, **_kwargs):
+            pass
+
+        def encode_batch(self, texts: list[str]):
+            return [SimpleNamespace(ids=[1, 2], attention_mask=[1, 1]) for _ in texts]
+
+    class FakeSession:
+        def __init__(self, _path: str, providers: list[str]) -> None:
+            assert providers == ["CPUExecutionProvider"]
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input_ids"), SimpleNamespace(name="attention_mask")]
+
+        def run(self, _output_names, feeds):
+            batch = feeds["input_ids"].shape[0]
+            return [np.ones((batch, 2, EMBEDDING_DIMENSIONS), dtype=np.float32)]
+
+    fake_ort = ModuleType("onnxruntime")
+    fake_ort.InferenceSession = FakeSession  # type: ignore[attr-defined]
+    fake_tok = ModuleType("tokenizers")
+    fake_tok.Tokenizer = FakeTokenizer  # type: ignore[attr-defined]
+    fake_hf = ModuleType("huggingface_hub")
+    fake_hf.hf_hub_download = fake_hf_hub_download  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "tokenizers", fake_tok)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    provider = OnnxEmbeddingProvider(model_name="org/cached-model")
+    provider.warm_up()
+    vec = provider.embed_query("python")
+
+    assert len(vec) == EMBEDDING_DIMENSIONS
+    assert attempts
+    assert all(local_only is True for _name, local_only in attempts)
+
+
+def test_onnx_embedding_provider_falls_back_to_network_when_not_cached(
+    monkeypatch, tmp_path
+) -> None:
+    model_file = tmp_path / "model_remote.onnx"
+    tokenizer_file = tmp_path / "tokenizer.json"
+    model_file.write_bytes(b"fake")
+    tokenizer_file.write_text("{}", encoding="utf-8")
+
+    attempts: list[tuple[str, bool]] = []
+
+    def fake_hf_hub_download(*, repo_id: str, filename: str, local_files_only: bool = False):
+        del repo_id
+        attempts.append((filename, local_files_only))
+        if local_files_only:
+            raise FileNotFoundError("not cached")
+        if filename == "tokenizer.json":
+            return str(tokenizer_file)
+        if filename == "onnx/model.onnx":
+            return str(model_file)
+        raise FileNotFoundError(filename)
+
+    class FakeTokenizer:
+        @classmethod
+        def from_file(cls, _path: str):
+            return cls()
+
+        def token_to_id(self, _tok: str):
+            return 0
+
+        def enable_truncation(self, **_kwargs):
+            pass
+
+        def enable_padding(self, **_kwargs):
+            pass
+
+        def encode_batch(self, texts: list[str]):
+            return [SimpleNamespace(ids=[1, 2], attention_mask=[1, 1]) for _ in texts]
+
+    class FakeSession:
+        def __init__(self, _path: str, **_kwargs) -> None:
+            pass
+
+        def get_inputs(self):
+            return [SimpleNamespace(name="input_ids"), SimpleNamespace(name="attention_mask")]
+
+        def run(self, _output_names, feeds):
+            batch = feeds["input_ids"].shape[0]
+            return [np.ones((batch, 2, EMBEDDING_DIMENSIONS), dtype=np.float32)]
+
+    fake_ort = ModuleType("onnxruntime")
+    fake_ort.InferenceSession = FakeSession  # type: ignore[attr-defined]
+    fake_tok = ModuleType("tokenizers")
+    fake_tok.Tokenizer = FakeTokenizer  # type: ignore[attr-defined]
+    fake_hf = ModuleType("huggingface_hub")
+    fake_hf.hf_hub_download = fake_hf_hub_download  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setitem(sys.modules, "tokenizers", fake_tok)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    provider = OnnxEmbeddingProvider(model_name="org/uncached-model")
+    vec = provider.embed_query("python")
+
+    assert len(vec) == EMBEDDING_DIMENSIONS
+    assert ("tokenizer.json", True) in attempts
+    assert ("tokenizer.json", False) in attempts
+    assert ("onnx/model.onnx", True) in attempts
+    assert ("onnx/model.onnx", False) in attempts
+
+
+def test_startup_onnx_preload_and_runtime_embedding_failure_fallback(monkeypatch) -> None:
+    from app import main as app_main
+
+    preloaded: list[bool] = []
+
+    class FakeService:
+        def preload_vector_provider(self) -> bool:
+            preloaded.append(True)
+            return True
+
+    monkeypatch.setattr(app_main.settings, "embedding_backend", "onnx")
+    monkeypatch.setattr(app_main, "get_meilisearch_service", lambda: FakeService())
+    assert app_main.preload_onnx_embeddings_on_startup() is True
+    assert preloaded == [True]
+
+    monkeypatch.setattr(app_main.settings, "embedding_backend", "gemini")
+    assert app_main.preload_onnx_embeddings_on_startup() is False
+
+    # Graceful degradation when ONNX embedder fails at query time
+    db, engine = _make_sqlite_session()
+    try:
+        service = MeilisearchSyncService(
+            url="http://127.0.0.1:7700",
+            api_key="test-key",
+            index_name="jobs_test",
+            embedding_backend="onnx",
+        )
+
+        class FailingProvider:
+            dimensions = EMBEDDING_DIMENSIONS
+
+            def embed_query(self, _text: str):
+                raise RuntimeError("offline cache miss")
+
+        monkeypatch.setattr(service, "get_vector_provider", lambda: FailingProvider())
+        monkeypatch.setattr(
+            service,
+            "search_documents",
+            lambda _q, **_kw: {"hits": [], "totalHits": 0},
+        )
+        res = service.search_scope(
+            db,
+            _scope("python"),
+            retrieval_mode="hybrid",
+            include_facets=False,
+        )
+        assert res.effective_mode == "lexical"
+        assert res.ranked_candidate_count is None
+    finally:
+        db.close()
+        engine.dispose()
+

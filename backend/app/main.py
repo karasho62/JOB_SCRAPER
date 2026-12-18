@@ -24,6 +24,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.logging_config import configure_logging, redact_url
 from app.request_monitoring import CORS_EXPOSED_HEADERS, install_request_monitoring
+from app.search.meilisearch_service import get_meilisearch_service
 from app.server_runtime import run_api_app
 from app.services.crawl_job_dispatch_service import CrawlJobDispatchService
 from app.services.enrichment_run_service import EnrichmentRunService
@@ -112,6 +113,12 @@ def reconcile_orphaned_crawl_jobs_on_startup() -> int:
         startup_db.close()
 
 
+def preload_onnx_embeddings_on_startup() -> bool:
+    if str(settings.embedding_backend or "").strip().lower() != "onnx":
+        return False
+    return get_meilisearch_service().preload_vector_provider()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Run application startup and shutdown lifecycle."""
@@ -142,6 +149,17 @@ async def lifespan(app: FastAPI):
         logger.info("Orphaned crawl job startup reconciliation: %s settled", reconciled_count)
     except Exception:
         logger.exception("Orphaned crawl job startup reconciliation failed")
+
+    try:
+        preloaded = await asyncio.to_thread(preload_onnx_embeddings_on_startup)
+        if preloaded:
+            logger.info("ONNX query embedding provider preloaded on startup")
+    except Exception as exc:  # noqa: BLE001 - search degrades cleanly to lexical/SQL if unavailable
+        logger.warning(
+            "ONNX query embedding preload skipped on startup (%s): %s",
+            type(exc).__name__,
+            exc,
+        )
 
     try:
         yield
