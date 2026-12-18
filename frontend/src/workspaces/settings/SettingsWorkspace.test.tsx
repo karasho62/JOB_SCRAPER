@@ -608,4 +608,50 @@ describe('SettingsWorkspace', () => {
     });
     await screen.findByText(/Auto-promote enabled/i);
   });
+
+  it('disables Settings initial-load Retry with Retrying state across refetch until recovery', async () => {
+    const user = userEvent.setup();
+    let settingsCalls = 0;
+    let resolveSettingsRetry!: (response: Response) => void;
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost',
+      );
+      if (url.pathname === '/api/settings/ai') {
+        settingsCalls += 1;
+        if (settingsCalls === 1) {
+          return jsonResponse({ detail: 'Settings service temporarily down' }, 503);
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSettingsRetry = resolve;
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    renderSettingsWorkspace({ initialSection: 'leads' });
+
+    const errorAlert = await screen.findByRole('alert');
+    expect(errorAlert).toHaveTextContent('Settings service temporarily down');
+
+    const retryBtn = within(errorAlert).getByRole('button', { name: 'Retry' });
+    await user.click(retryBtn);
+
+    await waitFor(() => expect(settingsCalls).toBe(2));
+    expect(
+      await screen.findByText('Loading Lead Inbox policy...'),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      resolveSettingsRetry(jsonResponse(makeSampleAiSettings(false)));
+    });
+
+    expect(
+      await screen.findByRole('switch', {
+        name: /Auto-Promote High-Confidence Leads/i,
+      }),
+    ).toBeInTheDocument();
+  });
 });

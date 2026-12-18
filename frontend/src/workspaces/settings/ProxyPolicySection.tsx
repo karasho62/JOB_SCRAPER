@@ -95,10 +95,11 @@ export function ProxyPolicySection() {
         <Button
           size="sm"
           variant="secondary"
+          disabled={proxyQuery.isFetching}
           onClick={() => void proxyQuery.refetch()}
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          Retry
+          {proxyQuery.isFetching ? 'Retrying...' : 'Retry'}
         </Button>
       </div>
     );
