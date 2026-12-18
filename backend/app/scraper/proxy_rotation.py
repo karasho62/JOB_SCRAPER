@@ -514,15 +514,19 @@ class ProxyHealthRecord:
 
 
 class InMemoryProxyHealthService:
+    MAX_TRACKED_RECORDS = 4096
+
     def __init__(
         self,
         *,
         quarantine_minutes_challenge: int = 15,
         quarantine_minutes_network: int = 10,
+        max_records: int = MAX_TRACKED_RECORDS,
     ) -> None:
         self.quarantine_minutes_challenge = int(quarantine_minutes_challenge)
         self.quarantine_minutes_network = int(quarantine_minutes_network)
-        self._records: dict[str, ProxyHealthRecord] = {}
+        self.max_records = max(1, int(max_records))
+        self._records: OrderedDict[str, ProxyHealthRecord] = OrderedDict()
 
     def get_state(self, identity: str | None) -> ProxyHealthRecord | None:
         if not identity:
@@ -562,10 +566,11 @@ class InMemoryProxyHealthService:
         return (recent_successes / recent_total) < 0.25
 
     def mark_lease_used(self, lease: ProxyLease, *, now: datetime | None = None) -> None:
-        if not lease.identity:
+        current_time = now or _utc_now()
+        state = self._ensure_state(lease, now=current_time)
+        if state is None:
             return
-        state = self._records.setdefault(lease.identity, ProxyHealthRecord())
-        state.last_used_at = now or _utc_now()
+        state.last_used_at = current_time
 
     def record_success(self, lease: ProxyLease, *, now: datetime | None = None) -> bool:
         state = self._ensure_state(lease)
@@ -688,10 +693,36 @@ class InMemoryProxyHealthService:
             state.recent_outcomes.append("http_fail")
         return False
 
-    def _ensure_state(self, lease: ProxyLease) -> ProxyHealthRecord | None:
+    def _ensure_state(
+        self,
+        lease: ProxyLease,
+        *,
+        now: datetime | None = None,
+    ) -> ProxyHealthRecord | None:
         if not lease.identity:
             return None
-        return self._records.setdefault(lease.identity, ProxyHealthRecord())
+        if lease.identity in self._records:
+            self._records.move_to_end(lease.identity)
+            return self._records[lease.identity]
+        state = ProxyHealthRecord()
+        self._records[lease.identity] = state
+        self._evict_if_needed(now=now)
+        return state
+
+    def _evict_if_needed(self, *, now: datetime | None = None) -> None:
+        if len(self._records) <= self.max_records:
+            return
+        current_time = now or _utc_now()
+        # Preserve active quarantines before evicting expired or healthy identities.
+        for candidate_id in list(self._records.keys()):
+            if len(self._records) <= self.max_records:
+                return
+            state = self._records[candidate_id]
+            if state.quarantine_until is not None and current_time < state.quarantine_until:
+                continue
+            self._records.pop(candidate_id, None)
+        while len(self._records) > self.max_records:
+            self._records.popitem(last=False)
 
 
 class ProxySelectionPolicy:

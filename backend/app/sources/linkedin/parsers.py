@@ -101,6 +101,27 @@ def _split_job_functions(raw_value: str | None) -> list[str]:
     return list(dict.fromkeys(parts))
 
 
+def _iter_json_ld_candidates(payload: Any) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    queue = list(payload) if isinstance(payload, list) else [payload]
+    while queue:
+        item = queue.pop(0)
+        if isinstance(item, dict):
+            candidates.append(item)
+            graph = item.get("@graph")
+            if isinstance(graph, list):
+                queue.extend(graph)
+        elif isinstance(item, list):
+            queue.extend(item)
+    return candidates
+
+
+def _is_job_posting_type(raw_type: Any) -> bool:
+    if isinstance(raw_type, list):
+        return any(str(item or "").strip().lower() == "jobposting" for item in raw_type)
+    return str(raw_type or "").strip().lower() == "jobposting"
+
+
 def _extract_json_ld_job_posting(soup: BeautifulSoup) -> dict[str, Any]:
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
         raw = script.string or script.get_text()
@@ -110,12 +131,8 @@ def _extract_json_ld_job_posting(soup: BeautifulSoup) -> dict[str, Any]:
             parsed = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        candidates = parsed if isinstance(parsed, list) else [parsed]
-        for candidate in candidates:
-            if (
-                isinstance(candidate, dict)
-                and str(candidate.get("@type") or "").lower() == "jobposting"
-            ):
+        for candidate in _iter_json_ld_candidates(parsed):
+            if _is_job_posting_type(candidate.get("@type")):
                 return candidate
     return {}
 
@@ -331,8 +348,18 @@ def parse_linkedin_detail_html(
             criteria[header.lower()] = value
 
     employment_type = criteria.get("employment type")
-    if not employment_type and isinstance(json_ld.get("employmentType"), str):
-        employment_type = json_ld["employmentType"].replace("_", "-").title()
+    if not employment_type:
+        raw_employment_type = json_ld.get("employmentType")
+        if isinstance(raw_employment_type, str) and raw_employment_type.strip():
+            employment_type = raw_employment_type.strip().replace("_", "-").title()
+        elif isinstance(raw_employment_type, list):
+            formatted = [
+                str(item).strip().replace("_", "-").title()
+                for item in raw_employment_type
+                if isinstance(item, str) and item.strip()
+            ]
+            if formatted:
+                employment_type = ", ".join(formatted)
 
     seniority_level = criteria.get("seniority level")
     job_functions = _split_job_functions(criteria.get("job function"))

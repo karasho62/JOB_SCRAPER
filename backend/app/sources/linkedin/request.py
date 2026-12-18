@@ -27,6 +27,7 @@ from app.scraper.proxy_rotation import (
     build_source_proxy_runtime,
     get_active_source_proxy_runtime,
 )
+from app.sources.connectors.browser_runner import is_target_closed_error
 from app.sources.linkedin.access import classify_linkedin_guest_response
 from app.sources.linkedin.constants import (
     DEFAULT_LINKEDIN_HEADERS,
@@ -394,26 +395,33 @@ async def fetch_linkedin_html_via_live_browser(
                     "reuse_open_browser_unavailable: attached browser has no open context"
                 )
 
-            reused_page = linkedin_tab(context, "jobs")
-            created_new_page = reused_page is None
-            page = reused_page if reused_page is not None else await context.new_page()
             try:
-                response = await page.goto(
-                    full_url,
-                    wait_until="domcontentloaded",
-                    timeout=timeout_ms,
-                )
-                status_code = response.status if response is not None else 200
-                headers = getattr(response, "headers", {}) or {}
-                window.observe(headers.get("retry-after"))
-                final_url = page.url or full_url
-                html = await page.content()
-            finally:
-                if created_new_page:
-                    try:
-                        await page.close()
-                    except Exception:  # noqa: BLE001
-                        pass
+                reused_page = linkedin_tab(context, "jobs")
+                created_new_page = reused_page is None
+                page = reused_page if reused_page is not None else await context.new_page()
+                try:
+                    response = await page.goto(
+                        full_url,
+                        wait_until="domcontentloaded",
+                        timeout=timeout_ms,
+                    )
+                    status_code = response.status if response is not None else 200
+                    headers = getattr(response, "headers", {}) or {}
+                    window.observe(headers.get("retry-after"))
+                    final_url = page.url or full_url
+                    html = await page.content()
+                finally:
+                    if created_new_page:
+                        try:
+                            await page.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+            except Exception as exc:
+                if is_target_closed_error(exc):
+                    raise RuntimeError(
+                        f"reuse_open_browser_unavailable: live LinkedIn browser closed ({exc})"
+                    ) from exc
+                raise
 
     start_offset = int(request_params.get("start", 0) or 0)
     evidence = classify_linkedin_guest_response(

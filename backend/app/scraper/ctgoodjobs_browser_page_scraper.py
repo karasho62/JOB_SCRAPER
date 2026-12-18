@@ -37,7 +37,9 @@ from app.scraper.ctgoodjobs.html_fetcher import CTGoodJobsFetchError, looks_like
 from app.scraper.ctgoodjobs.page_state import (
     CTGoodJobsTerminalUnavailableError,
     classify_ctgoodjobs_detail_page,
+    is_valid_ctgoodjobs_page,
 )
+from app.sources.connectors.browser_runner import is_target_closed_error
 from app.scraper.manual_action import (
     RESUMABLE_SESSION_CLASSIFICATIONS,
     RESUME_STRATEGY_FRESH_PROFILE,
@@ -211,11 +213,25 @@ class CTGoodJobsBrowserPageScraper:
                 elif stage == "detail_page" and self.detail_pacing_controller is not None:
                     await self.detail_pacing_controller.before_attempt()
                 html = await self._fetch_page_content(url)
+                final_url = self._last_page_url or url
+                status_allows_content_fallback = (
+                    self._last_response_status is None
+                    or 200 <= self._last_response_status < 300
+                )
+                valid_page = status_allows_content_fallback and is_valid_ctgoodjobs_page(
+                    stage=stage,
+                    html=html,
+                    url=final_url,
+                )
                 access_evidence = classify_public_access_evidence(
                     status_code=self._last_response_status,
-                    final_url=self._last_page_url or url,
+                    final_url=final_url,
                     title=self._last_page_title,
-                    text=html if len(html) <= 65536 else html[:4096],
+                    text=(
+                        None
+                        if valid_page
+                        else (html if len(html) <= 65536 else html[:4096])
+                    ),
                 )
                 classification = (
                     access_evidence.classification if access_evidence is not None else None
@@ -315,7 +331,9 @@ class CTGoodJobsBrowserPageScraper:
                         referer=referer,
                         evidence=access_evidence.to_payload(),
                     )
-                if classification == "waf_challenge" or self._looks_like_interstitial(html):
+                if classification == "waf_challenge" or (
+                    not valid_page and self._looks_like_interstitial(html)
+                ):
                     if self._proxy_runtime.enabled:
                         await self._proxy_runtime.report_challenge(
                             stage=stage,
@@ -373,7 +391,16 @@ class CTGoodJobsBrowserPageScraper:
             ):
                 raise
             except Exception as exc:
-                if self._proxy_runtime.enabled:
+                if is_target_closed_error(exc):
+                    if self.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
+                        self._manual_action_raised = True
+                        raise self._build_reuse_open_browser_unavailable_error(
+                            message=(
+                                "The reusable browser session was closed or disconnected. "
+                                "Reopen the manual browser or choose Fresh Profile."
+                            )
+                        ) from exc
+                elif self._proxy_runtime.enabled:
                     await self._proxy_runtime.report_network_failure(
                         stage=stage,
                         lease=self._proxy_lease,

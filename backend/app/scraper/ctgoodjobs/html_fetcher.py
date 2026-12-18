@@ -8,6 +8,7 @@ import httpx
 
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL
+from app.scraper.ctgoodjobs.page_state import is_valid_ctgoodjobs_page
 from app.scraper.log_events import build_scrape_log_event
 from app.scraper.manual_action import (
     RESUMABLE_SESSION_CLASSIFICATIONS,
@@ -266,13 +267,24 @@ async def fetch_html_document(
                 response = await attempt_client.get(url, headers=request_headers)
                 response_text = response.text or ""
                 response_url = str(response.url or url)
+                valid_page = (
+                    200 <= response.status_code < 300
+                ) and is_valid_ctgoodjobs_page(
+                    stage=stage,
+                    html=response_text,
+                    url=response_url,
+                )
                 access_evidence = classify_public_access_evidence(
                     status_code=response.status_code,
                     final_url=response_url,
                     text=(
-                        response_text
-                        if len(response_text) <= 65536
-                        else response_text[:4096]
+                        None
+                        if valid_page
+                        else (
+                            response_text
+                            if len(response_text) <= 65536
+                            else response_text[:4096]
+                        )
                     ),
                     headers=response.headers,
                 )
@@ -368,7 +380,9 @@ async def fetch_html_document(
                         referer=referer,
                         evidence=access_evidence.to_payload(),
                     )
-                if classification == "waf_challenge" or looks_like_interstitial_html(response_text):
+                if classification == "waf_challenge" or (
+                    not valid_page and looks_like_interstitial_html(response_text)
+                ):
                     if active_proxy_runtime.enabled:
                         await active_proxy_runtime.report_challenge(
                             stage=stage,

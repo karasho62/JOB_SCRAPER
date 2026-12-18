@@ -153,3 +153,52 @@ def classify_ctgoodjobs_detail_page(
                 final_url=normalized_url,
             )
     return None
+
+
+def is_valid_ctgoodjobs_page(*, stage: str, html: str | None, url: str) -> bool:
+    """Return True when HTML parses as genuine CTGoodJobs detail or listing content."""
+    if not html or not html.strip():
+        return False
+
+    from app.sources.ctgoodjobs.parsers import (
+        _extract_job_posting_json,
+        parse_category_page,
+        parse_detail_page,
+    )
+
+    if stage == "detail_page":
+        if (
+            classify_ctgoodjobs_detail_page(
+                status_code=None,
+                final_url=url,
+                title=None,
+                html=html,
+            )
+            is not None
+        ):
+            return False
+        parsed = parse_detail_page(
+            html,
+            source_classification_id="",
+            source_classification_name="",
+            source_classification_slug="",
+            url=url,
+        )
+        return bool(parsed.get("job_id")) and (
+            "missing_job_content" not in parsed.get("errors", ())
+            or _extract_job_posting_json(html) is not None
+        )
+    if stage == "category_page":
+        parsed = parse_category_page(
+            html,
+            category_slug="",
+            source_classification_id="",
+            source_classification_name="",
+            page=1,
+            url=url,
+        )
+        return bool(parsed.get("job_ids")) or (
+            "missing_item_list_json_ld" not in parsed.get("errors", ())
+            and parsed.get("total_count") == 0
+        )
+    return False
