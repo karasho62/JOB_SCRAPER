@@ -125,15 +125,17 @@ class OfferTodaySourceClassificationAdapter:
         )
 
     def _fetch_live_taxonomy_payload(self) -> Mapping[str, Any]:
-        response = requests.get(
-            OFFERTODAY_TAXONOMY_URL,
-            headers={
-                "Accept": "application/json",
-                "Accept-Language": "en",
-                "traceid": build_offertoday_trace_id(),
-            },
-            timeout=self._taxonomy_timeout_seconds,
-        )
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(
+                OFFERTODAY_TAXONOMY_URL,
+                headers={
+                    "Accept": "application/json",
+                    "Accept-Language": "en",
+                    "traceid": build_offertoday_trace_id(),
+                },
+                timeout=self._taxonomy_timeout_seconds,
+            )
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, Mapping):

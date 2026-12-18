@@ -148,3 +148,30 @@ def test_failed_refresh_without_snapshot_blocks(taxonomy_db):
 
     with pytest.raises(OfferTodayTaxonomyUnavailableError):
         resolver.refresh_or_last_verified()
+
+
+def test_offertoday_live_taxonomy_fetch_disables_session_trust_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+    observed: list[tuple[bool, dict[str, str]]] = []
+
+    def fake_send(self, request, **kwargs):
+        observed.append((self.trust_env, dict(kwargs.get("proxies") or {})))
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = b'{"code": 0, "data": {"en": {"POSITION": {"children": []}}}}'
+        resp.headers["Content-Type"] = "application/json"
+        resp.url = request.url
+        return resp
+
+    monkeypatch.setattr(requests.Session, "send", fake_send)
+
+    payload = OfferTodaySourceClassificationAdapter()._fetch_live_taxonomy_payload()
+    assert payload["code"] == 0
+    assert observed == [(False, {})]
