@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
@@ -249,6 +249,10 @@ def test_host_manual_action_helper_linkedin_social_endpoints(
         ),
     )
 
+    def _kill_pid(pid: int) -> bool:
+        killed_pids.append(pid)
+        return True
+
     app = build_host_manual_action_helper_app(
         browser_launcher=_fake_launcher,
         live_browser_registry=registry,
@@ -258,7 +262,7 @@ def test_host_manual_action_helper_linkedin_social_endpoints(
             if 4242 in killed_pids
             else [{"pid": 4242, "name": "chromium", "command_line": f"chromium --user-data-dir={profile}"}]
         ),
-        process_killer=lambda pid: (killed_pids.append(pid) or True),
+        process_killer=_kill_pid,
     )
     client = TestClient(app)
 
@@ -777,7 +781,7 @@ async def test_capture_service_budget_guard_fail_closed_and_outbound_cross_ref(
 
             run_skip = service.create_capture_run(trigger_source="scheduled")
             res_skip = await service.execute_capture_run(
-                run_skip.id,
+                cast(Any, run_skip.id),
                 provider_instance=_UnavailableProvider(),
             )
             assert res_skip["status"] == "skipped_browser_unavailable"
@@ -818,7 +822,7 @@ async def test_capture_service_budget_guard_fail_closed_and_outbound_cross_ref(
             ext_client = _FakeExtractionClient()
             run_ok = service.create_capture_run(trigger_source="manual")
             res_ok = await service.execute_capture_run(
-                run_ok.id,
+                cast(Any, run_ok.id),
                 provider_instance=_SuccessProvider(),
                 intent_client=_FakeIntentClient(),
                 extraction_client=ext_client,
@@ -841,7 +845,7 @@ async def test_capture_service_budget_guard_fail_closed_and_outbound_cross_ref(
 
             # Seed one matching official LinkedIn job in Published Job Corpus for cross-reference test.
             company = Company(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 company_id="linkedin:hays-hk",
                 source_site="linkedin",
                 source_company_id="hays-hk",
@@ -850,7 +854,7 @@ async def test_capture_service_budget_guard_fail_closed_and_outbound_cross_ref(
             db.add(company)
             db.flush()
             existing_job = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="linkedin:4123456789",
                 source_site="linkedin",
                 source_job_id="4123456789",

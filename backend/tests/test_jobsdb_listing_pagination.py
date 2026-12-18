@@ -281,13 +281,16 @@ async def test_jobsdb_executor_records_pagination_inconsistency_as_failed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     crawl_job_id = "57324f0b-7564-43f0-a2b1-029e07434e01"
+    started: list[dict[str, object]] = []
+    completed: list[dict[str, object]] = []
+    failed: list[dict[str, object]] = []
     runtime = SimpleNamespace(
-        started=[],
-        completed=[],
-        failed=[],
-        mark_started=lambda **kwargs: runtime.started.append(kwargs),
-        mark_completed=lambda **kwargs: runtime.completed.append(kwargs),
-        mark_failed=lambda **kwargs: runtime.failed.append(kwargs),
+        started=started,
+        completed=completed,
+        failed=failed,
+        mark_started=lambda **kwargs: started.append(kwargs),
+        mark_completed=lambda **kwargs: completed.append(kwargs),
+        mark_failed=lambda **kwargs: failed.append(kwargs),
     )
     startup = SimpleNamespace(
         source_site="jobsdb",
