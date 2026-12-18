@@ -91,6 +91,40 @@ def _extract_html_title(text: str) -> str | None:
     return " ".join(match.group(1).split()) or None
 
 
+def _is_valid_seek_2xx_payload(
+    response: httpx.Response,
+    *,
+    site_config: SeekSiteConfig,
+    stage: str,
+) -> bool:
+    if not (200 <= response.status_code < 300):
+        return False
+    if stage == "listing":
+        try:
+            payload = response.json()
+        except Exception:  # noqa: BLE001
+            return False
+        return isinstance(payload, dict) and isinstance(payload.get("data"), list)
+    if stage == "detail":
+        from app.sources.seek.parsers import parse_seek_detail_page
+
+        match = re.search(r"/job/(\d+)", str(response.url or ""))
+        parsed = parse_seek_detail_page(
+            response.text or "",
+            job_id=match.group(1) if match else "0",
+            site_config=site_config,
+        )
+        return bool(
+            parsed
+            and (
+                parsed.get("title")
+                or parsed.get("description_html")
+                or parsed.get("advertiser_name")
+            )
+        )
+    return False
+
+
 def raise_if_seek_access_blocked(
     response: httpx.Response,
     *,
@@ -100,9 +134,10 @@ def raise_if_seek_access_blocked(
     """Classify block/challenge pages via access_block.py and raise ManualActionRequiredError."""
     config = get_seek_site_config(site_config)
     content_type = str(response.headers.get("content-type") or "").lower()
-    body_text = ""
-    if "application/json" not in content_type or response.status_code >= 400:
-        body_text = (response.text or "")[:8192]
+    skip_body_fallback = (
+        "application/json" in content_type and response.status_code < 400
+    ) or _is_valid_seek_2xx_payload(response, site_config=config, stage=stage)
+    body_text = "" if skip_body_fallback else (response.text or "")[:8192]
     evidence = classify_public_access_evidence(
         status_code=response.status_code,
         final_url=str(response.url),

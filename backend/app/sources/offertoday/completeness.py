@@ -19,8 +19,11 @@ def is_complete_offertoday_job(job: Any) -> bool:
 
 def has_required_detail_fields(source_job_id, title, company_id, *, description_present: bool) -> bool:
     return bool(
-        str(source_job_id or "").strip() and str(title or "").strip()
-        and company_id is not None and description_present
+        str(source_job_id or "").strip()
+        and str(title or "").strip()
+        and company_id is not None
+        and bool(str(company_id).strip())
+        and description_present
     )
 
 
