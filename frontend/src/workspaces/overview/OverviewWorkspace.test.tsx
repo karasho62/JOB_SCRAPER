@@ -13,6 +13,7 @@ import {
 } from '@tanstack/react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OverviewWorkspace } from './OverviewWorkspace';
+import { formatCompactAxisLabel, resolveOverviewChartLayout } from './types';
 
 class MockResizeObserver {
   observe() {}
@@ -362,5 +363,110 @@ describe('OverviewWorkspace', () => {
     expect(
       screen.getByRole('button', { name: /1 hiring lead pending review/i }),
     ).toBeInTheDocument();
+  });
+
+  it('uses compact chart axis widths/truncation and mobile-safe KPI card overflow classes on narrow viewports', async () => {
+    expect(resolveOverviewChartLayout(false)).toMatchObject({
+      skillsAxisWidth: 145,
+      sourcesAxisWidth: 165,
+      axisFontSize: 12,
+    });
+    expect(resolveOverviewChartLayout(true)).toMatchObject({
+      skillsAxisWidth: 104,
+      sourcesAxisWidth: 112,
+      skillsMaxTickChars: 14,
+      sourcesMaxTickChars: 15,
+      axisFontSize: 11,
+    });
+    expect(formatCompactAxisLabel('TypeScript', 14)).toBe('TypeScript');
+    expect(formatCompactAxisLabel('HKSAR Civil Service (CSB)', 15)).toBe(
+      'HKSAR Civil Se…',
+    );
+
+    vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query === '(width < 40rem)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      if (url.pathname === '/api/stats/overview') {
+        return jsonResponse({
+          total_jobs: 1234567,
+          enriched_jobs: 987654,
+          pending_enrichment: 246913,
+        });
+      }
+      if (url.pathname === '/api/ai/overview') {
+        return jsonResponse({ failed_jobs: 0, pending_jobs: 246913 });
+      }
+      if (url.pathname === '/api/stats/skills') {
+        return jsonResponse({
+          processed_total: 987654,
+          matched_job_total: 900000,
+          match_coverage: 91,
+          skills: [
+            {
+              code: 'kubernetes_orchestration',
+              name: 'Kubernetes Container Orchestration',
+              category: 'Cloud',
+              count: 12000,
+              prevalence: 12,
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/api/jobs/search/facets') {
+        return jsonResponse({
+          sources: [
+            {
+              id: 'gov_csb',
+              label: 'HKSAR Civil Service (CSB)',
+              count: 1200,
+              is_selectable: true,
+              order: 0,
+            },
+          ],
+          countries: [{ id: 'HK', label: 'Hong Kong', count: 1234567 }],
+        });
+      }
+      if (url.pathname === '/api/crawl-jobs/tasks') {
+        return jsonResponse({ items: [], total: 0 });
+      }
+      if (url.pathname === '/api/leads') {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          page: 1,
+          page_size: 5,
+          counts_by_status: { pending_review: 0 },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <OverviewWorkspace />
+      </QueryClientProvider>,
+    );
+
+    const kpiValue = await screen.findByText('1,234,567');
+    expect(kpiValue.className).toContain('truncate');
+    expect(kpiValue.className).toContain('text-2xl');
+    expect(kpiValue.parentElement?.className).toContain('min-w-0');
+
+    const topSkillsHeading = screen.getByRole('heading', { name: 'Top Skills' });
+    const topSkillsArticle = topSkillsHeading.closest('article');
+    expect(topSkillsArticle?.className).toContain('min-w-0');
   });
 });

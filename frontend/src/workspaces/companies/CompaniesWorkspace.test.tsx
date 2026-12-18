@@ -1388,4 +1388,151 @@ describe('CompaniesWorkspace', () => {
     await user.click(prevBtn);
     expect(await screen.findByRole('button', { name: 'Acme Cloud' })).toBeInTheDocument();
   });
+
+  it('wraps EmployerDetailSheet header/error rows and diagnostic metadata for narrow mobile viewports and supports Retry', async () => {
+    const user = userEvent.setup();
+    let enrichAttempts = 0;
+    const mutableAcme = { ...makeGroupedSampleCompanies()[0] };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/companies/industries') {
+        return jsonResponse({ detail: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse(null);
+      }
+      if (url.pathname === '/api/companies' && method === 'GET') {
+        return jsonResponse({
+          items: [mutableAcme],
+          total: 1,
+          page: 1,
+          page_size: 25,
+          total_pages: 1,
+        });
+      }
+      if (
+        url.pathname ===
+          '/api/companies/11111111-1111-4111-8111-111111111111/enrich-description' &&
+        method === 'POST'
+      ) {
+        enrichAttempts += 1;
+        if (enrichAttempts === 1) {
+          return jsonResponse(
+            {
+              detail:
+                'Upstream LLM gateway timed out while generating company overview for Acme Cloud Limited.',
+            },
+            {
+              status: 504,
+              headers: {
+                'X-Request-Id': 'req-enrich-mobile-wrap-0123456789abcdef',
+              },
+            },
+          );
+        }
+        mutableAcme.ai_description = 'Recovered overview description.';
+        return jsonResponse({
+          company_id: mutableAcme.id,
+          ai_description: mutableAcme.ai_description,
+        });
+      }
+      if (
+        url.pathname ===
+          '/api/companies/11111111-1111-4111-8111-111111111111/classification' &&
+        method === 'PATCH'
+      ) {
+        return jsonResponse(
+          {
+            detail:
+              'Classification update conflicted with an ongoing operator override update.',
+          },
+          {
+            status: 409,
+            headers: {
+              'X-Request-Id': 'req-save-mobile-wrap-fedcba9876543210',
+            },
+          },
+        );
+      }
+      return jsonResponse({}, { status: 404 });
+    });
+
+    renderCompaniesWorkspace();
+    await user.click(await screen.findByRole('button', { name: 'Acme Cloud' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const overviewHeading = within(dialog).getByRole('heading', {
+      name: 'Company Overview',
+    });
+    expect(overviewHeading.parentElement?.className).toContain('flex-wrap');
+
+    const enrichBtn = within(dialog).getByRole('button', {
+      name: /Regenerate Description/i,
+    });
+    expect(enrichBtn.className).toContain('shrink-0');
+    await user.click(enrichBtn);
+
+    const enrichAlert = await within(dialog).findByRole('alert');
+    expect(enrichAlert).toHaveTextContent(/Upstream LLM gateway timed out/i);
+    const enrichRetry = within(enrichAlert).getByRole('button', {
+      name: 'Retry',
+    });
+    expect(enrichRetry.className).toContain('shrink-0');
+    expect(enrichRetry.parentElement?.className).toContain('flex-wrap');
+    expect(enrichRetry.previousElementSibling?.className).toContain('min-w-0');
+    expect(enrichRetry.previousElementSibling?.className).toContain(
+      'break-words',
+    );
+    await user.click(
+      within(enrichAlert).getByRole('button', { name: /Technical Details/i }),
+    );
+    const enrichDiagDd = within(enrichAlert).getByText(
+      'req-enrich-mobile-wrap-0123456789abcdef',
+    );
+    expect(enrichDiagDd.className).toContain('break-all');
+
+    // Trigger saveError as well and verify identical wrapping & break-all
+    await user.selectOptions(
+      within(dialog).getByLabelText('Employer Kind'),
+      'agency',
+    );
+    await user.click(
+      within(dialog).getByRole('button', { name: /Save Classification/i }),
+    );
+
+    const alerts = await within(dialog).findAllByRole('alert');
+    expect(alerts).toHaveLength(2);
+    const saveAlert = alerts[1];
+    const saveRetry = within(saveAlert).getByRole('button', { name: 'Retry' });
+    expect(saveRetry.className).toContain('shrink-0');
+    expect(saveRetry.parentElement?.className).toContain('flex-wrap');
+    expect(saveRetry.previousElementSibling?.className).toContain('break-words');
+    await user.click(
+      within(saveAlert).getByRole('button', { name: /Technical Details/i }),
+    );
+    expect(
+      within(saveAlert).getByText('req-save-mobile-wrap-fedcba9876543210')
+        .className,
+    ).toContain('break-all');
+
+    const detailToggles = within(dialog).getAllByRole('button', {
+      name: /Technical Details/i,
+    });
+    await user.click(detailToggles[detailToggles.length - 1]);
+    const industryDd = within(dialog).getByText('tech_enterprise_saas');
+    expect(industryDd.className).toContain('break-all');
+    const updatedDd = within(dialog).getByText('2026-11-28T10:00:00Z');
+    expect(updatedDd.className).toContain('break-all');
+
+    // Verify Retry recovers the enrich error cleanly
+    await user.click(enrichRetry);
+    expect(
+      await within(dialog).findByText('Recovered overview description.'),
+    ).toBeInTheDocument();
+  });
 });
