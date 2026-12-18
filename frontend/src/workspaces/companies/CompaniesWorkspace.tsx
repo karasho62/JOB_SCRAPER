@@ -49,6 +49,7 @@ import {
 } from './useCompanies';
 import type {
   CanonicalEmployerView,
+  CompaniesListResponse,
   CompanyClassificationPayload,
   CompanyStatusFilter,
   CountryFilter,
@@ -267,6 +268,15 @@ export function CompaniesWorkspace({
   );
 
   const companiesQuery = useCompaniesListQuery(queryParams);
+  const [lastAcceptedList, setLastAcceptedList] =
+    React.useState<CompaniesListResponse | null>(null);
+  React.useEffect(() => {
+    if (companiesQuery.data && !companiesQuery.isPlaceholderData) {
+      setLastAcceptedList(companiesQuery.data);
+    }
+  }, [companiesQuery.data, companiesQuery.isPlaceholderData]);
+  const effectiveListData = companiesQuery.data ?? lastAcceptedList;
+
   const enrichmentRunQuery = useCompanyEnrichmentRunQuery({
     pollIntervalMs: enrichmentPollIntervalMs,
   });
@@ -280,10 +290,10 @@ export function CompaniesWorkspace({
   const normalizedEmployers = React.useMemo(
     () =>
       normalizeCanonicalEmployers(
-        companiesQuery.data?.items ?? [],
+        effectiveListData?.items ?? [],
         industryCatalog,
       ),
-    [companiesQuery.data?.items, industryCatalog],
+    [effectiveListData?.items, industryCatalog],
   );
 
   const visibleEmployers = React.useMemo(
@@ -522,8 +532,9 @@ export function CompaniesWorkspace({
       ? extractErrorInfo(retryEnrichmentMutation.error)
       : null;
 
-  const totalPages = companiesQuery.data?.total_pages ?? 0;
-  const totalCount = companiesQuery.data?.total ?? 0;
+  const totalPages = effectiveListData?.total_pages ?? 0;
+  const totalCount = effectiveListData?.total ?? 0;
+  const hasListData = Boolean(effectiveListData);
 
   return (
     <section className="flex flex-col gap-5">
@@ -864,7 +875,7 @@ export function CompaniesWorkspace({
       </div>
 
       {/* Directory Content */}
-      {listError ? (
+      {listError && !hasListData ? (
         <div
           role="alert"
           className="flex flex-col gap-3 rounded-xl border border-status-danger/40 bg-status-danger/10 p-5"
@@ -931,7 +942,65 @@ export function CompaniesWorkspace({
             />
           ))}
         </div>
-      ) : visibleEmployers.length === 0 ? (
+      ) : (
+        <>
+          {listError && hasListData && (
+            <div
+              role="alert"
+              className="flex flex-col gap-3 rounded-xl border border-status-danger/40 bg-status-danger/10 p-4"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-status-danger"
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <h2 className="text-sm font-semibold text-ink-primary">
+                      Unable to refresh companies
+                    </h2>
+                    <p className="mt-0.5 text-xs text-ink-secondary">
+                      {listError.message}
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => void companiesQuery.refetch()}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Retry
+                </Button>
+              </div>
+              <TechnicalDetails label="Technical Details">
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                  <dt className="text-ink-muted">Diagnostic ID</dt>
+                  <dd className="font-mono text-ink-primary">
+                    {listError.requestId ?? 'Unavailable'}
+                  </dd>
+                  {listError.status && (
+                    <>
+                      <dt className="text-ink-muted">HTTP Status</dt>
+                      <dd className="font-mono text-ink-primary">
+                        {listError.status}
+                      </dd>
+                    </>
+                  )}
+                  {listError.code && (
+                    <>
+                      <dt className="text-ink-muted">Error Code</dt>
+                      <dd className="font-mono text-ink-primary">
+                        {listError.code}
+                      </dd>
+                    </>
+                  )}
+                </dl>
+              </TechnicalDetails>
+            </div>
+          )}
+
+          {visibleEmployers.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border-subtle bg-surface-1 px-6 py-12 text-center">
           <Building2
             className="h-8 w-8 text-ink-muted"
@@ -1147,21 +1216,33 @@ export function CompaniesWorkspace({
             );
           })}
 
+        </div>
+      )}
+
           {/* Pagination */}
-          {totalPages > 1 && (
+          {(totalPages > 1 || page > 1) && (
             <nav
               aria-label="Companies pagination"
               className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3 text-sm text-ink-secondary"
             >
               <span>
-                Page {page} of {totalPages} ({totalCount} total)
+                Page {page} of {Math.max(1, totalPages)} ({totalCount} total)
               </span>
               <div className="flex items-center gap-2">
                 <Button
                   variant="secondary"
                   size="sm"
                   disabled={page <= 1}
-                  onClick={() => setPage((current) => Math.max(1, current - 1))}
+                  onClick={() =>
+                    setPage((current) =>
+                      Math.max(
+                        1,
+                        totalPages > 0
+                          ? Math.min(totalPages, current - 1)
+                          : current - 1,
+                      ),
+                    )
+                  }
                 >
                   <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                   Previous
@@ -1180,7 +1261,7 @@ export function CompaniesWorkspace({
               </div>
             </nav>
           )}
-        </div>
+        </>
       )}
 
       {/* Canonical Employer Detail & Classification Override Sheet */}

@@ -7,7 +7,12 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { apiPath } from '@/api/base';
-import { HEAVY_API_TIMEOUT_MS, apiFetchJson } from '@/api/client';
+import {
+  ApiRequestError,
+  HEAVY_API_TIMEOUT_MS,
+  apiFetchJson,
+  apiFetchJsonResponse,
+} from '@/api/client';
 import {
   DEFAULT_INDUSTRY_CATALOG,
   normalizeIndustryCatalog,
@@ -58,6 +63,121 @@ export function isFailedEnrichmentRun(
   return !isActiveEnrichmentRun(run) && Number(run.failed_items || 0) > 0;
 }
 
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function invalidCompaniesResponse(
+  message: string,
+  requestId: string | null = null,
+): ApiRequestError {
+  return new ApiRequestError(message, {
+    code: 'INVALID_COMPANIES_RESPONSE',
+    requestId,
+  });
+}
+
+/**
+ * Validates and decodes the Company directory response before React Query
+ * commits it, rejecting contradictory pagination metadata while preserving
+ * original item objects and separate-query count compatibility.
+ */
+export function decodeCompaniesListResponse(
+  payload: unknown,
+  fallback: { page: number; pageSize: number },
+  requestId: string | null = null,
+): CompaniesListResponse {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response payload.',
+      requestId,
+    );
+  }
+
+  const record = payload as Record<string, unknown>;
+  if (!Array.isArray(record.items)) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response: items must be an array.',
+      requestId,
+    );
+  }
+
+  if (!isNonNegativeSafeInt(record.total)) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response: total must be a non-negative integer.',
+      requestId,
+    );
+  }
+
+  const page =
+    record.page === undefined
+      ? fallback.page
+      : isPositiveSafeInt(record.page)
+        ? record.page
+        : null;
+  if (page === null) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response: page must be a positive integer.',
+      requestId,
+    );
+  }
+
+  const pageSize =
+    record.page_size === undefined
+      ? fallback.pageSize
+      : isPositiveSafeInt(record.page_size)
+        ? record.page_size
+        : null;
+  if (pageSize === null) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response: page_size must be a positive integer.',
+      requestId,
+    );
+  }
+
+  if (record.items.length > pageSize) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response: items exceed page_size.',
+      requestId,
+    );
+  }
+
+  const total = record.total;
+  const expectedTotalPages =
+    total === 0
+      ? 0
+      : Math.floor(total / pageSize) + (total % pageSize !== 0 ? 1 : 0);
+
+  let totalPages: number;
+  if (record.total_pages === undefined) {
+    totalPages = expectedTotalPages;
+  } else if (!isNonNegativeSafeInt(record.total_pages)) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response: total_pages must be a non-negative integer.',
+      requestId,
+    );
+  } else if (record.total_pages !== expectedTotalPages) {
+    throw invalidCompaniesResponse(
+      'Invalid companies list response: total_pages contradicts total and page_size.',
+      requestId,
+    );
+  } else {
+    totalPages = record.total_pages;
+  }
+
+  return {
+    items: record.items as RawCompanyRecord[],
+    total,
+    page,
+    page_size: pageSize,
+    total_pages: totalPages,
+  };
+}
+
 async function fetchCompaniesList(
   params: CompaniesDirectoryQueryParams,
   signal?: AbortSignal,
@@ -80,19 +200,16 @@ async function fetchCompaniesList(
     searchParams.set('industry_code', industryFilter);
   }
 
-  const data = (await apiFetchJson(
+  const { data, requestId } = (await apiFetchJsonResponse(
     apiPath(`/companies?${searchParams.toString()}`),
     { signal },
-  )) as CompaniesListResponse | null;
+  )) as { data: unknown; requestId?: string | null };
 
-  return {
-    items: Array.isArray(data?.items) ? data.items : [],
-    total: typeof data?.total === 'number' ? data.total : 0,
-    page: typeof data?.page === 'number' ? data.page : params.page,
-    page_size:
-      typeof data?.page_size === 'number' ? data.page_size : params.pageSize,
-    total_pages: typeof data?.total_pages === 'number' ? data.total_pages : 0,
-  };
+  return decodeCompaniesListResponse(
+    data,
+    { page: params.page, pageSize: params.pageSize },
+    requestId ?? null,
+  );
 }
 
 async function fetchCompanyDetail(

@@ -20,6 +20,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CompaniesListResponse } from './types';
 import { CompaniesWorkspace } from './CompaniesWorkspace';
+import { decodeCompaniesListResponse } from './useCompanies';
 
 interface MockJsonResponseOptions {
   status?: number;
@@ -1165,5 +1166,222 @@ describe('CompaniesWorkspace', () => {
     expect(screen.getByLabelText('Filter by industry sector')).toHaveValue('');
 
     invalidateSpy.mockRestore();
+  });
+
+  it('validates company pagination metadata strictly while preserving original items and legacy/sparse shapes', () => {
+    const firstItem = makeGroupedSampleCompanies()[0];
+    const secondItem = makeGroupedSampleCompanies()[2];
+    const items = [firstItem, secondItem];
+
+    // Preserves exact object references, order, and optional legacy omitted fields
+    const legacy = decodeCompaniesListResponse(
+      { items, total: 2 },
+      { page: 1, pageSize: 25 },
+      'req-legacy',
+    );
+    expect(legacy.items).toBe(items);
+    expect(legacy.items[0]).toBe(firstItem);
+    expect(legacy.page).toBe(1);
+    expect(legacy.page_size).toBe(25);
+    expect(legacy.total_pages).toBe(1);
+
+    // Separate count/row SQL compatibility + sparse/empty out-of-range page allowed
+    const separateCount = decodeCompaniesListResponse(
+      { items, total: 1, page: 1, page_size: 2, total_pages: 1 },
+      { page: 1, pageSize: 2 },
+    );
+    expect(separateCount.total).toBe(1);
+
+    const emptyOutOfRange = decodeCompaniesListResponse(
+      { items: [], total: 10, page: 3, page_size: 25, total_pages: 1 },
+      { page: 3, pageSize: 25 },
+    );
+    expect(emptyOutOfRange.total_pages).toBe(1);
+
+    // Exact integer ceil at MAX_SAFE_INTEGER boundary without addition overflow
+    const maxSafe = decodeCompaniesListResponse(
+      {
+        items: [firstItem],
+        total: Number.MAX_SAFE_INTEGER,
+        page: 1,
+        page_size: 2,
+        total_pages: 4503599627370496,
+      },
+      { page: 1, pageSize: 2 },
+    );
+    expect(maxSafe.total_pages).toBe(4503599627370496);
+
+    // Contradictory payloads must be rejected
+    const invalidCases: Array<[string, unknown]> = [
+      ['non-object', null],
+      ['missing items', { total: 0, page: 1, page_size: 25, total_pages: 0 }],
+      ['positive total with zero pages', { items, total: 25, page: 1, page_size: 25, total_pages: 0 }],
+      ['zero total with positive pages', { items: [], total: 0, page: 1, page_size: 25, total_pages: 1 }],
+      ['wrong ceil(total/page_size)', { items, total: 26, page: 1, page_size: 25, total_pages: 1 }],
+      ['items exceed page_size', { items, total: 2, page: 1, page_size: 1, total_pages: 2 }],
+      ['zero page', { items, total: 2, page: 0, page_size: 25, total_pages: 1 }],
+      ['null page', { items, total: 2, page: null, page_size: 25, total_pages: 1 }],
+      ['zero page_size', { items, total: 2, page: 1, page_size: 0, total_pages: 1 }],
+      ['negative total', { items: [], total: -1, page: 1, page_size: 25, total_pages: 0 }],
+    ];
+    for (const [label, payload] of invalidCases) {
+      expect(
+        () => decodeCompaniesListResponse(payload, { page: 1, pageSize: 25 }, 'req-bad'),
+        label,
+      ).toThrow(/Invalid companies list response/);
+    }
+  });
+
+  it('rejects contradictory pagination metadata on initial and page-2 reads, preserves accepted cards, and recovers on retry/prev', async () => {
+    const user = userEvent.setup();
+    const companies = makeGroupedSampleCompanies();
+    let page1Attempts = 0;
+    let page2Attempts = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      if (url.pathname === '/api/companies/industries') {
+        return jsonResponse({ detail: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse(null);
+      }
+      if (url.pathname === '/api/companies') {
+        const requestedPage = Number(url.searchParams.get('page') ?? '1');
+        if (requestedPage === 1) {
+          page1Attempts += 1;
+          if (page1Attempts === 1) {
+            return jsonResponse(
+              {
+                items: [companies[0]],
+                total: 26,
+                page: 1,
+                page_size: 25,
+                total_pages: 0,
+              },
+              { headers: { 'X-Request-ID': 'req-bad-p1' } },
+            );
+          }
+          return jsonResponse({
+            items: [companies[0]],
+            total: 26,
+            page: 1,
+            page_size: 25,
+            total_pages: 2,
+          });
+        }
+
+        page2Attempts += 1;
+        if (page2Attempts === 1) {
+          return jsonResponse(
+            {
+              items: [companies[2]],
+              total: 50,
+              page: 2,
+              page_size: 25,
+              total_pages: 1,
+            },
+            { headers: { 'X-Request-ID': 'req-bad-p2' } },
+          );
+        }
+        return jsonResponse({
+          items: [companies[2]],
+          total: 26,
+          page: 2,
+          page_size: 25,
+          total_pages: 2,
+        });
+      }
+      return jsonResponse({}, { status: 404 });
+    });
+
+    renderCompaniesWorkspace();
+
+    // Initial contradictory response shows error and withholds bad cards
+    const initialAlert = await screen.findByRole('alert');
+    expect(within(initialAlert).getByText('Unable to load companies')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Acme Cloud' })).not.toBeInTheDocument();
+
+    // Retry loads valid page 1
+    await user.click(within(initialAlert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('button', { name: 'Acme Cloud' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Page 2 returns contradictory metadata -> inline alert appears while retaining accepted page 1 card
+    await user.click(screen.getByRole('button', { name: /Next/i }));
+    const refreshAlert = await screen.findByRole('alert');
+    expect(within(refreshAlert).getByText('Unable to refresh companies')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Acme Cloud' })).toBeInTheDocument();
+
+    // Retry recovers valid page 2
+    await user.click(within(refreshAlert).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('button', { name: 'Michael Page' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps pagination visible when an out-of-range page shrinks to 1 total page so Previous returns to page 1', async () => {
+    const user = userEvent.setup();
+    const companies = makeGroupedSampleCompanies();
+    let page1Calls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      if (url.pathname === '/api/companies/industries') {
+        return jsonResponse({ detail: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse(null);
+      }
+      if (url.pathname === '/api/companies') {
+        const requestedPage = Number(url.searchParams.get('page') ?? '1');
+        if (requestedPage === 1) {
+          page1Calls += 1;
+          if (page1Calls === 1) {
+            return jsonResponse({
+              items: [companies[0]],
+              total: 26,
+              page: 1,
+              page_size: 25,
+              total_pages: 2,
+            });
+          }
+          return jsonResponse({
+            items: [companies[0]],
+            total: 1,
+            page: 1,
+            page_size: 25,
+            total_pages: 1,
+          });
+        }
+        return jsonResponse({
+          items: [],
+          total: 1,
+          page: 2,
+          page_size: 25,
+          total_pages: 1,
+        });
+      }
+      return jsonResponse({}, { status: 404 });
+    });
+
+    renderCompaniesWorkspace();
+    expect(await screen.findByRole('button', { name: 'Acme Cloud' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Next/i }));
+    expect(await screen.findByText('No employers found')).toBeInTheDocument();
+    const nav = screen.getByRole('navigation', { name: 'Companies pagination' });
+    expect(within(nav).getByText('Page 2 of 1 (1 total)')).toBeInTheDocument();
+    const prevBtn = within(nav).getByRole('button', { name: /Previous/i });
+    expect(prevBtn).toBeEnabled();
+    expect(within(nav).getByRole('button', { name: /Next/i })).toBeDisabled();
+
+    await user.click(prevBtn);
+    expect(await screen.findByRole('button', { name: 'Acme Cloud' })).toBeInTheDocument();
   });
 });
