@@ -220,23 +220,27 @@ class OfferTodayKeywordCatalog:
         )]))
 
     def export_csv(self) -> str:
+        from app.search.csv_export import sanitize_csv_row
+
         output = io.StringIO(newline="")
         writer = csv.DictWriter(output, fieldnames=OFFERTODAY_KEYWORD_CSV_COLUMNS)
         writer.writeheader()
         for entry in self.list_entries():
             writer.writerow(
-                {
-                    "classification_id": entry["classification_id"],
-                    "classification_label": entry["classification_label"],
-                    "keyword": entry["keyword"],
-                    "enabled": "true" if entry["enabled"] else "false",
-                    "notes": entry["notes"],
-                    "last_new_job_ids": self._csv_value(entry["last_new_job_ids"]),
-                    "last_duplicate_rate": self._csv_value(
-                        entry["last_duplicate_rate"]
-                    ),
-                    "last_run_at": self._csv_value(entry["last_run_at"]),
-                }
+                sanitize_csv_row(
+                    {
+                        "classification_id": entry["classification_id"],
+                        "classification_label": entry["classification_label"],
+                        "keyword": entry["keyword"],
+                        "enabled": "true" if entry["enabled"] else "false",
+                        "notes": entry["notes"],
+                        "last_new_job_ids": self._csv_value(entry["last_new_job_ids"]),
+                        "last_duplicate_rate": self._csv_value(
+                            entry["last_duplicate_rate"]
+                        ),
+                        "last_run_at": self._csv_value(entry["last_run_at"]),
+                    }
+                )
             )
         return output.getvalue()
 

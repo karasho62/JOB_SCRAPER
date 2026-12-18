@@ -20,6 +20,8 @@ from app.search.csv_export import (
     JOB_SEARCH_EXPORT_FILENAME,
     JOB_SEARCH_EXPORT_MAX_ROWS,
     JobSearchCsvExport,
+    sanitize_csv_row,
+    sanitize_utf8_text,
 )
 from app.search.deterministic_order import apply_deterministic_lexical_order
 from app.search.export_query import prepare_csv_export_query
@@ -107,7 +109,7 @@ def _build_export_rows_from_results(results, *, db: Session | None = None):
     )
     rows = []
     for job, company in results:
-        governed_names = skill_states[job.id].get("governed_skill_names")
+        governed_names = (skill_states.get(job.id) or {}).get("governed_skill_names")
         rows.append(
             {
                 "job_id": job.job_id,
@@ -148,10 +150,10 @@ def _build_export_rows_from_results(results, *, db: Session | None = None):
 
 
 def _serialize_export_rows(rows) -> str:
-    buffer = StringIO()
+    buffer = StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=JOB_SEARCH_EXPORT_FIELDNAMES)
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows(sanitize_csv_row(row) for row in rows)
     return buffer.getvalue()
 
 
@@ -170,14 +172,27 @@ def _csv_export_response(export: JobSearchCsvExport) -> Response:
     if export.row_count is not None:
         _validate_export_row_limit(export.row_count)
         headers[EXPORT_ROW_COUNT_HEADER] = str(export.row_count)
+    content: str | bytes = (
+        sanitize_utf8_text(export.content)
+        if isinstance(export.content, str)
+        else export.content
+    )
     return Response(
-        content=export.content,
+        content=content,
         media_type="text/csv",
         headers=headers,
     )
 
 
 def _validate_export_row_limit(total: int) -> None:
+    if isinstance(total, bool) or total < 0:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "invalid_export_row_count",
+                "message": "Export row count must be a non-negative integer.",
+            },
+        )
     if total > JOB_SEARCH_EXPORT_MAX_ROWS:
         raise HTTPException(
             status_code=422,
