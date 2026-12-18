@@ -61,7 +61,17 @@ def list_keyword_packs(
     )
 
 
-@router.get("/csv")
+@router.get(
+    "/csv",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {
+                "text/csv": {"schema": {"type": "string", "format": "binary"}}
+            }
+        }
+    },
+)
 def export_keyword_packs_csv(db: Session = Depends(get_db)) -> Response:
     return Response(
         content=OfferTodayKeywordCatalog(db).export_csv(),

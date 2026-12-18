@@ -2,11 +2,29 @@
 
 from typing import Optional
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from app.services.source_category_registry import get_source_category_registry
 
 router = APIRouter(prefix="/categories", tags=["categories"])
+
+
+class CategorySummaryResponse(BaseModel):
+    """Legacy category item projected from top-level source classifications."""
+
+    id: str
+    name: str
+    slug: str
+    source_site: str
+
+
+class CategoryListResponse(BaseModel):
+    """Legacy category listing response."""
+
+    source_site: str
+    total: int
+    categories: list[CategorySummaryResponse]
 
 
 async def _list_categories_impl(source_site: Optional[str] = None):
@@ -30,12 +48,12 @@ async def _list_categories_impl(source_site: Optional[str] = None):
     }
 
 
-@router.get("")
+@router.get("", response_model=CategoryListResponse)
 async def list_categories(source_site: Optional[str] = None):
     return await _list_categories_impl(source_site=source_site)
 
 
-@router.get("/{classification_id}")
+@router.get("/{classification_id}", response_model=CategorySummaryResponse)
 async def get_category(classification_id: str):
     """Get one JobsDB legacy category from the ordinary registry."""
     payload = await _list_categories_impl(source_site="jobsdb")
