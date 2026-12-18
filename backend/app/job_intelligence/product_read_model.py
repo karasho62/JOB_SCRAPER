@@ -175,35 +175,39 @@ class JobIntelligenceProductReadModel:
         if not ordered_ids:
             return {}
 
-        projected_job_ids = {
-            job_id
-            for (job_id,) in self.db.query(JobSourceAttributeProjection.job_id)
-            .filter(JobSourceAttributeProjection.job_id.in_(ordered_ids))
-            .all()
-        }
+        projected_job_ids: set[UUID] = set()
         employment_types_by_job: dict[UUID, list[dict[str, object]]] = defaultdict(list)
-        rows = (
-            self.db.query(JobEmploymentType.job_id, EmploymentType)
-            .join(
-                EmploymentType,
-                EmploymentType.code == JobEmploymentType.employment_type_code,
+        chunk_size = 500
+        for start in range(0, len(ordered_ids), chunk_size):
+            chunk = ordered_ids[start : start + chunk_size]
+            projected_job_ids.update(
+                job_id
+                for (job_id,) in self.db.query(JobSourceAttributeProjection.job_id)
+                .filter(JobSourceAttributeProjection.job_id.in_(chunk))
+                .all()
             )
-            .filter(JobEmploymentType.job_id.in_(ordered_ids))
-            .order_by(
-                JobEmploymentType.job_id,
-                EmploymentType.sort_order,
-                EmploymentType.code,
+            rows = (
+                self.db.query(JobEmploymentType.job_id, EmploymentType)
+                .join(
+                    EmploymentType,
+                    EmploymentType.code == JobEmploymentType.employment_type_code,
+                )
+                .filter(JobEmploymentType.job_id.in_(chunk))
+                .order_by(
+                    JobEmploymentType.job_id,
+                    EmploymentType.sort_order,
+                    EmploymentType.code,
+                )
+                .all()
             )
-            .all()
-        )
-        for job_id, employment_type in rows:
-            employment_types_by_job[job_id].append(
-                {
-                    "code": employment_type.code,
-                    "label": employment_type.label,
-                    "sort_order": employment_type.sort_order,
-                }
-            )
+            for job_id, employment_type in rows:
+                employment_types_by_job[job_id].append(
+                    {
+                        "code": employment_type.code,
+                        "label": employment_type.label,
+                        "sort_order": employment_type.sort_order,
+                    }
+                )
 
         return {
             job_id: {

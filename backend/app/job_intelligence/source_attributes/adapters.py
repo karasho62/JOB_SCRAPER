@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import Any
 
 from app.job_intelligence.foundation import Provenance
@@ -60,6 +61,37 @@ _LINKEDIN_EMPLOYMENT_TYPES: dict[str, str | None] = {
     "volunteer": None,
     "other": None,
 }
+
+
+def _collect_employment_values(payload: Mapping[str, Any]) -> list[Any]:
+    """Extract Source employment labels across fallback keys without skipping empty fallbacks."""
+    empty_string_fallback: list[Any] | None = None
+    for field_name in ("employment_types", "employment_type", "employmentType"):
+        if field_name not in payload:
+            continue
+        value = payload.get(field_name)
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            if not value:
+                continue
+            return list(value)
+        if isinstance(value, str):
+            if value.strip():
+                parts = [
+                    part.strip()
+                    for part in _EMP_VALUE_SPLIT_RE.split(value)
+                    if part.strip()
+                ]
+                return parts or [value]
+            if empty_string_fallback is None:
+                empty_string_fallback = [value]
+            continue
+        return [value]
+    return empty_string_fallback or []
+
+
+_EMP_VALUE_SPLIT_RE = re.compile(r"\s*[,/|、]\s*")
 
 
 def _normalized_text(value: Any) -> str | None:
@@ -352,7 +384,7 @@ class CTGoodJobsSourceEvidenceAdapter:
                 code_present = "code" in item or "id" in item
                 if code_present:
                     code_value = item.get("code")
-                    if not code_value and "id" in item:
+                    if code_value is None and "id" in item:
                         code_value = item.get("id")
                     raw_code, raw_code_malformed = _bounded_employment_text(
                         code_value,
@@ -697,18 +729,7 @@ class LinkedInSourceEvidenceAdapter:
             )
 
         employment_labels: list[SourceEmploymentLabelEvidence] = []
-        raw_employment_values: list[Any] = []
-        for field_name in ("employment_types", "employment_type", "employmentType"):
-            if field_name not in payload:
-                continue
-            value = payload.get(field_name)
-            if value is None:
-                continue
-            if isinstance(value, (list, tuple)):
-                raw_employment_values.extend(value)
-            else:
-                raw_employment_values.append(value)
-            break
+        raw_employment_values = _collect_employment_values(payload)
 
         for raw_value in raw_employment_values:
             raw_label, malformed = _bounded_employment_text(raw_value)
@@ -811,18 +832,17 @@ class GenericSourceEvidenceAdapter:
         *,
         provenance: Provenance,
     ) -> SourceJobAttributeEvidence:
-        import re
-
         paths: list[SourceClassificationPathEvidence] = []
-        seen_ids: set[str] = set()
+        seen_paths: set[tuple[str, ...]] = set()
 
-        def _append_classification(
+        def _normalize_node(
             classification_id: Any,
             native_id: Any,
             label: Any,
             *,
-            primary: bool = False,
-        ) -> None:
+            source_position: int,
+            native_depth: int,
+        ) -> SourceClassificationNodeEvidence | None:
             raw_cls_id = _normalized_text(str(classification_id or ""))
             raw_native = _normalized_text(str(native_id or ""))
             raw_label = _normalized_text(str(label or ""))
@@ -833,28 +853,63 @@ class GenericSourceEvidenceAdapter:
                     else f"{self.source_site}:{raw_native}"
                 )
             if raw_cls_id is None:
-                return
+                return None
             if not raw_cls_id.startswith(f"{self.source_site}:"):
                 raw_cls_id = f"{self.source_site}:{raw_cls_id}"
             if raw_native is None:
-                raw_native = raw_cls_id.split(":", 1)[1]
+                raw_native = _normalized_text(raw_cls_id.split(":", 1)[1])
+            if not raw_native:
+                return None
             if raw_label is None:
                 raw_label = raw_native
-            if raw_cls_id in seen_ids:
+            return SourceClassificationNodeEvidence(
+                source_position=source_position,
+                native_depth=native_depth,
+                source_classification_id=raw_cls_id,
+                native_id=raw_native,
+                label=raw_label,
+            )
+
+        def _append_classification(
+            classification_id: Any,
+            native_id: Any,
+            label: Any,
+            *,
+            sub_id: Any = None,
+            sub_native_id: Any = None,
+            sub_label: Any = None,
+            primary: bool = False,
+        ) -> None:
+            root_node = _normalize_node(
+                classification_id,
+                native_id,
+                label,
+                source_position=0,
+                native_depth=0,
+            )
+            if root_node is None:
                 return
-            seen_ids.add(raw_cls_id)
+            nodes: list[SourceClassificationNodeEvidence] = [root_node]
+            child_node = _normalize_node(
+                sub_id,
+                sub_native_id,
+                sub_label,
+                source_position=1,
+                native_depth=1,
+            )
+            if (
+                child_node is not None
+                and child_node.source_classification_id != root_node.source_classification_id
+            ):
+                nodes.append(child_node)
+            identity = tuple(node.source_classification_id for node in nodes)
+            if identity in seen_paths:
+                return
+            seen_paths.add(identity)
             paths.append(
                 SourceClassificationPathEvidence(
                     source_order=len(paths),
-                    nodes=(
-                        SourceClassificationNodeEvidence(
-                            source_position=0,
-                            native_depth=0,
-                            source_classification_id=raw_cls_id,
-                            native_id=raw_native,
-                            label=raw_label,
-                        ),
-                    ),
+                    nodes=tuple(nodes),
                     source_declared_primary=primary,
                     primary_basis="source_primary" if primary else None,
                     provenance=provenance,
@@ -869,6 +924,10 @@ class GenericSourceEvidenceAdapter:
                         entry.get("classification_id"),
                         entry.get("native_id"),
                         entry.get("label") or entry.get("name"),
+                        sub_id=entry.get("subclassification_id"),
+                        sub_native_id=entry.get("subclassification_native_id"),
+                        sub_label=entry.get("subclassification_label")
+                        or entry.get("subclassification_name"),
                         primary=bool(entry.get("primary")),
                     )
         if not paths:
@@ -876,29 +935,14 @@ class GenericSourceEvidenceAdapter:
                 payload.get("source_classification_id"),
                 payload.get("source_classification_native_id"),
                 payload.get("source_classification_name"),
+                sub_id=payload.get("source_subclassification_id"),
+                sub_native_id=payload.get("source_subclassification_native_id"),
+                sub_label=payload.get("source_subclassification_name"),
                 primary=False,
             )
 
         employment_labels: list[SourceEmploymentLabelEvidence] = []
-        raw_employment_values: list[Any] = []
-        for field_name in ("employment_types", "employment_type", "employmentType"):
-            if field_name not in payload:
-                continue
-            value = payload.get(field_name)
-            if value is None:
-                continue
-            if isinstance(value, (list, tuple)):
-                raw_employment_values.extend(value)
-            elif isinstance(value, str) and value.strip():
-                parts = [
-                    part.strip()
-                    for part in re.split(r"\s*[,/|、]\s*", value)
-                    if part.strip()
-                ]
-                raw_employment_values.extend(parts or [value])
-            else:
-                raw_employment_values.append(value)
-            break
+        raw_employment_values = _collect_employment_values(payload)
 
         for raw_value in raw_employment_values:
             raw_label, malformed = _bounded_employment_text(raw_value)
