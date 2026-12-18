@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.ai.gateway import LLMUpstreamError
 from app.config import settings
 from app.database import Base
 from app.leads.capture_service import SocialCaptureError, SocialCaptureService
@@ -20,6 +21,7 @@ from app.leads.cdp_provider import LinkedInSocialBrowserUnavailableError, _exclu
 from app.leads.discovery import DiscoveredSocialPost
 from app.leads.triage_service import SocialHiringTriageService
 from app.models.social_hiring import SocialCaptureConfig, SocialCaptureRun, SocialHiringPost
+from app.services.ai_runtime_settings_service import ProfileRuntimeNotReadyError
 
 TABLES = [SocialCaptureConfig.__table__, SocialCaptureRun.__table__, SocialHiringPost.__table__]
 
@@ -143,6 +145,7 @@ async def test_failed_post_rolls_back_before_next_triage(factory, monkeypatch):
         run_id = service.create_capture_run().id
         state = await service.execute_capture_run(run_id, provider_instance=TwoPosts())
         assert state["status"] == "completed" and state["leads_created"] == 1
+        assert state["stop_reason"] == "partial_triage_failures"
         assert len(set(visited)) == len(visited) == 2
         assert state["error"].startswith("1 post(s) failed")
 
@@ -186,3 +189,97 @@ async def test_social_tab_lock_fails_closed_across_workers_and_releases_on_exit(
             raise asyncio.CancelledError
     with external:
         assert external.is_locked
+
+
+async def test_capture_run_marks_failed_when_all_posts_fail_triage(factory, monkeypatch):
+    class TwoPosts:
+        async def discover(self, *args, **kwargs):
+            return [
+                DiscoveredSocialPost(
+                    activity_urn=f"urn:li:activity:{n}",
+                    provider="linkedin_cdp",
+                    post_url=f"https://www.linkedin.com/posts/fail-{n}",
+                )
+                for n in (101, 102)
+            ]
+
+    calls = 0
+
+    async def always_fail(self, post_id, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError(f"temporary failure for {post_id}")
+
+    monkeypatch.setattr(SocialHiringTriageService, "triage_post", always_fail)
+    with factory() as db:
+        service = SocialCaptureService(db)
+        run_id = service.create_capture_run().id
+        state = await service.execute_capture_run(run_id, provider_instance=TwoPosts())
+        assert calls == 2
+        assert state["status"] == "failed"
+        assert state["stop_reason"] == "triage_failed"
+        assert state["posts_ingested"] == 2
+        assert state["leads_created"] == 0
+        assert state["error"].startswith("2 post(s) failed AI triage:")
+        persisted = db.get(SocialCaptureRun, run_id)
+        assert persisted is not None
+        assert persisted.status == "failed"
+        assert persisted.stop_reason == "triage_failed"
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_reason"),
+    [
+        (
+            lambda: ProfileRuntimeNotReadyError(
+                "jobs", "Jobs profile is not configured", code="missing_api_key"
+            ),
+            "ProfileRuntimeNotReadyError",
+        ),
+        (
+            lambda: LLMUpstreamError(
+                "PermissionDeniedError",
+                provider_name="anthropic",
+                retryable=False,
+                status_code=403,
+            ),
+            "LLMUpstreamError",
+        ),
+    ],
+)
+async def test_capture_run_fast_fails_on_fatal_ai_runtime_error(
+    factory, monkeypatch, exc_factory, expected_reason
+):
+    class FivePosts:
+        async def discover(self, *args, **kwargs):
+            return [
+                DiscoveredSocialPost(
+                    activity_urn=f"urn:li:activity:{n}",
+                    provider="linkedin_cdp",
+                    post_url=f"https://www.linkedin.com/posts/fatal-{n}",
+                )
+                for n in range(5)
+            ]
+
+    calls = 0
+
+    async def fail_fast(self, post_id, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise exc_factory()
+
+    monkeypatch.setattr(SocialHiringTriageService, "triage_post", fail_fast)
+    with factory() as db:
+        service = SocialCaptureService(db)
+        run_id = service.create_capture_run().id
+        state = await service.execute_capture_run(run_id, provider_instance=FivePosts())
+        assert calls == 1
+        assert state["status"] == "failed"
+        assert state["stop_reason"] == expected_reason
+        assert state["posts_ingested"] == 5
+        assert state["leads_created"] == 0
+        assert "AI triage aborted after 1 failure(s):" in state["error"]
+        persisted = db.get(SocialCaptureRun, run_id)
+        assert persisted is not None
+        assert persisted.status == "failed"
+        assert persisted.stop_reason == expected_reason
