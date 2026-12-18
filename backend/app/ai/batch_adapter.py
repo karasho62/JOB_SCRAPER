@@ -147,6 +147,7 @@ class BatchEnrichmentAdapter(ABC):
                 cleaned,
                 provider_name=self.provider_name,
                 raw_response=raw_text,
+                output_type=output_type,
             )
             parsed = output_type.model_validate(payload)
             return BatchItemResult(
@@ -276,6 +277,7 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                     provider_name="gemini",
                     retryable=upload_resp.status_code in {429, 500, 502, 503, 504},
                     status_code=upload_resp.status_code,
+                    abort_run=upload_resp.status_code in {401, 403},
                 )
             upload_data = upload_resp.json()
             file_info = upload_data.get("file") if isinstance(upload_data, dict) else None
@@ -307,6 +309,7 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                     provider_name="gemini",
                     retryable=submit_resp.status_code in {429, 500, 502, 503, 504},
                     status_code=submit_resp.status_code,
+                    abort_run=submit_resp.status_code in {401, 403},
                 )
             data = submit_resp.json()
 
@@ -338,6 +341,7 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                     provider_name="gemini",
                     retryable=resp.status_code in {429, 500, 502, 503, 504},
                     status_code=resp.status_code,
+                    abort_run=resp.status_code in {401, 403},
                 )
             data = resp.json()
 
@@ -382,11 +386,30 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
         output_type: type[T] | None = None,
     ) -> list[BatchItemResult]:
         results: list[BatchItemResult] = []
-        for raw_line in jsonl_text.splitlines():
+        for line_no, raw_line in enumerate(jsonl_text.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
                 continue
-            entry = json.loads(line)
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                results.append(
+                    BatchItemResult(
+                        custom_id="",
+                        ok=False,
+                        error_message=f"Gemini batch JSONL line {line_no} was not valid JSON",
+                    )
+                )
+                continue
+            if not isinstance(entry, dict):
+                results.append(
+                    BatchItemResult(
+                        custom_id="",
+                        ok=False,
+                        error_message=f"Gemini batch JSONL line {line_no} was not a JSON object",
+                    )
+                )
+                continue
             custom_id = str(entry.get("key") or entry.get("custom_id") or "")
             if entry.get("error"):
                 err = entry["error"]
@@ -454,6 +477,7 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                     provider_name="gemini",
                     retryable=resp.status_code in {429, 500, 502, 503, 504},
                     status_code=resp.status_code,
+                    abort_run=resp.status_code in {401, 403},
                 )
             jsonl_text = resp.text
         return self.parse_jsonl_results(jsonl_text, output_type=output_type)
@@ -554,6 +578,7 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                     provider_name="anthropic",
                     retryable=resp.status_code in {429, 500, 502, 503, 504},
                     status_code=resp.status_code,
+                    abort_run=resp.status_code in {401, 403},
                 )
             data = resp.json()
 
@@ -586,6 +611,7 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                     provider_name="anthropic",
                     retryable=resp.status_code in {429, 500, 502, 503, 504},
                     status_code=resp.status_code,
+                    abort_run=resp.status_code in {401, 403},
                 )
             data = resp.json()
 
@@ -632,11 +658,30 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
         output_type: type[T] | None = None,
     ) -> list[BatchItemResult]:
         results: list[BatchItemResult] = []
-        for raw_line in jsonl_text.splitlines():
+        for line_no, raw_line in enumerate(jsonl_text.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
                 continue
-            entry = json.loads(line)
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                results.append(
+                    BatchItemResult(
+                        custom_id="",
+                        ok=False,
+                        error_message=f"Anthropic batch JSONL line {line_no} was not valid JSON",
+                    )
+                )
+                continue
+            if not isinstance(entry, dict):
+                results.append(
+                    BatchItemResult(
+                        custom_id="",
+                        ok=False,
+                        error_message=f"Anthropic batch JSONL line {line_no} was not a JSON object",
+                    )
+                )
+                continue
             custom_id = str(entry.get("custom_id") or "")
             result_block = entry.get("result") or {}
             result_type = str(result_block.get("type") or "")
@@ -698,6 +743,7 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                     provider_name="anthropic",
                     retryable=resp.status_code in {429, 500, 502, 503, 504},
                     status_code=resp.status_code,
+                    abort_run=resp.status_code in {401, 403},
                 )
             jsonl_text = resp.text
         return self.parse_jsonl_results(jsonl_text, output_type=output_type)

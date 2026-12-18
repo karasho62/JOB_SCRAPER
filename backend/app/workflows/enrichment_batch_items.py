@@ -272,10 +272,17 @@ def publish_job_batch_entry(
 ) -> tuple[bool, str, str | None]:
     """Validate and persist one JobInsightOutput onto Job via AIEnrichmentService._publish_job."""
     try:
+        payload = (
+            parsed_output[0]
+            if isinstance(parsed_output, list)
+            and len(parsed_output) == 1
+            and isinstance(parsed_output[0], dict)
+            else parsed_output
+        )
         validated = (
-            parsed_output
-            if isinstance(parsed_output, JobInsightOutput)
-            else JobInsightOutput.model_validate(parsed_output)
+            payload
+            if isinstance(payload, JobInsightOutput)
+            else JobInsightOutput.model_validate(payload)
         )
         insight = validated.to_insight_dict()
     except Exception as exc:  # noqa: BLE001
