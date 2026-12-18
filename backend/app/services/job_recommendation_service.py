@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, cast
 from uuid import UUID
 
@@ -147,7 +147,9 @@ def _cosine_similarity(lhs: list[float] | None, rhs: list[float] | None) -> floa
 def _freshness_score(posted_date) -> float:
     if posted_date is None:
         return 0.0
-    if posted_date.tzinfo is None:
+    if isinstance(posted_date, date) and not isinstance(posted_date, datetime):
+        posted_date = datetime.combine(posted_date, datetime.min.time(), tzinfo=UTC)
+    elif posted_date.tzinfo is None:
         posted_date = posted_date.replace(tzinfo=UTC)
     age_days = max(0, (datetime.now(UTC) - posted_date).days)
     if age_days <= 7:
@@ -309,6 +311,8 @@ class JobRecommendationService:
         return None
 
     def recommend_for_job(self, job_id: UUID, *, limit: int = 5) -> list[dict]:
+        if isinstance(limit, bool):
+            raise ValueError("limit must be an integer")
         if limit <= 0:
             return []
 
@@ -517,10 +521,13 @@ class JobRecommendationService:
     ) -> list[tuple[Job, Company | None, float]]:
         db_ids: list[UUID] = []
         raw_job_ids: list[str] = []
-        for hit in hits:
+        normalized_hit_db_ids: dict[int, str] = {}
+        for idx, hit in enumerate(hits):
             if hit.db_id:
                 try:
-                    db_ids.append(UUID(hit.db_id))
+                    parsed_db_id = UUID(str(hit.db_id).strip())
+                    db_ids.append(parsed_db_id)
+                    normalized_hit_db_ids[idx] = str(parsed_db_id)
                     continue
                 except ValueError:
                     pass
@@ -558,10 +565,11 @@ class JobRecommendationService:
         by_job_id = {job.job_id: (job, company) for job, company in rows}
 
         hydrated: list[tuple[Job, Company | None, float]] = []
-        for hit in hits:
+        for idx, hit in enumerate(hits):
             pair = None
-            if hit.db_id and hit.db_id in by_db_id:
-                pair = by_db_id[hit.db_id]
+            normalized_db_id = normalized_hit_db_ids.get(idx)
+            if normalized_db_id and normalized_db_id in by_db_id:
+                pair = by_db_id[normalized_db_id]
             elif hit.job_id and hit.job_id in by_job_id:
                 pair = by_job_id[hit.job_id]
             if pair is None:
