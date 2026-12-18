@@ -1659,17 +1659,37 @@ def scheduled_automation_dispatch_flow(
             .one_or_none()
         )
         if schedule is None or schedule.lifecycle_state != "active" or not schedule.is_active:
+            logger.warning(
+                "Scheduled automation dispatch skipped for automation_id=%s: reason=automation_inactive_or_missing",
+                schedule_uuid,
+            )
             return {
                 "status": "skipped",
                 "automation_id": str(schedule_uuid),
                 "reason": "automation_inactive_or_missing",
             }
-        dispatch_result = CrawlJobDispatchService().dispatch_schedule_crawl_job(
-            db,
-            schedule=schedule,
-            requested_by="prefect-schedule",
-            trigger_type="schedule",
-        )
+        try:
+            dispatch_result = CrawlJobDispatchService().dispatch_schedule_crawl_job(
+                db,
+                schedule=schedule,
+                requested_by="prefect-schedule",
+                trigger_type="schedule",
+            )
+        except Exception:
+            logger.exception(
+                "Scheduled automation dispatch raised for automation_id=%s source=%s",
+                schedule_uuid,
+                getattr(schedule, "source_site", None),
+            )
+            raise
+        if dispatch_result.dispatch_status != "dispatched":
+            logger.warning(
+                "Scheduled automation dispatch non-dispatched for automation_id=%s crawl_job_id=%s status=%s reason=%s",
+                schedule_uuid,
+                dispatch_result.crawl_job.id,
+                dispatch_result.dispatch_status,
+                dispatch_result.dispatch_reason,
+            )
         return {
             "status": dispatch_result.dispatch_status,
             **({"reason": dispatch_result.dispatch_reason} if dispatch_result.dispatch_reason else {}),

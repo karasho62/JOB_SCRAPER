@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import hashlib
+import logging
 import secrets
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -34,6 +35,8 @@ from app.workflows.schedule_sync import (
     sync_schedule_deployment,
     validate_cron_expression,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class AutomationService:
@@ -606,13 +609,31 @@ class AutomationService:
     @staticmethod
     def _best_effort_reconcile(automation: ScrapeSchedule) -> None:
         try:
-            sync_schedule_deployment(automation)
+            summary = sync_schedule_deployment(automation)
         except Exception:
+            logger.exception(
+                "Unexpected error reconciling Prefect schedule for automation=%s",
+                getattr(automation, "id", None),
+            )
             return
+        if (
+            isinstance(summary, dict)
+            and not summary.get("synced")
+            and summary.get("reason") not in (None, "prefect_disabled", "deployment_not_found")
+        ):
+            logger.warning(
+                "Prefect schedule reconcile failed for automation=%s: reason=%s",
+                getattr(automation, "id", None),
+                summary.get("reason"),
+            )
 
     @staticmethod
     def _best_effort_remove(automation_id: UUID) -> None:
         try:
             remove_schedule_deployment(automation_id)
         except Exception:
+            logger.exception(
+                "Unexpected error removing Prefect schedule for automation=%s",
+                automation_id,
+            )
             return

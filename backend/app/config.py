@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     linkedin_social_browser_user_data_dir: Optional[str] = None
     crawl_execution_heartbeat_stale_seconds: int = 120
     crawl_execution_watchdog_interval_seconds: float = 5.0
+    crawl_manual_action_stale_hours: int = 24
     jobsdb_headed_worker_lock_port: int = 47651
     jobsdb_headed_worker_stale_seconds: int = 60
     manual_action_helper_host: str = "127.0.0.1"
