@@ -11,7 +11,11 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
-from app.leads.discovery import DiscoveredSocialPost, extract_activity_urn
+from app.leads.discovery import (
+    DiscoveredSocialPost,
+    extract_activity_urn,
+    is_allowed_linkedin_post_url,
+)
 from app.leads.triage_service import is_deterministic_job_seeker_post
 
 LINKEDIN_CONTENT_SEARCH_BASE_URL = "https://www.linkedin.com/search/results/content/"
@@ -293,21 +297,24 @@ def parse_relative_linkedin_timestamp(
 
     amount = int(match.group(1))
     unit = match.group(2).lower()
-    if unit in {"s", "sec", "secs", "second", "seconds", "秒"}:
-        delta = timedelta(seconds=amount)
-    elif unit in {"m", "min", "mins", "minute", "minutes", "分鐘", "分钟", "分"}:
-        delta = timedelta(minutes=amount)
-    elif unit in {"h", "hr", "hrs", "hour", "hours", "小時", "小时", "時", "时"}:
-        delta = timedelta(hours=amount)
-    elif unit in {"d", "day", "days", "天", "日"}:
-        delta = timedelta(days=amount)
-    elif unit in {"w", "wk", "wks", "week", "weeks", "週", "周", "星期"}:
-        delta = timedelta(weeks=amount)
-    elif unit in {"mo", "month", "months", "個月", "个月"}:
-        delta = timedelta(days=amount * 30)
-    else:
+    try:
+        if unit in {"s", "sec", "secs", "second", "seconds", "秒"}:
+            delta = timedelta(seconds=amount)
+        elif unit in {"m", "min", "mins", "minute", "minutes", "分鐘", "分钟", "分"}:
+            delta = timedelta(minutes=amount)
+        elif unit in {"h", "hr", "hrs", "hour", "hours", "小時", "小时", "時", "时"}:
+            delta = timedelta(hours=amount)
+        elif unit in {"d", "day", "days", "天", "日"}:
+            delta = timedelta(days=amount)
+        elif unit in {"w", "wk", "wks", "week", "weeks", "週", "周", "星期"}:
+            delta = timedelta(weeks=amount)
+        elif unit in {"mo", "month", "months", "個月", "个月"}:
+            delta = timedelta(days=amount * 30)
+        else:
+            return None
+        return reference - delta
+    except OverflowError:
         return None
-    return reference - delta
 
 
 def extract_card_activity_urn(card: Mapping[str, Any]) -> str | None:
@@ -342,13 +349,22 @@ def extract_card_activity_urn(card: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _is_linkedin_hostname(hostname: str | None) -> bool:
+    host = str(hostname or "").rstrip(".").lower()
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
+
+
 def _unwrap_linkedin_safety_url(raw_url: str) -> str:
     candidate = str(raw_url or "").strip()
     if not candidate:
         return ""
-    parsed = urlsplit(candidate)
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
     if (
-        "linkedin.com" in (parsed.netloc or "").lower()
+        parsed.scheme.lower() in {"http", "https"}
+        and _is_linkedin_hostname(parsed.hostname)
         and parsed.path.rstrip("/").endswith("/safety/go")
     ):
         target = parse_qs(parsed.query).get("url", [None])[0]
@@ -367,8 +383,11 @@ def _clean_linkedin_url(raw_url: str | None) -> str | None:
         candidate = f"https://www.linkedin.com{candidate}"
     if not candidate.startswith(("http://", "https://")):
         return None
-    parsed = urlsplit(candidate)
-    if "linkedin.com" in (parsed.netloc or "").lower():
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    if _is_linkedin_hostname(parsed.hostname):
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
     return candidate
 
@@ -421,7 +440,9 @@ def normalize_dom_card_to_discovered_post(
     raw_post_url = _clean_linkedin_url(card.get("post_url"))
     canonical_post_url = (
         raw_post_url
-        if raw_post_url and ("/posts/" in raw_post_url or "/feed/update/" in raw_post_url)
+        if raw_post_url
+        and is_allowed_linkedin_post_url(raw_post_url)
+        and ("/posts/" in raw_post_url or "/feed/update/" in raw_post_url)
         else (
             f"https://www.linkedin.com/feed/update/{activity_urn}/"
             if not activity_urn.startswith("urn:li:sdui:")

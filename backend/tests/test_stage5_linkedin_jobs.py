@@ -995,7 +995,7 @@ def test_parsers_contracts_evidence_collision_safety_and_industry_mapping(stage5
     assert hk_ingest["employer_kind"] == "direct"
     assert sg_ingest["compat_job_id"] == "linkedin:5123456789"
     assert sg_ingest["country_code"] == "SG"
-    assert sg_ingest["primary_industry_code"] == "technology_software"
+    assert sg_ingest["primary_industry_code"] == "tech_enterprise_saas"
     assert agency_ingest["employer_kind"] == "agency"
     assert agency_ingest["primary_industry_code"] == "recruitment_staffing"
 

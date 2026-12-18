@@ -1127,3 +1127,101 @@ async def test_hays_rejects_stalled_cursor_or_broken_pagination_instead_of_empty
         with pytest.raises(ValueError, match="Hays pagination"):
             await HaysHKConnector().fetch_listing_page(client, {"native_id": "Technology"}, page=4)
     assert len(calls) == 1
+
+
+def test_core_agencies_stop_on_non_advancing_rel_next_or_active_page():
+    mp_html = """<!doctype html><html><body>
+      <ul><li class="views-row"><div class="job-tile">
+        <div class="job-title"><h3><a href="/job-detail/eng/ref/jn-1">Engineer</a></h3></div>
+      </div></li></ul>
+      <ul class="pager">
+        <li class="pager__item is-active"><a href="?page=0"><span class="visually-hidden">Current page</span>1</a></li>
+        <li class="pager__item--next"><a rel="next" href="/jobs/it?page=1">Next</a></li>
+      </ul>
+    </body></html>"""
+    mp_res = MichaelPageHKConnector().parse_listing_html(
+        mp_html,
+        classification_native_id="it",
+        classification_label="IT",
+        page=2,
+    )
+    assert mp_res.has_more is False
+
+    rs_html = """<!doctype html><html><body>
+      <li class="cards__item"><a class="cards__link" href="/jobs/eng_12345/">Engineer</a></li>
+      <ul class="pagination">
+        <li class="active"><span>1</span></li>
+        <li><a rel="next" href="/jobs/page-2/">Next</a></li>
+      </ul>
+    </body></html>"""
+    rs_res = RandstadHKConnector().parse_listing_html(
+        rs_html,
+        classification_native_id="it",
+        classification_label="IT",
+        page=2,
+    )
+    assert rs_res.has_more is False
+
+
+@pytest.mark.parametrize(
+    ("connector_cls", "requested_url", "final_url", "html"),
+    [
+        (
+            MichaelPageHKConnector,
+            "https://www.michaelpage.com.hk/job-detail/role-a/ref/jn-122026-1111111",
+            "https://www.michaelpage.com.hk/job-detail/role-b/ref/jn-122026-2222222",
+            "<html><head><script type='application/ld+json'>{\"@type\":\"JobPosting\",\"title\":\"Other\"}</script></head></html>",
+        ),
+        (
+            HaysHKConnector,
+            "https://www.hays.com.hk/job-detail/JOB_1111111",
+            "https://www.hays.com.hk/job-detail/JOB_2222222",
+            "<html><head><script type='application/ld+json'>{\"@type\":\"JobPosting\",\"title\":\"Other\"}</script></head></html>",
+        ),
+        (
+            RobertHalfHKConnector,
+            "https://www.roberthalf.com/hk/en/job/central/role-a/67030-0011111111-hken",
+            "https://www.roberthalf.com/hk/en/job/central/role-b/67030-0022222222-hken",
+            "<html><head><script type='application/ld+json'>{\"@type\":\"JobPosting\",\"title\":\"Other\"}</script></head></html>",
+        ),
+    ],
+)
+def test_core_agencies_reject_detail_redirect_to_different_job_id(
+    connector_cls, requested_url, final_url, html
+):
+    connector = connector_cls()
+    with pytest.raises(ValueError, match="redirected to a different job ID"):
+        connector.parse_detail_html(
+            html,
+            card={"source_job_id": "111", "source_url": requested_url, "title": "Role A"},
+            source_url=final_url,
+        )
+
+
+def test_robert_half_aem_detail_rejects_mismatched_unique_job_number():
+    aem_payload = json.dumps(
+        {
+            "jobDetailsResponse": {
+                "data": {
+                    "jobs": [
+                        {
+                            "unique_job_number": "67030-0022222222-hken",
+                            "jobtitle": "Wrong Job",
+                            "description": "<p>Different role</p>",
+                        }
+                    ]
+                }
+            }
+        }
+    )
+    html = f"<script>aemSettings.rh_job_search.jobDetails = JSON.parse('{aem_payload}');</script>"
+    with pytest.raises(ValueError, match="redirected to a different job ID"):
+        RobertHalfHKConnector().parse_detail_html(
+            html,
+            card={
+                "source_job_id": "67030-0011111111-hken",
+                "source_url": "https://www.roberthalf.com/hk/en/job/central/a/67030-0011111111-hken",
+                "title": "Expected Job",
+            },
+            source_url="https://www.roberthalf.com/hk/en/job/central/a/67030-0011111111-hken",
+        )

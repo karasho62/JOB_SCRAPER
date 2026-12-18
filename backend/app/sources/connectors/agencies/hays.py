@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
+import math
 import re
 from typing import Any, TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
@@ -44,6 +45,7 @@ JOBS_API_URL = (
 
 _JOB_REF_FROM_URL_RE = re.compile(r"_(\d{5,})(?:[/?#]|$)")
 _JOB_ID_FROM_URL_RE = re.compile(r"(JOB_\d+)", re.IGNORECASE)
+_DETAIL_URL_ID_RE = re.compile(r"(?:(JOB_\d+)|_(\d{5,}))$", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@hays[A-Za-z0-9.-]*", re.IGNORECASE)
 _FOOTER_SIGNATURE_RE = re.compile(r"#(\d{5,})\s*-\s*([A-Za-z][A-Za-z .'-]{1,60})\s*$")
 
@@ -144,39 +146,41 @@ def _format_hays_date(raw_date: Any, fallback: str | None = None) -> str | None:
     return clean_text(raw_date)
 
 
+def _parse_positive_salary_units(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(str(raw).replace(",", "").strip())
+    except ValueError:
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    return int(num)
+
+
 def _format_hays_salary(job: Mapping[str, Any]) -> str | None:
     comp_min = job.get("compensationAmountMin")
     comp_max = job.get("compensationAmountMax")
     currency = ""
-    min_val: float | int | None = None
-    max_val: float | int | None = None
+    min_val: int | None = None
+    max_val: int | None = None
 
     if isinstance(comp_min, Mapping):
         currency = clean_text(comp_min.get("currencyCode")) or currency
-        if comp_min.get("units") is not None:
-            min_val = comp_min.get("units")
+        min_val = _parse_positive_salary_units(comp_min.get("units"))
     if isinstance(comp_max, Mapping):
         currency = clean_text(comp_max.get("currencyCode")) or currency
-        if comp_max.get("units") is not None:
-            max_val = comp_max.get("units")
+        max_val = _parse_positive_salary_units(comp_max.get("units"))
 
     if min_val is None:
         raw_min = _custom_field(job, "SalaryRangeMin") or _custom_field(job, "MonthlySalaryMin")
-        if raw_min:
-            try:
-                min_val = int(float(raw_min))
-            except ValueError:
-                pass
+        min_val = _parse_positive_salary_units(raw_min)
     if max_val is None:
         raw_max = _custom_field(job, "SalaryRangeMax") or _custom_field(job, "MonthlySalaryMax")
-        if raw_max:
-            try:
-                max_val = int(float(raw_max))
-            except ValueError:
-                pass
+        max_val = _parse_positive_salary_units(raw_max)
 
     if not currency:
-        currency = _custom_field(job, "SalaryCurrency") or "HKD"
+        currency = _custom_field(job, "SalaryCurrency") or ""
     if currency.lower() == "doller":
         currency = "HKD"
 
@@ -194,10 +198,12 @@ def _format_hays_salary(job: Mapping[str, Any]) -> str | None:
     elif "hour" in comp_type:
         suffix = " per hour"
 
+    prefix = f"{currency} " if currency else ""
     if min_val is not None and max_val is not None:
-        return clean_text(f"{currency} {int(min_val):,} - {int(max_val):,}{suffix}")
+        return clean_text(f"{prefix}{min_val:,} - {max_val:,}{suffix}")
     val = min_val if min_val is not None else max_val
-    return clean_text(f"{currency} {int(val):,}{suffix}")
+    assert val is not None
+    return clean_text(f"{prefix}{val:,}{suffix}")
 
 
 def _extract_hays_employment_type(job: Mapping[str, Any]) -> str | None:
@@ -581,7 +587,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         jld_raw: dict[str, Any] = {}
         jld_detail: JobDetailData | None = None
         posting = select_detail_posting(
-            soup, card=card, source_url=source_url,
+            soup, card=card, source_url=source_url, url_pattern=_DETAIL_URL_ID_RE,
         )
         if posting:
             jld_raw = dict(posting)

@@ -13,6 +13,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models.app_runtime_settings import AppRuntimeSettings
 from app.models.source_classification import SourceClassification
+from app.scraper.proxy_rotation import redact_proxy_url
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.source_sites import build_source_sites
 from app.workflows.prefect_runtime import (
@@ -158,6 +159,15 @@ def _runtime_status(scope: str) -> dict[str, Any]:
     return status
 
 
+def _redact_service_url(value: Any) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return ""
+    return redact_proxy_url(raw).rstrip("/") or ""
+
+
 def _probe_meilisearch_health() -> dict[str, Any]:
     url = str(getattr(settings, "meilisearch_url", "") or "").strip()
     if not url:
@@ -191,7 +201,7 @@ def _probe_meilisearch_health() -> dict[str, Any]:
         return {
             "available": healthy,
             "configured": True,
-            "url": service.url,
+            "url": _redact_service_url(service.url),
             "index_name": service.index_name,
             "embedding_backend": service.embedding_backend,
             "vector_support": bool(service.has_vector_support),
@@ -275,8 +285,8 @@ def get_scheduler_runtime_status() -> dict[str, Any]:
         "owner": "prefect-server",
         "status": prefect_status.get("status", "unknown"),
         "running": bool(prefect_status.get("running", False)),
-        "api_url": prefect_status.get("api_url"),
-        "ui_url": prefect_status.get("ui_url"),
+        "api_url": _redact_service_url(prefect_status.get("api_url")),
+        "ui_url": _redact_service_url(prefect_status.get("ui_url")),
         "reason": prefect_status.get("reason"),
     }
 
@@ -407,7 +417,9 @@ def _compute_runtime_capabilities() -> dict[str, Any]:
         "reason": meilisearch_health.get("reason"),
     }
     recommendations = dict(retrieval)
-    orchestration = get_prefect_runtime_status()
+    orchestration = dict(get_prefect_runtime_status())
+    orchestration["api_url"] = _redact_service_url(orchestration.get("api_url"))
+    orchestration["ui_url"] = _redact_service_url(orchestration.get("ui_url"))
     scheduler = {
         "engine": "prefect",
         "enabled": bool(orchestration.get("enabled", True)),

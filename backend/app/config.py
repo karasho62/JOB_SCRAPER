@@ -1,13 +1,23 @@
-from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import field_validator, model_validator
+import os
 from pathlib import Path
 from typing import Optional
+from pydantic import field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SUPPORTED_LLM_PROVIDERS = ("anthropic", "claude", "custom", "gemini", "zhipu", "mock")
 AI_ENRICHMENT_RUN_CONCURRENCY_MIN = 1
 AI_ENRICHMENT_RUN_CONCURRENCY_MAX = 50
 DEFAULT_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 DEFAULT_RUNTIME_DIR = Path(__file__).resolve().parents[1] / "runtime"
+ENV_FILE_OVERRIDE_ENV_VAR = "JOB_SCRAPER_ENV_FILE"
+
+
+def resolve_default_env_file() -> str | None:
+    """Resolve the default dotenv path, allowing tests to disable .env loading."""
+    override = os.environ.get(ENV_FILE_OVERRIDE_ENV_VAR)
+    if override is not None:
+        return override or None
+    return str(DEFAULT_ENV_FILE)
 
 
 class Settings(BaseSettings):
@@ -18,6 +28,11 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    def __init__(self, *args, **kwargs):
+        if "_env_file" not in kwargs:
+            kwargs["_env_file"] = resolve_default_env_file()
+        super().__init__(*args, **kwargs)
 
     # Database
     database_url: str = "postgresql://admin:dev_password@postgres-db:5432/jobsdb"

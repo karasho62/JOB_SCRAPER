@@ -23,6 +23,8 @@ from e2e.settings_readiness_smoke_api import (
     seed_ready_profiles,
 )
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def settings_client(monkeypatch):

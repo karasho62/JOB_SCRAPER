@@ -1516,8 +1516,310 @@ def test_board_salary_formatters_drop_zero_inverted_and_negotiable_sentinels() -
     assert efc_zero.cards[0].salary_range is None
 
     recruit_neg = parse_recruit_hk_detail_html(
-        '<script type="application/ld+json">{"@type":"JobPosting","title":"Analyst","baseSalary":{"@type":"MonetaryAmount","currency":"HKD","value":{"value":"Negotiable","unitText":"MONTH"}}}</script>',
+        '<script type="application/ld+json">{"@type":"JobPosting","title":"Analyst","description":"Financial analyst role in Hong Kong.","baseSalary":{"@type":"MonetaryAmount","currency":"HKD","value":{"value":"Negotiable","unitText":"MONTH"}}}</script>',
         source_url="https://www.recruit.com.hk/job-detail/co/analyst/L123",
         fallback_card={"source_job_id": "L123", "title": "Analyst"},
     )
     assert recruit_neg.salary_range is None
+
+
+# ---------------------------------------------------------------------------
+# 12. Issue #418 Regressions: 404/410 Terminal, Empty Description & Block Guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+async def test_recruit_hk_and_wellfound_detail_404_410_terminal_classification(
+    status_code: int,
+) -> None:
+    from uuid import uuid4
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.job_intelligence.source_attributes import EMPLOYMENT_TYPE_SEEDS
+    from app.models.crawl_job import CrawlJob
+    from app.models.crawl_job_listing import CrawlJobListing
+    from app.models.source_job_attributes import EmploymentType
+    from app.workflows.generic_source_flows import generic_source_crawl_flow
+
+    recruit = RecruitHKConnector()
+    async with _mock_client(lambda _req: httpx.Response(status_code, text="Gone")) as client:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await recruit.fetch_job_detail(
+                client,
+                {
+                    "source_job_id": "L0605401170",
+                    "source_url": "https://www.recruit.com.hk/job-detail/co/role/L0605401170",
+                },
+            )
+        assert exc_info.value.response.status_code == status_code
+
+    # Wellfound raises HTTPStatusError(404/410) through GenericBrowserSourceRunner._read_and_validate_page
+    from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
+
+    class _Fake404Page:
+        url = "https://wellfound.com/jobs/4688482-role"
+
+        async def content(self) -> str:
+            return "<html><head><title>404 Not Found</title></head><body>Gone</body></html>"
+
+    runner = GenericBrowserSourceRunner(source_site="wellfound")
+    with pytest.raises(httpx.HTTPStatusError) as wf_exc:
+        await runner._read_and_validate_page(
+            _Fake404Page(),
+            url="https://wellfound.com/jobs/4688482-role",
+            status_code=status_code,
+            wait_selector=".missing",
+            wait_ms=0,
+        )
+    assert wf_exc.value.response.status_code == status_code
+
+    # End-to-end generic_source_crawl_flow detail phase marks 404/410 as terminal_unavailable
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    sqlite_safe_tables = [
+        table
+        for table in Base.metadata.sorted_tables
+        if not any("~" in str(getattr(c, "sqltext", "")) for c in table.constraints)
+    ]
+    Base.metadata.create_all(bind=engine, tables=sqlite_safe_tables)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    db = factory()
+    try:
+        for code, label, sort_order in EMPLOYMENT_TYPE_SEEDS:
+            db.add(EmploymentType(code=code, label=label, sort_order=sort_order))
+        crawl_id = uuid4()
+        db.add(
+            CrawlJob(
+                id=crawl_id,
+                source_site="recruit_hk",
+                request_payload={"crawl_phase": "detail"},
+                status="running",
+                trigger_type="manual",
+            )
+        )
+        db.add(
+            CrawlJobListing(
+                crawl_job_id=crawl_id,
+                source_site="recruit_hk",
+                source_job_id="L0605401170",
+                source_url="https://www.recruit.com.hk/job-detail/co/role/L0605401170",
+                listing_page=1,
+                listing_rank=1,
+                listing_payload={
+                    "source_job_id": "L0605401170",
+                    "source_url": "https://www.recruit.com.hk/job-detail/co/role/L0605401170",
+                    "title": "Engineer",
+                },
+                detail_status="pending",
+            )
+        )
+        db.commit()
+
+        summary = await generic_source_crawl_flow.fn(
+            source_site="recruit_hk",
+            crawl_phase="detail",
+            crawl_job_id=str(crawl_id),
+            session_factory=factory,
+            sync_meilisearch=False,
+            connector=recruit,
+            client_factory=lambda: _mock_client(lambda _req: httpx.Response(status_code, text="Gone")),
+            enable_pacing=False,
+        )
+        assert summary["jobs_failed"] == 0
+        db.expire_all()
+        listing_row = db.query(CrawlJobListing).one()
+        assert listing_row.detail_status == "terminal_unavailable"
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_wellfound_and_recruit_detail_block_redirect_and_empty_description_guards() -> None:
+    large_datadome = (
+        "<html><head><title>Wellfound</title></head><body>"
+        "<script src='https://geo.captcha-delivery.com/captcha/'></script>"
+        + ("x" * 18_000)
+        + "</body></html>"
+    )
+    with pytest.raises(SourceBlockedError):
+        parse_wellfound_listing_html(large_datadome, page=1)
+    with pytest.raises(SourceBlockedError):
+        parse_wellfound_detail_html(
+            large_datadome,
+            source_url="https://wellfound.com/jobs/4688482-ai",
+            fallback_card={"source_job_id": "4688482", "title": "AI Engineer"},
+        )
+    with pytest.raises(SourceBlockedError):
+        parse_recruit_hk_detail_html(
+            large_datadome,
+            source_url="https://www.recruit.com.hk/job-detail/co/ai/L123",
+            fallback_card={"source_job_id": "L123", "title": "AI Engineer"},
+        )
+
+    # Off-job redirect (e.g. /jobs/4688482 -> /login or /404) must fail before HTML fallback
+    with pytest.raises(ValueError, match="redirected away"):
+        parse_wellfound_detail_html(
+            "<html><body><h1>Log in to Wellfound</h1></body></html>",
+            source_url="https://wellfound.com/login",
+            fallback_card={
+                "source_job_id": "4688482",
+                "source_url": "https://wellfound.com/jobs/4688482-ai",
+                "title": "AI Engineer",
+            },
+        )
+    with pytest.raises(ValueError, match="redirected away"):
+        parse_recruit_hk_detail_html(
+            "<html><body><h1>Error</h1></body></html>",
+            source_url="https://www.recruit.com.hk/error.aspx",
+            fallback_card={
+                "source_job_id": "L123",
+                "source_url": "https://www.recruit.com.hk/job-detail/co/ai/L123",
+                "title": "AI Engineer",
+            },
+        )
+
+    # Soft-404 <main> must not be harvested as a valid job description
+    soft_404_wf = (
+        "<html><body><main><h1>404 - Page Not Found</h1>"
+        "<p>This job is no longer available. Browse other startup roles in Hong Kong today.</p>"
+        "</main></body></html>"
+    )
+    with pytest.raises(ValueError, match="unavailable or expired"):
+        parse_wellfound_detail_html(
+            soft_404_wf,
+            source_url="https://wellfound.com/jobs/4688482-ai",
+            fallback_card={"source_job_id": "4688482", "title": "AI Engineer"},
+        )
+
+    soft_404_recruit = (
+        "<html><body><main><h2>This job advertisement has expired</h2>"
+        "<p>Sorry, this job advertisement has expired or been removed by the employer.</p>"
+        "</main></body></html>"
+    )
+    with pytest.raises(ValueError, match="unavailable or expired"):
+        parse_recruit_hk_detail_html(
+            soft_404_recruit,
+            source_url="https://www.recruit.com.hk/job-detail/co/ai/L123",
+            fallback_card={"source_job_id": "L123", "title": "AI Engineer"},
+        )
+
+    # Empty JSON-LD description with no fallback description must raise ValueError
+    empty_ld = '<script type="application/ld+json">{"@type":"JobPosting","title":"AI","description":""}</script>'
+    with pytest.raises(ValueError, match="empty description"):
+        parse_wellfound_detail_html(
+            empty_ld,
+            source_url="https://wellfound.com/jobs/4688482-ai",
+            fallback_card={"source_job_id": "4688482", "title": "AI"},
+        )
+    with pytest.raises(ValueError, match="empty description"):
+        parse_recruit_hk_detail_html(
+            empty_ld,
+            source_url="https://www.recruit.com.hk/job-detail/co/ai/L123",
+            fallback_card={"source_job_id": "L123", "title": "AI"},
+        )
+
+
+async def test_indeed_and_glassdoor_empty_description_blocked_rows_pagination_and_url_fallback() -> None:
+    indeed = IndeedHKConnector()
+    glassdoor = GlassdoorHKConnector()
+
+    # Empty description sets has_full_detail=False and refuses feed hydration; missing job_url uses base_job_url
+    empty_desc_rows = [
+        {"id": "in-no-desc-1", "title": "Backend Engineer", "company": "Co A", "description": math.nan},
+    ]
+    indeed_cards = indeed.parse_jobspy_rows(empty_desc_rows)
+    assert len(indeed_cards) == 1
+    assert indeed_cards[0].source_url == "https://hk.indeed.com/viewjob?jk=no-desc-1"
+    assert indeed_cards[0].has_full_detail is False
+    assert indeed.hydrate_detail_from_listing(indeed_cards[0].to_listing_payload()) is None
+
+    gd_cards = glassdoor.parse_jobspy_rows(
+        [{"id": "gd-999", "title": "Quant", "company": "Fund B", "description": ""}]
+    )
+    assert gd_cards[0].source_url == "https://www.glassdoor.com.hk/job-listing/j?jl=999"
+    assert gd_cards[0].has_full_detail is False
+    assert glassdoor.hydrate_detail_from_listing(gd_cards[0].to_listing_payload()) is None
+
+    # Blocked challenge text in JobSpy row or payload raises SourceBlockedError
+    with pytest.raises(SourceBlockedError):
+        indeed.parse_jobspy_rows(
+            [{"id": "in-1", "title": "Just a moment...", "description": "Verify you are human"}]
+        )
+    with pytest.raises(SourceBlockedError):
+        glassdoor.hydrate_detail_from_listing(
+            {"source_job_id": "gd-1", "title": "Role", "description": "Attention Required! | Cloudflare"}
+        )
+
+    # Indeed pagination has_more=True on full page (25 rows), False on empty, RuntimeError masks proxy secrets
+    full_page = [
+        {
+            "id": f"in-{idx}",
+            "title": f"Engineer {idx}",
+            "company": "HK Tech",
+            "job_url": f"https://hk.indeed.com/viewjob?jk={idx}",
+            "description": "Build distributed systems.",
+        }
+        for idx in range(25)
+    ]
+    full_indeed = IndeedHKConnector(scrape_fn=lambda **_kw: full_page)
+    async with _mock_client(lambda _r: httpx.Response(200)) as client:
+        page1 = await full_indeed.fetch_listing_page(client, {"native_id": "all_hk"}, page=1)
+        assert len(page1.cards) == 25
+        assert page1.has_more is True
+        assert page1.next_page == 2
+
+    blocked_indeed = IndeedHKConnector(
+        scrape_fn=lambda **_kw: (_ for _ in ()).throw(RuntimeError("HTTP 429 rate limited"))
+    )
+    secret_fail_indeed = IndeedHKConnector(
+        scrape_fn=lambda **_kw: (_ for _ in ()).throw(
+            RuntimeError("Connection failed via http://user:secretpass@proxy.internal:8080")
+        )
+    )
+    unusable_indeed = IndeedHKConnector(scrape_fn=lambda **_kw: [{"title": None}])
+    async with _mock_client(lambda _r: httpx.Response(200)) as client:
+        with pytest.raises(SourceBlockedError):
+            await blocked_indeed.fetch_listing_page(client, {"native_id": "all_hk"}, page=1)
+        with pytest.raises(RuntimeError) as secret_exc:
+            await secret_fail_indeed.fetch_listing_page(client, {"native_id": "all_hk"}, page=1)
+        assert "secretpass" not in str(secret_exc.value)
+        with pytest.raises(ValueError, match="no usable postings"):
+            await unusable_indeed.fetch_listing_page(client, {"native_id": "all_hk"}, page=1)
+
+
+@pytest.mark.asyncio
+async def test_jobspy_normalizes_requests_transport_errors_and_redacts_proxy_credentials():
+    import requests
+    from app.sources.connectors.boards.indeed_hk import IndeedHKConnector
+
+    for raw_exc, expected_cls in (
+        (
+            requests.exceptions.ReadTimeout("timed out via http://user:secret@10.0.0.1:8080"),
+            httpx.ReadTimeout,
+        ),
+        (
+            requests.exceptions.ProxyError("proxy http://user:secret@10.0.0.1:8080 refused"),
+            httpx.ProxyError,
+        ),
+        (
+            requests.exceptions.ConnectionError("reset by http://user:secret@10.0.0.1:8080"),
+            httpx.ConnectError,
+        ),
+    ):
+
+        def failing_scrape(**_kwargs: Any) -> list[dict[str, Any]]:
+            raise raw_exc
+
+        connector = IndeedHKConnector(scrape_fn=failing_scrape)
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(expected_cls) as exc_info:
+                await connector.fetch_listing_page(client, {"native_id": "it_tech"}, page=1)
+        assert "secret" not in str(exc_info.value)
+        assert "10.0.0.1" not in str(exc_info.value)

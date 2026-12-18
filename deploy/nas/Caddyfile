@@ -15,7 +15,7 @@
 :8080 {
 	encode zstd gzip
 
-	# Enforce header ordering before Basic Auth so 401 responses also strip Server: Caddy
+	# Apply security headers & strip Server header on normal responses
 	route {
 		header {
 			X-Content-Type-Options "nosniff"
@@ -23,6 +23,7 @@
 			Referrer-Policy "strict-origin-when-cross-origin"
 			X-Robots-Tag "noindex, nofollow"
 			-Server
+			defer
 		}
 
 		# Protect 100% of public gateway routes with Basic Auth
@@ -58,5 +59,21 @@
 				file_server
 			}
 		}
+	}
+
+	# Error responses (including 401 from basic_auth) bypass the primary route response writer;
+	# enforce security headers, strip Server: Caddy, and preserve WWW-Authenticate on 401.
+	handle_errors {
+		header {
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+			Referrer-Policy "strict-origin-when-cross-origin"
+			X-Robots-Tag "noindex, nofollow"
+			-Server
+			defer
+		}
+		@401 expression {err.status_code} == 401
+		header @401 ?WWW-Authenticate `Basic realm="restricted"`
+		respond "{err.status_code} {err.status_text}" {err.status_code}
 	}
 }

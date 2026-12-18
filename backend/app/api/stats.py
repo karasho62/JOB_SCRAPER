@@ -3,7 +3,7 @@
 from typing import Annotated, Any, Dict
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import and_, func, select, true
+from sqlalchemy import and_, exists, func, select, true
 from sqlalchemy.orm import Session, aliased
 
 from app.database import get_db
@@ -129,35 +129,44 @@ def get_skill_stats(
         )
         .cte("dashboard_skills")
     )
-    # Reuse the governed population for coverage and ranking. Keep category and
-    # limit out of this relation: coverage describes the entire enriched corpus.
-    governed = (
-        select(Job.id.label("job_id"), CurrentJobSkillAssignment.skill_code.label("code"))
+    # Avoid materializing a full per-assignment CTE: group assignments directly by
+    # skill_code (unique per Job via PK) and compute cross-skill coverage with a
+    # decorrelated EXISTS semi-join against active governed skill codes.
+    counts = (
+        select(
+            CurrentJobSkillAssignment.skill_code.label("code"),
+            func.count().label("count"),
+        )
         .select_from(CurrentJobSkillAssignment)
         .join(Job, Job.id == CurrentJobSkillAssignment.job_id)
-        .join(metadata, metadata.c.code == CurrentJobSkillAssignment.skill_code)
         .where(_dashboard_job_population_predicate(), Job.ai_enriched_at.isnot(None))
-        .cte("governed_skills")
+        .group_by(CurrentJobSkillAssignment.skill_code)
+        .subquery("skill_counts")
     )
-    counts = select(
-        governed.c.code,
-        # Assignment PK and unique metadata joins preserve one Job/Skill row.
-        # Coverage below still deduplicates Jobs across different Skills.
-        func.count(governed.c.job_id).label("count"),
-    ).group_by(governed.c.code).subquery("skill_counts")
     ranked = select(metadata, counts.c.count).join(counts, counts.c.code == metadata.c.code)
     if category:
         ranked = ranked.where(metadata.c.category == category)
     ranked = ranked.order_by(
         counts.c.count.desc(), metadata.c.code.asc(),
     ).limit(limit).subquery("ranked_skills")
+    has_governed_skill = exists(
+        select(1)
+        .select_from(CurrentJobSkillAssignment)
+        .where(
+            CurrentJobSkillAssignment.job_id == Job.id,
+            CurrentJobSkillAssignment.skill_code.in_(select(metadata.c.code)),
+        )
+    )
     totals = select(
         select(func.count(Job.id)).where(
             _dashboard_job_population_predicate(),
             Job.ai_enriched_at.isnot(None),
         ).scalar_subquery().label("processed_total"),
-        select(func.count(func.distinct(governed.c.job_id)))
-        .scalar_subquery().label("matched_job_total"),
+        select(func.count(Job.id)).where(
+            _dashboard_job_population_predicate(),
+            Job.ai_enriched_at.isnot(None),
+            has_governed_skill,
+        ).scalar_subquery().label("matched_job_total"),
     ).subquery("skill_totals")
     # One statement gives all metrics the same PostgreSQL snapshot. The outer
     # join retains the totals even when the requested ranking has no rows.

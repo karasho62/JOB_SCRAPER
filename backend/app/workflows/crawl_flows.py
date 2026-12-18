@@ -184,6 +184,7 @@ def sync_meilisearch_task(
 ) -> dict[str, Any]:
     """Sync persisted job IDs to Meilisearch in a single batched upsert (ADR-0016)."""
     synced_ids: list[str] = []
+    reported_synced_count = 0
     if not job_ids:
         return {"synced_count": 0, "job_ids": synced_ids}
 
@@ -212,15 +213,21 @@ def sync_meilisearch_task(
                 indexed_count = int(sync_result or 0)
                 deleted_count = 0
             if isinstance(sync_result, Mapping) and "synced_ids" in sync_result:
-                synced_ids.extend(sync_result["synced_ids"])
+                batch_ids = list(sync_result["synced_ids"])
+                synced_ids.extend(batch_ids)
+                reported_synced_count += len(batch_ids)
             elif indexed_count + deleted_count == len(parsed_uuids):
                 synced_ids.extend(str(uid) for uid in parsed_uuids)
+                reported_synced_count += len(parsed_uuids)
+            else:
+                reported_synced_count += max(0, indexed_count + deleted_count)
         for text_id in fallback_strings:
             if sync_job_id_best_effort(db, text_id):
                 synced_ids.append(text_id)
+                reported_synced_count += 1
     finally:
         db.close()
-    return {"synced_count": len(synced_ids), "job_ids": synced_ids}
+    return {"synced_count": reported_synced_count, "job_ids": synced_ids}
 
 
 def _pause_for_manual_action(reason: str, timeout: int = 86_400) -> bool:
@@ -297,6 +304,48 @@ def _acknowledge_if_cancelling(
         reason=reason,
         emitted_by=emitted_by,
     )
+
+
+def _record_crawl_failure(
+    session_factory: Any,
+    *,
+    job_uuid: UUID,
+    crawl_phase: str,
+    dispatch_plan_id: Any,
+    payload: dict[str, Any],
+    error_message: str,
+    emitted_by: str,
+    metrics: dict[str, Any] | None = None,
+    repository: CrawlJobRepository | None = None,
+) -> None:
+    repo = repository or CrawlJobRepository()
+    now = utc_now()
+    fail_db = session_factory()
+    try:
+        if crawl_phase == "detail":
+            CrawlJobCancellationService(
+                session_factory=session_factory,
+                crawl_job_repository=repo,
+            ).release_running_detail_rows(
+                fail_db,
+                crawl_job_id=job_uuid,
+                dispatch_plan_id=dispatch_plan_id,
+                timestamp=now,
+                outcome="failed_retryable",
+            )
+        repo.record_runtime_event(
+            fail_db,
+            crawl_job_id=job_uuid,
+            status="failed",
+            event_type="crawl.failed",
+            payload=payload,
+            emitted_by=emitted_by,
+            completed_at=now,
+            error_message=error_message,
+            metrics=metrics,
+        )
+    finally:
+        fail_db.close()
 
 
 def _resolve_source_browser_defaults(
@@ -1133,6 +1182,45 @@ def _run_generic_source_dispatch_flow(
                 }
 
             metrics = _build_generic_source_metrics(result_dict)
+            if result_status == "failed" or post_status == "failed":
+                error_text = str(
+                    result_dict.get("error")
+                    or post_error
+                    or f"{source_site} crawl failed"
+                )
+                _record_crawl_failure(
+                    session_factory,
+                    job_uuid=job_uuid,
+                    crawl_phase=crawl_phase,
+                    dispatch_plan_id=getattr(
+                        getattr(authority, "dispatch_plan", None),
+                        "plan_id",
+                        None,
+                    ),
+                    payload={
+                        "crawl_job_id": str(job_uuid),
+                        "source_site": source_site,
+                        "crawl_phase": crawl_phase,
+                        "crawl_mode": crawl_mode,
+                        "dispatch_plan_id": resolved_plan_id,
+                        "status": "failed",
+                        "error": error_text,
+                        **metrics,
+                    },
+                    error_message=error_text,
+                    emitted_by=emitter,
+                    metrics=metrics,
+                    repository=repository,
+                )
+                return {
+                    "status": "failed",
+                    "crawl_job_id": str(job_uuid),
+                    "dispatch_plan_id": resolved_plan_id,
+                    "source_site": source_site,
+                    "crawl_phase": crawl_phase,
+                    "task_result": result_dict,
+                }
+
             complete_db = session_factory()
             try:
                 repository.record_runtime_event(
@@ -1479,9 +1567,35 @@ def _run_browser_dispatch(
                 if ingested_job_ids
                 else {"synced_count": 0, "job_ids": []}
             )
+            returncode = task_result.get("returncode", 0)
+            if post_status != "failed" and returncode != 0:
+                fail_reason = (
+                    f"{source_site} {crawl_phase} worker exited with non-zero status ({returncode})."
+                )
+                _record_crawl_failure(
+                    resolved_factory,
+                    job_uuid=job_uuid,
+                    crawl_phase=crawl_phase,
+                    dispatch_plan_id=getattr(
+                        getattr(authority, "dispatch_plan", None),
+                        "plan_id",
+                        None,
+                    ),
+                    payload={
+                        "crawl_job_id": str(job_uuid),
+                        "source_site": source_site,
+                        "crawl_phase": crawl_phase,
+                        "dispatch_plan_id": resolved_plan_id,
+                        "status": "failed",
+                        "returncode": returncode,
+                        "error": fail_reason,
+                    },
+                    error_message=fail_reason,
+                    emitted_by="prefect-control-plane",
+                )
             final_status = (
                 "failed"
-                if post_status == "failed" or task_result.get("returncode", 0) != 0
+                if post_status == "failed" or returncode != 0
                 else "completed"
             )
             return {

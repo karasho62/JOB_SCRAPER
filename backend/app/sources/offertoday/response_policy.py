@@ -119,7 +119,7 @@ def classify_offertoday_response(
             stop_batch=True,
         )
 
-    if http_status == 429 or (http_status or 0) >= 500:
+    if http_status in {408, 429} or (http_status or 0) >= 500:
         return _result(
             OfferTodayResponseKind.TRANSIENT_TRANSPORT,
             payload=payload,
@@ -129,6 +129,39 @@ def classify_offertoday_response(
             retryable=True,
             stop_batch=False,
         )
+
+    code: int | None = None
+    message: str | None = None
+    raw_data: Any = None
+    data: dict[str, Any] | None = None
+    if isinstance(payload, Mapping):
+        raw_code = payload.get("code")
+        code = raw_code if type(raw_code) is int else None
+        message = str(payload.get("msg") or payload.get("message") or "").strip() or None
+        raw_data = payload.get("data")
+        data = deepcopy(dict(raw_data)) if isinstance(raw_data, Mapping) else None
+
+        if code == 1002:
+            return _result(
+                OfferTodayResponseKind.AUTH_EXPIRED,
+                payload=payload,
+                code=code,
+                message=message,
+                data=data,
+                retryable=False,
+                stop_batch=True,
+            )
+
+        if code == -1000035:
+            return _result(
+                OfferTodayResponseKind.IP_BLOCKED,
+                payload=payload,
+                code=code,
+                message=message,
+                data=data,
+                retryable=False,
+                stop_batch=True,
+            )
 
     if (
         isinstance(transport_error, OfferTodayTransportError)
@@ -148,9 +181,9 @@ def classify_offertoday_response(
         return _result(
             OfferTodayResponseKind.INVALID_PAYLOAD,
             payload=payload,
-            code=None,
+            code=code,
             message=str(transport_error or f"HTTP {http_status}"),
-            data=None,
+            data=data,
             retryable=operation == "listing",
             stop_batch=False,
         )
@@ -175,34 +208,6 @@ def classify_offertoday_response(
             data=None,
             retryable=operation == "listing",
             stop_batch=False,
-        )
-
-    raw_code = payload.get("code")
-    code = raw_code if type(raw_code) is int else None
-    message = str(payload.get("msg") or payload.get("message") or "").strip() or None
-    raw_data = payload.get("data")
-    data = deepcopy(dict(raw_data)) if isinstance(raw_data, Mapping) else None
-
-    if code == 1002:
-        return _result(
-            OfferTodayResponseKind.AUTH_EXPIRED,
-            payload=payload,
-            code=code,
-            message=message,
-            data=data,
-            retryable=False,
-            stop_batch=True,
-        )
-
-    if code == -1000035:
-        return _result(
-            OfferTodayResponseKind.IP_BLOCKED,
-            payload=payload,
-            code=code,
-            message=message,
-            data=data,
-            retryable=False,
-            stop_batch=True,
         )
 
     if code == 2520 and operation == "detail":

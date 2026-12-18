@@ -7,6 +7,7 @@ import html as html_lib
 import json
 import re
 from typing import Any, TYPE_CHECKING
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 import httpx
@@ -56,9 +57,18 @@ _LOB_LABEL_BY_CODE: dict[str, str] = {
 _EMP_TYPE_MAP: dict[str, str] = {
     "contracting": "Contract",
     "contract": "Contract",
+    "contractor": "Contract",
     "perm": "Permanent",
     "permanent": "Permanent",
+    "temp": "Temporary",
     "temporary": "Temporary",
+    "full_time": "Full-time",
+    "full-time": "Full-time",
+    "part_time": "Part-time",
+    "part-time": "Part-time",
+    "intern": "Internship",
+    "internship": "Internship",
+    "freelance": "Freelance",
 }
 
 
@@ -142,18 +152,72 @@ def _normalize_employment_type(raw: str | None) -> str | None:
     return _EMP_TYPE_MAP.get(text.lower(), text)
 
 
+def _positive_salary_token(raw: Any) -> str | None:
+    text = clean_text(raw)
+    if not text:
+        return None
+    try:
+        if float(text.replace(",", "")) <= 0:
+            return None
+    except ValueError:
+        pass
+    return text
+
+
 def _format_rh_salary(job: Mapping[str, Any]) -> str | None:
-    min_raw = clean_text(job.get("payrate_min"))
-    max_raw = clean_text(job.get("payrate_max"))
-    currency = clean_text(job.get("salary_currency")) or "HKD"
+    min_raw = _positive_salary_token(job.get("payrate_min"))
+    max_raw = _positive_salary_token(job.get("payrate_max"))
+    currency = clean_text(job.get("salary_currency")) or ""
     period = clean_text(job.get("payrate_period")) or ""
     if not min_raw and not max_raw:
         return None
+    currency_suffix = f" {currency}" if currency else ""
     period_suffix = f" / {period}" if period else ""
     if min_raw and max_raw:
-        return clean_text(f"{min_raw} - {max_raw} {currency}{period_suffix}")
+        return clean_text(f"{min_raw} - {max_raw}{currency_suffix}{period_suffix}")
     single = min_raw or max_raw
-    return clean_text(f"{single} {currency}{period_suffix}")
+    return clean_text(f"{single}{currency_suffix}{period_suffix}")
+
+
+def _rh_observed_page(pag: Any, soup: BeautifulSoup) -> int | None:
+    if pag is not None:
+        for attr in ("current-page", "active-page", "page"):
+            raw = clean_text(pag.get(attr))
+            if raw and raw.isdigit():
+                return int(raw)
+        for selector in ("[aria-current='page']", ".active", ".is-active"):
+            node = pag.select_one(selector)
+            if node is None:
+                continue
+            text = clean_text(node.get_text(" ", strip=True))
+            if text and text.isdigit():
+                return int(text)
+    node = soup.select_one("[aria-current='page']")
+    if node is not None:
+        text = clean_text(node.get_text(" ", strip=True))
+        if text and text.isdigit():
+            return int(text)
+    return None
+
+
+def _rh_has_next_slot(pag: Any, *, page: int) -> bool:
+    if pag is None:
+        return False
+    next_link = pag.select_one('a[slot="next"]')
+    if next_link is None:
+        return False
+    if next_link.has_attr("disabled") or str(next_link.get("aria-disabled") or "").strip().lower() == "true":
+        return False
+    if "disabled" in " ".join(next_link.get("class") or []).lower():
+        return False
+    href = str(next_link.get("href") or "").strip()
+    if not href or href.startswith("#"):
+        return False
+    parsed = urlsplit(href)
+    page_vals = parse_qs(parsed.query).get("pagenumber", [])
+    if page_vals and str(page_vals[0]).strip().isdigit() and int(str(page_vals[0]).strip()) <= page:
+        return False
+    return True
 
 
 def _derive_job_ref(job_id: str | None) -> str | None:
@@ -292,24 +356,24 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
             )
 
         pag = soup.select_one("#jobpagination rhcl-pagination, rhcl-pagination")
+        observed_page = _rh_observed_page(pag, soup)
         total_count: int | None = None
         has_more = False
         if pag is not None:
             raw_total = clean_text(pag.get("total-items"))
             if raw_total and raw_total.isdigit():
                 total_count = int(raw_total)
-            has_next_slot = pag.select_one('a[slot="next"]') is not None
-            has_more = has_next_slot or (
-                total_count is not None
-                and len(cards) > 0
-                and (page * PAGE_SIZE_HINT) < total_count
-            )
+            if len(cards) > 0 and (observed_page is None or observed_page >= page):
+                has_more = _rh_has_next_slot(pag, page=page) or (
+                    total_count is not None and (page * PAGE_SIZE_HINT) < total_count
+                )
 
         return ListingPageResult(
             cards=cards,
             has_more=has_more,
             next_page=(page + 1) if has_more else None,
             total_count=total_count,
+            observed_page=observed_page,
         )
 
     def parse_detail_html(
@@ -325,6 +389,8 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
         aem_job = _extract_aem_job_details(raw_html)
         if aem_job is not None:
             unique_num = clean_text(aem_job.get("unique_job_number"))
+            if fallback_id and unique_num and unique_num.casefold() != fallback_id.casefold():
+                raise ValueError("Robert Half detail redirected to a different job ID")
             source_job_id = (
                 fallback_id
                 or unique_num
@@ -409,7 +475,7 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
         soup = BeautifulSoup(raw_html, "html.parser")
         jld_detail: JobDetailData | None = None
         posting = select_detail_posting(
-            soup, card=card, source_url=source_url,
+            soup, card=card, source_url=source_url, url_pattern=_JOB_ID_FROM_URL_RE,
         )
         if posting:
             jld_detail = parse_json_ld_to_detail(
@@ -430,11 +496,22 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
         )
 
         joblisting = soup.select_one("#joblisting")
-        description = (jld_detail.description if jld_detail else None)
-        if not description and joblisting is not None:
-            description = html_to_text(html_lib.unescape(joblisting.get_text("\n")))
-        if not description:
-            description = extract_main_description(soup) or clean_text(card.get("description"))
+        dom_description = (
+            html_to_text(html_lib.unescape(joblisting.get_text("\n")))
+            if joblisting is not None
+            else None
+        ) or extract_main_description(soup)
+        has_structured_detail = bool(jld_detail and jld_detail.description) or bool(dom_description)
+        description = (
+            (jld_detail.description if jld_detail else None)
+            or dom_description
+            or clean_text(card.get("description"))
+        )
+        self.validate_agency_detail_document(
+            soup=soup,
+            has_structured_detail=has_structured_detail,
+            description=description,
+        )
 
         url_id_match = _JOB_ID_FROM_URL_RE.search(source_url)
         source_job_id = (
@@ -509,13 +586,15 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
                     http_status=403,
                 ) from exc
             raise
-        return await run_worker_io(
+        result = await run_worker_io(
             self.parse_listing_html,
             html,
             classification_native_id=native_id,
             classification_label=label,
             page=page,
         )
+        result.require_page(self.source_site, page)
+        return result
 
     async def fetch_job_detail(
         self,

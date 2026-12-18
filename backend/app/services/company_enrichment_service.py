@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import case, func, or_
@@ -27,6 +30,7 @@ from app.data.company_industries import (
 from app.database import SessionLocal, runtime_table_names
 from app.models import CanonicalEmployer, Company, CompanyIndustry, Job
 from app.services.canonical_employer_service import (
+    map_source_industry_label_to_code,
     resolve_or_create_canonical_employer,
 )
 from app.utils.async_work import run_sync_step
@@ -94,11 +98,22 @@ def _table_exists(db: Session, table_name: str) -> bool:
     return table_name in runtime_table_names(db)
 
 
+@asynccontextmanager
+async def _optional_async_lock(lock: asyncio.Semaphore | None):
+    if lock is None:
+        yield
+    else:
+        async with lock:
+            yield
+
+
 class CompanyEnrichmentService:
     """Enrich global ``CanonicalEmployer`` profiles once across linked Source companies."""
 
     def __init__(self, llm=None):
-        self.llm = llm or get_llm_client("companies")
+        # Resolve dynamically per call/run when no explicit test client is injected
+        # so cross-process AppRuntimeSettings updates take effect without restarts.
+        self.llm = llm
 
     async def enrich_company_description(
         self,
@@ -203,6 +218,33 @@ class CompanyEnrichmentService:
             existing = db.get(CompanyIndustry, code)
         return code if existing is not None else None
 
+    @staticmethod
+    def _refine_l1_industry_code(
+        code: str,
+        company,
+        description: str,
+        *,
+        employer_kind: str,
+    ) -> str:
+        """Specialize broad L1 technology_software outputs into supported L2 sub-facets."""
+        if code != "technology_software":
+            return code
+        allowed_children = {
+            child.code
+            for child in COMPANY_INDUSTRY_CHILDREN_BY_PARENT.get("technology_software", ())
+        }
+        for hint in (
+            getattr(company, "industry", None),
+            description,
+            getattr(company, "name", None),
+        ):
+            candidate = map_source_industry_label_to_code(
+                hint, employer_kind=employer_kind
+            )
+            if candidate in allowed_children:
+                return candidate
+        return code
+
     def _stage_description(
         self,
         company,
@@ -259,9 +301,13 @@ class CompanyEnrichmentService:
                         and profile.primary_industry_code
                         and is_valid_industry_code(profile.primary_industry_code)
                     ):
-                        seeded_code = self._ensure_seeded_industry(
-                            db, profile.primary_industry_code
+                        refined_code = self._refine_l1_industry_code(
+                            profile.primary_industry_code,
+                            company,
+                            description,
+                            employer_kind=employer.employer_kind or profile.employer_kind,
                         )
+                        seeded_code = self._ensure_seeded_industry(db, refined_code)
                         if seeded_code is not None:
                             employer.primary_industry_code = seeded_code
 
@@ -357,29 +403,74 @@ class CompanyEnrichmentService:
         *,
         meilisearch_sync_buffer=None,
         canonical_employer_id: UUID | None = None,
+        db_semaphore: asyncio.Semaphore | None = None,
+        llm_client: Any = None,
     ) -> dict:
-        """Generate employer enrichment using an isolated DB session."""
-        db = SessionLocal()
-        try:
-            company = await run_sync_step(self._load_company, db, company_id)
-            if canonical_employer_id is not None and company.canonical_employer_id != canonical_employer_id:
-                raise NoResultFound("Source Company no longer belongs to the scheduled employer")
-            if meilisearch_sync_buffer is not None:
-                return await self.enrich_company_description(
-                    company,
-                    db,
-                    force=force,
-                    web_search_enabled=web_search_enabled,
-                    meilisearch_sync_buffer=meilisearch_sync_buffer,
+        """Generate employer enrichment with split short-lived DB sessions."""
+        from app.services.enrichment_run_service import _run_sync_with_db_retry
+
+        def _prepare_phase():
+            db = SessionLocal()
+            try:
+                company = self._load_company(db, company_id)
+                if (
+                    canonical_employer_id is not None
+                    and company.canonical_employer_id != canonical_employer_id
+                ):
+                    raise NoResultFound(
+                        "Source Company no longer belongs to the scheduled employer"
+                    )
+                (prepared,) = self._prepare_profiles(
+                    [company], db, force, web_search_enabled
                 )
-            return await self.enrich_company_description(
-                company,
-                db,
-                force=force,
-                web_search_enabled=web_search_enabled,
+                return prepared
+            finally:
+                db.close()
+
+        def _publish_phase(prepared, generated):
+            db = SessionLocal()
+            try:
+                company = self._load_company(db, company_id)
+                if (
+                    canonical_employer_id is not None
+                    and company.canonical_employer_id != canonical_employer_id
+                ):
+                    raise NoResultFound(
+                        "Source Company no longer belongs to the scheduled employer"
+                    )
+                if meilisearch_sync_buffer is not None:
+                    return self._publish_description(
+                        company,
+                        db,
+                        prepared,
+                        generated,
+                        meilisearch_sync_buffer=meilisearch_sync_buffer,
+                    )
+                return self._publish_description(company, db, prepared, generated)
+            finally:
+                db.close()
+
+        async with _optional_async_lock(db_semaphore):
+            prepared = await _run_sync_with_db_retry(_prepare_phase)
+
+        if prepared.prompt is None and not prepared.needs_mirror:
+            return {
+                "company_id": str(prepared.company_id),
+                "ai_description": prepared.description,
+            }
+
+        generated = (
+            await self._generate_from_prompt(
+                prepared.prompt,
+                web_search_enabled,
+                client=llm_client,
             )
-        finally:
-            await run_sync_step(db.close)
+            if prepared.prompt is not None
+            else None
+        )
+
+        async with _optional_async_lock(db_semaphore):
+            return await _run_sync_with_db_retry(_publish_phase, prepared, generated)
 
     async def enrich_company_descriptions(
         self,
@@ -497,33 +588,48 @@ class CompanyEnrichmentService:
         generated = await self._generate_from_prompt(prompt, web_search_enabled)
         return generated.profile.ai_description
 
-    async def _generate_from_prompt(self, prompt: str, web_search_enabled: bool) -> _GeneratedEmployerProfile:
+    async def _generate_from_prompt(
+        self,
+        prompt: str,
+        web_search_enabled: bool,
+        *,
+        client: Any = None,
+    ) -> _GeneratedEmployerProfile:
         """Generate structured CanonicalEmployer profile with legacy generate() fallback."""
-        if isinstance(self.llm, GatewayLLMClient):
+        active_client = (
+            client
+            if client is not None
+            else (
+                self.llm
+                if self.llm is not None
+                else await run_sync_step(get_llm_client, "companies")
+            )
+        )
+        if isinstance(active_client, GatewayLLMClient):
             profile = await run_structured_output(
                 CanonicalEmployerProfileOutput,
                 prompt,
-                client=self.llm,
+                client=active_client,
                 max_retries=2,
                 web_search=web_search_enabled,
                 temperature=0.0,
             )
             return _GeneratedEmployerProfile(profile=profile, structured=True)
 
-        if isinstance(self.llm, MockClient) or callable(
-            getattr(self.llm, "generate_json", None)
+        if isinstance(active_client, MockClient) or callable(
+            getattr(active_client, "generate_json", None)
         ):
             profile = await run_structured_output(
                 CanonicalEmployerProfileOutput,
                 prompt,
-                client=self.llm,
+                client=active_client,
                 max_retries=0,
                 web_search=web_search_enabled,
             )
             return _GeneratedEmployerProfile(profile=profile, structured=True)
 
         # Graceful fallback for legacy test mocks implementing only llm.generate(...)
-        raw_text = await self.llm.generate(prompt, web_search=web_search_enabled)
+        raw_text = await active_client.generate(prompt, web_search=web_search_enabled)
         stripped = str(raw_text or "").strip()
         if stripped.startswith("{") and stripped.endswith("}"):
             try:
@@ -600,12 +706,13 @@ class CompanyEnrichmentService:
             "Do not describe your search process or say that you are checking sources. Do not invent facts.\n"
             '- "employer_kind": "agency" if this organization is a recruitment/staffing/headhunting agency '
             'hiring on behalf of third-party clients, otherwise "direct".\n'
-            '- "primary_industry_code": the single best matching Level-2 (or Level-1) code from the '
-            "Company Industry Taxonomy below, or null if truly indeterminate.\n"
+            '- "primary_industry_code": the single best matching Level-2 sub-sector code from the '
+            "Company Industry Taxonomy below (avoid Level-1 parent codes like technology_software "
+            "whenever a Level-2 sub-sector applies, or null if truly indeterminate).\n"
             '- "confidence": float between 0.0 and 1.0.\n\n'
             f"{search_guidance}"
             "If search results are sparse, stay conservative and only state what is supported.\n\n"
-            "Allowed Company Industry Taxonomy codes (prefer Level-2 codes when supported):\n"
+            "Allowed Company Industry Taxonomy codes (always choose a specific Level-2 code when supported):\n"
             f"{_INDUSTRY_TAXONOMY_PROMPT_BLOCK}\n"
         )
 
@@ -762,8 +869,9 @@ class CompanyEnrichmentService:
             "Do not describe your search process or say that you are checking sources. Do not invent facts.\n"
             '- "employer_kind": "agency" if this organization is a recruitment/staffing/headhunting agency '
             'hiring on behalf of third-party clients, otherwise "direct".\n'
-            '- "primary_industry_code": the single best matching Level-2 (or Level-1) code from the '
-            "Company Industry Taxonomy below, or null if truly indeterminate.\n"
+            '- "primary_industry_code": the single best matching Level-2 sub-sector code from the '
+            "Company Industry Taxonomy below (avoid Level-1 parent codes like technology_software "
+            "whenever a Level-2 sub-sector applies, or null if truly indeterminate).\n"
             '- "confidence": float between 0.0 and 1.0.\n\n'
             f"{search_guidance}"
             "If search results are sparse, stay conservative and only state what is supported.\n\n"
@@ -772,6 +880,6 @@ class CompanyEnrichmentService:
             f"Source Industry Labels: {', '.join(source_industry_labels) or 'Unknown'}\n"
             f"Location(s): {', '.join(locations) or 'Unknown'}\n"
             f"Recent jobs:\n{jobs_context}\n\n"
-            "Allowed Company Industry Taxonomy codes (prefer Level-2 codes when supported):\n"
+            "Allowed Company Industry Taxonomy codes (always choose a specific Level-2 code when supported):\n"
             f"{_INDUSTRY_TAXONOMY_PROMPT_BLOCK}\n"
         )

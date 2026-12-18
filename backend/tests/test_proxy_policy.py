@@ -868,3 +868,146 @@ def test_ctgoodjobs_document_headers_follow_anti_detection_client_hint_rules(
     assert chrome_headers["sec-ch-ua"].startswith('"Google Chrome";v="135"')
 
 
+@pytest.mark.asyncio
+async def test_redact_proxy_url_and_pool_identity_edge_cases() -> None:
+    slash_pw = "http://user:pa/ss@proxy.example.com:8443/path?token=secret#frag"
+    assert redact_proxy_url(slash_pw) == "http://***@proxy.example.com:8443/path"
+
+    combo_pw = "http://user:p/a#s?s@proxy.example.com:8443/v1?email=a@b.com#frag"
+    assert redact_proxy_url(combo_pw) == "http://***@proxy.example.com:8443/v1"
+
+    multi_at_pw = "http://user:p/a@ss@proxy.example.com:8443/v1?email=a@b.com"
+    assert redact_proxy_url(multi_at_pw) == "http://***@proxy.example.com:8443/v1"
+
+    query_at_with_auth = "http://user:secret@proxy.example.com:8443?email=a@b.com"
+    assert redact_proxy_url(query_at_with_auth) == "http://***@proxy.example.com:8443"
+
+    query_at_no_auth = "http://proxy.example.com:8443?email=a@b.com"
+    assert redact_proxy_url(query_at_no_auth) == "http://proxy.example.com:8443"
+
+    def pool_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "proxy": "http://user:pa/ss@10.0.0.2:8080",
+                "identity": "https://pool.example.com/node/1?token=raw_pool_token",
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(pool_handler)) as client:
+        provider = ProxyPoolApiProvider(api_base_url="https://pool.example.com", client=client)
+        lease = await provider.acquire_lease()
+        assert lease.identity == "https://pool.example.com/node/1"
+        assert "raw_pool_token" not in (lease.identity or "")
+        assert "pa/ss" not in repr(lease)
+        assert lease.redacted_proxy_url == "http://***@10.0.0.2:8080"
+
+
+def test_settings_proxy_policy_and_capabilities_redact_embedded_url_credentials(
+    monkeypatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.api import settings as settings_api
+    from app.main import app
+    from app.services import runtime_capabilities_service
+
+    monkeypatch.setattr(
+        settings_api.app_settings,
+        "linkedin_proxy_mode",
+        "rotating_request",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        settings_api.app_settings,
+        "linkedin_proxy_url",
+        "http://li_user:pa/ss@res.example.com:9000?api_key=leak_secret",
+        raising=False,
+    )
+
+    with TestClient(app) as client:
+        resp = client.get("/api/settings/proxy-policy")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["sources"]["linkedin"]["endpoint"] == "http://***@res.example.com:9000"
+        serialized_policy = str(body)
+        assert "li_user" not in serialized_policy
+        assert "pa/ss" not in serialized_policy
+        assert "leak_secret" not in serialized_policy
+
+    from app.search import meilisearch_service
+
+    monkeypatch.setattr(
+        runtime_capabilities_service.settings,
+        "meilisearch_url",
+        "https://meili_user:meili_secret@meili.internal:7700/?token=abc",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        meilisearch_service.MeilisearchSyncService,
+        "is_available",
+        lambda self, force_check=False: True,
+    )
+    monkeypatch.setattr(
+        runtime_capabilities_service,
+        "get_prefect_runtime_status",
+        lambda: {
+            "engine": "prefect",
+            "enabled": True,
+            "available": True,
+            "running": True,
+            "status": "running",
+            "api_url": "https://prefect_user:prefect_secret@prefect.internal/api?token=xyz",
+            "ui_url": "https://ui_user:ui_secret@prefect.internal/ui#frag",
+            "work_pools": {},
+            "reason": None,
+        },
+    )
+    monkeypatch.setattr(
+        runtime_capabilities_service,
+        "_runtime_status",
+        lambda _scope: {"available": False, "is_ready": False},
+    )
+    monkeypatch.setattr(
+        runtime_capabilities_service,
+        "_source_classification_health",
+        lambda: {
+            site: {"available": True, "active_top_level_count": 0}
+            for site in runtime_capabilities_service.build_source_sites()
+        },
+    )
+
+    runtime_capabilities_service.reset_capabilities_cache()
+    try:
+        scheduler = runtime_capabilities_service.get_scheduler_runtime_status()
+        assert scheduler["api_url"] == "https://***@prefect.internal/api"
+        assert scheduler["ui_url"] == "https://***@prefect.internal/ui"
+
+        caps = runtime_capabilities_service.build_runtime_capabilities(use_cache=False)
+        assert caps["meilisearch"]["url"] == "https://***@meili.internal:7700"
+        assert caps["orchestration"]["api_url"] == "https://***@prefect.internal/api"
+        assert caps["orchestration"]["ui_url"] == "https://***@prefect.internal/ui"
+        assert caps["scheduler"]["api_url"] == "https://***@prefect.internal/api"
+        assert caps["scheduler"]["ui_url"] == "https://***@prefect.internal/ui"
+        assert caps["proxy_policy"]["sources"]["linkedin"]["endpoint"] == (
+            "http://***@res.example.com:9000"
+        )
+        raw_caps = str(caps)
+        for secret in (
+            "li_user",
+            "pa/ss",
+            "leak_secret",
+            "meili_user",
+            "meili_secret",
+            "prefect_user",
+            "prefect_secret",
+            "ui_user",
+            "ui_secret",
+        ):
+            assert secret not in raw_caps
+    finally:
+        runtime_capabilities_service.reset_capabilities_cache()
+
+
+

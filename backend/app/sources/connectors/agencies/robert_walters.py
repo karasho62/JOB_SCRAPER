@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import re
 from typing import Any, TYPE_CHECKING
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from bs4 import BeautifulSoup
 import httpx
@@ -162,14 +162,34 @@ def _extract_total_count(soup: BeautifulSoup) -> int | None:
     return None
 
 
+_ACTIVE_PAGE_RE = re.compile(r"^(?:(?:current\s+)?page\s*)?(\d+)$", re.IGNORECASE)
+
+
 def _active_pagination_page(soup: BeautifulSoup) -> int | None:
-    active_item = soup.select_one(".searchResults-pagination-item.is-active")
-    if active_item is None:
-        return None
-    active_text = clean_text(active_item.get_text(" ", strip=True))
-    if active_text and active_text.isdigit():
-        return int(active_text)
+    for selector in (
+        ".searchResults-pagination-item.is-active",
+        ".pagination .active",
+        ".pagination li.active",
+        "nav.pagination .active",
+        "[aria-current='page']",
+    ):
+        active_item = soup.select_one(selector)
+        if active_item is None:
+            continue
+        active_text = clean_text(active_item.get_text(" ", strip=True)) or ""
+        match = _ACTIVE_PAGE_RE.match(active_text)
+        if match:
+            return int(match.group(1))
     return None
+
+
+def _is_disabled_control(node: Any) -> bool:
+    if node.has_attr("disabled"):
+        return True
+    if str(node.get("aria-disabled") or "").strip().lower() == "true":
+        return True
+    classes = " ".join(node.get("class") or []).lower()
+    return "disabled" in classes
 
 
 def _has_next_page(
@@ -180,20 +200,33 @@ def _has_next_page(
     total_count: int | None,
     card_count: int,
 ) -> bool:
+    if card_count == 0:
+        return False
     if active_page is not None and active_page < page:
         return False
     for anchor in soup.select(
         'a[rel="next"], .pagination__next a, a.pagination__next, a[href*="p="]'
     ):
-        href = str(anchor.get("href") or "")
+        if _is_disabled_control(anchor):
+            continue
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith("#"):
+            continue
         match = _PAGE_PARAM_RE.search(href)
-        if match and int(match.group(1)) > page:
-            return True
-        rel = anchor.get("rel") or []
+        if match:
+            if int(match.group(1)) > page:
+                return True
+            continue
+        rel = [str(item).lower() for item in (anchor.get("rel") or [])]
         classes = " ".join(anchor.get("class") or []).lower()
-        if "next" in rel or ("next" in classes and href and not href.startswith("#")):
+        if "next" in rel or "next" in classes:
+            parsed = urlsplit(href)
+            if parsed.path.rstrip("/").casefold() == "/jobs.html" and not parsed.query:
+                continue
             return True
     for item in soup.select(".searchResults-pagination-item"):
+        if _is_disabled_control(item):
+            continue
         text = clean_text(item.get_text(" ", strip=True))
         if text and text.isdigit() and int(text) > page:
             return True
@@ -511,18 +544,25 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
             or fallback_title
         )
 
+        dom_description = extract_main_description(
+            soup,
+            selectors=(
+                ".job-description",
+                ".job-detail__description",
+                ".rw-job-detail__body",
+                "[class*='job-description']",
+            ),
+        )
+        has_structured_detail = bool(jld_detail and jld_detail.description) or bool(dom_description)
         description = (
             (jld_detail.description if jld_detail else None)
-            or extract_main_description(
-                soup,
-                selectors=(
-                    ".job-description",
-                    ".job-detail__description",
-                    ".rw-job-detail__body",
-                    "[class*='job-description']",
-                ),
-            )
+            or dom_description
             or clean_text(card.get("description"))
+        )
+        self.validate_agency_detail_document(
+            soup=soup,
+            has_structured_detail=has_structured_detail,
+            description=description,
         )
 
         # Extract key/value summary fields if present in dl/meta lists.

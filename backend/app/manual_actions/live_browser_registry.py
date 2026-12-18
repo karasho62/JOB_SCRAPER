@@ -25,6 +25,8 @@ def normalize_browser_profile_path(browser_profile_path: str) -> str:
     if not raw_value:
         return ""
     normalized = raw_value.replace("/", "\\").rstrip("\\")
+    if not normalized:
+        return ""
     return str(PureWindowsPath(normalized)).lower()
 
 
@@ -157,15 +159,20 @@ class LiveBrowserRegistry:
         debug_port: int,
         status: str = "live",
     ) -> LiveBrowserSession:
+        normalized_profile_path = normalize_browser_profile_path(browser_profile_path)
+        if not normalized_profile_path:
+            raise ValueError("browser_profile_path must not be empty")
+        validated_port = _debug_port(debug_port)
+        if validated_port == 0:
+            raise ValueError(f"debug_port must be between 1 and 65535 (got {debug_port!r})")
         with self._edit():
-            normalized_profile_path = normalize_browser_profile_path(browser_profile_path)
             existing = self._sessions.get(normalized_profile_path)
             launched_at = existing.launched_at if existing is not None else _utcnow()
             session = LiveBrowserSession(
                 browser_channel=browser_channel,
                 browser_profile_path=browser_profile_path,
                 blocked_url=blocked_url,
-                debug_port=int(debug_port),
+                debug_port=validated_port,
                 launched_at=launched_at,
                 last_seen_at=_utcnow(),
                 status=status,
@@ -236,14 +243,17 @@ def _parse_datetime(value: Any) -> datetime:
 
 
 _DEFAULT_REGISTRY: LiveBrowserRegistry | None = None
+_DEFAULT_REGISTRY_LOCK = threading.Lock()
 
 
 def get_live_browser_registry() -> LiveBrowserRegistry:
     global _DEFAULT_REGISTRY
     if _DEFAULT_REGISTRY is None:
-        from app.config import settings
+        with _DEFAULT_REGISTRY_LOCK:
+            if _DEFAULT_REGISTRY is None:
+                from app.config import settings
 
-        _DEFAULT_REGISTRY = LiveBrowserRegistry(
-            storage_path=settings.manual_action_registry_state_path,
-        )
+                _DEFAULT_REGISTRY = LiveBrowserRegistry(
+                    storage_path=settings.manual_action_registry_state_path,
+                )
     return _DEFAULT_REGISTRY

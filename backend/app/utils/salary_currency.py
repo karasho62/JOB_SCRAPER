@@ -73,6 +73,30 @@ _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "weekly",
+        re.compile(
+            r"(?:"
+            r"\bper\s+(?:week|wk)\b"
+            r"|/\s*(?:week|wk)\b"
+            r"|(?<!bi-)(?<!bi\s)(?<!semi-)(?<!semi\s)\bweekly\b"
+            r"|(?<![雙兩])[週周]薪|(?<![雙兩])每[週周]|/\s*(?<![雙兩])[週周]"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "biweekly",
+        re.compile(
+            r"(?:"
+            r"\b(?:bi-?weekly|fortnight(?:ly)?)\b"
+            r"|\bper\s+fortnight\b"
+            r"|\bevery\s+(?:2|two)\s+weeks?\b"
+            r"|(?:雙|兩)[週周]"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "daily",
         re.compile(
             r"(?:"
@@ -124,7 +148,9 @@ _IMPLICIT_MONTHLY_UPPER_BOUNDS: dict[str, int] = {
     "SGD": 30_000,
 }
 
-_VALID_PERIODS = frozenset({"monthly", "annual", "daily", "hourly"})
+_VALID_PERIODS = frozenset(
+    {"monthly", "annual", "weekly", "biweekly", "daily", "hourly"}
+)
 
 
 @dataclass(frozen=True)

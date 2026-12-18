@@ -1496,3 +1496,127 @@ def test_automation_review_blocks_linkedin_headed_detail_and_preserves_blocking_
     codes = [err.code for err in review.readiness.blocking_errors]
     assert "UNSUPPORTED_CRAWL_MODE" in codes
     assert "BACKLOG_SAFETY_CAP_EXCEEDED" in codes
+
+
+def test_generic_dispatch_flow_marks_failed_result_and_crashed_subprocess_failed(
+    monkeypatch,
+) -> None:
+    from app.source_classifications.adapters.generic import GenericSourceClassificationAdapter
+    from app.workflows import generic_source_flows
+
+    engine, factory = _create_dispatch_db()
+    try:
+        with factory() as db:
+            adapter = JobsDBSourceClassificationAdapter()
+            SourceClassificationRegistry(db).synchronize_catalog(
+                adapter.discover(), complete=True, compiler=adapter
+            )
+            indeed_adapter = GenericSourceClassificationAdapter("indeed_hk")
+            SourceClassificationRegistry(db).synchronize_catalog(
+                indeed_adapter.discover(), complete=True, compiler=indeed_adapter
+            )
+            db.commit()
+
+            # 1. Generic source returning status="failed" must NOT be recorded as completed.
+            prep_generic = DispatchPlanService(db).prepare_run(
+                OneOffRunV1(
+                    scope=AuthoredCrawlScopeV1(
+                        source_site="indeed_hk",
+                        mode="all",
+                    ),
+                    listing_settings=ListingSettingsV1(
+                        crawl_mode="headless", page_depth=1, run_page_cap=20
+                    ),
+                ),
+                prepared_by="operator@example.com",
+            )
+            res_generic = CrawlJobDispatchService(
+                prefect_orchestrator=PrefectOrchestrator(enabled=False)
+            ).dispatch_prepared_plan(
+                db,
+                plan_id=prep_generic.plan.plan_id,
+                confirmation_token=prep_generic.confirmation_token,
+                requested_by="operator@example.com",
+            )
+            generic_job_id = str(res_generic.crawl_job.id)
+            generic_plan_id = str(res_generic.dispatch_plan.plan_id)
+
+            # 2. Standalone browser subprocess crashing with returncode=137 while DB is running.
+            prep_browser = DispatchPlanService(db).prepare_run(
+                OneOffRunV1(
+                    scope=AuthoredCrawlScopeV1(
+                        source_site="jobsdb",
+                        mode="selected",
+                        classification_ids=("jobsdb:6281",),
+                    ),
+                    listing_settings=ListingSettingsV1(
+                        crawl_mode="headless", page_depth=1, run_page_cap=20
+                    ),
+                ),
+                prepared_by="operator@example.com",
+            )
+            res_browser = CrawlJobDispatchService(
+                prefect_orchestrator=PrefectOrchestrator(enabled=False)
+            ).dispatch_prepared_plan(
+                db,
+                plan_id=prep_browser.plan.plan_id,
+                confirmation_token=prep_browser.confirmation_token,
+                requested_by="operator@example.com",
+            )
+            browser_job_id = str(res_browser.crawl_job.id)
+            browser_plan_id = str(res_browser.dispatch_plan.plan_id)
+
+        async def _fake_generic_failed(**_kwargs):
+            return {"status": "failed", "error": "upstream parser failed", "jobs_failed": 2}
+
+        monkeypatch.setattr(generic_source_flows, "generic_source_crawl_flow", _fake_generic_failed)
+        generic_out = crawl_flows.crawl_dispatch_flow.fn(
+            crawl_job_id=generic_job_id,
+            dispatch_plan_id=generic_plan_id,
+            session_factory=factory,
+        )
+        assert generic_out["status"] == "failed"
+        with factory() as check_db:
+            generic_row = CrawlJobRepository().get_crawl_job_by_id(check_db, UUID(generic_job_id))
+            assert generic_row is not None
+            assert generic_row.status == "failed"
+            assert "upstream parser failed" in (generic_row.error_message or "")
+            assert [
+                e.event_type
+                for e in check_db.query(CrawlJobEvent)
+                .filter_by(crawl_job_id=UUID(generic_job_id))
+                .order_by(CrawlJobEvent.sequence_no)
+            ][-1] == "crawl.failed"
+
+        class _CrashedTask:
+            def with_options(self, **_kwargs):
+                return self
+
+            def __call__(self, *, crawl_job_id, **_kwargs):
+                with factory() as inner_db:
+                    row = CrawlJobRepository().get_crawl_job_by_id(inner_db, UUID(str(crawl_job_id)))
+                    assert row is not None
+                    row.status = "running"
+                    inner_db.commit()
+                return {"returncode": 137, "crawl_job_id": str(crawl_job_id)}
+
+        monkeypatch.setattr(crawl_flows, "run_listing_task", _CrashedTask())
+        browser_out = crawl_flows.crawl_dispatch_flow.fn(
+            crawl_job_id=browser_job_id,
+            dispatch_plan_id=browser_plan_id,
+            session_factory=factory,
+        )
+        assert browser_out["status"] == "failed"
+        with factory() as check_db:
+            browser_row = CrawlJobRepository().get_crawl_job_by_id(check_db, UUID(browser_job_id))
+            assert browser_row is not None
+            assert browser_row.status == "failed"
+            assert "137" in (browser_row.error_message or "")
+            assert [
+                e.event_type
+                for e in check_db.query(CrawlJobEvent)
+                .filter_by(crawl_job_id=UUID(browser_job_id))
+                .order_by(CrawlJobEvent.sequence_no)
+            ][-1] == "crawl.failed"
+    finally:
+        engine.dispose()

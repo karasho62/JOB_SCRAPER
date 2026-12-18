@@ -1095,14 +1095,23 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                     elif raw_text:
                         raw_payload["hydration_mode"] = "serp_snippet_fallback"
 
+                    hydrated_post_url = (
+                        str(hydrated.get("post_url") or "").strip() if hydrated else ""
+                    )
+                    canonical_post_url = (
+                        hydrated_post_url
+                        if hydrated_post_url and is_allowed_linkedin_post_url(hydrated_post_url)
+                        else (
+                            raw_url
+                            if raw_url and is_allowed_linkedin_post_url(raw_url)
+                            else f"https://www.linkedin.com/feed/update/{activity_urn}/"
+                        )
+                    )
                     discovered.append(
                         DiscoveredSocialPost(
                             activity_urn=activity_urn,
                             provider=self.provider_name,
-                            post_url=(
-                                (hydrated.get("post_url") if hydrated else None)
-                                or raw_url
-                            ),
+                            post_url=canonical_post_url,
                             author_name=hydrated.get("author_name") if hydrated else None,
                             author_headline=(
                                 hydrated.get("author_headline") if hydrated else None
@@ -1256,7 +1265,8 @@ class ApifyCookielessPostsProvider(PostDiscoveryProvider):
                     )
                     canonical_post_url = (
                         post_url
-                        or f"https://www.linkedin.com/feed/update/{activity_urn}/"
+                        if post_url and is_allowed_linkedin_post_url(post_url)
+                        else f"https://www.linkedin.com/feed/update/{activity_urn}/"
                     )
                     discovered.append(
                         DiscoveredSocialPost(
