@@ -16,7 +16,7 @@ import type {
 
 export const settingsKeys = {
   all: ['settings'] as const,
-  ai: () => ['settings', 'ai'] as const,
+  ai: resourceKeys.aiSettings,
   proxyPolicy: resourceKeys.proxyPolicy,
   capabilities: () => CAPABILITIES_QUERY_KEY,
 };
@@ -48,7 +48,7 @@ export function useUpdateAiSettingsMutation() {
         queryKey: settingsKeys.capabilities(),
       });
       void queryClient.invalidateQueries({
-        queryKey: ['ai-leads', 'leads'],
+        queryKey: resourceKeys.leadsRoot(),
       });
     },
   });

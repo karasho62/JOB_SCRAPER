@@ -1,4 +1,8 @@
-import { fetchCurrentEnrichmentRun, resourceKeys } from '@/api/workspaceQueries';
+import {
+  fetchCurrentEnrichmentRun,
+  invalidateCompanyCatalog,
+  resourceKeys,
+} from '@/api/workspaceQueries';
 import { useEffect, useRef } from 'react';
 import {
   keepPreviousData,
@@ -42,8 +46,9 @@ export const companiesKeys = {
   lists: resourceKeys.companyLists,
   list: (params: CompaniesDirectoryQueryParams) =>
     [...resourceKeys.companyLists(), params] as const,
-  details: () => ['companies', 'detail'] as const,
-  detail: (companyId: string) => ['companies', 'detail', companyId] as const,
+  details: resourceKeys.companyDetails,
+  detail: (companyId: string) =>
+    [...resourceKeys.companyDetails(), companyId] as const,
   industries: () => ['companies', 'industries'] as const,
   currentRun: resourceKeys.companyCurrentRun,
 };
@@ -297,8 +302,7 @@ export function useCompanyEnrichmentRunQuery(options?: {
     }
     if (previousActiveRunIdRef.current) {
       previousActiveRunIdRef.current = null;
-      void queryClient.invalidateQueries({ queryKey: companiesKeys.lists() });
-      void queryClient.invalidateQueries({ queryKey: companiesKeys.details() });
+      invalidateCompanyCatalog(queryClient);
     }
   }, [query.data, queryClient]);
 
@@ -423,8 +427,7 @@ export function useEnrichSingleCompanyMutation() {
         (previous) => (previous ? patchRecord(previous) : previous),
       );
 
-      void queryClient.invalidateQueries({ queryKey: companiesKeys.lists() });
-      void queryClient.invalidateQueries({ queryKey: companiesKeys.details() });
+      invalidateCompanyCatalog(queryClient);
     },
   });
 }

@@ -30,12 +30,17 @@ export type CurrentCompanyEnrichmentRunPayload =
 
 // The same resource must have the same key and response shape in every workspace.
 export const resourceKeys = {
+  aiJobRuns: () => ['ai-leads', 'job-runs'] as const,
   aiOverview: () => ['ai-leads', 'overview'] as const,
+  aiSettings: () => ['settings', 'ai'] as const,
   companyCurrentRun: () => ['companies', 'enrichment-run', 'current'] as const,
+  companyDetails: () => ['companies', 'detail'] as const,
   companyLists: () => ['companies', 'list'] as const,
+  employerSearchRoot: () => ['ai-leads', 'employer-search'] as const,
   leadsRoot: () => ['ai-leads', 'leads'] as const,
   leads: (status: LeadStatus, page: number, pageSize: number) =>
     [...resourceKeys.leadsRoot(), status, page, pageSize] as const,
+  overviewRoot: () => ['overview'] as const,
   proxyPolicy: () => ['settings', 'proxy-policy'] as const,
   manualCrawlTasks: () => ['overview', 'manual-crawl-tasks'] as const,
 };
@@ -44,10 +49,20 @@ export function invalidateJobCatalog(client: QueryClient) {
   for (const key of ['search', 'filters-meta', 'company-lookup', 'similar']) {
     void client.invalidateQueries({ queryKey: ['jobs', key] });
   }
-  void client.invalidateQueries({ queryKey: ['overview'] });
+  void client.invalidateQueries({ queryKey: resourceKeys.overviewRoot() });
   void client.invalidateQueries({ queryKey: resourceKeys.aiOverview() });
   void client.invalidateQueries({ queryKey: resourceKeys.companyLists() });
-  void client.invalidateQueries({ queryKey: ['ai-leads', 'employer-search'] });
+  void client.invalidateQueries({ queryKey: resourceKeys.employerSearchRoot() });
+}
+
+export function invalidateCompanyCatalog(client: QueryClient) {
+  void client.invalidateQueries({ queryKey: resourceKeys.companyLists() });
+  void client.invalidateQueries({ queryKey: resourceKeys.companyDetails() });
+  void client.invalidateQueries({ queryKey: resourceKeys.aiOverview() });
+  void client.invalidateQueries({ queryKey: resourceKeys.overviewRoot() });
+  void client.invalidateQueries({ queryKey: ['jobs', 'search'] });
+  void client.invalidateQueries({ queryKey: ['jobs', 'detail'] });
+  void client.invalidateQueries({ queryKey: resourceKeys.employerSearchRoot() });
 }
 
 export async function fetchAiOverview(

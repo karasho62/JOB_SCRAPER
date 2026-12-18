@@ -1,4 +1,4 @@
-import { invalidateJobCatalog } from '@/api/workspaceQueries';
+import { resourceKeys, invalidateJobCatalog } from '@/api/workspaceQueries';
 import {
   keepPreviousData,
   useMutation,
@@ -462,6 +462,10 @@ export function useEnrichJobMutation() {
     onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({ queryKey: ['jobs', 'detail', variables.jobId] });
       void queryClient.invalidateQueries({ queryKey: ['jobs', 'search'] });
+      void queryClient.invalidateQueries({ queryKey: ['jobs', 'similar', variables.jobId] });
+      void queryClient.invalidateQueries({ queryKey: resourceKeys.aiJobRuns() });
+      void queryClient.invalidateQueries({ queryKey: resourceKeys.aiOverview() });
+      void queryClient.invalidateQueries({ queryKey: resourceKeys.overviewRoot() });
     },
   });
 }
