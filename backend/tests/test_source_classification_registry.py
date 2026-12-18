@@ -516,3 +516,93 @@ def test_ordinary_runtime_accepts_native_compatibility_ids_and_all_scope():
     finally:
         db.close()
         engine.dispose()
+
+
+def test_ingest_observation_never_clobbers_authoritative_label_with_raw_code():
+    engine, db = _session()
+    try:
+        registry = SourceClassificationRegistry(db)
+        authoritative = (
+            ObservedSourceClassification(
+                classification_id="jobmarket_hk:11",
+                native_id="11",
+                label="Information Technology",
+                depth=0,
+            ),
+            ObservedSourceClassification(
+                classification_id="jobmarket_hk:21",
+                native_id="21",
+                label="Telecommunications",
+                depth=0,
+            ),
+        )
+        registry.synchronize("jobmarket_hk", authoritative, complete=True)
+
+        registry.observe_paths(
+            "job-1",
+            "jobmarket_hk",
+            [
+                (
+                    ObservedSourceClassification(
+                        classification_id="jobmarket_hk:11",
+                        native_id="11",
+                        label="11",
+                        depth=0,
+                    ),
+                ),
+                (
+                    ObservedSourceClassification(
+                        classification_id="jobmarket_hk:21",
+                        native_id="21",
+                        label="21",
+                        depth=0,
+                    ),
+                ),
+            ],
+        )
+
+        labels = {
+            row.classification_id: row.label
+            for row in registry.list_top_level("jobmarket_hk")
+        }
+        assert labels["jobmarket_hk:11"] == "Information Technology"
+        assert labels["jobmarket_hk:21"] == "Telecommunications"
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_ingest_observation_resolves_raw_codes_from_bundled_catalogs_when_missing():
+    engine, db = _session()
+    try:
+        registry = SourceClassificationRegistry(db)
+        registry.observe_path(
+            "job-2",
+            "recruit_hk",
+            (
+                ObservedSourceClassification(
+                    classification_id="recruit_hk:26000",
+                    native_id="26000",
+                    label="26000",
+                    depth=0,
+                ),
+            ),
+        )
+        registry.observe_path(
+            "job-3",
+            "links_international",
+            (
+                ObservedSourceClassification(
+                    classification_id="links_international:3155",
+                    native_id="3155",
+                    label="3155",
+                    depth=0,
+                ),
+            ),
+        )
+
+        assert registry.list_top_level("recruit_hk")[0].label == "Information Technology (IT)"
+        assert registry.list_top_level("links_international")[0].label == "Human Resources"
+    finally:
+        db.close()
+        engine.dispose()

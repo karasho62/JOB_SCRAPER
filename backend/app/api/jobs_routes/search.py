@@ -78,6 +78,10 @@ from app.search.meilisearch_service import (
 )
 from app.search.posted_date_filters import apply_posted_date_filters
 from app.services.job_search_facets import JobSearchFacets
+from app.search.source_classification_labels import (
+    is_raw_source_classification_label,
+    resolve_source_classification_label,
+)
 from app.services.retrieval_client import (
     RetrievalClient,
     RetrievalClientResponseError,
@@ -1118,6 +1122,45 @@ def execute_search_page(
     return [], total
 
 
+def _serialize_card_classification_paths(paths):
+    if not paths:
+        return paths
+    has_raw_node = any(
+        is_raw_source_classification_label(
+            node.source_classification_id,
+            node.label,
+        )
+        for path in paths
+        for node in getattr(path, "nodes", ()) or ()
+    )
+    if not has_raw_node:
+        return paths
+    return [
+        {
+            "id": path.id,
+            "source_site": path.source_site,
+            "source_order": path.source_order,
+            "nodes": [
+                {
+                    "source_position": node.source_position,
+                    "native_depth": node.native_depth,
+                    "source_classification_id": node.source_classification_id,
+                    "native_id": node.native_id,
+                    "label": resolve_source_classification_label(
+                        node.source_classification_id,
+                        node.label,
+                    ),
+                }
+                for node in (getattr(path, "nodes", ()) or ())
+            ],
+            "is_primary": path.is_primary,
+            "primary_basis": path.primary_basis,
+            "provenance": dict(path.provenance or {}),
+        }
+        for path in paths
+    ]
+
+
 def _build_search_response_from_results(
     results,
     *,
@@ -1299,7 +1342,9 @@ def _build_search_response_from_results(
                 experience_min_years=job.experience_min_years,
                 experience_max_years=job.experience_max_years,
                 experience_evidence=job.experience_evidence,
-                source_classification_paths=job.source_classification_paths,
+                source_classification_paths=_serialize_card_classification_paths(
+                    job.source_classification_paths
+                ),
                 employment_types=job.employment_types,
                 job_intelligence_freshness=(
                     intelligence_states[job.id].freshness
