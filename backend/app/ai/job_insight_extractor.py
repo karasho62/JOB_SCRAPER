@@ -20,7 +20,11 @@ from starlette.concurrency import run_in_threadpool
 
 from app.ai.gateway import GatewayLLMClient, run_structured_output
 from app.ai.llm_client import LLMUpstreamError, resolve_current_llm_runtime
-from app.ai.schemas import JobInsightOutput
+from app.ai.schemas import (
+    JobInsightOutput,
+    extract_experience_years_from_description,
+    resolve_experience_bounds,
+)
 from app.job_intelligence.current_taxonomies.normalization import (
     normalize_exact_skill_key,
 )
@@ -114,7 +118,17 @@ Rules:
   - experience.summary = null
   - experience.evidence = []
 - If you see "X-Y years", set min=X, max=Y.
-- If you see "X+ years", set min=X, max=null.
+- If you see "X+ years", "at least X years", "minimum X years", or "X years of experience", set min=X, max=null.
+- If seniority is stated or inferred (`experience_level != not_specified`) without explicit year numbers, populate the seniority default bounds so every specified level is year-searchable:
+  - internship: min=0, max=1
+  - entry_level: min=0, max=2
+  - junior_level: min=1, max=3
+  - mid_level: min=3, max=5
+  - senior_level: min=5, max=null
+  - lead_level: min=7, max=null
+  - manager_level: min=5, max=null
+  - director_level: min=8, max=null
+  - executive_level: min=10, max=null
 - Never output negative years.
 - Output integers only (no strings).
 - `summary` should be a short user-facing sentence.
@@ -377,7 +391,10 @@ class JobInsightExtractor:
                     max_retries=2,
                     temperature=0.0,
                     validator=lambda candidate: self._validate_output_model(
-                        self._repair_output_skills(candidate, skill_candidates),
+                        self._repair_output_experience(
+                            self._repair_output_skills(candidate, skill_candidates),
+                            description=description,
+                        ),
                         skill_taxonomy_candidates=skill_candidates,
                         related_jobs_candidates=related_candidates,
                     ),
@@ -398,7 +415,10 @@ class JobInsightExtractor:
             logger.error("Unified insight extraction failed for '%s': %s", title, exc)
             raise
 
-        normalized = self._normalize_raw_insight_payload(result)
+        normalized = self._resolve_experience_bounds_in_payload(
+            self._normalize_raw_insight_payload(result),
+            description=description,
+        )
         self.validate_result(
             normalized,
             skill_taxonomy_candidates=skill_candidates,
@@ -475,6 +495,68 @@ class JobInsightExtractor:
                     ][:3]
                 normalized["experience"] = exp_dict
         return normalized
+
+    @staticmethod
+    def _repair_output_experience(
+        candidate: JobInsightOutput,
+        *,
+        description: str,
+    ) -> JobInsightOutput:
+        """Upgrade seniority-default bounds when explicit years appear in the description."""
+        if candidate.experience._bounds_source != "seniority_default":
+            return candidate
+        matched = extract_experience_years_from_description(description)
+        if matched is None:
+            return candidate
+        min_years, max_years = matched
+        repaired_exp = candidate.experience.model_copy(
+            update={
+                "experience_min_years": min_years,
+                "experience_max_years": max_years,
+            }
+        )
+        repaired_exp._bounds_source = "text"
+        return candidate.model_copy(update={"experience": repaired_exp})
+
+    @staticmethod
+    def _resolve_experience_bounds_in_payload(
+        result: Any,
+        *,
+        description: str,
+    ) -> Any:
+        if not isinstance(result, dict):
+            return result
+        exp = result.get("experience")
+        if not isinstance(exp, dict):
+            return result
+        level = str(exp.get("experience_level") or "not_specified").strip().lower()
+        if (
+            level != "not_specified"
+            and exp.get("experience_min_years") is None
+            and exp.get("experience_max_years") is None
+        ):
+            evidence = (
+                [item for item in exp.get("evidence", []) if isinstance(item, str)]
+                if isinstance(exp.get("evidence"), list)
+                else ()
+            )
+            summary_str = exp.get("summary") if isinstance(exp.get("summary"), str) else None
+            resolved_min, resolved_max, _source = resolve_experience_bounds(
+                level,
+                None,
+                None,
+                summary=summary_str,
+                evidence=evidence,
+                description=description,
+            )
+            if resolved_min is not None or resolved_max is not None:
+                updated_exp = dict(exp)
+                updated_exp["experience_min_years"] = resolved_min
+                updated_exp["experience_max_years"] = resolved_max
+                updated = dict(result)
+                updated["experience"] = updated_exp
+                return updated
+        return result
 
     @staticmethod
     def _repair_output_skills(
@@ -671,6 +753,10 @@ class JobInsightExtractor:
         if minimum is not None and maximum is not None and maximum < minimum:
             raise JobInsightValidationError(
                 "experience.experience_max_years cannot be below the minimum"
+            )
+        if level != "not_specified" and minimum is None and maximum is None:
+            raise JobInsightValidationError(
+                "experience bounds are required when experience_level is specified"
             )
         if experience["summary"] is not None and not isinstance(
             experience["summary"], str
