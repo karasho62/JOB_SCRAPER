@@ -114,7 +114,7 @@ def main() -> int:
     }
 
     try:
-        with httpx.Client(timeout=args.timeout_seconds) as client:
+        with httpx.Client(timeout=args.timeout_seconds, trust_env=False) as client:
             corpus_data, _ = _post_timed(
                 client,
                 f"{base_url}/jobs/search",
