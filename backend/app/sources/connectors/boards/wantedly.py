@@ -25,6 +25,7 @@ from app.sources.connectors.base import (
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
+    validate_safe_path_segment,
 )
 from app.sources.connectors.boards._evidence_helpers import (
     extract_raw_employment_tokens,
@@ -156,7 +157,7 @@ def parse_wantedly_listing_html(
                     if page_match:
                         observed_page = int(page_match.group(1))
                     raw_total = val.get("totalCount")
-                    if isinstance(raw_total, (int, float)):
+                    if not isinstance(raw_total, bool) and isinstance(raw_total, (int, float)):
                         total_count = int(raw_total)
                     for entry in val.get("jobPosts") or []:
                         if not isinstance(entry, Mapping):
@@ -499,6 +500,7 @@ class WantedlyHKConnector(BaseSourceConnector):
     """Direct HTTP connector for Wantedly Hong Kong listings."""
 
     source_site = "wantedly"
+    allowed_hosts = ("wantedly.com",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -582,7 +584,9 @@ class WantedlyHKConnector(BaseSourceConnector):
             job_id = str(card.get("source_job_id") or "").strip()
             if not job_id:
                 raise ValueError("wantedly card is missing source_url and source_job_id")
-            source_url = f"{WANTEDLY_BASE_URL}/projects/{job_id}"
+            safe_job_id = validate_safe_path_segment(job_id, label="wantedly source_job_id")
+            source_url = f"{WANTEDLY_BASE_URL}/projects/{safe_job_id}"
+        source_url = self.validate_request_url(source_url)
         raw_html, final_url = await self.get_html(client, source_url)
         return await run_worker_io(
             parse_wantedly_detail_html,

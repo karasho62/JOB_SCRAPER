@@ -25,6 +25,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._detail_guards import (
+    has_soft_404_body,
+    raise_if_blocked_html,
+)
 from app.sources.connectors.boards._evidence_helpers import (
     extract_raw_employment_tokens,
     merge_classification_paths,
@@ -309,6 +313,7 @@ def parse_hkstp_careers_detail(
     card: Mapping[str, Any] | None = None,
 ) -> JobDetailData:
     """Parse a SuccessFactors job detail page from careers.hkstp.org."""
+    raise_if_blocked_html(raw_html, source_site="hkstp_careers", source_url=source_url)
     card_map = dict(card or {})
     resolved_id = (
         str(fallback_job_id or card_map.get("source_job_id") or "").strip()
@@ -396,6 +401,9 @@ def parse_hkstp_careers_detail(
         or soup.select_one(".jobdescription")
         or soup.select_one("[itemprop='description']")
     )
+    body_text = clean_text(soup.get_text(" ", strip=True))
+    if scoped_title_el is None and desc_el is None and has_soft_404_body(body_text):
+        raise ValueError("hkstp_careers detail page is missing job content")
     description = (
         html_to_text(str(desc_el))
         if desc_el is not None
@@ -483,6 +491,7 @@ class HKSTPCareersConnector(BaseSourceConnector):
 
     source_site = "hkstp_careers"
     payload_hydrates_detail = False
+    allowed_hosts = ("hkstp.org",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -542,6 +551,7 @@ class HKSTPCareersConnector(BaseSourceConnector):
                     "startrow": startrow,
                 }
 
+        url = self.validate_request_url(url)
         html, _final_url = await self.get_html(
             client,
             url,
@@ -570,6 +580,7 @@ class HKSTPCareersConnector(BaseSourceConnector):
         ).strip()
         if not source_url:
             raise ValueError("hkstp_careers card missing source_url")
+        source_url = self.validate_request_url(source_url)
 
         html, final_url = await self.get_html(
             client,

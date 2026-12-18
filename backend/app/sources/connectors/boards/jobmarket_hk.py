@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 import re
 from typing import Any
 
@@ -20,7 +21,9 @@ from app.sources.connectors.base import (
     detect_waf_or_block,
     html_to_text,
     require_job_rows,
+    validate_safe_path_segment,
 )
+from app.sources.connectors.boards._evidence_helpers import attach_source_evidence
 
 JOBMARKET_API_BASE = "https://www.jobmarket.com.hk/api/app"
 JOBMARKET_SEARCH_URL = f"{JOBMARKET_API_BASE}/jobs/search/es"
@@ -127,18 +130,20 @@ def _format_jobmarket_salary(item: Mapping[str, Any]) -> str | None:
     sal_to = item.get("salaryTo")
     if sal_from is None and sal_to is None:
         return None
-    try:
-        min_v = int(float(sal_from)) if sal_from not in (None, "") else None
-    except (TypeError, ValueError):
-        min_v = None
-    try:
-        max_v = int(float(sal_to)) if sal_to not in (None, "") else None
-    except (TypeError, ValueError):
-        max_v = None
-    if min_v is not None and min_v <= 0:
-        min_v = None
-    if max_v is not None and max_v <= 0:
-        max_v = None
+
+    def _parse_amount(raw: Any) -> int | None:
+        if raw is None or isinstance(raw, bool) or raw == "":
+            return None
+        try:
+            num = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(num) or num <= 0:
+            return None
+        return int(num)
+
+    min_v = _parse_amount(sal_from)
+    max_v = _parse_amount(sal_to)
     if min_v is None and max_v is None:
         return None
     if min_v is not None and max_v is not None and min_v > max_v:
@@ -241,6 +246,25 @@ def parse_jobmarket_hk_search_payload(
             JOBMARKET_HK_INDUSTRY_MAP.get(industry_code) if industry_code else None
         )
         company_obj = item.get("company") if isinstance(item.get("company"), Mapping) else {}
+        raw_card_data = attach_source_evidence(
+            {
+                "job_market_ref": clean_text(item.get("jobMarketRef")),
+                "short_id": item.get("shortId"),
+                "source_company_id": clean_text(company_obj.get("_id")),
+                "career_level": clean_text(item.get("careerLevel")),
+                "qualification_id": clean_text(item.get("qualificationID")),
+                "min_year_experience": item.get("minimumYearExperience"),
+                "job_industry_code": industry_code,
+                "is_priority_slot": bool(item.get("isPrioritySlot")),
+            },
+            "jobmarket_hk",
+            classification_id=classification_id,
+            classification_name=classification_name,
+            extra_classifications=(
+                [(industry_code, industry_label)] if (industry_code or industry_label) else ()
+            ),
+            employment_sources=(item.get("employmentTypeList"),),
+        )
 
         cards.append(
             ListingCard(
@@ -257,16 +281,7 @@ def parse_jobmarket_hk_search_payload(
                 source_classification_name=classification_name,
                 work_arrangement=_format_jobmarket_workplace(item.get("workplace")),
                 source_industry_label=industry_label,
-                raw_data={
-                    "job_market_ref": clean_text(item.get("jobMarketRef")),
-                    "short_id": item.get("shortId"),
-                    "source_company_id": clean_text(company_obj.get("_id")),
-                    "career_level": clean_text(item.get("careerLevel")),
-                    "qualification_id": clean_text(item.get("qualificationID")),
-                    "min_year_experience": item.get("minimumYearExperience"),
-                    "job_industry_code": industry_code,
-                    "is_priority_slot": bool(item.get("isPrioritySlot")),
-                },
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -320,6 +335,30 @@ def parse_jobmarket_hk_detail_payload(
         or clean_text(card.get("source_industry_label"))
     )
     company_obj = item.get("company") if isinstance(item.get("company"), Mapping) else {}
+    raw_detail_data = attach_source_evidence(
+        {
+            **dict(card),
+            "job_market_ref": clean_text(item.get("jobMarketRef")),
+            "short_id": item.get("shortId"),
+            "source_company_id": clean_text(company_obj.get("_id")),
+            "career_level": clean_text(item.get("careerLevel")),
+            "qualification_id": clean_text(item.get("qualificationID")),
+            "min_year_experience": item.get("minimumYearExperience"),
+            "job_industry_code": industry_code,
+        },
+        "jobmarket_hk",
+        classification_id=clean_text(card.get("source_classification_id")),
+        classification_name=clean_text(card.get("source_classification_name")),
+        existing_classifications=card.get("source_classifications"),
+        extra_classifications=(
+            [(industry_code, industry_label)] if (industry_code or industry_label) else ()
+        ),
+        employment_sources=(
+            item.get("employmentTypeList"),
+            card.get("employment_types"),
+            card.get("employment_type"),
+        ),
+    )
 
     return JobDetailData(
         source_job_id=raw_id,
@@ -349,16 +388,7 @@ def parse_jobmarket_hk_detail_payload(
             or clean_text(card.get("work_arrangement"))
         ),
         source_industry_label=industry_label,
-        raw_data={
-            **dict(card),
-            "job_market_ref": clean_text(item.get("jobMarketRef")),
-            "short_id": item.get("shortId"),
-            "source_company_id": clean_text(company_obj.get("_id")),
-            "career_level": clean_text(item.get("careerLevel")),
-            "qualification_id": clean_text(item.get("qualificationID")),
-            "min_year_experience": item.get("minimumYearExperience"),
-            "job_industry_code": industry_code,
-        },
+        raw_data=raw_detail_data,
     )
 
 
@@ -366,6 +396,7 @@ class JobMarketHKConnector(BaseSourceConnector):
     """Direct HTTP connector for JobMarket HK (Nuxt API /api/app)."""
 
     source_site = "jobmarket_hk"
+    allowed_hosts = ("jobmarket.com.hk",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -408,16 +439,19 @@ class JobMarketHKConnector(BaseSourceConnector):
             **DEFAULT_HTTP_HEADERS,
             "Accept": "application/json, text/plain, */*",
         }
+        search_url = self.validate_request_url(JOBMARKET_SEARCH_URL)
         response = await client.get(
-            JOBMARKET_SEARCH_URL,
+            search_url,
             params=params,
             headers=headers,
             follow_redirects=True,
         )
+        final_url = str(response.url)
+        self.validate_request_url(final_url, label="jobmarket_hk redirect URL")
         blocked = detect_waf_or_block(
             source_site=self.source_site,
             status_code=response.status_code,
-            url=str(response.url),
+            url=final_url,
             body=response.text,
             headers=response.headers,
         )
@@ -452,14 +486,15 @@ class JobMarketHKConnector(BaseSourceConnector):
                 source_job_id = match.group(1)
         if not source_job_id:
             raise ValueError("jobmarket_hk card is missing source_job_id")
+        safe_job_id = validate_safe_path_segment(source_job_id, label="jobmarket_hk source_job_id")
 
-        detail_api_url = f"{JOBMARKET_DETAIL_API_BASE}/{source_job_id}"
+        detail_api_url = f"{JOBMARKET_DETAIL_API_BASE}/{safe_job_id}"
         payload = await self.get_json(client, detail_api_url)
         if not isinstance(payload, Mapping):
             raise ValueError("jobmarket_hk detail API returned non-mapping payload")
         return await run_worker_io(
             parse_jobmarket_hk_detail_payload,
             payload,
-            source_url=source_url or f"{JOBMARKET_WEB_DETAIL_BASE}/{source_job_id}",
+            source_url=source_url or f"{JOBMARKET_WEB_DETAIL_BASE}/{safe_job_id}",
             fallback_card=card,
         )

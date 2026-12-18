@@ -24,7 +24,9 @@ from app.sources.connectors.base import (
     normalize_url,
     stable_slug_id,
 )
+from app.sources.connectors.boards._detail_guards import raise_if_blocked_html
 from app.sources.connectors.boards._evidence_helpers import (
+    attach_source_evidence,
     extract_raw_employment_tokens,
     merge_classification_paths,
 )
@@ -142,12 +144,20 @@ def _infer_employment_type(emp_term: str | None) -> str | None:
     text = (emp_term or "").lower()
     if not text:
         return None
-    if "part-time" in text or "part time" in text or "per hour" in text:
+    if "full-time" in text or "full time" in text:
+        return "Full-time"
+    if "part-time" in text or "part time" in text:
         return "Part-time"
+    if "internship" in text:
+        return "Internship"
+    if "freelance" in text:
+        return "Freelance"
     if "temporary" in text:
         return "Temporary"
     if "contract" in text:
         return "Contract"
+    if "per hour" in text:
+        return "Part-time"
     if "per month" in text or "working days per week" in text:
         return "Full-time"
     return None
@@ -257,6 +267,18 @@ def _parse_table_rows(
             elif "ies_job_icon4" in img_src or (not img_src and idx == 5):
                 education = val_text
 
+        inferred_emp = _infer_employment_type(salary_range)
+        raw_card_data = attach_source_evidence(
+            {
+                "order_no": source_job_id,
+                "relevant_experience": experience,
+                "education_level": education,
+            },
+            "jobs_gov_hk",
+            classification_id=classification_id,
+            classification_name=classification_name,
+            employment_sources=(inferred_emp,) if inferred_emp else (),
+        )
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -265,15 +287,11 @@ def _parse_table_rows(
                 company_name=None,
                 location=location or "Hong Kong",
                 salary_range=salary_range,
-                employment_type=_infer_employment_type(salary_range),
+                employment_type=inferred_emp,
                 posted_date=posted_date,
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
-                raw_data={
-                    "order_no": source_job_id,
-                    "relevant_experience": experience,
-                    "education_level": education,
-                },
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -321,6 +339,14 @@ def _parse_quickview_items(
         )
         location = clean_text(loc_el.get_text(" ", strip=True)) if loc_el else None
 
+        inferred_emp = _infer_employment_type(salary_range)
+        raw_card_data = attach_source_evidence(
+            {"order_no": source_job_id},
+            "jobs_gov_hk",
+            classification_id=classification_id,
+            classification_name=classification_name,
+            employment_sources=(inferred_emp,) if inferred_emp else (),
+        )
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -329,10 +355,10 @@ def _parse_quickview_items(
                 company_name=None,
                 location=location or "Hong Kong",
                 salary_range=salary_range,
-                employment_type=_infer_employment_type(salary_range),
+                employment_type=inferred_emp,
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
-                raw_data={"order_no": source_job_id},
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -409,6 +435,7 @@ def parse_jobs_gov_hk_detail(
     card: Mapping[str, Any] | None = None,
 ) -> JobDetailData:
     """Parse Labour Department IES jobCard HTML into structured JobDetailData."""
+    raise_if_blocked_html(raw_html, source_site="jobs_gov_hk", source_url=source_url)
     card_map = dict(card or {})
     soup = BeautifulSoup(raw_html, "html.parser")
 
@@ -465,13 +492,11 @@ def parse_jobs_gov_hk_detail(
     application_info = _by_id("openupRemark")
     remarks = _by_id("propRemark")
 
-    salary_range = clean_text(card_map.get("salary_range"))
+    salary_range = _normalize_hk_salary(card_map.get("salary_range"))
     if not salary_range and emp_terms:
         salary_match = _SALARY_IN_TERM_RE.search(emp_terms)
         if salary_match:
             salary_range = _normalize_hk_salary(salary_match.group(1))
-    else:
-        salary_range = _normalize_hk_salary(salary_range)
 
     employment_type = (
         _infer_employment_type(emp_terms)
@@ -543,6 +568,7 @@ class JobsGovHKConnector(BaseSourceConnector):
 
     source_site = "jobs_gov_hk"
     payload_hydrates_detail = False
+    allowed_hosts = ("jobs.gov.hk",)
 
     def __init__(self) -> None:
         self._primed_filters: WeakKeyDictionary[httpx.AsyncClient, str] = (
@@ -592,8 +618,9 @@ class JobsGovHKConnector(BaseSourceConnector):
     ) -> None:
         seed_html, _ = await self.get_html(client, JOBS_GOV_HK_LIST_URL)
         form_data = await run_worker_io(self._parse_job_type_form, seed_html, job_type_id)
+        search_url = self.validate_request_url(JOBS_GOV_HK_SIMPLE_SEARCH_URL)
         response = await client.post(
-            JOBS_GOV_HK_SIMPLE_SEARCH_URL,
+            search_url,
             data=form_data,
             headers={
                 **DEFAULT_HTTP_HEADERS,
@@ -601,10 +628,12 @@ class JobsGovHKConnector(BaseSourceConnector):
             },
             follow_redirects=True,
         )
+        final_url = str(response.url)
+        self.validate_request_url(final_url, label="jobs_gov_hk redirect URL")
         blocked = detect_waf_or_block(
             source_site=self.source_site,
             status_code=response.status_code,
-            url=str(response.url),
+            url=final_url,
             body=response.text,
             headers=response.headers,
         )
@@ -680,6 +709,7 @@ class JobsGovHKConnector(BaseSourceConnector):
         ).strip()
         if not source_url:
             raise ValueError("jobs_gov_hk card missing source_url")
+        source_url = self.validate_request_url(source_url)
 
         html, final_url = await self.get_html(
             client,

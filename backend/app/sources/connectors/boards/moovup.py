@@ -293,7 +293,11 @@ def parse_moovup_search_payload(
         )
 
     raw_total = job_search.get("total")
-    total_count = int(raw_total) if isinstance(raw_total, (int, float)) else None
+    total_count = (
+        int(raw_total)
+        if not isinstance(raw_total, bool) and isinstance(raw_total, (int, float))
+        else None
+    )
     offset = max(0, (page - 1) * page_size)
     if not cards and (items or (total_count is not None and total_count > offset)):
         raise ValueError("Moovup returned no usable postings for a non-empty search page")
@@ -426,6 +430,7 @@ class MoovupConnector(BaseSourceConnector):
     """Direct HTTP GraphQL connector for Moovup Hong Kong."""
 
     source_site = "moovup"
+    allowed_hosts = ("moovup.com",)
 
     def __init__(self, *, anonymous_token: str | None = None) -> None:
         self._initial_token = anonymous_token
@@ -461,16 +466,19 @@ class MoovupConnector(BaseSourceConnector):
         cached = self._anonymous_tokens.get(client, self._initial_token)
         if cached and not force_refresh:
             return cached
+        anon_url = self.validate_request_url(MOOVUP_ANON_URL)
         response = await client.post(
-            MOOVUP_ANON_URL,
+            anon_url,
             json={},
             headers=self._base_api_headers(),
             follow_redirects=True,
         )
+        final_url = str(response.url)
+        self.validate_request_url(final_url, label="moovup redirect URL")
         blocked = detect_waf_or_block(
             source_site=self.source_site,
             status_code=response.status_code,
-            url=str(response.url),
+            url=final_url,
             body=response.text,
             headers=response.headers,
         )
@@ -503,8 +511,9 @@ class MoovupConnector(BaseSourceConnector):
                 **self._base_api_headers(),
                 "Authorization": f"Bearer {token}",
             }
+            gql_url = self.validate_request_url(MOOVUP_GRAPHQL_URL)
             response = await client.post(
-                MOOVUP_GRAPHQL_URL,
+                gql_url,
                 json={"query": query, "variables": dict(variables)},
                 headers=headers,
                 follow_redirects=True,
@@ -512,10 +521,12 @@ class MoovupConnector(BaseSourceConnector):
             if response.status_code == 401 and attempt == 0:
                 self._anonymous_tokens[client] = ""
                 continue
+            final_url = str(response.url)
+            self.validate_request_url(final_url, label="moovup redirect URL")
             blocked = detect_waf_or_block(
                 source_site=self.source_site,
                 status_code=response.status_code,
-                url=str(response.url),
+                url=final_url,
                 body=response.text,
                 headers=response.headers,
             )

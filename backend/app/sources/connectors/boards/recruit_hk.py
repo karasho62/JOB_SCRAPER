@@ -33,6 +33,7 @@ from app.sources.connectors.boards._detail_guards import (
     is_error_or_expired_heading,
     raise_if_blocked_html,
 )
+from app.sources.connectors.boards._evidence_helpers import attach_source_evidence
 from app.sources.connectors.detail_identity import select_detail_posting
 
 RECRUIT_HK_BASE_URL = "https://www.recruit.com.hk"
@@ -235,6 +236,23 @@ def parse_recruit_hk_listing_html(
         exp_node = row.select_one("td.exp-col") or row.select_one("li.work-exp")
         edu_node = row.select_one("td.edu-col") or row.select_one("li.edu-level")
 
+        raw_card_data = attach_source_evidence(
+            {
+                "work_exp": (
+                    clean_text(exp_node.get_text(" ", strip=True))
+                    if exp_node is not None
+                    else None
+                ),
+                "edu_level": (
+                    clean_text(edu_node.get_text(" ", strip=True))
+                    if edu_node is not None
+                    else None
+                ),
+            },
+            "recruit_hk",
+            classification_id=classification_id,
+            classification_name=classification_name,
+        )
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -246,18 +264,7 @@ def parse_recruit_hk_listing_html(
                 posted_date=posted_date,
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
-                raw_data={
-                    "work_exp": (
-                        clean_text(exp_node.get_text(" ", strip=True))
-                        if exp_node is not None
-                        else None
-                    ),
-                    "edu_level": (
-                        clean_text(edu_node.get_text(" ", strip=True))
-                        if edu_node is not None
-                        else None
-                    ),
-                },
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -281,6 +288,12 @@ def parse_recruit_hk_listing_html(
                     location="Hong Kong",
                     source_classification_id=classification_id,
                     source_classification_name=classification_name,
+                    raw_data=attach_source_evidence(
+                        {},
+                        "recruit_hk",
+                        classification_id=classification_id,
+                        classification_name=classification_name,
+                    ),
                     has_full_detail=False,
                 )
             )
@@ -360,6 +373,25 @@ def parse_recruit_hk_detail_html(
                 elif street:
                     location = street
 
+        occ_cat = clean_text(posting.get("occupationalCategory"))
+        raw_detail_data = attach_source_evidence(
+            {
+                **dict(card),
+                **detail.raw_data,
+                "occupational_category": occ_cat,
+            },
+            "recruit_hk",
+            classification_id=clean_text(card.get("source_classification_id")),
+            classification_name=clean_text(card.get("source_classification_name")),
+            existing_classifications=card.get("source_classifications"),
+            extra_classifications=[(None, occ_cat)] if occ_cat else (),
+            employment_sources=(
+                posting.get("employmentType"),
+                detail.employment_type,
+                card.get("employment_types"),
+                card.get("employment_type"),
+            ),
+        )
         return JobDetailData(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
@@ -379,11 +411,7 @@ def parse_recruit_hk_detail_html(
             source_industry_label=(
                 detail.source_industry_label or clean_text(card.get("source_industry_label"))
             ),
-            raw_data={
-                **dict(card),
-                **detail.raw_data,
-                "occupational_category": clean_text(posting.get("occupationalCategory")),
-            },
+            raw_data=raw_detail_data,
         )
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
@@ -429,7 +457,17 @@ def parse_recruit_hk_detail_html(
         source_classification_name=clean_text(card.get("source_classification_name")),
         work_arrangement=clean_text(card.get("work_arrangement")),
         source_industry_label=clean_text(card.get("source_industry_label")),
-        raw_data=dict(card),
+        raw_data=attach_source_evidence(
+            dict(card),
+            "recruit_hk",
+            classification_id=clean_text(card.get("source_classification_id")),
+            classification_name=clean_text(card.get("source_classification_name")),
+            existing_classifications=card.get("source_classifications"),
+            employment_sources=(
+                card.get("employment_types"),
+                card.get("employment_type"),
+            ),
+        ),
     )
 
 
@@ -461,6 +499,7 @@ class RecruitHKConnector(BaseSourceConnector):
     """Direct HTTP connector for Recruit.com.hk."""
 
     source_site = "recruit_hk"
+    allowed_hosts = ("recruit.com.hk",)
 
     def __init__(self) -> None:
         # Keep only one form per client. Different sessions cannot exchange
@@ -495,28 +534,31 @@ class RecruitHKConnector(BaseSourceConnector):
         url: str,
         form_data: Mapping[str, str],
     ) -> tuple[str, str]:
+        validated_url = self.validate_request_url(url)
         headers = {
             **DEFAULT_HTTP_HEADERS,
             "Content-Type": "application/x-www-form-urlencoded",
-            "Referer": url,
+            "Referer": validated_url,
         }
         response = await client.post(
-            url,
+            validated_url,
             data=dict(form_data),
             headers=headers,
             follow_redirects=True,
         )
+        final_url = str(response.url)
+        self.validate_request_url(final_url, label="recruit_hk redirect URL")
         blocked = detect_waf_or_block(
             source_site=self.source_site,
             status_code=response.status_code,
-            url=str(response.url),
+            url=final_url,
             body=response.text,
             headers=response.headers,
         )
         if blocked is not None:
             raise blocked
         response.raise_for_status()
-        return response.text, str(response.url)
+        return response.text, final_url
 
     async def fetch_listing_page(
         self,
@@ -533,11 +575,17 @@ class RecruitHKConnector(BaseSourceConnector):
         )
         classification_name = str(target.get("classification_name") or native_id)
         page_num = max(1, int(page))
-        url = self._resolve_listing_url(target)
+        url = self.validate_request_url(self._resolve_listing_url(target))
 
-        cursor = self._pager_state.get(client)
+        try:
+            cursor = self._pager_state.get(client)
+        except TypeError:
+            cursor = None
         if cursor and (cursor.category_url != url or cursor.page >= page_num):
-            self._pager_state.pop(client, None)
+            try:
+                self._pager_state.pop(client, None)
+            except TypeError:
+                pass
             cursor = None
 
         while True:
@@ -564,7 +612,10 @@ class RecruitHKConnector(BaseSourceConnector):
                 _read_category, html, current, page_num, classification_id, classification_name,
             )
             cursor = _RecruitCursor(url, final_url, current, pager, response_hash)
-            self._pager_state[client] = cursor
+            try:
+                self._pager_state[client] = cursor
+            except TypeError:
+                pass
             if result is not None:
                 return result
 
@@ -581,6 +632,7 @@ class RecruitHKConnector(BaseSourceConnector):
         ).strip()
         if not source_url:
             raise ValueError("recruit_hk card is missing source_url")
+        source_url = self.validate_request_url(source_url)
         raw_html, final_url = await self.get_html(client, source_url)
         return await run_worker_io(
             parse_recruit_hk_detail_html,

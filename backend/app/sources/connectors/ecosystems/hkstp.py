@@ -349,6 +349,7 @@ class HKSTPOpenDataConnector(BaseSourceConnector):
 
     source_site = "hkstp"
     payload_hydrates_detail = True
+    allowed_hosts = ("hkstp.org",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -381,18 +382,21 @@ class HKSTPOpenDataConnector(BaseSourceConnector):
         classification_name = clean_text(target.get("classification_name"))
         search_term = clean_text(target.get("search_term"))
 
+        opendata_url = self.validate_request_url(HKSTP_OPENDATA_URL)
         response = await client.get(
-            HKSTP_OPENDATA_URL,
+            opendata_url,
             headers={
                 **DEFAULT_HTTP_HEADERS,
                 "Accept": "application/json, text/plain, */*",
             },
             follow_redirects=True,
         )
+        final_url = str(response.url)
+        self.validate_request_url(final_url, label="hkstp redirect URL")
         blocked = detect_waf_or_block(
             source_site=self.source_site,
             status_code=response.status_code,
-            url=str(response.url),
+            url=final_url,
             body=response.text,
             headers=response.headers,
         )
