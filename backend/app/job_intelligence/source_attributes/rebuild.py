@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import re
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import tuple_
@@ -75,6 +75,10 @@ _RAW_ATTRIBUTE_FIELDS_BY_SOURCE: dict[str, frozenset[str]] = {
     **{source_key: _GENERIC_RAW_ATTRIBUTE_FIELDS for source_key in GENERIC_SOURCE_KEYS},
 }
 
+def _make_generic_adapter(source_key: str) -> Callable[[], Any]:
+    return lambda: GenericSourceEvidenceAdapter(source_key)
+
+
 _RAW_EVIDENCE_ADAPTERS_BY_SOURCE: dict[str, Callable[[], Any]] = {
     "jobsdb": lambda: SeekSourceEvidenceAdapter("jobsdb"),
     "jobstreet_sg": lambda: SeekSourceEvidenceAdapter("jobstreet_sg"),
@@ -82,7 +86,7 @@ _RAW_EVIDENCE_ADAPTERS_BY_SOURCE: dict[str, Callable[[], Any]] = {
     "offertoday": OfferTodaySourceEvidenceAdapter,
     "linkedin": LinkedInSourceEvidenceAdapter,
     **{
-        source_key: (lambda _s=source_key: GenericSourceEvidenceAdapter(_s))
+        source_key: _make_generic_adapter(source_key)
         for source_key in GENERIC_SOURCE_KEYS
     },
 }
@@ -213,15 +217,19 @@ class SourceJobAttributeRebuildInspector:
 
         staging_by_job: dict[tuple[str, str], list[CrawlJobListing]] = defaultdict(list)
         for row in staging_rows:
-            staging_by_job[(row.source_site, row.source_job_id)].append(row)
+            staging_by_job[
+                (str(row.source_site or ""), str(row.source_job_id or ""))
+            ].append(row)
 
         counters_by_source: dict[str, _SourceCounters] = defaultdict(_SourceCounters)
         for job in jobs:
-            counters = counters_by_source[job.source_site]
+            job_source_site = str(job.source_site or "")
+            job_source_job_id = str(job.source_job_id or "")
+            counters = counters_by_source[job_source_site]
             counters.jobs_inspected += 1
             evidence, evidence_source, malformed, ambiguous = self._evidence_for_job(
                 job,
-                staging_by_job[(job.source_site, job.source_job_id)],
+                staging_by_job[(job_source_site, job_source_job_id)],
             )
             if ambiguous:
                 counters.ambiguous_jobs += 1
@@ -320,19 +328,23 @@ class SourceJobAttributeRebuildInspector:
 
         staging_by_job: dict[tuple[str, str], list[CrawlJobListing]] = defaultdict(list)
         for row in staging_rows:
-            staging_by_job[(row.source_site, row.source_job_id)].append(row)
+            staging_by_job[
+                (str(row.source_site or ""), str(row.source_job_id or ""))
+            ].append(row)
 
         recovered: list[RecoveredSourceJobAttribute] = []
         for job in jobs:
+            job_source_site = str(job.source_site or "")
+            job_source_job_id = str(job.source_job_id or "")
             evidence, evidence_source, malformed, ambiguous = self._evidence_for_job(
                 job,
-                staging_by_job[(job.source_site, job.source_job_id)],
+                staging_by_job[(job_source_site, job_source_job_id)],
             )
             recovered.append(
                 RecoveredSourceJobAttribute(
-                    job_id=job.id,
-                    source_site=job.source_site,
-                    source_job_id=job.source_job_id,
+                    job_id=cast(UUID, job.id),
+                    source_site=job_source_site,
+                    source_job_id=job_source_job_id,
                     evidence=evidence,
                     evidence_source=evidence_source,
                     malformed=malformed,
@@ -419,7 +431,7 @@ class SourceJobAttributeRebuildInspector:
                     break
                 evidence, payload_malformed = self._evidence_candidate(
                     getattr(row, payload_attribute),
-                    source_site=job.source_site,
+                    source_site=str(job.source_site or ""),
                     evidence_ref={
                         "kind": evidence_kind,
                         "listing_id": str(row.id),
@@ -474,7 +486,7 @@ class SourceJobAttributeRebuildInspector:
 
         evidence, payload_malformed = self._evidence_candidate(
             job.raw_data,
-            source_site=job.source_site,
+            source_site=str(job.source_site or ""),
             evidence_ref={
                 "kind": "job-raw-data",
                 "job_id": str(job.id),

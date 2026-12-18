@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 import json
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import and_, or_
@@ -51,8 +51,9 @@ class AuditPage:
 
 
 def _encode_cursor(row: GovernanceAuditEvent) -> str:
+    created_at = cast(datetime, row.created_at)
     raw = json.dumps(
-        {"created_at": row.created_at.isoformat(), "id": str(row.id)},
+        {"created_at": created_at.isoformat(), "id": str(row.id)},
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
@@ -77,19 +78,19 @@ class AuditReader:
     @staticmethod
     def _event(row: GovernanceAuditEvent) -> AuditEvent:
         return AuditEvent(
-            id=row.id,
-            domain=row.domain,
-            subject_type=row.subject_type,
-            subject_id=row.subject_id,
-            action=row.action,
-            actor=row.actor,
-            command_hash=row.command_hash,
-            idempotency_key=row.idempotency_key,
-            before_summary=dict(row.before_summary),
-            after_summary=dict(row.after_summary),
-            evidence_refs=tuple(dict(item) for item in row.evidence_refs),
-            correlation_id=row.correlation_id,
-            created_at=row.created_at,
+            id=cast(UUID, row.id),
+            domain=str(row.domain or ""),
+            subject_type=str(row.subject_type or ""),
+            subject_id=str(row.subject_id or ""),
+            action=str(row.action or ""),
+            actor=str(row.actor or ""),
+            command_hash=str(row.command_hash or ""),
+            idempotency_key=str(row.idempotency_key or ""),
+            before_summary=dict(row.before_summary or {}),
+            after_summary=dict(row.after_summary or {}),
+            evidence_refs=tuple(dict(item) for item in (row.evidence_refs or ())),
+            correlation_id=str(row.correlation_id or ""),
+            created_at=cast(datetime, row.created_at),
         )
 
     def list(self, query: AuditQuery) -> AuditPage:

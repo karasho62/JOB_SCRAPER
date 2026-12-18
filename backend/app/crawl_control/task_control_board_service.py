@@ -416,6 +416,7 @@ def _manual_action_guidance(
     if source_site not in SUPPORTED_SOURCE_SITES:
         return None
     instructions_value = raw.get("instructions")
+    instructions: tuple[str, ...]
     if isinstance(instructions_value, str):
         instructions = (instructions_value[:500],)
     elif isinstance(instructions_value, (list, tuple)):
@@ -456,6 +457,7 @@ def _manual_action_guidance(
         profile_path = str(raw.get("browser_profile_path") or "").strip()
         if profile_path:
             browser_channel = str(raw.get("browser_channel") or "").strip() or None
+            candidate_roots: tuple[str | None, ...]
             if source_site == "offertoday":
                 candidate_roots = tuple(
                     dict.fromkeys(
@@ -576,7 +578,9 @@ def _run_actions(
         and resolved_manual.resume_supported
     )
     server_wait = bool(
-        resume_enabled and resolved_manual.retry_after_utc
+        resume_enabled
+        and resolved_manual is not None
+        and resolved_manual.retry_after_utc is not None
         and resolved_manual.retry_after_utc > utc_now()
     )
     return (

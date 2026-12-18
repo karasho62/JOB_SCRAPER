@@ -23,9 +23,9 @@ from app.crawl_control.dispatch_plan_contracts import (
 )
 
 
-REMOVED_DISPATCH_PLAN_REASON_HISTORICAL_LISTING_DEDUPLICATION = (
+REMOVED_DISPATCH_PLAN_REASON_HISTORICAL_LISTING_DEDUPLICATION: Literal[
     "historical_listing_deduplication"
-)
+] = "historical_listing_deduplication"
 
 
 class RunAuthorityProjectionV1(FrozenContract):

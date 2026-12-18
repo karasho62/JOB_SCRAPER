@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 from itertools import batched
 import secrets
-from typing import Callable
+from typing import Callable, Literal, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
@@ -223,7 +223,7 @@ class DispatchPlanService:
                         ),
                     )
                 configuration = AutomationService(self.db).get(
-                    automation.id
+                    cast(UUID, automation.id)
                 ).snapshot.configuration
                 resolved_scope = self.scope_service.resolve_for_run(
                     configuration.scope,
@@ -568,7 +568,7 @@ class DispatchPlanService:
             self.crawl_job_repository.list_active_manual_detail_jobs_for_update(
                 self.db,
                 source_site=content.source_site,
-                statuses=ACTIVE_MANUAL_DETAIL_STATUSES,
+                statuses=set(ACTIVE_MANUAL_DETAIL_STATUSES),
             )
         )
         if conflicts:
@@ -612,7 +612,7 @@ class DispatchPlanService:
                     reason="detail_target_row_missing",
                 )
             for row in rows:
-                source_job_id, frozen_row = expected[row.id]
+                source_job_id, frozen_row = expected[cast(UUID, row.id)]
                 if (
                     str(row.source_site).strip().lower() != snapshot.content.source_site
                     or str(row.source_job_id).strip() != source_job_id
@@ -651,13 +651,14 @@ class DispatchPlanService:
         crawl_job: CrawlJob,
     ) -> DispatchPlanSnapshotV1:
         self._validate_job_link(snapshot, crawl_job)
+        job_id = cast(UUID, crawl_job.id)
         self.repository.mark_consumed(
             plan,
-            crawl_job_id=crawl_job.id,
+            crawl_job_id=job_id,
             consumed_at=self._now(),
         )
         self.db.flush()
-        return self._validated_snapshot(plan, crawl_job_id=crawl_job.id)
+        return self._validated_snapshot(plan, crawl_job_id=job_id)
 
     @staticmethod
     def detail_pacing_payload(
@@ -794,10 +795,12 @@ class DispatchPlanService:
                 crawl_job_id=crawl_job.id,
             )
 
-        plan = self.repository.get(self.db, crawl_job.dispatch_plan_id)
+        plan = self.repository.get(self.db, cast(UUID, crawl_job.dispatch_plan_id))
         if plan is None:
             raise DispatchPlanNotFoundError(crawl_job.dispatch_plan_id)
-        snapshot = self._validated_snapshot(plan, crawl_job_id=crawl_job.id)
+        snapshot = self._validated_snapshot(
+            plan, crawl_job_id=cast(UUID | None, crawl_job.id)
+        )
         if snapshot.state != "consumed":
             raise DispatchPlanStaleError(
                 "Crawl Job Dispatch Plan has not been consumed",
@@ -886,7 +889,7 @@ class DispatchPlanService:
         pacing_service = ScraperPacingSettingsService(self.db)
         # LinkedIn listing runs also fetch details inline. Freeze both request
         # policies because a paused run may be resumed after settings change.
-        phases = (
+        phases: tuple[Literal["listing", "detail"], ...] = (
             ("listing", "detail")
             if content.crawl_phase == "listing" and content.source_site == "linkedin"
             else (content.crawl_phase,)
@@ -907,7 +910,7 @@ class DispatchPlanService:
                     self.crawl_job_repository.list_active_manual_detail_jobs_for_update(
                         self.db,
                         source_site=content.source_site,
-                        statuses=ACTIVE_MANUAL_DETAIL_STATUSES,
+                        statuses=set(ACTIVE_MANUAL_DETAIL_STATUSES),
                     )
                 )
                 if conflicts:
@@ -952,9 +955,10 @@ class DispatchPlanService:
             detail_settings=plan.detail_settings,
         )
         readiness = DispatchPlanReadinessV1.model_validate(plan.readiness)
-        targets = self.repository.snapshot_targets(self.db, plan.id)
+        plan_id = cast(UUID, plan.id)
+        targets = self.repository.snapshot_targets(self.db, plan_id)
         return DispatchPlanSnapshotV1(
-            plan_id=plan.id,
+            plan_id=plan_id,
             state=plan.state,
             content=content,
             readiness=readiness,
@@ -963,8 +967,8 @@ class DispatchPlanService:
             plan_fingerprint=plan.plan_fingerprint,
             confirmation_required=plan.confirmation_required,
             prepared_by=plan.prepared_by,
-            prepared_at=self._aware_utc(plan.prepared_at),
-            expires_at=self._aware_utc(plan.expires_at),
+            prepared_at=self._aware_utc(cast(datetime, plan.prepared_at)),
+            expires_at=self._aware_utc(cast(datetime, plan.expires_at)),
             consumed_at=(
                 self._aware_utc(plan.consumed_at)
                 if plan.consumed_at is not None

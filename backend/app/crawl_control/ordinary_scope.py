@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 from sqlalchemy.orm import Session
 
 from app.crawl_control.contracts import AuthoredCrawlScopeV1
@@ -21,10 +23,16 @@ class ResolvedSourceCrawlScope:
     query_targets: tuple[SourceQueryTarget, ...]
 
 
+class _ClassificationAdapter(Protocol):
+    def compile(self, node: CatalogNodeSnapshot) -> Sequence[SourceQueryTarget]: ...
+
+
 class OrdinaryCrawlScopeResolver:
-    def __init__(self, db: Session, *, adapters: dict[str, object]) -> None:
+    def __init__(
+        self, db: Session, *, adapters: Mapping[str, _ClassificationAdapter]
+    ) -> None:
         self.registry = SourceClassificationRegistry(db)
-        self.adapters = adapters
+        self.adapters = dict(adapters)
 
     def resolve(self, scope: SourceCrawlScope) -> ResolvedSourceCrawlScope:
         adapter = self.adapters.get(scope.source_site)
@@ -35,7 +43,9 @@ class OrdinaryCrawlScopeResolver:
             for row in self.registry.list_top_level(scope.source_site)
         }
         selected_ids = (
-            tuple(active_roots) if scope.mode == "all" else scope.classification_ids
+            tuple(str(cid) for cid in active_roots)
+            if scope.mode == "all"
+            else scope.classification_ids
         )
         missing = [value for value in selected_ids if value not in active_roots]
         if missing:

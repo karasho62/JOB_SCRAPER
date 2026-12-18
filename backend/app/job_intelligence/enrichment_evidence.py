@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal, cast as typing_cast
 from uuid import UUID
 
 from sqlalchemy import Text, cast, func, literal
@@ -68,14 +68,16 @@ def source_enrichment_input_fingerprint_expression(
         fields[field] = func.coalesce(fields[field], "")
     # Serialize each scalar with PostgreSQL's JSON escaping, keeping the Python
     # canonical key order and compact separators without touching string contents.
-    parts = [literal("{")]
+    parts: list[ColumnElement[str]] = [literal("{")]
     for position, key in enumerate(sorted(fields)):
         if position:
             parts.append(literal(","))
-        parts.extend((
-            literal(canonical_json(key) + ":"),
-            func.coalesce(cast(func.to_json(cast(fields[key], Text)), Text), "null"),
-        ))
+        parts.extend(
+            [
+                literal(canonical_json(key) + ":"),
+                func.coalesce(cast(func.to_json(cast(fields[key], Text)), Text), "null"),
+            ]
+        )
     parts.append(literal("}"))
     return func.encode(func.sha256(func.convert_to(func.concat(*parts), "UTF8")), "hex")
 
@@ -106,7 +108,7 @@ class JobEnrichmentEvidence:
         return self._inspect_source(job)
 
     def _existing_evidence_ids(
-        self, model: type, job_ids: list[UUID], *, chunk_size: int = 500
+        self, model: Any, job_ids: list[UUID], *, chunk_size: int = 500
     ) -> set[UUID]:
         if not job_ids:
             return set()
@@ -133,13 +135,14 @@ class JobEnrichmentEvidence:
         social_ids: list[UUID] = []
         source_ids: list[UUID] = []
         for job in job_list:
+            job_uuid = typing_cast(UUID, job.id)
             origin = str(job.source_site or "").strip().lower()
             if origin == MANUAL_ORIGIN:
-                manual_ids.append(job.id)
+                manual_ids.append(job_uuid)
             elif origin == SOCIAL_POST_ORIGIN:
-                social_ids.append(job.id)
+                social_ids.append(job_uuid)
             else:
-                source_ids.append(job.id)
+                source_ids.append(job_uuid)
 
         manual_present = self._existing_evidence_ids(ManualJobEvidence, manual_ids)
         social_present = self._existing_evidence_ids(SocialPostJobEvidence, social_ids)
@@ -149,29 +152,30 @@ class JobEnrichmentEvidence:
 
         results: dict[UUID, tuple[bool, str | None]] = {}
         for job in job_list:
+            job_uuid = typing_cast(UUID, job.id)
             origin = str(job.source_site or "").strip().lower()
             has_description = getattr(job, "has_description", None)
             if has_description is None:
                 has_description = bool(str(getattr(job, "description", "") or "").strip())
             if origin == MANUAL_ORIGIN:
-                if job.id not in manual_present:
-                    results[job.id] = (False, "manual_evidence_missing")
+                if job_uuid not in manual_present:
+                    results[job_uuid] = (False, "manual_evidence_missing")
                 elif not has_description:
-                    results[job.id] = (False, "needs_job_description")
+                    results[job_uuid] = (False, "needs_job_description")
                 else:
-                    results[job.id] = (True, None)
+                    results[job_uuid] = (True, None)
             elif origin == SOCIAL_POST_ORIGIN:
-                if job.id not in social_present:
-                    results[job.id] = (False, "social_post_evidence_missing")
+                if job_uuid not in social_present:
+                    results[job_uuid] = (False, "social_post_evidence_missing")
                 elif not has_description:
-                    results[job.id] = (False, "needs_job_description")
+                    results[job_uuid] = (False, "needs_job_description")
                 else:
-                    results[job.id] = (True, None)
+                    results[job_uuid] = (True, None)
             else:
-                if job.id not in source_present:
-                    results[job.id] = (False, "source_attributes_missing")
+                if job_uuid not in source_present:
+                    results[job_uuid] = (False, "source_attributes_missing")
                 else:
-                    results[job.id] = (True, None)
+                    results[job_uuid] = (True, None)
         return results
 
     def _inspect_manual(self, job: Job) -> JobEnrichmentInspection:
@@ -194,10 +198,11 @@ class JobEnrichmentEvidence:
             )
             for item in job.employment_types
         )
+        evidence_hash = str(evidence.evidence_hash or "")
         view = SourceJobAttributesView(
-            job_id=job.id,
+            job_id=typing_cast(UUID, job.id),
             source_site=MANUAL_ORIGIN,
-            evidence_hash=evidence.evidence_hash,
+            evidence_hash=evidence_hash,
             source_classification_paths=(),
             employment_types=employment_types,
             source_employment_labels=(),
@@ -210,7 +215,7 @@ class JobEnrichmentEvidence:
                 operator_authored_fields=frozenset(
                     str(field) for field in (evidence.operator_authored_fields or [])
                 ),
-                input_fingerprint=evidence.evidence_hash,
+                input_fingerprint=evidence_hash,
             ),
         )
 
@@ -234,10 +239,11 @@ class JobEnrichmentEvidence:
             )
             for item in job.employment_types
         )
+        evidence_hash = str(evidence.evidence_hash or "")
         view = SourceJobAttributesView(
-            job_id=job.id,
+            job_id=typing_cast(UUID, job.id),
             source_site=SOCIAL_POST_ORIGIN,
-            evidence_hash=evidence.evidence_hash,
+            evidence_hash=evidence_hash,
             source_classification_paths=(),
             employment_types=employment_types,
             source_employment_labels=(),
@@ -250,13 +256,13 @@ class JobEnrichmentEvidence:
                 operator_authored_fields=frozenset(
                     str(field) for field in (evidence.operator_authored_fields or [])
                 ),
-                input_fingerprint=evidence.evidence_hash,
+                input_fingerprint=evidence_hash,
             ),
         )
 
     def _inspect_source(self, job: Job) -> JobEnrichmentInspection:
         try:
-            evidence = SourceJobAttributes(self.db).get(job.id)
+            evidence = SourceJobAttributes(self.db).get(typing_cast(UUID, job.id))
         except ValueError:
             return JobEnrichmentInspection(
                 status="excluded",

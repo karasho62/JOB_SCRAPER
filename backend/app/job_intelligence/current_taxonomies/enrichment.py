@@ -6,7 +6,7 @@ import re
 from threading import RLock
 import time
 import unicodedata
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence, cast
 from uuid import UUID
 import weakref
 
@@ -243,36 +243,38 @@ class CurrentSkillEnrichment:
         skills_by_parent_lists: dict[str, list[str]] = {}
 
         for node in nodes:
-            label = _display_label(node.labels)
+            node_code = str(node.code or "")
+            label = _display_label(node.labels or {})
             if node.level == "category":
                 categories.append(label)
             elif node.level == "technology":
                 technologies.append(label)
             elif node.level == "skill":
                 entry = _SkillNodeEntry(
-                    code=node.code,
+                    code=node_code,
                     parent_code=node.parent_code,
                     label=label,
-                    formatted=f"{node.code}: {label}",
+                    formatted=f"{node_code}: {label}",
                     is_assignable=bool(node.is_assignable),
                     sort_order=int(node.sort_order or 0),
                 )
                 skill_nodes.append(entry)
                 if node.parent_code:
                     skills_by_parent_lists.setdefault(node.parent_code, []).append(
-                        node.code
+                        node_code
                     )
                 if node.is_assignable:
-                    assignable_skill_codes.append(node.code)
+                    assignable_skill_codes.append(node_code)
                     assignable_nodes.append(node)
 
         exact: dict[str, str] = {}
         assignable_code_set = set(assignable_skill_codes)
-        for node in sorted(assignable_nodes, key=lambda item: item.code):
-            for value in (node.code, *node.labels.values()):
+        for node in sorted(assignable_nodes, key=lambda item: str(item.code or "")):
+            node_code = str(node.code or "")
+            for value in (node_code, *(node.labels or {}).values()):
                 key = normalize_exact_skill_key(value)
                 if key:
-                    exact.setdefault(key, node.code)
+                    exact.setdefault(key, node_code)
         for alias in aliases:
             if alias.node_code not in assignable_code_set:
                 continue
@@ -485,8 +487,8 @@ class CurrentSkillEnrichment:
             if mention.source == "operator-decision"
         )
         protected_ids = {mention.id for mention in protected_mentions}
-        touched_candidate_ids = {
-            mention.candidate_id
+        touched_candidate_ids: set[UUID] = {
+            cast(UUID, mention.candidate_id)
             for mention in existing_mentions
             if mention.candidate_id is not None and mention.id not in protected_ids
         }
@@ -498,20 +500,24 @@ class CurrentSkillEnrichment:
             mention.updated_at = now
         self.db.flush()
 
-        seen_keys: set[str] = {mention.normalized_key for mention in protected_mentions}
+        seen_keys: set[str] = {
+            str(mention.normalized_key)
+            for mention in protected_mentions
+            if mention.normalized_key
+        }
         matched_codes: list[str] = [
-            mention.skill_code
+            str(mention.skill_code)
             for mention in protected_mentions
             if mention.resolution == "match_existing" and mention.skill_code
         ]
         protected_codes = set(matched_codes)
         protected_sources = {
-            mention.skill_code: mention.source
+            str(mention.skill_code): str(mention.source or source)
             for mention in protected_mentions
             if mention.resolution == "match_existing" and mention.skill_code
         }
         protected_provenance = {
-            mention.skill_code: dict(mention.provenance or {})
+            str(mention.skill_code): dict(mention.provenance or {})
             for mention in protected_mentions
             if mention.resolution == "match_existing" and mention.skill_code
         }
@@ -621,8 +627,9 @@ class CurrentSkillEnrichment:
             candidate_id = None
             if entry["needs_candidate"]:
                 candidate = candidates_by_key[normalized_key]
-                candidate_id = candidate.id
-                touched_candidate_ids.add(candidate.id)
+                candidate_uuid = cast(UUID, candidate.id)
+                candidate_id = candidate_uuid
+                touched_candidate_ids.add(candidate_uuid)
 
             evidence_hash = normalized_content_hash(
                 {
@@ -632,19 +639,19 @@ class CurrentSkillEnrichment:
                 }
             )
             mention = CurrentJobSkillMention(
-                job_id=job_id,
+                job_id=cast(Any, job_id),
                 taxonomy="skill",
                 raw_name=str(entry["raw_name"]),
                 normalized_key=normalized_key,
                 resolution=str(entry["mention_resolution"]),
                 status="active",
-                skill_code=entry["skill_code"],
-                candidate_id=candidate_id,
+                skill_code=cast(str | None, entry["skill_code"]),
+                candidate_id=cast(Any, candidate_id),
                 origin_candidate_id=None,
-                generic_tag=entry["generic_tag"],
-                rejection_reason=entry["rejection_reason"],
+                generic_tag=cast(str | None, entry["generic_tag"]),
+                rejection_reason=cast(str | None, entry["rejection_reason"]),
                 source=source,
-                confidence=confidence,
+                confidence=cast(Any, confidence),
                 provenance=dict(provenance),
                 evidence_hash=evidence_hash,
                 created_at=now,
@@ -765,7 +772,7 @@ class CurrentSkillEnrichment:
             )
         )
         for candidate in locked:
-            raw_name = candidates_by_key[candidate.normalized_key]
+            raw_name = candidates_by_key[str(candidate.normalized_key or "")]
             variants = {
                 normalize_skill_text(value)
                 for value in (candidate.raw_variants or [])
@@ -776,7 +783,7 @@ class CurrentSkillEnrichment:
             candidate.last_seen_at = now
             candidate.updated_at = now
         self.db.flush()
-        return {candidate.normalized_key: candidate for candidate in locked}
+        return {str(candidate.normalized_key or ""): candidate for candidate in locked}
 
     def _upsert_candidate(
         self,

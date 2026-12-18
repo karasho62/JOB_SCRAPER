@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 from sqlalchemy import inspect as sa_inspect, select
 from sqlalchemy.orm import Session
@@ -112,14 +113,16 @@ class CrawlScopeService:
         self,
         db: Session,
         *,
-        adapters: Mapping[str, object] | None = None,
+        adapters: Mapping[str, Any] | None = None,
         offertoday_taxonomy_resolver: OfferTodayTaxonomyResolver | None = None,
         system_listing_run_page_cap: int = DEFAULT_LISTING_SYSTEM_RUN_PAGE_CAP,
     ) -> None:
         if system_listing_run_page_cap < 1:
             raise ValueError("system_listing_run_page_cap must be positive")
         self.db = db
-        self.adapters = dict(adapters or build_source_classification_adapters())
+        self.adapters: dict[str, Any] = dict(
+            adapters or build_source_classification_adapters()
+        )
         self.registry = SourceClassificationRegistry(db)
         self.resolver = OrdinaryCrawlScopeResolver(db, adapters=self.adapters)
         self.offertoday_taxonomy_resolver = (
@@ -231,11 +234,11 @@ class CrawlScopeService:
             ) from exc
 
         roots = {
-            row.classification_id: row
+            str(row.classification_id): row
             for row in self.registry.list_top_level(authored_scope.source_site)
         }
         selected_rows: list[tuple[SourceClassification, tuple[str, ...]]] = [
-            (roots[classification_id], (roots[classification_id].label,))
+            (roots[classification_id], (str(roots[classification_id].label),))
             for classification_id in ordinary.classification_ids
         ]
         compiled_targets = list(ordinary.query_targets)
@@ -245,7 +248,7 @@ class CrawlScopeService:
             and authored_scope.mode == "selected"
         ):
             adapter = self.adapters.get("offertoday")
-            seen_ids = {row.classification_id for row, _ in selected_rows}
+            seen_ids = {str(row.classification_id) for row, _ in selected_rows}
             for classification_id in ordinary.classification_ids:
                 root = roots[classification_id]
                 children = self.db.scalars(
@@ -259,10 +262,13 @@ class CrawlScopeService:
                     .order_by(SourceClassification.classification_id)
                 )
                 for child in children:
-                    if child.classification_id in seen_ids:
+                    child_cid = str(child.classification_id)
+                    if child_cid in seen_ids:
                         continue
-                    seen_ids.add(child.classification_id)
-                    selected_rows.append((child, (root.label, child.label)))
+                    seen_ids.add(child_cid)
+                    selected_rows.append(
+                        (child, (str(root.label), str(child.label)))
+                    )
                     if adapter is not None:
                         compiled_targets.extend(
                             adapter.compile(source_classification_node(child))
@@ -394,9 +400,9 @@ class CrawlScopeService:
         ) -> QueryTargetSnapshotV1:
             source_target = SourceQueryTarget(
                 adapter="offertoday.category",
-                classification_id=row.classification_id,
+                classification_id=str(row.classification_id),
                 payload={
-                    "category_code": int(row.native_id),
+                    "category_code": int(row.native_id or 0),
                     "search_family": (
                         "classification_keyword_pack"
                         if target_kind == "keyword"
@@ -438,7 +444,7 @@ class CrawlScopeService:
                 for item in selected
             ]
         )
-        warnings = ()
+        warnings: tuple[CrawlScopeWarningV1, ...] = ()
         if taxonomy.warning is not None:
             warning = taxonomy.warning
             warnings = (
@@ -520,7 +526,11 @@ class CrawlScopeService:
                 ).strip().upper()
                 country_codes = (default_country,)
 
-            entries = catalog.enabled.get(classification_id, ()) if catalog is not None else ()
+            entries = (
+                catalog.enabled.get(str(classification_id), ())
+                if catalog is not None
+                else ()
+            )
             keywords = [keyword for keyword, _normalized in entries]
             compile_sweep = getattr(adapter, "compile_keyword_sweep", None)
             for country_code in country_codes:

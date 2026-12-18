@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import groupby
@@ -172,7 +171,7 @@ class DetailBacklogSnapshotBuilder:
             settings.limit.detail_run_cap if settings.limit.kind != "entire_snapshot" else None
         )
         eligible_target_count = 0
-        selected = []
+        selected: list[DispatchPlanTargetV1] = []
         rows = self.repository.detail_snapshot_rows(
             db,
             source_site=content.source_site,
@@ -180,7 +179,7 @@ class DetailBacklogSnapshotBuilder:
             target_limit=min(requested_cap or self.absolute_safety_cap, self.absolute_safety_cap),
             **self._query_args(content),
         )
-        with closing(rows):
+        try:
             for (source_job_id, total), group in groupby(rows, key=lambda entry: entry[:2]):
                 eligible_target_count = total
                 selected_count = total if requested_cap is None else min(requested_cap, total)
@@ -196,6 +195,10 @@ class DetailBacklogSnapshotBuilder:
                     rows=tuple(row for _, _, row in group),
                     selection_order=len(selected),
                 ))
+        finally:
+            close_rows = getattr(rows, "close", None)
+            if callable(close_rows):
+                close_rows()
         targets = tuple(selected)
         membership_fingerprint = detail_membership_fingerprint(targets)
         snapshot = DetailBacklogSnapshotV1(

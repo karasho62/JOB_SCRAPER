@@ -37,8 +37,11 @@ def project_failed_attention_state(events) -> FailedAttentionState:
             latest_failure_sequence = int(event.sequence_no)
         elif event.event_type == FAILED_ATTENTION_DISMISSED_EVENT_TYPE:
             payload = event.payload if isinstance(event.payload, dict) else {}
+            raw_seq = payload.get("failure_event_sequence")
+            if raw_seq is None:
+                continue
             try:
-                dismissed_sequences.add(int(payload.get("failure_event_sequence")))
+                dismissed_sequences.add(int(raw_seq))
             except (TypeError, ValueError):
                 continue
     return FailedAttentionState(
@@ -92,6 +95,7 @@ class FailedRunAttentionService:
                 continue
             payload = event.payload if isinstance(event.payload, dict) else {}
             if payload.get("failure_event_sequence") == expected_failure_event_sequence:
+                assert event.sequence_no is not None
                 return DismissFailedAttentionResponseV1(
                     crawl_job_id=crawl_job_id,
                     failure_event_sequence=expected_failure_event_sequence,
@@ -112,6 +116,7 @@ class FailedRunAttentionService:
             auto_commit=False,
         )
         db.commit()
+        assert dismissal.sequence_no is not None
         return DismissFailedAttentionResponseV1(
             crawl_job_id=crawl_job_id,
             failure_event_sequence=expected_failure_event_sequence,
