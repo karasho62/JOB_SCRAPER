@@ -3382,6 +3382,9 @@ def delete_job_id_best_effort(
     db: Session | None = None,
     service: MeilisearchSyncService | None = None,
 ) -> bool:
+    if not isinstance(job_id, str) or not job_id.strip():
+        return False
+
     def remove(target: MeilisearchSyncService) -> bool:
         target.delete_job_id(job_id, wait=False)
         return True
@@ -3410,6 +3413,17 @@ def suppress_post_commit_meilisearch_sync(db: Session):
             info.pop(_SUPPRESS_POST_COMMIT_SYNC_KEY, None)
 
 
+def _coerce_sync_count(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class BatchedMeilisearchSyncBuffer:
     """Thread-safe batching buffer for bulk crawl Meilisearch synchronization (ADR-0016)."""
 
@@ -3421,6 +3435,11 @@ class BatchedMeilisearchSyncBuffer:
         sync_fn: Callable[[Session | None, Sequence[UUID]], Any] | None = None,
         manages_own_session: bool = False,
     ) -> None:
+        if isinstance(batch_size, bool) or (
+            isinstance(batch_size, float)
+            and (not math.isfinite(batch_size) or not batch_size.is_integer())
+        ):
+            raise ValueError("batch_size must be an integer")
         self.batch_size = max(int(batch_size), 1)
         self._session_factory = session_factory
         self._sync_fn = sync_fn
@@ -3454,14 +3473,26 @@ class BatchedMeilisearchSyncBuffer:
         return self._flush_batch(batch)
 
     def flush(self) -> int:
-        # Take a finite snapshot. Failed IDs are eligible on the next explicit
-        # flush (including teardown), never in a tight loop during an outage.
+        # Take a finite snapshot. Failed or interrupted IDs are restored to
+        # `_retry` for the next explicit flush, never in a tight loop.
         with self._lock:
             retry, pending = self._retry, self._pending
             self._retry, self._pending = {}, {}
+        batches = [list(batch) for batch in batched(retry | pending, self.batch_size)]
         total = 0
-        for batch in batched(retry | pending, self.batch_size):
-            total += self._flush_batch(list(batch))
+        completed = 0
+        try:
+            for batch in batches:
+                total += self._flush_batch(batch)
+                completed += 1
+        except BaseException:
+            remaining = [key for batch in batches[completed:] for key in batch]
+            if remaining:
+                with self._lock:
+                    for key in remaining:
+                        if key not in self._pending:
+                            self._retry[key] = None
+            raise
         return total
 
     def _send_batch(self, batch: list[UUID]):
@@ -3480,18 +3511,31 @@ class BatchedMeilisearchSyncBuffer:
             db.close()
 
     def _flush_batch(self, batch: list[UUID]) -> int:
+        if not batch:
+            return 0
         confirmed = set(batch)
         try:
             outcome = self._send_batch(batch)
             if isinstance(outcome, Mapping):
                 keys = outcome.get("synced_ids", outcome.get("job_ids"))
                 if keys is not None:
-                    reported = {str(value) for value in keys}
-                    confirmed = {value for value in batch if str(value) in reported}
+                    if isinstance(keys, (str, bytes, bytearray)):
+                        confirmed.clear()
+                    else:
+                        reported = {str(value) for value in keys}
+                        confirmed = {value for value in batch if str(value) in reported}
                 else:
-                    count = outcome.get("synced_count")
-                    if count is None:
-                        count = int(outcome.get("indexed") or 0) + int(outcome.get("deleted") or 0)
+                    raw_count = outcome.get("synced_count")
+                    if raw_count is not None:
+                        count = _coerce_sync_count(raw_count)
+                    else:
+                        indexed = _coerce_sync_count(outcome.get("indexed") or 0)
+                        deleted = _coerce_sync_count(outcome.get("deleted") or 0)
+                        count = (
+                            indexed + deleted
+                            if indexed is not None and deleted is not None
+                            else None
+                        )
                     if count != len(batch):
                         confirmed.clear()
         except Exception as exc:  # Search is best effort after durable publication.
@@ -3569,6 +3613,7 @@ def _finish_search_sync(db: Session, transaction: SessionTransaction) -> None:
         requests.RequestException,
         OSError,
         RuntimeError,
+        ValueError,
     ) as exc:
         logger.warning("Post-commit Meilisearch sync failed error_type=%s", type(exc).__name__)
 
