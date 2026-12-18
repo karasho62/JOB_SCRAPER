@@ -2038,4 +2038,116 @@ describe('AiLeadsWorkspace', () => {
     expect(screen.getByText(/\[rate_limited\] Upstream 429/i)).toBeInTheDocument();
     expect(itemQueries.some((q) => q.includes('status=failed'))).toBe(true);
   });
+
+  it('supports ArrowRight/ArrowLeft keyboard navigation across workspace tabs and renders empty states on all 3 tabs', async () => {
+    const user = userEvent.setup();
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost',
+      );
+
+      if (url.pathname === '/api/settings/ai') {
+        return jsonResponse({
+          provider: 'anthropic',
+          enabled: true,
+          batch_size: 25,
+          auto_promote_high_confidence_leads: false,
+        });
+      }
+      if (url.pathname === '/api/ai/overview') {
+        return jsonResponse({
+          total_jobs: 0,
+          enriched_jobs: 0,
+          pending_jobs: 0,
+          running_runs: 0,
+          active_runs: 0,
+          failed_jobs: 0,
+          failed_items: 0,
+        });
+      }
+      if (url.pathname === '/api/ai/pending/filter-options') {
+        return jsonResponse({ sources: [] });
+      }
+      if (url.pathname === '/api/ai/runs') {
+        return jsonResponse({ runs: [] });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse(null);
+      }
+      if (url.pathname === '/api/leads') {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          page: 1,
+          page_size: 20,
+          counts_by_status: {
+            pending_review: 0,
+            promoted: 0,
+            dismissed: 0,
+          },
+          auto_promote_high_confidence_leads: false,
+        });
+      }
+      if (url.pathname === '/api/social/capture/config') {
+        return jsonResponse({
+          enabled: false,
+          watchlist_targets: [],
+          poll_interval_minutes: 60,
+        });
+      }
+      if (url.pathname === '/api/social/capture/runs') {
+        return jsonResponse({ runs: [] });
+      }
+      return jsonResponse({});
+    });
+
+    renderAiLeadsWorkspace({ initialTab: 'jobs' });
+
+    // 1. Job AI Enrichment empty state & With Failures filter empty state
+    expect(
+      await screen.findByText(
+        'No enrichment runs yet. Launch a run above to enrich pending jobs.',
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /With Failures/i }));
+    expect(
+      await screen.findByText('No enrichment runs with failures found.'),
+    ).toBeInTheDocument();
+
+    // 2. Keyboard ArrowRight across workspace tablist -> Canonical Employer AI -> LinkedIn Lead Inbox
+    const tablist = screen.getByRole('tablist', {
+      name: 'AI and Leads sections',
+    });
+    const jobsTab = within(tablist).getByRole('tab', {
+      name: /Job AI Enrichment/i,
+    });
+    jobsTab.focus();
+
+    await user.keyboard('{ArrowRight}');
+    const employersTab = within(tablist).getByRole('tab', {
+      name: /Canonical Employer AI/i,
+    });
+    expect(employersTab).toHaveAttribute('aria-selected', 'true');
+    expect(
+      await screen.findByText(
+        /No employer enrichment runs recorded yet\. Launch a batch above to enrich canonical employers\./i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{ArrowRight}');
+    const leadsTab = within(tablist).getByRole('tab', {
+      name: /LinkedIn Lead Inbox/i,
+    });
+    expect(leadsTab).toHaveAttribute('aria-selected', 'true');
+    expect(
+      await screen.findByText(/No leads in Pending Review\./i),
+    ).toBeInTheDocument();
+
+    // ArrowLeft returns cleanly to Canonical Employer AI
+    await user.keyboard('{ArrowLeft}');
+    expect(employersTab).toHaveAttribute('aria-selected', 'true');
+  });
 });

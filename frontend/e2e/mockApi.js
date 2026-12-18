@@ -1296,7 +1296,7 @@ export async function installMockApi(page, options = {}) {
           total: filtered.length,
           page: 1,
           page_size: 25,
-          total_pages: 1,
+          total_pages: filtered.length === 0 ? 0 : 1,
         });
       }
 

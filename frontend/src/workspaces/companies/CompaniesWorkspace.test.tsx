@@ -1775,4 +1775,110 @@ describe('CompaniesWorkspace', () => {
     ).toBeInTheDocument();
     expect(startBtn).toBeEnabled();
   });
+
+  it('distinguishes unfiltered vs filtered empty states, submits search on Enter, recovers via Clear filters, and supports keyboard status tabs', async () => {
+    const user = userEvent.setup({ delay: null });
+    let returnUnfilteredCompanies = false;
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost',
+      );
+      if (url.pathname === '/api/companies/industries') {
+        return jsonResponse({ industries: [] });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse(null);
+      }
+      if (url.pathname === '/api/companies') {
+        const q = (url.searchParams.get('q') ?? '').trim().toLowerCase();
+        const status = url.searchParams.get('status') ?? 'all';
+        if (!returnUnfilteredCompanies || q.includes('nomatch') || status === 'pending') {
+          return jsonResponse({
+            items: [],
+            total: 0,
+            page: 1,
+            page_size: 25,
+            total_pages: 0,
+          });
+        }
+        return jsonResponse({
+          items: [
+            {
+              id: 'comp-empty-1',
+              name: 'Harbour Cloud Ltd',
+              canonical_employer_id: 'ce-harbour',
+              canonical_employer_name: 'Harbour Cloud Ltd',
+              employer_kind: 'direct',
+              grouped_sources: ['jobsdb'],
+              countries: ['HK'],
+              job_count: 4,
+              ai_description: 'Cloud engineering employer in Hong Kong.',
+            },
+          ],
+          total: 1,
+          page: 1,
+          page_size: 25,
+          total_pages: 1,
+        });
+      }
+      return jsonResponse({}, { status: 404 });
+    });
+
+    // 1. Unfiltered zero-company state omits Clear filters button
+    const firstRender = renderCompaniesWorkspace();
+    expect(await screen.findByText('No employers found')).toBeInTheDocument();
+    expect(
+      screen.getByText('Employers will appear here once jobs are ingested.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Clear filters' }),
+    ).not.toBeInTheDocument();
+    firstRender.unmount();
+
+    // 2. Populated state -> Enter search empty state -> Clear filters recovery + Tab ArrowRight navigation
+    returnUnfilteredCompanies = true;
+    renderCompaniesWorkspace();
+
+    expect(
+      await screen.findByRole('button', { name: 'Harbour Cloud Ltd' }),
+    ).toBeInTheDocument();
+
+    const searchInput = screen.getByLabelText('Search employers');
+    await user.type(searchInput, 'nomatch{Enter}');
+
+    expect(await screen.findByText('No employers found')).toBeInTheDocument();
+    expect(
+      screen.getByText('Try broadening your search or clearing active filters.'),
+    ).toBeInTheDocument();
+
+    const clearFiltersButtons = screen.getAllByRole('button', {
+      name: 'Clear filters',
+    });
+    expect(clearFiltersButtons).toHaveLength(2);
+    await user.click(clearFiltersButtons[1]);
+    expect(
+      await screen.findByRole('button', { name: 'Harbour Cloud Ltd' }),
+    ).toBeInTheDocument();
+    expect(searchInput).toHaveValue('');
+
+    // Keyboard ArrowRight across status tabs (All -> Enriched -> Needs Description)
+    const statusTabList = screen.getByRole('tablist', {
+      name: 'Description status',
+    });
+    const allTab = within(statusTabList).getByRole('tab', { name: 'All' });
+    allTab.focus();
+    await user.keyboard('{ArrowRight}');
+    const enrichedTab = within(statusTabList).getByRole('tab', {
+      name: 'Enriched',
+    });
+    expect(enrichedTab).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{ArrowRight}');
+    const pendingTab = within(statusTabList).getByRole('tab', {
+      name: 'Needs Description',
+    });
+    expect(pendingTab).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByText('No employers found')).toBeInTheDocument();
+  });
 });
