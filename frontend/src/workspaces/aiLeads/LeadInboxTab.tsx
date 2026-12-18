@@ -1099,20 +1099,24 @@ export function LeadInboxTab() {
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3.5 text-sm text-ink-primary"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <AlertCircle
               className="h-4 w-4 shrink-0 text-status-danger"
               aria-hidden="true"
             />
-            <span>{extractApiError(leadsQuery.error).message}</span>
+            <span className="min-w-0 break-words">
+              {extractApiError(leadsQuery.error).message}
+            </span>
           </div>
           <Button
             size="sm"
             variant="secondary"
+            className="shrink-0"
+            disabled={leadsQuery.isFetching}
             onClick={() => void leadsQuery.refetch()}
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Retry
+            {leadsQuery.isFetching ? 'Retrying...' : 'Retry'}
           </Button>
         </div>
       )}
@@ -1126,7 +1130,9 @@ export function LeadInboxTab() {
             className="h-4 w-4 shrink-0 text-status-danger"
             aria-hidden="true"
           />
-          <span>{extractApiError(mutationError).message}</span>
+          <span className="min-w-0 break-words">
+            {extractApiError(mutationError).message}
+          </span>
         </div>
       )}
 

@@ -626,23 +626,27 @@ function KeywordCatalog({
           className="flex flex-col gap-2 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3 text-sm text-status-danger"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{(queryError ?? actionError)?.message}</span>
+              <span className="min-w-0 break-words">
+                {(queryError ?? actionError)?.message}
+              </span>
             </div>
             {queryError && (
               <Button
                 size="sm"
                 variant="outline"
+                className="shrink-0"
+                disabled={packsQuery.isFetching}
                 onClick={() => void packsQuery.refetch()}
               >
-                Retry
+                {packsQuery.isFetching ? 'Retrying...' : 'Retry'}
               </Button>
             )}
           </div>
           {(queryError ?? actionError)?.requestId && (
             <TechnicalDetails label="Technical Details">
-              <span className="font-mono text-[11px]">
+              <span className="block break-all font-mono text-[11px]">
                 Request ID: {(queryError ?? actionError)?.requestId}
               </span>
             </TechnicalDetails>

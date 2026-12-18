@@ -494,12 +494,13 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
               size="sm"
               variant="outline"
               className="shrink-0"
+              disabled={boardQuery.isFetching}
               onClick={() => {
                 setActionError(null);
                 void boardQuery.refetch();
               }}
             >
-              Retry
+              {boardQuery.isFetching ? 'Retrying...' : 'Retry'}
             </Button>
           </div>
           {(boardError ?? actionError)?.requestId && (

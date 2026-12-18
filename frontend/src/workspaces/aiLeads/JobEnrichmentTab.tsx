@@ -136,14 +136,18 @@ function RunItemsPanel({
           <span>Loading run items...</span>
         </div>
       ) : itemsQuery.isError ? (
-        <div className="flex items-center justify-between gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs text-ink-primary">
-          <span>{extractApiError(itemsQuery.error).message}</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs text-ink-primary">
+          <span className="min-w-0 flex-1 break-words">
+            {extractApiError(itemsQuery.error).message}
+          </span>
           <Button
             size="sm"
             variant="secondary"
+            className="shrink-0"
+            disabled={itemsQuery.isFetching}
             onClick={() => void itemsQuery.refetch()}
           >
-            Retry
+            {itemsQuery.isFetching ? 'Retrying...' : 'Retry'}
           </Button>
         </div>
       ) : items.length === 0 ? (
@@ -275,8 +279,16 @@ export function JobEnrichmentTab({
     return filters;
   }, [selectedSource, selectedClassificationId, selectedSubclassificationId]);
 
+  const resetSiblingMutationErrors = () => {
+    launchMutation.reset();
+    stopMutation.reset();
+    retryMutation.reset();
+    previewMutation.reset();
+  };
+
   const handlePreview = () => {
     setNotice(null);
+    resetSiblingMutationErrors();
     previewMutation.mutate({
       filters: buildScopeFilters(),
       limit: parsedLimit,
@@ -285,6 +297,7 @@ export function JobEnrichmentTab({
 
   const handleLaunch = () => {
     setNotice(null);
+    resetSiblingMutationErrors();
     launchMutation.mutate(
       {
         filters: buildScopeFilters(),
@@ -319,23 +332,29 @@ export function JobEnrichmentTab({
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3.5 text-sm text-ink-primary"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <AlertCircle
               className="h-4 w-4 shrink-0 text-status-danger"
               aria-hidden="true"
             />
-            <span>{extractApiError(loadError).message}</span>
+            <span className="min-w-0 break-words">
+              {extractApiError(loadError).message}
+            </span>
           </div>
           <Button
             size="sm"
             variant="secondary"
+            className="shrink-0"
+            disabled={overviewQuery.isFetching || runsQuery.isFetching}
             onClick={() => {
-              void overviewQuery.refetch();
-              void runsQuery.refetch();
+              if (overviewQuery.error) void overviewQuery.refetch();
+              if (runsQuery.error) void runsQuery.refetch();
             }}
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Retry
+            {overviewQuery.isFetching || runsQuery.isFetching
+              ? 'Retrying...'
+              : 'Retry'}
           </Button>
         </div>
       )}
@@ -695,7 +714,10 @@ export function JobEnrichmentTab({
                           size="sm"
                           variant="danger"
                           disabled={stopMutation.isPending}
-                          onClick={() => stopMutation.mutate(run.id)}
+                          onClick={() => {
+                            resetSiblingMutationErrors();
+                            stopMutation.mutate(run.id);
+                          }}
                         >
                           <Square className="h-3.5 w-3.5" aria-hidden="true" />
                           {String(run.status || '').toLowerCase() === 'stopping'
@@ -708,7 +730,10 @@ export function JobEnrichmentTab({
                           size="sm"
                           variant="secondary"
                           disabled={retryMutation.isPending}
-                          onClick={() => retryMutation.mutate(run.id)}
+                          onClick={() => {
+                            resetSiblingMutationErrors();
+                            retryMutation.mutate(run.id);
+                          }}
                         >
                           <RotateCcw
                             className="h-3.5 w-3.5"

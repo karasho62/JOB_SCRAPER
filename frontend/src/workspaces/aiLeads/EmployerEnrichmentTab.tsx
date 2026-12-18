@@ -91,6 +91,7 @@ export function EmployerEnrichmentTab({
 
   const handleLaunch = () => {
     setNotice(null);
+    retryMutation.reset();
     launchMutation.mutate(
       {
         execution_mode: executionMode,
@@ -126,20 +127,24 @@ export function EmployerEnrichmentTab({
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3.5 text-sm text-ink-primary"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <AlertCircle
               className="h-4 w-4 shrink-0 text-status-danger"
               aria-hidden="true"
             />
-            <span>{extractApiError(loadError).message}</span>
+            <span className="min-w-0 break-words">
+              {extractApiError(loadError).message}
+            </span>
           </div>
           <Button
             size="sm"
             variant="secondary"
+            className="shrink-0"
+            disabled={currentRunQuery.isFetching}
             onClick={() => void currentRunQuery.refetch()}
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Retry
+            {currentRunQuery.isFetching ? 'Retrying...' : 'Retry'}
           </Button>
         </div>
       )}
@@ -371,7 +376,10 @@ export function EmployerEnrichmentTab({
                     size="sm"
                     variant="secondary"
                     disabled={retryMutation.isPending}
-                    onClick={() => retryMutation.mutate(currentRun.id)}
+                    onClick={() => {
+                      launchMutation.reset();
+                      retryMutation.mutate(currentRun.id);
+                    }}
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                     Retry Failed
@@ -461,14 +469,18 @@ export function EmployerEnrichmentTab({
                     <span>Loading employer items...</span>
                   </div>
                 ) : itemsQuery.isError ? (
-                  <div className="flex items-center justify-between rounded-md border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs text-ink-primary">
-                    <span>{extractApiError(itemsQuery.error).message}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs text-ink-primary">
+                    <span className="min-w-0 flex-1 break-words">
+                      {extractApiError(itemsQuery.error).message}
+                    </span>
                     <Button
                       size="sm"
                       variant="secondary"
+                      className="shrink-0"
+                      disabled={itemsQuery.isFetching}
                       onClick={() => void itemsQuery.refetch()}
                     >
-                      Retry
+                      {itemsQuery.isFetching ? 'Retrying...' : 'Retry'}
                     </Button>
                   </div>
                 ) : (itemsQuery.data?.items ?? []).length === 0 ? (
