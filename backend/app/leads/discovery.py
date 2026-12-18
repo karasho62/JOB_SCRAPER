@@ -505,6 +505,18 @@ def _parse_iso_datetime(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+def _optional_public_https_url(raw_url: Any, *, label: str) -> str | None:
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    try:
+        return validate_public_https_url(cleaned, label=label)
+    except ValueError:
+        return None
+
+
 def _extract_image_urls(raw_images: Any) -> list[str]:
     urls: list[str] = []
     if isinstance(raw_images, str):
@@ -517,19 +529,14 @@ def _extract_image_urls(raw_images: Any) -> list[str]:
         candidates = []
 
     for item in candidates:
-        candidate: str | None = None
+        raw_candidate: Any = None
         if isinstance(item, str):
-            candidate = item.strip()
+            raw_candidate = item
         elif isinstance(item, dict):
-            raw = item.get("url") or item.get("contentUrl") or item.get("src")
-            if isinstance(raw, str):
-                candidate = raw.strip()
-        if (
-            candidate
-            and candidate.startswith(("http://", "https://"))
-            and candidate not in urls
-        ):
-            urls.append(candidate)
+            raw_candidate = item.get("url") or item.get("contentUrl") or item.get("src")
+        validated = _optional_public_https_url(raw_candidate, label="image_urls item")
+        if validated and validated not in urls:
+            urls.append(validated)
     return urls
 
 
@@ -611,13 +618,12 @@ def parse_linkedin_post_json_ld(
                     and not result["author_headline"]
                 ):
                     result["author_headline"] = html_lib.unescape(headline).strip()
-                profile_url = author.get("url") or author.get("@id")
-                if (
-                    isinstance(profile_url, str)
-                    and profile_url.startswith(("http://", "https://"))
-                    and not result["author_profile_url"]
-                ):
-                    result["author_profile_url"] = profile_url.strip()
+                profile_url = _optional_public_https_url(
+                    author.get("url") or author.get("@id"),
+                    label="author_profile_url",
+                )
+                if profile_url and not result["author_profile_url"]:
+                    result["author_profile_url"] = profile_url
             elif isinstance(author, str) and author.strip() and not result["author_name"]:
                 result["author_name"] = html_lib.unescape(author).strip()
 
@@ -626,8 +632,10 @@ def parse_linkedin_post_json_ld(
                 if isinstance(node.get("mainEntityOfPage"), dict)
                 else node.get("mainEntityOfPage")
             )
-            if isinstance(node_url, str) and node_url.startswith(("http://", "https://")):
-                result["post_url"] = node_url.strip()
+            if isinstance(node_url, str):
+                cleaned_node_url = node_url.strip()
+                if is_allowed_linkedin_post_url(cleaned_node_url):
+                    result["post_url"] = cleaned_node_url
 
             for img_url in _extract_image_urls(node.get("image")):
                 if img_url not in result["image_urls"]:
@@ -649,8 +657,11 @@ def parse_linkedin_post_json_ld(
     if not result["raw_text"] and meta_values.get("og:description"):
         result["raw_text"] = meta_values["og:description"]
     if not result["image_urls"] and meta_values.get("og:image"):
-        og_image = meta_values["og:image"]
-        if og_image.startswith(("http://", "https://")):
+        og_image = _optional_public_https_url(
+            meta_values["og:image"],
+            label="image_urls item",
+        )
+        if og_image:
             result["image_urls"].append(og_image)
 
     return result
@@ -902,6 +913,7 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
                     async with httpx.AsyncClient(
                         follow_redirects=False,
                         timeout=self.timeout_s,
+                        trust_env=False,
                         **client_kwargs,
                     ) as http_client:
                         (
@@ -1032,7 +1044,10 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
         seen_urns: set[str] = set()
         discovered: list[DiscoveredSocialPost] = []
         owns_client = self._serp_client is None
-        client = self._serp_client or httpx.AsyncClient(timeout=self.timeout_s)
+        client = self._serp_client or httpx.AsyncClient(
+            timeout=self.timeout_s,
+            trust_env=False,
+        )
 
         try:
             for query in queries:
@@ -1181,7 +1196,10 @@ class ApifyCookielessPostsProvider(PostDiscoveryProvider):
         seen_urns: set[str] = set()
         discovered: list[DiscoveredSocialPost] = []
         owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(timeout=self.timeout_s)
+        client = self._http_client or httpx.AsyncClient(
+            timeout=self.timeout_s,
+            trust_env=False,
+        )
 
         try:
             for query in queries:
@@ -1279,10 +1297,9 @@ class ApifyCookielessPostsProvider(PostDiscoveryProvider):
                                 if author_headline
                                 else None
                             ),
-                            author_profile_url=(
-                                str(author_profile_url).strip()
-                                if author_profile_url
-                                else None
+                            author_profile_url=_optional_public_https_url(
+                                author_profile_url,
+                                label="author_profile_url",
                             ),
                             raw_text=raw_text,
                             image_urls=images,
