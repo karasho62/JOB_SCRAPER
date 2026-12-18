@@ -8,6 +8,10 @@ import {
 } from '@tanstack/react-query';
 import { apiPath } from '@/api/base';
 import {
+  parseContentDispositionFilename,
+  triggerBlobDownload,
+} from '@/lib/download';
+import {
   HEAVY_API_TIMEOUT_MS,
   apiFetchBlobResponse,
   apiFetchJson,
@@ -966,24 +970,13 @@ export async function downloadKeywordPackCsv(
     apiPath(`${keywordPackBasePath(source)}/csv`),
     { timeoutMs: 60000 },
   )) as { blob: Blob; headers: Headers };
-  const disposition = headers.get('Content-Disposition') ?? '';
-  const match = disposition.match(/filename="?([^";]+)"?/i);
-  const filename =
-    match?.[1] ??
-    (source === 'linkedin'
+  const fallbackFilename =
+    source === 'linkedin'
       ? 'linkedin-keyword-packs.csv'
-      : 'offertoday-keyword-packs.csv');
+      : 'offertoday-keyword-packs.csv';
+  const filename = parseContentDispositionFilename(headers, fallbackFilename);
 
-  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = objectUrl;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-  }
+  triggerBlobDownload(blob, filename, { revokeDelayMs: 1000 });
   return filename;
 }
 

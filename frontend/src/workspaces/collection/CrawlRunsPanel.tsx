@@ -466,11 +466,27 @@ export function CrawlRunsPanel({
     target: 'windows' | 'unix',
     command: string,
   ) => {
+    const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
+    const writeText = clipboard?.writeText;
+    if (typeof writeText !== 'function') {
+      if (activeRun.current === selectedRunId) {
+        setHelperFeedback({
+          kind: 'warning',
+          text: 'Clipboard access requires HTTPS or localhost — select and copy the command manually.',
+        });
+      }
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText?.(command);
+      await writeText.call(clipboard, command);
       if (activeRun.current === selectedRunId) setCopiedCommand(target);
     } catch {
-      // Clipboard API may be blocked in non-secure contexts
+      if (activeRun.current === selectedRunId) {
+        setHelperFeedback({
+          kind: 'warning',
+          text: 'Clipboard permission denied — select and copy the command manually.',
+        });
+      }
     }
   };
 
