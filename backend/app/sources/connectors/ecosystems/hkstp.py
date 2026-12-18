@@ -22,6 +22,10 @@ from app.sources.connectors.base import (
     detect_waf_or_block,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 
 HKSTP_OPENDATA_URL = "https://opendata.hkstp.org/corporate/recruitment/v1/"
 HKSTP_BASE_JOB_URL = "https://www.hkstp.org/en/how-we-serve/talent/"
@@ -218,6 +222,8 @@ def parse_hkstp_feed(
     # across distinct roles remain deterministic and never silently collide.
     ref_counts: Counter[str] = Counter()
     for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
         ref = _normalize_ref_no(rec.get("Job_Ref_No"))
         if ref:
             ref_counts[ref] += 1
@@ -241,6 +247,8 @@ def parse_hkstp_feed(
     seen_ids: set[str] = set()
 
     for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
         title = _meaningful_text(rec.get("Job_Position"))
         if not title:
             continue
@@ -283,6 +291,31 @@ def parse_hkstp_feed(
             employment_type = employment_term
 
         description = build_hkstp_description(rec)
+        emp_labels = extract_raw_employment_tokens(
+            _meaningful_text(rec.get("Employment_Type")),
+            employment_term,
+        )
+        cls_paths = merge_classification_paths(
+            "hkstp",
+            base_id=resolved_cls_id,
+            base_name=resolved_cls_name,
+            extra=[(None, industry)] if industry else (),
+        )
+        raw_card_data: dict[str, Any] = {
+            "job_ref_no": ref_no,
+            "post_start_date": post_start,
+            "post_end_date": post_end,
+            "career_level": _meaningful_text(rec.get("Career_Level")),
+            "work_experience": _meaningful_text(rec.get("Work_Experience")),
+            "education_level": _meaningful_text(rec.get("Education_Level")),
+            "employment_term": employment_term,
+            "job_industry": industry,
+            "hkstp_record": dict(rec),
+        }
+        if emp_labels:
+            raw_card_data["employment_types"] = emp_labels
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
 
         cards.append(
             ListingCard(
@@ -298,17 +331,7 @@ def parse_hkstp_feed(
                 source_classification_id=resolved_cls_id,
                 source_classification_name=resolved_cls_name,
                 source_industry_label=industry,
-                raw_data={
-                    "job_ref_no": ref_no,
-                    "post_start_date": post_start,
-                    "post_end_date": post_end,
-                    "career_level": _meaningful_text(rec.get("Career_Level")),
-                    "work_experience": _meaningful_text(rec.get("Work_Experience")),
-                    "education_level": _meaningful_text(rec.get("Education_Level")),
-                    "employment_term": employment_term,
-                    "job_industry": industry,
-                    "hkstp_record": dict(rec),
-                },
+                raw_data=raw_card_data,
                 has_full_detail=True,
             )
         )

@@ -25,6 +25,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 HKSTP_CAREERS_BASE_URL = "https://careers.hkstp.org"
@@ -233,6 +237,22 @@ def parse_hkstp_careers_listing(
             else None
         )
 
+        cls_paths = merge_classification_paths(
+            "hkstp_careers",
+            base_id=classification_id,
+            base_name=classification_name or division,
+            extra=[
+                (None, division) if division else (None, None),
+                (None, team) if team else (None, None),
+            ],
+        )
+        raw_card_data: dict[str, Any] = {
+            "division": division,
+            "team": team,
+            "source_company_id": "hkstp-corporation",
+        }
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -244,11 +264,7 @@ def parse_hkstp_careers_listing(
                 source_classification_id=classification_id,
                 source_classification_name=classification_name or division,
                 source_industry_label="Innovation & Technology",
-                raw_data={
-                    "division": division,
-                    "team": team,
-                    "source_company_id": "hkstp-corporation",
-                },
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -313,6 +329,31 @@ def parse_hkstp_careers_detail(
             fallback_url=source_url,
             fallback_title=resolved_fallback_title,
         )
+        raw_detail_data: dict[str, Any] = {
+            **card_map,
+            **detail.raw_data,
+            "source_company_id": "hkstp-corporation",
+        }
+        emp_tokens = extract_raw_employment_tokens(
+            posting.get("employmentType"),
+            detail.employment_type,
+            card_map.get("employment_types"),
+            card_map.get("employment_type"),
+        )
+        if emp_tokens:
+            raw_detail_data["employment_types"] = emp_tokens
+        cls_paths = merge_classification_paths(
+            "hkstp_careers",
+            base_id=clean_text(card_map.get("source_classification_id")),
+            base_name=clean_text(card_map.get("source_classification_name")),
+            existing=card_map.get("source_classifications"),
+            extra=[
+                (None, clean_text(card_map.get("division"))),
+                (None, clean_text(card_map.get("team"))),
+            ],
+        )
+        if cls_paths:
+            raw_detail_data["source_classifications"] = cls_paths
         return JobDetailData(
             source_job_id=resolved_id or detail.source_job_id,
             source_url=source_url or detail.source_url,
@@ -328,7 +369,7 @@ def parse_hkstp_careers_detail(
             source_classification_name=clean_text(card_map.get("source_classification_name")),
             work_arrangement=detail.work_arrangement,
             source_industry_label=detail.source_industry_label or "Innovation & Technology",
-            raw_data={**card_map, **detail.raw_data, "source_company_id": "hkstp-corporation"},
+            raw_data=raw_detail_data,
         )
 
     soup = BeautifulSoup(raw_html, "html.parser")
@@ -394,6 +435,24 @@ def parse_hkstp_careers_detail(
         raw_data["job_code"] = job_code
     if valid_through:
         raw_data["valid_through"] = valid_through
+    emp_tokens = extract_raw_employment_tokens(
+        card_map.get("employment_types"),
+        card_map.get("employment_type"),
+    )
+    if emp_tokens:
+        raw_data["employment_types"] = emp_tokens
+    cls_paths = merge_classification_paths(
+        "hkstp_careers",
+        base_id=clean_text(card_map.get("source_classification_id")),
+        base_name=clean_text(card_map.get("source_classification_name")),
+        existing=card_map.get("source_classifications"),
+        extra=[
+            (None, clean_text(card_map.get("division"))),
+            (None, clean_text(card_map.get("team"))),
+        ],
+    )
+    if cls_paths:
+        raw_data["source_classifications"] = cls_paths
 
     return JobDetailData(
         source_job_id=resolved_id,

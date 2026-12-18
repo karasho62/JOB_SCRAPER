@@ -34,6 +34,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 CYBERPORT_BASE_URL = "https://www.cyberport.hk"
@@ -219,6 +223,18 @@ def _parse_cards_from_json_ld(
         else:
             employment_type = clean_text(emp_type)
 
+        emp_tokens = extract_raw_employment_tokens(emp_type)
+        cls_paths = merge_classification_paths(
+            "cyberport",
+            base_id=classification_id,
+            base_name=classification_name,
+            extra=[(None, clean_text(posting.get("occupationalCategory")))],
+        )
+        raw_ld_data: dict[str, Any] = {"json_ld": dict(posting)}
+        if emp_tokens:
+            raw_ld_data["employment_types"] = emp_tokens
+        if cls_paths:
+            raw_ld_data["source_classifications"] = cls_paths
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -235,7 +251,7 @@ def _parse_cards_from_json_ld(
                 source_classification_name=classification_name,
                 source_industry_label=clean_text(posting.get("industry"))
                 or "Digital Technology & Innovation",
-                raw_data={"json_ld": dict(posting)},
+                raw_data=raw_ld_data,
                 has_full_detail=bool(description and len(description) >= 60),
             )
         )
@@ -358,6 +374,19 @@ def parse_cyberport_listing(
         )
 
         ref_match = _JOB_REF_RE.search(node_text)
+        emp_tokens = extract_raw_employment_tokens(employment_type)
+        cls_paths = merge_classification_paths(
+            "cyberport",
+            base_id=classification_id,
+            base_name=classification_name,
+        )
+        raw_card_data: dict[str, Any] = {
+            "job_ref": ref_match.group(1) if ref_match else None,
+        }
+        if emp_tokens:
+            raw_card_data["employment_types"] = emp_tokens
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -371,9 +400,7 @@ def parse_cyberport_listing(
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
                 source_industry_label="Digital Technology & Innovation",
-                raw_data={
-                    "job_ref": ref_match.group(1) if ref_match else None,
-                },
+                raw_data=raw_card_data,
                 has_full_detail=has_full,
             )
         )
@@ -463,6 +490,24 @@ def parse_cyberport_detail(
             fallback_url=source_url,
             fallback_title=resolved_fallback_title,
         )
+        raw_detail_data = {**card_map, **detail.raw_data}
+        emp_tokens = extract_raw_employment_tokens(
+            posting.get("employmentType"),
+            detail.employment_type,
+            card_map.get("employment_types"),
+            card_map.get("employment_type"),
+        )
+        if emp_tokens:
+            raw_detail_data["employment_types"] = emp_tokens
+        cls_paths = merge_classification_paths(
+            "cyberport",
+            base_id=clean_text(card_map.get("source_classification_id")),
+            base_name=clean_text(card_map.get("source_classification_name")),
+            existing=card_map.get("source_classifications"),
+            extra=[(None, clean_text(posting.get("occupationalCategory")))],
+        )
+        if cls_paths:
+            raw_detail_data["source_classifications"] = cls_paths
         return JobDetailData(
             source_job_id=resolved_id or detail.source_job_id,
             source_url=source_url or detail.source_url,
@@ -486,7 +531,7 @@ def parse_cyberport_detail(
             or clean_text(card_map.get("work_arrangement")),
             source_industry_label=detail.source_industry_label
             or "Digital Technology & Innovation",
-            raw_data={**card_map, **detail.raw_data},
+            raw_data=raw_detail_data,
         )
 
     soup = BeautifulSoup(raw_html, "html.parser")
@@ -523,6 +568,24 @@ def parse_cyberport_detail(
     raw_data = dict(card_map)
     if ref_match:
         raw_data["job_ref"] = ref_match.group(1)
+    resolved_emp = (
+        clean_text(emp_el.get_text(" ", strip=True)) if emp_el else None
+    ) or clean_text(card_map.get("employment_type"))
+    emp_tokens = extract_raw_employment_tokens(
+        clean_text(emp_el.get_text(" ", strip=True)) if emp_el else None,
+        card_map.get("employment_types"),
+        card_map.get("employment_type"),
+    )
+    if emp_tokens:
+        raw_data["employment_types"] = emp_tokens
+    cls_paths = merge_classification_paths(
+        "cyberport",
+        base_id=clean_text(card_map.get("source_classification_id")),
+        base_name=clean_text(card_map.get("source_classification_name")),
+        existing=card_map.get("source_classifications"),
+    )
+    if cls_paths:
+        raw_data["source_classifications"] = cls_paths
 
     return JobDetailData(
         source_job_id=resolved_id,
@@ -541,10 +604,7 @@ def parse_cyberport_detail(
             clean_text(salary_el.get_text(" ", strip=True)) if salary_el else None
         )
         or clean_text(card_map.get("salary_range")),
-        employment_type=(
-            clean_text(emp_el.get_text(" ", strip=True)) if emp_el else None
-        )
-        or clean_text(card_map.get("employment_type")),
+        employment_type=resolved_emp,
         posted_date=(
             clean_text(date_el.get("datetime") or date_el.get_text(" ", strip=True))
             if date_el

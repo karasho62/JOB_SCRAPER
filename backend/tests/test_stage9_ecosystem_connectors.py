@@ -1307,3 +1307,126 @@ async def test_cyberport_pagination_url_stability_and_detail_error_rejection() -
             source_url="https://www.cyberport.hk/en/about_cyberport/careers/cp-1",
             card={"source_job_id": "cp-1", "title": "AI Lead"},
         )
+
+
+def test_ecosystem_connectors_preserve_classification_paths_employment_labels_and_partial_resilience() -> None:
+    # 1. jobs_gov_hk: empTerm with Full-time + Permanent retains both Source Employment Labels + industry path
+    jgh_html = JOBS_GOV_HK_DETAIL_HTML.replace(
+        "Mon to Fri: 9:00AM-6:00PM",
+        "Full-time, Permanent, Mon to Fri: 9:00AM-6:00PM",
+    )
+    jgh_detail = parse_jobs_gov_hk_detail(
+        jgh_html,
+        source_url="https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order=ENC_1",
+        card={
+            "source_job_id": "12-26-0019305",
+            "title": "Cloud Support Engineer(EA)",
+            "source_classification_id": "jobs_gov_hk:all",
+            "source_classification_name": "All",
+        },
+    )
+    assert jgh_detail.employment_type == "Full-time"
+    jgh_ev = build_generic_canonical_job("jobs_gov_hk", jgh_detail.to_parsed_job()).source_attribute_evidence or {}
+    assert [e["raw_label"] for e in jgh_ev["employment_labels"]] == ["Full-time", "Permanent"]
+    assert [n["label"] for p in jgh_ev["classification_paths"] for n in p["nodes"]] == [
+        "All",
+        "Information Technology",
+    ]
+
+    # 2. gov_csb: malformed non-dict item skipped cleanly + preserves both target & resolved CSB paths
+    csb_feed = parse_csb_feed(
+        {
+            "common": [
+                {
+                    "vacancies": [
+                        "malformed-entry",
+                        {
+                            "jobid": 77701,
+                            "jobname": "Analyst Programmer II",
+                            "deptnamejve": "OGCIO",
+                            "iscs": "Y",
+                            "pubdate": "2026-12-01",
+                        },
+                    ]
+                }
+            ]
+        },
+        category_native_id="all",
+        classification_id="gov_csb:all",
+        classification_name="All Government Vacancies",
+    )
+    assert len(csb_feed.cards) == 1
+    csb_hydrated = GovCSBConnector().hydrate_detail_from_listing(csb_feed.cards[0].to_listing_payload())
+    assert csb_hydrated is not None
+    csb_ev = build_generic_canonical_job("gov_csb", csb_hydrated.to_parsed_job()).source_attribute_evidence or {}
+    assert [n["source_classification_id"] for p in csb_ev["classification_paths"] for n in p["nodes"]] == [
+        "gov_csb:all",
+        "gov_csb:civil_service",
+    ]
+    assert [e["raw_label"] for e in csb_ev["employment_labels"]] == ["Full-time", "Civil Service"]
+
+    # 3. hkstp: malformed non-dict record skipped cleanly + preserves Job_Industry & Employment_Type/Term
+    hkstp_res = parse_hkstp_feed(
+        [
+            None,
+            {
+                **HKSTP_OPENDATA_RECORDS[0],
+                "Employment_Type": "Full Time",
+                "Employment_Term": "Permanent",
+            },
+        ],
+        category_native_id="all",
+        classification_id="hkstp:all",
+        classification_name="All HKSTP Park Jobs",
+    )
+    assert len(hkstp_res.cards) == 1
+    hkstp_hydrated = HKSTPOpenDataConnector().hydrate_detail_from_listing(hkstp_res.cards[0].to_listing_payload())
+    assert hkstp_hydrated is not None
+    hkstp_ev = build_generic_canonical_job("hkstp", hkstp_hydrated.to_parsed_job()).source_attribute_evidence or {}
+    assert [e["raw_label"] for e in hkstp_ev["employment_labels"]] == ["Full Time", "Permanent"]
+    assert [n["label"] for p in hkstp_ev["classification_paths"] for n in p["nodes"]] == [
+        "All HKSTP Park Jobs",
+        "Information Technology",
+    ]
+
+    # 4. hkstp_careers: division & team preserved in classification_paths across listing -> detail
+    hc_listing = parse_hkstp_careers_listing(
+        HKSTP_CAREERS_LISTING_HTML,
+        page=1,
+        classification_id="hkstp_careers:all",
+        classification_name="All HKSTP Corporate Jobs",
+    )
+    hc_detail = parse_hkstp_careers_detail(
+        HKSTP_CAREERS_DETAIL_HTML,
+        source_url=hc_listing.cards[0].source_url,
+        card=hc_listing.cards[0].to_listing_payload(),
+    )
+    hc_ev = build_generic_canonical_job("hkstp_careers", hc_detail.to_parsed_job()).source_attribute_evidence or {}
+    assert [n["label"] for p in hc_ev["classification_paths"] for n in p["nodes"]] == [
+        "All HKSTP Corporate Jobs",
+        "Business Development Division",
+        "New Ventures",
+    ]
+
+    # 5. cyberport: JSON-LD multi-employmentType & occupationalCategory preserved cleanly
+    cp_detail = parse_cyberport_detail(
+        """<script type="application/ld+json">{
+            "@type":"JobPosting","title":"AI Architect",
+            "url":"https://www.cyberport.hk/en/about_cyberport/careers/cp-88",
+            "employmentType":["FULL_TIME","CONTRACT"],
+            "occupationalCategory":"AI & Data",
+            "description":"<p>Design AI supercomputing workflows.</p>"
+        }</script>""",
+        source_url="https://www.cyberport.hk/en/about_cyberport/careers/cp-88",
+        card={
+            "source_job_id": "cp-88",
+            "source_classification_id": "cyberport:all",
+            "source_classification_name": "All Cyberport Careers",
+        },
+    )
+    cp_ev = build_generic_canonical_job("cyberport", cp_detail.to_parsed_job()).source_attribute_evidence or {}
+    assert [e["raw_label"] for e in cp_ev["employment_labels"]] == ["FULL_TIME", "CONTRACT"]
+    assert [n["label"] for p in cp_ev["classification_paths"] for n in p["nodes"]] == [
+        "All Cyberport Careers",
+        "AI & Data",
+    ]

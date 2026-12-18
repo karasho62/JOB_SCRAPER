@@ -24,6 +24,10 @@ from app.sources.connectors.base import (
     normalize_url,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 
 JOBS_GOV_HK_BASE_URL = "https://www1.jobs.gov.hk"
 JOBS_GOV_HK_LIST_URL = "https://www1.jobs.gov.hk/0/en/jobseeker/jobsearch/joblist/"
@@ -104,6 +108,32 @@ def _extract_order_no(raw_value: str | None) -> str | None:
     if match:
         return match.group(1)
     return cleaned.split()[0]
+
+
+_JOBS_GOV_HK_EMP_TERM_RE = re.compile(
+    r"\b(full[\s-]*time|part[\s-]*time|permanent|contract|temporary|internship|freelance)\b"
+    r"|(全職|全职|兼職|兼职|長工|長期|合約|合约|臨時|临时|實習|实习)",
+    re.IGNORECASE,
+)
+
+
+def _extract_jobs_gov_hk_employment_labels(
+    emp_term: str | None,
+    fallback: str | None = None,
+) -> list[str]:
+    text = clean_text(emp_term) or ""
+    matches: list[str] = []
+    seen: set[str] = set()
+    for match in _JOBS_GOV_HK_EMP_TERM_RE.finditer(text):
+        token = clean_text(match.group(0))
+        if token and token.lower() not in seen:
+            seen.add(token.lower())
+            matches.append(token)
+    for extra in extract_raw_employment_tokens(fallback):
+        if extra.lower() not in seen:
+            seen.add(extra.lower())
+            matches.append(extra)
+    return matches
 
 
 def _infer_employment_type(emp_term: str | None) -> str | None:
@@ -473,6 +503,18 @@ def parse_jobs_gov_hk_detail(
         "remarks": remarks if remarks != "-" else None,
         "industry": industry,
     }
+    emp_labels = _extract_jobs_gov_hk_employment_labels(emp_terms, employment_type)
+    if emp_labels:
+        raw_data["employment_types"] = emp_labels
+    cls_paths = merge_classification_paths(
+        "jobs_gov_hk",
+        base_id=clean_text(card_map.get("source_classification_id")),
+        base_name=clean_text(card_map.get("source_classification_name")),
+        existing=card_map.get("source_classifications"),
+        extra=[(None, industry)] if industry and industry != "-" else (),
+    )
+    if cls_paths:
+        raw_data["source_classifications"] = cls_paths
 
     return JobDetailData(
         source_job_id=order_no,
