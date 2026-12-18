@@ -27,7 +27,7 @@ description: >-
 - `AGENTS.md`: Active GitHub Issue planning rule and living-doc pointers.
 - **GitHub Issues (`gh` CLI)**: Authoritative tracking for active feature specs, implementation checklists, and manual QA handoffs.
 - `CONTEXT.md`: Canonical domain glossary (strict distinctions such as `Source`, `Source Taxonomy`, `Source Classification`, `Source Classification Registry`, `Canonical Employer`). Read before introducing or renaming domain concepts.
-- `docs/adr/0001..0016`: Binding Architecture Decision Records (notably ADR-0006 Meilisearch bilingual search, ADR-0010 dispatch plans authoritative over Prefect, ADR-0014 FastAPI + Vite React SPA, ADR-0015/0016 isolated browser workers & elastic worker budget).
+- `docs/adr/0001..0018`: Binding Architecture Decision Records (notably ADR-0006 Meilisearch bilingual search, ADR-0010 dispatch plans authoritative over Prefect, ADR-0014 FastAPI + Vite React SPA, ADR-0015/0016 isolated browser workers & elastic worker budget, ADR-0017 declarative 30-source registry & generic connectors, ADR-0018 isolated CDP LinkedIn social capture).
 - `backend/app/`, `backend/tests/`, `backend/alembic/versions/`: FastAPI app, pytest suites, and Alembic migrations.
 - `frontend/src/{api,components,features,lib,styles,workspaces,test}`: React SPA and typed OpenAPI client.
 
@@ -36,10 +36,13 @@ description: >-
 ### Backend (run from `backend/`)
 - Install/sync deps: `uv sync --all-groups`
 - Lint (Ruff, line-length 100, rules `E4,E7,E9,F`, excludes `alembic/versions`):
-  `.venv/bin/python -m ruff check app tests`
-- Unit tests (`asyncio_mode = "auto"`):
-  `.venv/bin/python -m pytest -q -m "not integration and not e2e" tests`
-- Typecheck (optional local check): `.venv/bin/python -m mypy app`
+  `.venv/bin/python -m ruff check app tests scripts`
+- Typecheck (CI gate):
+  `.venv/bin/python -m mypy app scripts`
+  (Strict `--check-untyped-defs --warn-return-any` also passes on hardened packages: `app/utils`, `app/schemas`, `app/sources`, `app/scraper`, `app/ai`, `app/search`, `app/api`, `app/leads`, `app/job_intelligence`, `app/repositories`, `app/crawl_control`, `app/workers`, `app/manual_actions`)
+- Unit tests (`asyncio_mode = "auto"`, zero silent skips):
+  `JOB_SCRAPER_ENV_FILE="" .venv/bin/python -m pytest -q -m "not integration and not e2e" -rs tests`
+- OpenAPI contract guard: `.venv/bin/python -m pytest -q tests/test_issue385_openapi_contract_guard.py`
 - DB migrations: `.venv/bin/python -m alembic upgrade head`
 
 ### Frontend (run from `frontend/`)
@@ -47,8 +50,8 @@ description: >-
 - Typecheck: `npm run typecheck` (`tsc --noEmit`)
 - Lint: `npm run lint` (`eslint .`)
 - Unit tests: `npm test` (`vitest run`)
-- E2E tests: `npm run e2e` (`playwright test`)
-- Production build: `npm run build`
+- E2E tests: `npm run e2e` (`playwright test`, enforced by `frontend/e2e/runtimeGuards.js` against uncaught `pageerror`, unexpected `console.error`, and unmocked `/api/*` fallthroughs)
+- Production build: `npm run build` (`vite build` with `manualChunks` splitting `vendor-charts`, `vendor-tanstack`, `vendor-ui`, `vendor-react`)
 - Regenerate typed API client after backend OpenAPI schema changes: `npm run generate:api`
 
 ### GitHub Issues (Specs & Planning)
@@ -57,7 +60,7 @@ description: >-
 ## Project Conventions & Pitfalls
 
 1. **Container vs. Host URLs**: Inside `docker-compose.yml`, service-to-service URLs MUST use container hostnames (`postgres-db:5432`, `meilisearch:7700`, `prefect-server:4200`), never `127.0.0.1`. Host-side tools (including the optional `postgres-jobsdb` MCP plugin) connect to Postgres on `127.0.0.1:5433`.
-2. **Backend ↔ Frontend API Contract**: Whenever FastAPI request/response schemas or routes change, re-run `npm run generate:api` in `frontend/` and verify with `npm run typecheck` + `npm run build`.
+2. **Backend ↔ Frontend API Contract**: Whenever FastAPI request/response schemas or routes change, re-run `npm run generate:api` in `frontend/` and verify with `npm run typecheck`, `npm run build`, and `backend/tests/test_issue385_openapi_contract_guard.py`.
 3. **Domain Terminology Discipline**: Do not collapse Source-owned classifications into a global taxonomy or substitute banned aliases listed under `_Avoid_` in `CONTEXT.md`.
 4. **Crawler & Worker Isolation**: Follow ADR-0015/0016 (isolated browser workers rather than shared tabs) and ADR-0010 (dispatch plans remain authoritative over Prefect execution state).
 5. **Alembic Safety**: Generate additive migrations under `backend/alembic/versions/`; avoid mutating already-applied migration files.

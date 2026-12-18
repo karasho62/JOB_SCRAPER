@@ -18,7 +18,7 @@ The declarative Source registry ([`backend/app/sources/registry.py`](backend/app
 
 | Layer | Technology |
 |-------|------------|
-| **Frontend** | React 19, TypeScript (strict), Vite, Tailwind CSS v4, `shadcn/ui` (Radix UI), TanStack Query, TanStack Router (hash history + legacy redirects), TanStack Table, TanStack Virtual, Recharts, OpenAPI codegen (`openapi-typescript` / `openapi-fetch`) |
+| **Frontend** | React 19, TypeScript (strict), Vite (`manualChunks` vendor splitting), Tailwind CSS v4, `shadcn/ui` (Radix UI), TanStack Query, TanStack Router (hash history + legacy redirects), TanStack Table, TanStack Virtual, Recharts, OpenAPI codegen (`openapi-typescript` / `openapi-fetch`) |
 | **Backend** | Python 3.12 (`>=3.12,<3.14`), FastAPI, SQLAlchemy, Pydantic v2 |
 | **Database & Migrations** | PostgreSQL 15 (`pgvector/pgvector:pg15`), Alembic (`0001_initial` through `0016_ai_pending_perf_indexes`, 16 migrations) |
 | **Search** | Meilisearch `v1.13` (`127.0.0.1:7700`) — instant lexical, semantic, and hybrid search across Title, Company, and Description with faceted filtering and cross-source duplicate folding |
@@ -120,6 +120,7 @@ cd frontend
 npm install
 
 # Regenerate typed OpenAPI schema from FastAPI /openapi.json
+# (CI enforces drift via backend/tests/test_issue385_openapi_contract_guard.py)
 npm run generate:api
 
 # Development server
@@ -129,8 +130,8 @@ npm run dev
 npm run typecheck   # tsc --noEmit
 npm run lint        # eslint .
 npm test            # vitest run
-npm run build       # vite build
-npm run e2e         # playwright test (behavioral 5-workspace E2E suite)
+npm run build       # vite build (manualChunks: vendor-charts, vendor-tanstack, vendor-ui, vendor-react)
+npm run e2e         # playwright test (behavioral E2E suite with runtimeGuards.js console/network guard)
 ```
 
 ### Backend (`backend/`)
@@ -139,21 +140,26 @@ npm run e2e         # playwright test (behavioral 5-workspace E2E suite)
 # Install dev dependencies (host, managed by uv + pyproject.toml)
 cd backend && uv sync --all-groups
 
-# Lint & test
-cd backend && .venv/bin/python -m ruff check app tests
-cd backend && .venv/bin/python -m pytest -q -m "not integration and not e2e" tests
+# Lint, typecheck & zero-skip unit tier (matches .github/workflows/ci.yml)
+cd backend && .venv/bin/python -m ruff check app tests scripts
+cd backend && .venv/bin/python -m mypy app scripts
+cd backend && JOB_SCRAPER_ENV_FILE="" .venv/bin/python -m pytest -q -m "not integration and not e2e" -rs tests
+
+# Optional strict body/any-return check on hardened packages
+cd backend && .venv/bin/python -m mypy --check-untyped-defs --warn-return-any app/utils app/schemas app/ai app/search app/sources app/scraper app/api
 
 # Or run tests inside Docker
-docker compose run --rm backend-api python -m pytest -q -m "not integration and not e2e" tests
+docker compose run --rm backend-api python -m pytest -q -m "not integration and not e2e" -rs tests
 ```
 
 ## Production NAS Deployment
 
-Production runs on NAS via [`docker-compose.nas.yml`](docker-compose.nas.yml) and the operational scripts documented in [`deploy/nas/README.md`](deploy/nas/README.md) (`deploy.sh`, `backup.sh`, `smoke.sh`, `rollback.sh`):
+Production runs on NAS via [`docker-compose.nas.yml`](docker-compose.nas.yml) and the operational scripts documented in [`deploy/nas/README.md`](deploy/nas/README.md) (`deploy.sh`, `backup.sh`, `32-check` `smoke.sh` plus optional `SMOKE_BASIC_AUTH` checks, and `rollback.sh`):
 
 ```bash
-# Validate NAS Compose interpolation locally without printing secrets
-POSTGRES_PASSWORD=... MEILISEARCH_MASTER_KEY=... APP_SECRET_KEY=... \
+# Validate NAS shell syntax & Compose interpolation locally without printing secrets
+for f in deploy/nas/*.sh; do bash -n "$f"; done
+POSTGRES_PASSWORD=ci-dummy MEILISEARCH_MASTER_KEY=ci-dummy-meili-key-16chars APP_SECRET_KEY=ci-dummy-secret \
   docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet
 ```
 

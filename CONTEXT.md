@@ -273,3 +273,7 @@ _Avoid_: Multi-Source Dispatch Plan, composite crawl, global automation
 **Global Browser Worker Budget**:
 The hard cross-Source ceiling on concurrent browser-backed Isolated Crawl Workers permitted to run at the same time; HTTP-only sources do not consume it, and excess browser workers wait until capacity frees.
 _Avoid_: Per-source concurrency cap, soft warning, worker pool size
+
+**Manual Action Recovery**:
+The bounded operator pause state (`manual_action_required`) entered when a browser-backed crawl hits an interactive verification or auth challenge, allowing recovery via the local host helper (`Reuse Open Browser` or `Fresh Browser Profile`) without sharing sessions across Isolated Crawl Workers.
+_Avoid_: Auto-bypass, CAPTCHA solver, permanent active lock
