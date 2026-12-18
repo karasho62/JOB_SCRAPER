@@ -25,6 +25,13 @@ from app.sources.connectors.base import (
     normalize_url,
     stable_slug_id,
 )
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    format_employment_type_value,
+    merge_classification_paths,
+    split_hierarchy_labels,
+    validate_detail_html_and_description,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 MORGAN_MCKINLEY_BASE_URL = "https://www.morganmckinley.com"
@@ -402,13 +409,19 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             or clean_text(soup.select_one("h1").get_text(" ") if soup.select_one("h1") else None)
             or fallback_title
         )
-        description = (
+        dom_description = (
             html_to_text(str(ld.get("description") or ""))
             or extract_main_description(
                 soup,
                 selectors=(".job-description", "[class*='job-description']", "article"),
             )
-            or clean_text(card.get("description"))
+        )
+        description = dom_description or clean_text(card.get("description"))
+        validate_detail_html_and_description(
+            source_site=self.source_site,
+            soup=soup,
+            has_structured_detail=bool(dom_description),
+            description=description,
         )
 
         job_ref = (
@@ -442,6 +455,12 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         cls_id = (
             _DISCIPLINE_BY_LABEL.get(primary_cat.lower()) if primary_cat else None
         ) or clean_text(card.get("source_classification_id"))
+        all_cat_labels = split_hierarchy_labels([*cat_parents, *cat_list])
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (cls_id, None, cls_label),
+            *((_DISCIPLINE_BY_LABEL.get(lbl.lower()), None, lbl) for lbl in all_cat_labels),
+        )
 
         salary_range = (
             _extract_rsc_scalar(full_rsc, "ss_job_salary")
@@ -454,20 +473,31 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             or clean_text(card.get("location"))
         )
         emp_type = ld.get("employmentType")
-        if isinstance(emp_type, list):
-            ld_emp = ", ".join(str(x).strip() for x in emp_type if str(x).strip()) or None
-        else:
-            ld_emp = clean_text(emp_type)
+        ld_emp = format_employment_type_value(emp_type)
+        rsc_emp = _extract_rsc_scalar(full_rsc, "ss_job_type")
         employment_type = (
-            _extract_rsc_scalar(full_rsc, "ss_job_type")
+            rsc_emp
             or ld_emp
             or clean_text(card.get("employment_type"))
+        )
+        emp_tokens = extract_raw_employment_tokens(
+            rsc_emp,
+            emp_type,
+            card.get("employment_type"),
         )
         posted_date = (
             clean_text(ld.get("datePosted"))
             or _extract_rsc_scalar(full_rsc, "ds_created")
             or clean_text(card.get("posted_date"))
         )
+        extra_raw: dict[str, Any] = {
+            "consultant_job_title": consultant_title,
+            "category_hierarchy": cat_list or None,
+        }
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
 
         return self.build_agency_detail(
             source_job_id=fallback_id or stable_slug_id(self.source_site, resolved_url, title),
@@ -484,10 +514,7 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             job_ref=job_ref,
             consultant_name=consultant_name,
             consultant_email=consultant_email,
-            extra_raw={
-                "consultant_job_title": consultant_title,
-                "category_hierarchy": cat_list or None,
-            },
+            extra_raw=extra_raw,
         )
 
     async def fetch_job_detail(
