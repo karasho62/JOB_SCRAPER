@@ -28,7 +28,7 @@ def _open_web_tabs(context: Any) -> Iterator[tuple[Any, SplitResult]]:
             url = urlsplit(str(getattr(page, "url", "") or ""))
         except ValueError:
             continue
-        if url.scheme in {"https", "http"} and url.hostname and url.username is None:
+        if url.scheme in {"https", "http"} and url.hostname and url.username is None and url.password is None:
             yield page, url
 
 
@@ -45,7 +45,7 @@ def linkedin_tab(context: Any, purpose: Literal["jobs", "social"]) -> Any | None
     """Do not navigate unrelated tabs or cross the Jobs and Social boundary."""
     sections = {"jobs", "jobs-guest"} if purpose == "jobs" else {"feed", "posts", "search"}
     for page, url in _open_web_tabs(context):
-        host = url.hostname or ""
+        host = (url.hostname or "").rstrip(".").lower()
         if url.scheme != "https" or not (host == "linkedin.com" or host.endswith(".linkedin.com")):
             continue
         section = url.path.lstrip("/").partition("/")[0]

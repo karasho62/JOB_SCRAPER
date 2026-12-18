@@ -3,10 +3,15 @@
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from app.manual_actions.live_browser_registry import LiveBrowserRegistry
+from app.manual_actions.browser_tabs import linkedin_tab
+from app.manual_actions.live_browser_registry import (
+    LiveBrowserRegistry,
+    normalize_browser_profile_path,
+)
 
 
 def _register_profiles(state: Path, worker: int):
@@ -65,3 +70,41 @@ def test_failed_write_preserves_prior_snapshot(monkeypatch, tmp_path):
         register(registry, "other", 44001)
     assert state.read_bytes() == original
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_registry_rejects_empty_profile_and_invalid_ports(tmp_path):
+    assert normalize_browser_profile_path("/") == ""
+    assert normalize_browser_profile_path("\\") == ""
+
+    state = tmp_path / "sessions.json"
+    registry = LiveBrowserRegistry(storage_path=state)
+    for bad_profile in ("", "   ", "/", "\\"):
+        with pytest.raises(ValueError, match="browser_profile_path"):
+            registry.register(
+                browser_channel="chromium",
+                browser_profile_path=bad_profile,
+                blocked_url="https://example.test/",
+                debug_port=44000,
+            )
+    for bad_port in (0, -1, 65536):
+        with pytest.raises(ValueError, match="debug_port"):
+            registry.register(
+                browser_channel="chromium",
+                browser_profile_path="/tmp/valid-profile",
+                blocked_url="https://example.test/",
+                debug_port=bad_port,
+            )
+    assert registry.list_sessions() == []
+
+
+def test_linkedin_tab_handles_uppercase_trailing_dot_and_skips_userinfo():
+    userinfo_tab = SimpleNamespace(
+        url="https://:secret@www.linkedin.com/feed/",
+        is_closed=lambda: False,
+    )
+    valid_tab = SimpleNamespace(
+        url="https://WWW.LINKEDIN.COM./feed/",
+        is_closed=lambda: False,
+    )
+    context = SimpleNamespace(pages=[userinfo_tab, valid_tab])
+    assert linkedin_tab(context, "social") is valid_tab
