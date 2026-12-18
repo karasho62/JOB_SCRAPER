@@ -70,17 +70,27 @@ class CompanyRepository:
 
             previous_name = existing.name
             changed = False
+            protected_keys = {
+                "id",
+                "created_at",
+                "updated_at",
+                "is_deleted",
+                "canonical_employer_id",
+                "canonical_employer",
+                "jobs",
+            }
             for key, value in normalized_data.items():
-                if not hasattr(existing, key) or key in {"id", "created_at"}:
+                if not hasattr(existing, key) or key in protected_keys:
                     continue
                 if getattr(existing, key) != value:
                     setattr(existing, key, value)
                     changed = True
-            if existing.canonical_employer_id is None:
+            was_unlinked = existing.canonical_employer_id is None
+            if was_unlinked or changed:
                 employer = resolve_or_create_canonical_employer(
                     db, existing, auto_commit=False
                 )
-                if employer is not None:
+                if employer is not None and was_unlinked:
                     changed = True
             name_changed = existing.name != previous_name
 

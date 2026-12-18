@@ -2,6 +2,7 @@ from collections import defaultdict
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import and_, case, exists, func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from uuid import UUID
@@ -868,6 +869,9 @@ def create_company(company: CompanyCreateSchema, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(db_company)
         return db_company
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Company already exists") from exc
     except Exception:
         db.rollback()
         raise
