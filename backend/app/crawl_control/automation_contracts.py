@@ -5,7 +5,7 @@ from typing import Literal, TypeAlias
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from app.crawl_control.contracts import (
     AuthoredCrawlScopeV1,
@@ -34,12 +34,14 @@ class AutomationConfigurationV1(FrozenContract):
     listing_settings: ListingSettingsV1 | None = None
     detail_settings: DetailSettingsV1 | None = None
 
-    @field_validator("name", "timezone")
+    @field_validator("name", "cron_expression", "timezone")
     @classmethod
-    def strip_required_text(cls, value: str) -> str:
+    def strip_required_text(cls, value: str, info: ValidationInfo) -> str:
         normalized = value.strip()
         if not normalized:
             raise ValueError("Automation text fields cannot be empty")
+        if info.field_name == "cron_expression" and len(normalized) < 9:
+            raise ValueError("Automation cron_expression must be at least 9 characters")
         return normalized
 
     @field_validator("timezone")

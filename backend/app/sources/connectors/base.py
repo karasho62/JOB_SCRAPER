@@ -237,8 +237,10 @@ def stable_slug_id(*parts: Any, prefix: str = "") -> str:
     return f"{prefix}{digest}" if prefix else digest
 
 
-def raise_for_browser_status(source_site: str, url: str, status_code: int) -> None:
+def raise_for_browser_status(source_site: str, url: str, status_code: int | None) -> None:
     """Raise httpx.HTTPStatusError for >=400 browser responses after WAF checks."""
+    if not isinstance(status_code, int) or isinstance(status_code, bool):
+        return
     if status_code >= 400:
         request = httpx.Request("GET", url)
         raise httpx.HTTPStatusError(
@@ -323,13 +325,16 @@ def detect_waf_or_block(
         classification = evidence.classification if evidence is not None else (
             "waf_challenge" if status_code == 403 else "source_blocked"
         )
+        block_evidence: dict[str, Any] = {"http_status": status_code, "title": title}
+        if evidence is not None:
+            block_evidence["reason"] = evidence.reason
         return SourceBlockedError(
             f"{source_site} blocked request with HTTP {status_code}",
             source_site=source_site,
             classification=classification,
             blocked_url=url,
             http_status=status_code,
-            evidence={"http_status": status_code, "title": title},
+            evidence=block_evidence,
         )
 
     # Challenge-only 200 pages (very short HTML dominated by challenge scripts)

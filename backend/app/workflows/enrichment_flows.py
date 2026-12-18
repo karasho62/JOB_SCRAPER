@@ -14,7 +14,7 @@ from typing import Any
 from prefect import flow, task
 from sqlalchemy.orm import load_only
 
-from app.ai.gateway import safe_llm_error_message
+from app.ai.gateway import LLMUpstreamError, safe_llm_error_message
 from app.ai.schemas import CanonicalEmployerProfileOutput, JobInsightOutput
 from app.database import SessionLocal, runtime_table_names
 from app.models.company_enrichment_run import CompanyEnrichmentRun, CompanyEnrichmentRunItem
@@ -601,8 +601,13 @@ def _settle_batch(
                         )
                         if ok:
                             job_ids.append(target)
+                settled_at = utc_now_naive()
                 item.error_message = str(error) if error else None
-                item.completed_at = utc_now_naive()
+                if not batch.company and item.status == "failed" and not getattr(item, "error_code", None):
+                    item.error_code = "batch_item_failed"
+                if item.started_at is None:
+                    item.started_at = settled_at
+                item.completed_at = settled_at
 
             last = len(items) < _BATCH_COMMIT_SIZE
             if last:
@@ -642,6 +647,7 @@ async def poll_batch_enrichment_runs_flow(
     first_error = None
     try:
         for batch in batches:
+            llm_status: dict[str, Any] = {}
             try:
                 if batch.company not in adapters:
                     supplied = (company_batch_adapter or batch_adapter) if batch.company else batch_adapter
@@ -681,6 +687,31 @@ async def poll_batch_enrichment_runs_flow(
             except Exception as exc:
                 # Continue independent remote batches even if one provider is down.
                 logger.warning("Batch poll failed for run %s: %s", batch.run_id, safe_llm_error_message(exc))
+                is_terminal_provider_error = getattr(exc, "abort_run", False) or (
+                    isinstance(exc, LLMUpstreamError) and not exc.retryable
+                )
+                if is_terminal_provider_error:
+                    try:
+                        settled = await run_sync_step(
+                            _settle_batch,
+                            factory,
+                            batch,
+                            failure=safe_llm_error_message(exc),
+                            results=(),
+                            llm_status=llm_status,
+                            synced_job_ids=synced_job_ids,
+                            linked_companies=linked_companies,
+                        )
+                        if settled:
+                            settled_runs.append(batch.run_id)
+                            if batch.company:
+                                settled_company_runs.append(batch.run_id)
+                    except Exception:
+                        logger.warning(
+                            "Failed to settle terminal batch run %s",
+                            batch.run_id,
+                            exc_info=True,
+                        )
                 if first_error is None:
                     first_error = exc
         if first_error is not None:

@@ -11,6 +11,10 @@ from app.database import get_db
 from app.models import Job
 from app.schemas import JobCreateSchema, JobDetailSchema, JobSchema, ManualJobCreateSchema
 from app.search.meilisearch_service import sync_job_id_best_effort
+from app.services.job_detail_read_service import (
+    compose_current_job_detail,
+    compose_current_job_detail_by_id,
+)
 from app.services.manual_job_intake import ManualJobIntakeError
 
 router = APIRouter()
@@ -123,6 +127,12 @@ def _execute_manual_job_mutation(
                 },
             ) from exc
         saved_id = result.job.id
+
+    if jobs_api.compose_current_job_detail is compose_current_job_detail:
+        detail = compose_current_job_detail_by_id(db, saved_id)
+        if detail is None:
+            raise HTTPException(status_code=500, detail="Created Manual Job was not found")
+        return detail
 
     job = (
         db.query(Job).filter(Job.id == saved_id, Job.is_deleted.is_(False)).first()
