@@ -26,7 +26,7 @@ jobs:
             uv pip install --python .venv/bin/python -r requirements-dev.txt
           fi
       - name: Ruff check
-        run: .venv/bin/python -m ruff check app tests
+        run: .venv/bin/python -m ruff check app tests scripts
       - name: Pytest collection & unit suite
         run: .venv/bin/python -m pytest -q -m "not integration and not e2e" tests
 

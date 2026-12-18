@@ -22,7 +22,7 @@ for p in (BACKEND, SCRAPY):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from app.sources.offertoday.constants import (
+from app.sources.offertoday.constants import (  # noqa: E402
     OFFERTODAY_BASE_URL,
     OFFERTODAY_COMMON_HEADERS,
     OFFERTODAY_LISTING_BROWSE_URL,
