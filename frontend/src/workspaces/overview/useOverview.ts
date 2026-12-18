@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { apiPath } from '@/api/base';
-import { apiFetchJson } from '@/api/client';
+import { apiFetchTyped } from '@/api/openapiClient';
 import { fetchAiOverview, fetchLeadPage, resourceKeys } from '@/api/workspaceQueries';
 import type {
   DashboardSkillStats,
@@ -24,11 +23,7 @@ export const overviewKeys = {
 export function useOverviewStatsQuery() {
   return useQuery<StatsOverviewResponse>({
     queryKey: overviewKeys.stats(),
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(apiPath('/stats/overview'), {
-        signal,
-      })) as StatsOverviewResponse;
-    },
+    queryFn: ({ signal }) => apiFetchTyped('/api/stats/overview', { signal }),
     retry: false,
   });
 }
@@ -45,9 +40,10 @@ export function useOverviewSkillsQuery() {
   return useQuery<DashboardSkillStats>({
     queryKey: overviewKeys.skills(),
     queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(apiPath('/stats/skills?limit=20'), {
+      const payload = await apiFetchTyped('/api/stats/skills', {
+        query: { limit: 20 },
         signal,
-      })) as DashboardSkillStats | null;
+      });
       return {
         processed_total: Number(payload?.processed_total ?? 0),
         matched_job_total: Number(payload?.matched_job_total ?? 0),
@@ -63,15 +59,14 @@ export function useOverviewFacetsQuery() {
   return useQuery<JobSearchFacets>({
     queryKey: overviewKeys.facets(),
     queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(apiPath('/jobs/search/facets'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const payload = await apiFetchTyped('/api/jobs/search/facets', {
+        method: 'post',
+        body: {
           retrieval_mode: 'lexical',
           scope: { layers: [] },
-        }),
+        },
         signal,
-      })) as JobSearchFacets | null;
+      });
       return {
         sources: Array.isArray(payload?.sources) ? payload.sources : [],
         countries: Array.isArray(payload?.countries) ? payload.countries : [],
@@ -97,12 +92,13 @@ export function useManualActionCrawlTasksQuery() {
   return useQuery<ManualActionCrawlTasksResponse>({
     queryKey: overviewKeys.manualCrawlTasks(),
     queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(
-        apiPath('/crawl-jobs/tasks?status=manual_action_required&page_size=5'),
-        { signal },
-      )) as ManualActionCrawlTasksResponse | null;
+      const payload = await apiFetchTyped('/api/crawl-jobs/tasks', {
+        query: { status: 'manual_action_required', page_size: 5 },
+        signal,
+      });
       const items = Array.isArray(payload?.items) ? payload.items : [];
       return {
+        ...payload,
         items,
         total:
           typeof payload?.total === 'number' ? payload.total : items.length,
