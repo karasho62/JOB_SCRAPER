@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 import inspect
 import logging
@@ -548,7 +548,7 @@ def _row_to_detail_item(
     sibling_listing_ids: Sequence[UUID] | None = None,
 ) -> dict[str, Any]:
     payload = dict(row.listing_payload) if isinstance(row.listing_payload, Mapping) else {}
-    source_job_id = row.source_job_id.strip()
+    source_job_id = (row.source_job_id or "").strip()
     # Preserve a conflicting payload ID for the worker to reject before fetch.
     payload["source_job_id"] = str(payload.get("source_job_id") or source_job_id).strip()
     payload.setdefault("source_url", row.source_url)
@@ -597,10 +597,12 @@ async def _acquire_proxy_lease(
 ) -> ProxyLease | None:
     if not proxy_runtime.enabled:
         return None
-    lease = proxy_runtime.acquire_lease()
-    if inspect.isawaitable(lease):
-        lease = await lease
-    return lease
+    lease_or_awaitable: ProxyLease | Awaitable[ProxyLease | None] | None = (
+        proxy_runtime.acquire_lease()
+    )
+    if inspect.isawaitable(lease_or_awaitable):
+        return await lease_or_awaitable
+    return lease_or_awaitable
 
 
 def _is_proxy_lease_usable(proxy_runtime: SourceProxyRuntime, lease: ProxyLease) -> bool:

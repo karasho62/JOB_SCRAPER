@@ -721,7 +721,7 @@ def ingest_linkedin_job_task(
                     and seeded_code is not None
                 ):
                     update_kwargs["primary_industry_code"] = seeded_code
-                if update_kwargs:
+                if update_kwargs and isinstance(employer.id, UUID):
                     employer, _ = employer_service.update_classification(
                         company_id_or_canonical_id=employer.id,
                         operator_override=False,
@@ -795,7 +795,7 @@ def _linkedin_detail_item(row: CrawlJobListing, ids: tuple[UUID, ...]) -> dict[s
     return {
         "listing_id": row.id,
         "listing_ids": tuple(str(lid) for lid in ids),
-        "source_job_id": row.source_job_id.strip(),
+        "source_job_id": (row.source_job_id or "").strip(),
         "country_code": str((row.listing_payload or {}).get("country_code") or "HK").strip().upper() or "HK",
         "listing_card": dict(row.listing_payload or {}),
     }

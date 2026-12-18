@@ -222,7 +222,7 @@ class JobIngestService:
                     "listing_identity_mismatch", "The primary listing is missing from the detail group",
                 )
             owner_id = uuid.UUID(normalized_crawl_job_id) if normalized_crawl_job_id else None
-            updates = {"published_job_id": job.id}
+            updates: dict[str, Any] = {"published_job_id": job.id}
             if rows:
                 updates.update(self.crawl_job_listing_repository.detail_completion_fields(
                     owner_id, attempt_started_at,
@@ -249,7 +249,7 @@ class JobIngestService:
             source_site=source_site,
             source_job_id=source_job_id,
         )
-        if sync_meilisearch:
+        if sync_meilisearch and isinstance(job.id, uuid.UUID):
             schedule_post_commit_job_sync(db, job.id)
         if auto_commit:
             db.commit()

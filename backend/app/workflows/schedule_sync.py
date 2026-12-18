@@ -86,6 +86,8 @@ def sync_schedule_deployment(
 ) -> dict[str, Any]:
     """Push PostgreSQL ScrapeSchedule state one-way to Prefect (ADR-0010)."""
     runtime = orchestrator or PrefectOrchestrator()
+    if not isinstance(automation.id, (UUID, str)):
+        raise ValueError("ScrapeSchedule must have an id before syncing deployment")
     deployment_slug = build_schedule_deployment_name(automation.id)
     active = (
         getattr(automation, "lifecycle_state", None) == "active"

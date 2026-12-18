@@ -8,7 +8,7 @@ import logging
 import os
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -952,20 +952,28 @@ def _run_generic_source_dispatch_flow(
                 if listing_plan is not None
                 else getattr(detail_plan, "lightweight_page_mode", False)
             )
+            pacing_payload: Mapping[str, Any] | None = None
+            concurrency: int = 1
             if crawl_phase == "detail":
                 pacing_payload = (
                     getattr(detail_plan, "detail_pacing", None)
                     if detail_plan is not None
                     else DispatchPlanService.detail_pacing_payload(authority.dispatch_plan)
                 )
-                concurrency = (
-                    getattr(detail_plan, "detail_concurrency", 1)
-                    if detail_plan is not None
-                    else DispatchPlanService.detail_concurrency(authority.dispatch_plan)
+                concurrency = int(
+                    (
+                        getattr(detail_plan, "detail_concurrency", 1)
+                        if detail_plan is not None
+                        else DispatchPlanService.detail_concurrency(authority.dispatch_plan)
+                    )
+                    or 1
                 )
-            elif getattr(listing_plan, "listing_pacing", None) is not None:
+            elif (
+                listing_plan is not None
+                and getattr(listing_plan, "listing_pacing", None) is not None
+            ):
                 pacing_payload = listing_plan.listing_pacing
-                concurrency = listing_plan.listing_concurrency or 1
+                concurrency = int(getattr(listing_plan, "listing_concurrency", None) or 1)
             else:
                 # Plans prepared before listing pacing was persisted remain runnable.
                 pacing_db = session_factory()
@@ -1001,7 +1009,9 @@ def _run_generic_source_dispatch_flow(
             finally:
                 start_db.close()
 
-            flow_fn = getattr(generic_source_crawl_flow, "fn", generic_source_crawl_flow)
+            flow_fn: Callable[..., Coroutine[Any, Any, dict[str, Any]]] = getattr(
+                generic_source_crawl_flow, "fn", generic_source_crawl_flow
+            )
             try:
                 flow_result = asyncio.run(
                     flow_fn(
@@ -1331,6 +1341,8 @@ def crawl_dispatch_flow(
                 "DispatchPlan mismatch between trigger and authoritative CrawlJob"
             )
         authority = DispatchPlanService(db).load_execution_authority(job_uuid)
+        if authority is None:
+            raise ValueError(f"Execution authority not found for CrawlJob {crawl_job_id}")
         source_site = authority.dispatch_plan.content.source_site
         crawl_phase = authority.dispatch_plan.content.crawl_phase
         resolved_plan_id = str(authority.dispatch_plan.plan_id)

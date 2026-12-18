@@ -66,7 +66,7 @@ def _resolve_batch_adapter(
 
     runtime_settings = AIRuntimeSettingsService(db).get_effective_settings(scope=scope)
     return build_batch_adapter(
-        runtime_settings.llm_provider,
+        runtime_settings.llm_provider or "",
         runtime_settings=runtime_settings,
     )
 
@@ -457,7 +457,7 @@ class _ProviderBatch:
 
 def _active_batches(factory) -> list[_ProviderBatch]:
     """Return plain identifiers. No ORM object crosses a provider wait."""
-    batches = []
+    batches: list[_ProviderBatch] = []
     with factory() as db:
         tables = runtime_table_names(db)
         if EnrichmentRun.__tablename__ in tables:
@@ -504,8 +504,8 @@ def _field(value, key, default=None):
     return getattr(value, key, default)
 
 
-def _index_results(results, *, company: bool):
-    by_id = {}
+def _index_results(results, *, company: bool) -> dict[str, Any]:
+    by_id: dict[str, Any] = {}
     for entry in results:
         target = _field(entry, "custom_id") or (
             _field(entry, "canonical_employer_id") or _field(entry, "company_id")
@@ -526,10 +526,11 @@ def _settle_batch(
     """Recheck ownership after polling, then commit bounded, resumable groups."""
     model = batch.model
     item_model = CompanyEnrichmentRunItem if batch.company else EnrichmentRunItem
-    publisher = CompanyEnrichmentService(llm=object()) if batch.company else AIEnrichmentService()
+    company_publisher = CompanyEnrichmentService(llm=object()) if batch.company else None
+    job_publisher = None if batch.company else AIEnrichmentService()
     by_id = _index_results(results, company=batch.company)
-    fingerprints = None
-    related_ids = {}
+    fingerprints: dict[str, Any] | None = None
+    related_ids: dict[str, Any] = {}
 
     while True:
         job_ids: list[str] = []
@@ -585,18 +586,21 @@ def _settle_batch(
                 if not error:
                     output = _field(entry, "parsed_output", entry)
                     if batch.company:
+                        assert company_publisher is not None
                         ok, error = publish_company_batch_entry(
                             resolved_factory=lambda: item_session(db),
-                            company_enrichment_service=publisher,
+                            company_enrichment_service=company_publisher,
                             company_id=item.company_id, canonical_employer_id=item.canonical_employer_id,
                             parsed_output=output, linked_companies=company_ids,
                         )
                         item.status = "completed" if ok else "failed"
                     else:
+                        assert job_publisher is not None
                         ok, item.status, error = publish_job_batch_entry(
                             resolved_factory=lambda: item_session(db),
-                            ai_service=publisher, job_id=item.job_id, parsed_output=output,
-                            llm_status=llm_status, expected_fingerprint=fingerprints.get(target),
+                            ai_service=job_publisher, job_id=item.job_id, parsed_output=output,
+                            llm_status=llm_status,
+                            expected_fingerprint=fingerprints.get(target) if fingerprints is not None else None,
                             frozen_related_job_ids=related_ids.get(target),
                         )
                         if ok:
