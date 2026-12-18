@@ -176,3 +176,7 @@ def test_main_formats_runtime_error_without_traceback(
     assert rc == 1
     assert captured.out == ""
     assert "ERROR: install python3.12-venv" in captured.err
+
+
+def test_headed_host_packages_include_filelock() -> None:
+    assert any(pkg.startswith("filelock") for pkg in host_prep.HEADED_HOST_PACKAGES)

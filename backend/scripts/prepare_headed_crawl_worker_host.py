@@ -43,6 +43,7 @@ HEADED_HOST_PACKAGES: tuple[str, ...] = (
     "python-dotenv>=1.0.1",
     "httpx>=0.28.1",
     "cryptography>=44.0.0",
+    "filelock>=3.16.1",
     "playwright==1.58.0",
 )
 MANUAL_ACTION_PROFILE_DIRS: tuple[str, ...] = (
@@ -169,7 +170,7 @@ def _python_has_headed_host_packages(python_executable: Path) -> bool:
         [
             str(python_executable),
             "-c",
-            "import fastapi, uvicorn, sqlalchemy, psycopg2, pydantic_settings, playwright",
+            "import fastapi, uvicorn, sqlalchemy, psycopg2, pydantic_settings, filelock, playwright",
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
