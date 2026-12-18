@@ -7,6 +7,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +17,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 CommandRunner = Callable[..., None]
+PipProbe = Callable[[Path], bool]
+GetPipDownloader = Callable[[str], bytes]
+GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
+_GET_PIP_TIMEOUT_SECONDS = 30.0
 _CLEARED_ENV_KEYS = (
     "PIP_NO_INDEX",
     "PIP_FIND_LINKS",
@@ -171,6 +178,124 @@ def _python_has_headed_host_packages(python_executable: Path) -> bool:
     return result.returncode == 0
 
 
+def _python_has_pip(python_executable: Path) -> bool:
+    if not python_executable.exists():
+        return False
+    result = subprocess.run(
+        [str(python_executable), "-m", "pip", "--version"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _download_get_pip(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=_GET_PIP_TIMEOUT_SECONDS) as response:
+        return bytes(response.read())
+
+
+def _venv_apt_package_name() -> str:
+    if sys.version_info.major == 3:
+        return f"python3.{sys.version_info.minor}-venv"
+    return "python3-venv"
+
+
+def _pip_bootstrap_error(cause: BaseException | str) -> RuntimeError:
+    apt_pkg = _venv_apt_package_name()
+    return RuntimeError(
+        "Failed to create a pip-enabled host virtual environment "
+        f"({cause}). Install venv/ensurepip on Debian/Ubuntu with: "
+        f"sudo apt-get update && sudo apt-get install -y {apt_pkg}"
+    )
+
+
+def _bootstrap_pip(
+    paths: HostRuntimePaths,
+    *,
+    command_runner: CommandRunner,
+    get_pip_downloader: GetPipDownloader,
+    cleanup_venv_on_failure: bool,
+) -> None:
+    tmp_path: Path | None = None
+    try:
+        payload = get_pip_downloader(GET_PIP_URL)
+        if not payload:
+            raise ValueError("downloaded get-pip.py was empty")
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            suffix="-get-pip.py",
+            delete=False,
+        ) as tmp_file:
+            tmp_file.write(payload)
+            tmp_path = Path(tmp_file.name)
+        command_runner(
+            [str(paths.venv_python), str(tmp_path), "--disable-pip-version-check"],
+            cwd=paths.backend_dir,
+        )
+    except (OSError, ValueError, urllib.error.URLError, subprocess.CalledProcessError) as exc:
+        if cleanup_venv_on_failure and paths.venv_dir.exists():
+            shutil.rmtree(paths.venv_dir, ignore_errors=True)
+        raise _pip_bootstrap_error(exc) from exc
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _ensure_venv_and_pip(
+    paths: HostRuntimePaths,
+    *,
+    bootstrap_python: list[str],
+    command_runner: CommandRunner,
+    pip_probe: PipProbe,
+    get_pip_downloader: GetPipDownloader,
+    needs_install: bool,
+) -> None:
+    if paths.venv_dir.exists() and (
+        not _venv_uses_system_site_packages(paths.venv_dir)
+        or not _venv_base_interpreter_exists(paths.venv_dir)
+    ):
+        shutil.rmtree(paths.venv_dir)
+
+    created_this_call = False
+    created_without_pip = False
+    if not paths.venv_python.exists():
+        created_this_call = True
+        try:
+            command_runner(
+                [*bootstrap_python, "-m", "venv", "--system-site-packages", str(paths.venv_dir)],
+                cwd=paths.repo_root,
+            )
+        except subprocess.CalledProcessError:
+            if paths.venv_dir.exists():
+                shutil.rmtree(paths.venv_dir, ignore_errors=True)
+            try:
+                command_runner(
+                    [
+                        *bootstrap_python,
+                        "-m",
+                        "venv",
+                        "--without-pip",
+                        "--system-site-packages",
+                        str(paths.venv_dir),
+                    ],
+                    cwd=paths.repo_root,
+                )
+            except subprocess.CalledProcessError as fallback_exc:
+                if paths.venv_dir.exists():
+                    shutil.rmtree(paths.venv_dir, ignore_errors=True)
+                raise _pip_bootstrap_error(fallback_exc) from fallback_exc
+            created_without_pip = True
+
+    if created_without_pip or (needs_install and not pip_probe(paths.venv_python)):
+        _bootstrap_pip(
+            paths,
+            command_runner=command_runner,
+            get_pip_downloader=get_pip_downloader,
+            cleanup_venv_on_failure=created_this_call,
+        )
+
+
 def _ensure_manual_action_profile_dirs(paths: HostRuntimePaths) -> list[Path]:
     created: list[Path] = []
     paths.profile_dir.mkdir(parents=True, exist_ok=True)
@@ -189,34 +314,40 @@ def ensure_headed_host_runtime(
     bootstrap_python: list[str] | None = None,
     command_runner: Callable[..., None] | None = None,
     project_venv_probe: Callable[[Path], bool] | None = None,
+    pip_probe: PipProbe | None = None,
+    get_pip_downloader: GetPipDownloader | None = None,
 ) -> HostRuntimePaths:
     bootstrap_python = list(bootstrap_python or [sys.executable])
-    command_runner = command_runner or _run_subprocess
+    uses_default_runner = command_runner is None
+    resolved_runner: CommandRunner = command_runner or _run_subprocess
     venv_probe = project_venv_probe or _python_has_headed_host_packages
+    resolved_pip_probe: PipProbe = (
+        pip_probe
+        if pip_probe is not None
+        else (_python_has_pip if uses_default_runner else lambda _py: True)
+    )
+    resolved_get_pip_downloader: GetPipDownloader = get_pip_downloader or _download_get_pip
 
     _ensure_manual_action_profile_dirs(paths)
 
     if paths.requirements_file.exists():
-        if paths.venv_dir.exists() and (
-            not _venv_uses_system_site_packages(paths.venv_dir)
-            or not _venv_base_interpreter_exists(paths.venv_dir)
-        ):
-            shutil.rmtree(paths.venv_dir)
-
-        if not paths.venv_python.exists():
-            command_runner(
-                [*bootstrap_python, "-m", "venv", "--system-site-packages", str(paths.venv_dir)],
-                cwd=paths.repo_root,
-            )
-
         expected_hash = _requirements_hash(paths.requirements_file)
         current_hash = (
             paths.requirements_marker_file.read_text(encoding="utf-8").strip()
             if paths.requirements_marker_file.exists()
             else ""
         )
-        if current_hash != expected_hash:
-            command_runner(
+        needs_install = current_hash != expected_hash
+        _ensure_venv_and_pip(
+            paths,
+            bootstrap_python=bootstrap_python,
+            command_runner=resolved_runner,
+            pip_probe=resolved_pip_probe,
+            get_pip_downloader=resolved_get_pip_downloader,
+            needs_install=needs_install,
+        )
+        if needs_install:
+            resolved_runner(
                 [
                     str(paths.venv_python),
                     "-m",
@@ -246,26 +377,23 @@ def ensure_headed_host_runtime(
             requirements_marker_file=project_venv_dir / ".requirements.sha256",
         )
 
-    if paths.venv_dir.exists() and (
-        not _venv_uses_system_site_packages(paths.venv_dir)
-        or not _venv_base_interpreter_exists(paths.venv_dir)
-    ):
-        shutil.rmtree(paths.venv_dir)
-
-    if not paths.venv_python.exists():
-        command_runner(
-            [*bootstrap_python, "-m", "venv", "--system-site-packages", str(paths.venv_dir)],
-            cwd=paths.repo_root,
-        )
-
     expected_hash = _packages_hash(HEADED_HOST_PACKAGES)
     current_hash = (
         paths.requirements_marker_file.read_text(encoding="utf-8").strip()
         if paths.requirements_marker_file.exists()
         else ""
     )
-    if current_hash != expected_hash:
-        command_runner(
+    needs_install = current_hash != expected_hash
+    _ensure_venv_and_pip(
+        paths,
+        bootstrap_python=bootstrap_python,
+        command_runner=resolved_runner,
+        pip_probe=resolved_pip_probe,
+        get_pip_downloader=resolved_get_pip_downloader,
+        needs_install=needs_install,
+    )
+    if needs_install:
+        resolved_runner(
             [
                 str(paths.venv_python),
                 "-m",
@@ -384,7 +512,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ).strip() or _default_browser_channel()
 
     paths = resolve_runtime_paths(browser_channel=requested_channel)
-    runtime_paths = ensure_headed_host_runtime(paths)
+    try:
+        runtime_paths = ensure_headed_host_runtime(paths)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(f"HOST_VENV={runtime_paths.venv_python}")
     print(f"HOST_PROFILE={runtime_paths.profile_dir}")
 
