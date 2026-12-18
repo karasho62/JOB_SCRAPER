@@ -1158,7 +1158,12 @@ export function jobPageSummary(
   }
   const pageCount = page === 1 && represented.size === total ? 1 : Math.max(1, totalPages);
   const formattedTotal = total.toLocaleString('en-US');
-  if (represented.size > jobs.length || jobs.length < Math.min(pageSize, total - (page - 1) * pageSize)) {
+  if (
+    jobs.length === 0 ||
+    page > pageCount ||
+    represented.size > jobs.length ||
+    jobs.length < Math.min(pageSize, total - (page - 1) * pageSize)
+  ) {
     const cards = jobs.length === 1 ? '1 card' : jobs.length + ' cards';
     return { label: cards + ' on this page · ' + formattedTotal + ' source postings', pageCount };
   }

@@ -50,6 +50,7 @@ import {
 import type {
   JobDetailRecord,
   JobListItem,
+  JobSearchQueryResult,
   JobsFilterState,
   RecentSearchEntry,
   RequestErrorInfo,
@@ -270,13 +271,44 @@ export function JobsWorkspace() {
   }, [routeSearch.job_id]);
 
   const searchQuery = useJobsSearchQuery(appliedFilters, page, PAGE_SIZE);
+  const [lastAcceptedSearch, setLastAcceptedSearch] =
+    React.useState<JobSearchQueryResult | null>(null);
+  React.useEffect(() => {
+    if (searchQuery.data && !searchQuery.isPlaceholderData) {
+      setLastAcceptedSearch(searchQuery.data);
+    }
+  }, [searchQuery.data, searchQuery.isPlaceholderData]);
+
+  React.useEffect(() => {
+    if (
+      searchQuery.isFetching ||
+      searchQuery.isPlaceholderData ||
+      searchQuery.error ||
+      !searchQuery.data
+    ) {
+      return;
+    }
+    const settled = searchQuery.data.data;
+    const effectiveTotalPages = Math.max(1, settled.total_pages ?? 1);
+    if (page > effectiveTotalPages && settled.jobs.length === 0) {
+      setPage(settled.total === 0 ? 1 : effectiveTotalPages);
+    }
+  }, [
+    page,
+    searchQuery.data,
+    searchQuery.error,
+    searchQuery.isFetching,
+    searchQuery.isPlaceholderData,
+  ]);
+
   const filterMetaQuery = useJobFiltersMetaQuery();
   const skillTreeQuery = useSkillTreeQuery();
   const companyIndustriesQuery = useCompanyIndustriesQuery();
   const industryCatalog = companyIndustriesQuery.data;
 
-  const searchData = searchQuery.data?.data ?? null;
-  const searchRequestId = searchQuery.data?.requestId ?? null;
+  const effectiveSearchResult = searchQuery.data ?? lastAcceptedSearch;
+  const searchData = effectiveSearchResult?.data ?? null;
+  const searchRequestId = effectiveSearchResult?.requestId ?? null;
   const jobs = React.useMemo(() => searchData?.jobs ?? [], [searchData?.jobs]);
   const total = searchData?.total ?? 0;
   const totalPages = searchData?.total_pages ?? 1;
