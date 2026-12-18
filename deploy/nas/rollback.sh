@@ -2,7 +2,7 @@
 # Fast, guarded rollback script for the Ubuntu NAS production stack.
 #
 # Usage:
-#   deploy/nas/rollback.sh [--commit <sha>] [--restore-db <dump>] [--yes] [--force] [--no-build]
+#   deploy/nas/rollback.sh [--commit <sha>] [--restore-db <dump>] [--yes] [--force] [--no-build] [--dry-run]
 
 set -Eeuo pipefail
 export PATH="${PATH:+${PATH}:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -12,16 +12,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/_common.sh"
 
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BACKUP_ROOT="${NAS_BACKUP_ROOT:-$HOME/backups}"
-PG_CONTAINER="${NAS_PG_CONTAINER:-postgres-db}"
-PG_USER="${NAS_PG_USER:-admin}"
-PG_DB="${NAS_PG_DB:-jobsdb}"
+BACKUP_ROOT="${NAS_BACKUP_ROOT-$HOME/backups}"
+PG_CONTAINER="${NAS_PG_CONTAINER-postgres-db}"
+PG_USER="${NAS_PG_USER-admin}"
+PG_DB="${NAS_PG_DB-jobsdb}"
 TARGET_COMMIT=""
 RESTORE_DB=""
 ASSUME_YES=0
 FORCE=0
 NO_BUILD=0
 SKIP_SAFETY_BACKUP=0
+DRY_RUN=0
 HEALTH_WAIT_SECONDS="${NAS_DEPLOY_HEALTH_WAIT_SECONDS:-180}"
 
 usage() {
@@ -36,6 +37,7 @@ Options:
   --no-build            Skip Docker image rebuild and recreate containers (--force-recreate)
   --skip-safety-backup  Skip taking a pre-rollback safety backup before --restore-db
   --backup-root <dir>   Root directory for backups and deploy state (default: ~/backups)
+  --dry-run             Preview rollback target, disk space, active tasks, and revision checks without mutating anything
   -h, --help            Show this help message
 EOF
 }
@@ -43,12 +45,12 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --commit)
-      [[ $# -ge 2 ]] || { echo "ERROR: --commit requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --commit requires a non-empty value" >&2; exit 2; }
       TARGET_COMMIT="$2"
       shift 2
       ;;
     --restore-db)
-      [[ $# -ge 2 ]] || { echo "ERROR: --restore-db requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --restore-db requires a non-empty value" >&2; exit 2; }
       RESTORE_DB="$2"
       shift 2
       ;;
@@ -69,9 +71,13 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --backup-root)
-      [[ $# -ge 2 ]] || { echo "ERROR: --backup-root requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --backup-root requires a non-empty value" >&2; exit 2; }
       BACKUP_ROOT="$2"
       shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
       ;;
     -h|--help)
       usage
@@ -84,6 +90,14 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -z "$BACKUP_ROOT" ]]; then
+  echo "ERROR: --backup-root / NAS_BACKUP_ROOT must be non-empty" >&2
+  exit 2
+fi
+
+nas_validate_pg_env "$PG_CONTAINER" "$PG_USER" "$PG_DB"
+nas_validate_disk_warn_min_mb
 
 # Canonicalize caller paths BEFORE changing directory to REPO_DIR
 if [[ ! "$HEALTH_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
@@ -141,6 +155,8 @@ RESOLVED_COMMIT="$(git rev-parse "${TARGET_COMMIT}^{commit}")"
 OLD_COMMIT="$(git rev-parse HEAD)"
 OLD_BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
 nas_report_release "$BACKUP_ROOT" "$OLD_COMMIT" "$OLD_BRANCH"
+nas_report_disk_space "$BACKUP_ROOT"
+echo "[rollback] Target commit: ${RESOLVED_COMMIT:0:8}"
 
 if [[ -n "$RESTORE_DB" ]]; then
   if [[ ! -f "$RESTORE_DB" || ! -s "$RESTORE_DB" ]]; then
@@ -152,7 +168,7 @@ if [[ -n "$RESTORE_DB" ]]; then
     echo "ERROR: Dump archive '${RESTORE_DB}' failed pg_restore -l integrity check." >&2
     exit 1
   fi
-  if [[ "$ASSUME_YES" -ne 1 ]]; then
+  if [[ "$DRY_RUN" -ne 1 && "$ASSUME_YES" -ne 1 ]]; then
     if [[ -t 0 ]]; then
       read -r -p "WARNING: This will overwrite live '${PG_DB}' with '${RESTORE_DB}'. Continue? [y/N] " reply
       if [[ ! "$reply" =~ ^[Yy]$ ]]; then
@@ -167,26 +183,57 @@ if [[ -n "$RESTORE_DB" ]]; then
 fi
 
 nas_require_idle "$FORCE"
-nas_validate_secrets "$REPO_DIR"
-mkdir -p "$REPO_DIR/backend/runtime"
-COMPOSE_CMD=(docker compose -f "$REPO_DIR/docker-compose.yml" -f "$REPO_DIR/docker-compose.nas.yml")
-OLD_REF="${OLD_BRANCH:-$OLD_COMMIT}"
-if [[ "$NO_BUILD" == 1 ]]; then
-  nas_check_no_build "$OLD_COMMIT" "$RESOLVED_COMMIT" "$BUILD_MARKER"
-fi
 
 # Alembic cannot upgrade a database whose current revision is missing from
 # the target checkout. Check the staged restore too, before stopping writers.
 check_revision() {
   local revision
   if ! revision="$(docker exec "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$1" \
-      -tAc 'SELECT version_num FROM alembic_version;')" ||
-      [[ ! "$revision" =~ ^[a-zA-Z0-9_]+$ ]] ||
-      ! git cat-file -e "$RESOLVED_COMMIT:backend/alembic/versions/$revision.py" 2>/dev/null; then
-    echo "ERROR: Database revision is unknown or ahead of the rollback target. Use a compatible snapshot." >&2
+      -tAc 'SELECT version_num FROM alembic_version;')"; then
+    echo "ERROR: Unable to read valid alembic_version from database '$1'." >&2
+    return 1
+  fi
+  revision="${revision//$'\r'/}"
+  revision="${revision#"${revision%%[![:space:]]*}"}"
+  revision="${revision%"${revision##*[![:space:]]}"}"
+  if [[ ! "$revision" =~ ^[a-zA-Z0-9_]+$ ]]; then
+    echo "ERROR: Unable to read valid alembic_version from database '$1' (got '${revision:-<empty>}')." >&2
+    return 1
+  fi
+  if ! git cat-file -e "$RESOLVED_COMMIT:backend/alembic/versions/$revision.py" 2>/dev/null; then
+    echo "ERROR: Database revision '${revision}' is unknown or ahead of the rollback target '${RESOLVED_COMMIT:0:8}'. Use a compatible snapshot." >&2
     return 1
   fi
 }
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  if [[ "$OLD_COMMIT" != "$RESOLVED_COMMIT" ]]; then
+    echo "[rollback] Target diff summary (${OLD_COMMIT:0:8} -> ${RESOLVED_COMMIT:0:8}):"
+    git diff --stat "$OLD_COMMIT" "$RESOLVED_COMMIT" | sed 's/^/  /'
+  else
+    echo "[rollback] Target commit matches current HEAD (${OLD_COMMIT:0:8})."
+  fi
+  if [[ "$NO_BUILD" == 1 ]]; then
+    nas_check_no_build "$OLD_COMMIT" "$RESOLVED_COMMIT" "$BUILD_MARKER"
+  fi
+  if [[ -z "$RESTORE_DB" ]]; then
+    check_revision "$PG_DB"
+  fi
+  echo "[rollback] --dry-run enabled: stopping before safety backup, checkout, database restore, and container restart."
+  exit 0
+fi
+
+nas_validate_secrets "$REPO_DIR"
+mkdir -p "$REPO_DIR/backend/runtime"
+COMPOSE_CMD=(docker compose)
+if [[ -f "$REPO_DIR/.env" ]]; then
+  COMPOSE_CMD+=(--env-file "$REPO_DIR/.env")
+fi
+COMPOSE_CMD+=(-f "$REPO_DIR/docker-compose.yml" -f "$REPO_DIR/docker-compose.nas.yml")
+OLD_REF="${OLD_BRANCH:-$OLD_COMMIT}"
+if [[ "$NO_BUILD" == 1 ]]; then
+  nas_check_no_build "$OLD_COMMIT" "$RESOLVED_COMMIT" "$BUILD_MARKER"
+fi
 
 stage=""
 fallback="${PG_DB}_before_rollback_$(date -u +%Y%m%d%H%M%S)_$$"
