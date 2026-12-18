@@ -21,6 +21,7 @@ from difflib import SequenceMatcher
 from typing import Any, Literal
 from uuid import UUID
 
+from sqlalchemy import case
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -34,6 +35,7 @@ from app.data.company_industries import (
 )
 from app.models.canonical_employer import CanonicalEmployer, CompanyIndustry
 from app.models.company import Company
+from app.utils.company_descriptions import company_description_present_clause
 from app.utils.job_urls import build_job_url
 from app.utils.time import utc_now
 
@@ -381,6 +383,42 @@ def _resolve_seeded_industry_code(db: Session, code: str | None) -> str | None:
     return None
 
 
+def _backfill_employer_from_company(
+    employer: CanonicalEmployer,
+    company: Company,
+    *,
+    detected_kind: EmployerKind,
+    mapped_industry: str | None,
+) -> bool:
+    """Fill missing non-overridden employer facts from a linked Source company."""
+    changed = False
+    if not employer.ai_description and company.ai_description:
+        employer.ai_description = company.ai_description
+        employer.ai_description_updated_at = company.ai_description_updated_at
+        changed = True
+    if (
+        not employer.employer_kind_override_by_operator
+        and employer.employer_kind != "agency"
+        and detected_kind == "agency"
+    ):
+        employer.employer_kind = "agency"
+        changed = True
+        if (
+            not employer.industry_override_by_operator
+            and employer.primary_industry_code is None
+            and mapped_industry is not None
+        ):
+            employer.primary_industry_code = mapped_industry
+    elif (
+        not employer.industry_override_by_operator
+        and employer.primary_industry_code is None
+        and mapped_industry is not None
+    ):
+        employer.primary_industry_code = mapped_industry
+        changed = True
+    return changed
+
+
 def resolve_or_create_canonical_employer(
     db: Session,
     company: Company,
@@ -391,15 +429,6 @@ def resolve_or_create_canonical_employer(
     if not _table_exists(db, CanonicalEmployer.__tablename__):
         return None
 
-    if company.canonical_employer_id is not None:
-        existing = db.get(CanonicalEmployer, company.canonical_employer_id)
-        if existing is not None:
-            return existing
-
-    normalized_key = normalize_employer_name(company.name)
-    if not normalized_key:
-        normalized_key = f"company:{company.id or company.company_id}"
-
     detected_kind = detect_agency_kind(company.name, company.industry)
     mapped_industry = _resolve_seeded_industry_code(
         db,
@@ -408,6 +437,26 @@ def resolve_or_create_canonical_employer(
             employer_kind=detected_kind,
         ),
     )
+
+    if company.canonical_employer_id is not None:
+        existing = db.get(CanonicalEmployer, company.canonical_employer_id)
+        if existing is not None:
+            if _backfill_employer_from_company(
+                existing,
+                company,
+                detected_kind=detected_kind,
+                mapped_industry=mapped_industry,
+            ):
+                if auto_commit:
+                    db.commit()
+                    db.refresh(existing)
+                else:
+                    db.flush()
+            return existing
+
+    normalized_key = normalize_employer_name(company.name)
+    if not normalized_key:
+        normalized_key = f"company:{company.id or company.company_id}"
 
     def lock_matching_employer():
         return (
@@ -462,27 +511,12 @@ def resolve_or_create_canonical_employer(
                 if employer is None:
                     raise
     if not created:
-        if not employer.ai_description and company.ai_description:
-            employer.ai_description = company.ai_description
-            employer.ai_description_updated_at = company.ai_description_updated_at
-        if (
-            not employer.employer_kind_override_by_operator
-            and employer.employer_kind != "agency"
-            and detected_kind == "agency"
-        ):
-            employer.employer_kind = "agency"
-            if (
-                not employer.industry_override_by_operator
-                and employer.primary_industry_code is None
-                and mapped_industry is not None
-            ):
-                employer.primary_industry_code = mapped_industry
-        elif (
-            not employer.industry_override_by_operator
-            and employer.primary_industry_code is None
-            and mapped_industry is not None
-        ):
-            employer.primary_industry_code = mapped_industry
+        _backfill_employer_from_company(
+            employer,
+            company,
+            detected_kind=detected_kind,
+            mapped_industry=mapped_industry,
+        )
 
     company.canonical_employer = employer
     if auto_commit:
@@ -562,10 +596,14 @@ def update_employer_classification(
     if employer is None:
         raise LookupError("Company or CanonicalEmployer not found")
     if company is None:
+        missing_expr = case(
+            (company_description_present_clause(Company.ai_description), 0),
+            else_=1,
+        )
         company = (
             db.query(Company)
             .filter(Company.canonical_employer_id == employer.id, Company.is_deleted.is_(False))
-            .order_by(Company.created_at.asc(), Company.id.asc())
+            .order_by(missing_expr.asc(), Company.created_at.desc(), Company.id.desc())
             .first()
         )
 
@@ -642,6 +680,26 @@ def _normalize_job_title(title: str | None) -> str:
     return " ".join(tokens)
 
 
+_DISJOINT_DISCIPLINE_TOKENS = frozenset(
+    {
+        "frontend",
+        "backend",
+        "fullstack",
+        "ios",
+        "android",
+        "mobile",
+        "devops",
+        "sre",
+        "qa",
+        "sdet",
+        "security",
+        "data",
+        "ml",
+        "ai",
+    }
+)
+
+
 def _titles_are_suspected_duplicates(
     left_norm: str,
     right_norm: str,
@@ -659,6 +717,11 @@ def _titles_are_suspected_duplicates(
         (left_tokens & _SENIOR_LEVEL_TOKENS and right_tokens & _JUNIOR_LEVEL_TOKENS)
         or (right_tokens & _SENIOR_LEVEL_TOKENS and left_tokens & _JUNIOR_LEVEL_TOKENS)
     ):
+        return False, 0.0
+
+    left_disciplines = left_tokens & _DISJOINT_DISCIPLINE_TOKENS
+    right_disciplines = right_tokens & _DISJOINT_DISCIPLINE_TOKENS
+    if left_disciplines != right_disciplines:
         return False, 0.0
 
     # Guard mismatched symbol-bearing technical tokens (e.g. C++ vs C#, F# vs C#).

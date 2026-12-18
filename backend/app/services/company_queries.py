@@ -62,11 +62,13 @@ def _sibling_outranks_clause(
     )
     if mode == "browse":
         tie_breaker = or_(
+            and_(sib.created_at.isnot(None), rep.created_at.is_(None)),
             sib.created_at > rep.created_at,
             and_(same_created_at, sib.id > rep.id),
         )
     elif mode == "generate_missing":
         tie_breaker = or_(
+            and_(sib.created_at.isnot(None), rep.created_at.is_(None)),
             sib.created_at < rep.created_at,
             and_(same_created_at, sib.id < rep.id),
         )
