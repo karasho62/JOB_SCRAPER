@@ -275,6 +275,7 @@ echo "[rollback] Waiting for core containers healthy and Prefect work pools READ
 if ! nas_wait_for_stack_ready "$HEALTH_WAIT_SECONDS" "$REPO_DIR"; then
   echo "WARNING: Timed out waiting for stack/work pools readiness; proceeding to smoke diagnostics." >&2
   "${COMPOSE_CMD[@]}" ps -a >&2 || true
+  "${COMPOSE_CMD[@]}" logs --no-color --tail=25 db-migrate prefect-deploy backend-api >&2 || true
 fi
 
 echo "[rollback] Running post-rollback smoke verification..."

@@ -252,6 +252,9 @@ NEW_COMMIT="$(git rev-parse HEAD)"
 
 if [[ "$NO_BUILD" == 0 ]]; then
   "${COMPOSE_CMD[@]}" up -d --no-build
+  if [[ "$REDEPLOY" -eq 1 ]]; then
+    nas_reload_apps "${COMPOSE_CMD[@]}"
+  fi
   if [[ "$REDEPLOY" -eq 1 ]] || { git cat-file -e "${PREV_COMMIT}^{commit}" 2>/dev/null && ! git diff --quiet "$PREV_COMMIT" "$NEW_COMMIT" -- deploy/nas/Caddyfile; }; then
     "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate web-gateway
   fi
@@ -263,11 +266,13 @@ echo "[deploy] Waiting for core containers healthy and Prefect work pools READY 
 if ! nas_wait_for_stack_ready "$HEALTH_WAIT_SECONDS" "$REPO_DIR"; then
   echo "WARNING: Timed out waiting for stack/work pools readiness; proceeding to smoke diagnostics." >&2
   "${COMPOSE_CMD[@]}" ps -a >&2 || true
+  "${COMPOSE_CMD[@]}" logs --no-color --tail=25 db-migrate prefect-deploy backend-api >&2 || true
 fi
 
 # 10. Post-deploy read-only smoke verification
 echo "[deploy] Running post-deploy smoke verification..."
 if ! "${SCRIPT_DIR}/smoke.sh" --repo-dir "$REPO_DIR"; then
+  "${COMPOSE_CMD[@]}" logs --no-color --tail=25 db-migrate prefect-deploy backend-api >&2 || true
   echo "" >&2
   echo "============================================================" >&2
   echo "ERROR: Post-deploy smoke verification FAILED!" >&2
