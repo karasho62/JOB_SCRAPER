@@ -356,7 +356,7 @@ class GenericBrowserSourceRunner:
             return 200
         headers = getattr(response, "headers", {}) or {}
         self.retry_window.observe(headers.get("retry-after"))
-        return response.status
+        return int(response.status)
 
     async def _read_and_validate_page(
         self,

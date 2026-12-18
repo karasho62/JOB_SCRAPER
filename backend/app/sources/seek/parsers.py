@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from html import unescape
-from typing import Any
+from typing import Any, cast
 
 from app.job_intelligence.foundation import Provenance
 from app.job_intelligence.source_attributes.adapters import SeekSourceEvidenceAdapter
@@ -172,7 +172,7 @@ def extract_seek_redux_data(page_html: str) -> dict[str, Any] | None:
         return None
 
     try:
-        return json.loads(page_html[brace_start:end_idx])
+        return cast(dict[str, Any], json.loads(page_html[brace_start:end_idx]))
     except json.JSONDecodeError:
         return None
 

@@ -593,6 +593,8 @@ class JumpMingPaoConnector(BaseSourceConnector):
         click = getattr(browser_runner, "click_pagination_item", None)
 
         async def click_page():
+            if not callable(click):
+                return None
             return await click(
                 base_url=base_url,
                 item_selectors=(

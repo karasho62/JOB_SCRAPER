@@ -197,12 +197,14 @@ def _read_resolution_source(
     if "encrypted_job_id_source" not in payload:
         return None
     value = payload.get("encrypted_job_id_source")
-    if value not in ("encryptJobId", "jobId_fallback"):
-        raise OfferTodayIdentityError(
-            "encrypted_job_id_source must be 'encryptJobId' or 'jobId_fallback'",
-            classification="invalid_encrypted_job_id_source",
-        )
-    return value
+    if value == "encryptJobId":
+        return "encryptJobId"
+    if value == "jobId_fallback":
+        return "jobId_fallback"
+    raise OfferTodayIdentityError(
+        "encrypted_job_id_source must be 'encryptJobId' or 'jobId_fallback'",
+        classification="invalid_encrypted_job_id_source",
+    )
 
 
 def resolve_offertoday_listing_identity(
