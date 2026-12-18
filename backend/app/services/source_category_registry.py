@@ -118,7 +118,7 @@ class SourceCategoryRegistry:
             return cached
 
         owns_session = db is None
-        session = self._session_factory() if owns_session else db
+        session = self._session_factory() if db is None else db
         try:
             if engine is None:
                 engine = _extract_engine_from_session(session)

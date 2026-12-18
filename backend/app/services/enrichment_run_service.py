@@ -1,11 +1,12 @@
 import asyncio
 import logging
 import uuid
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Dict, Iterable, List, Optional, TypedDict
+from typing import Any, Dict, Iterable, List, Optional, TypedDict, TypeVar, cast as typing_cast
 
 from sqlalchemy import String, and_, case, cast, exists, func, insert, or_, text, true
 from sqlalchemy.exc import DBAPIError, OperationalError
@@ -44,6 +45,7 @@ from app.utils.time import utc_now_naive
 from app.workers.event_types import INGEST_ITEM_SETTLED_EVENT_TYPE
 from app.workflows.prefect_runtime import PREFECT_TERMINAL_STATES, PrefectOrchestrator
 
+_PreflightJobT = TypeVar("_PreflightJobT", Job, SimpleNamespace)
 ACTIVE_RUN_STATUSES = ("pending", "running", "stopping")
 TERMINAL_RUN_STATUSES = (
     "completed",
@@ -546,7 +548,7 @@ class EnrichmentRunService:
         self._acquire_active_slot_lock()
         active_run = self.get_active_run(include_job_ids=False)
         if active_run is not None:
-            raise ActiveEnrichmentRunError(active_run.id)
+            raise ActiveEnrichmentRunError(str(active_run.id or ""))
 
     def _reserved_job_exists(self):
         return (
@@ -727,15 +729,19 @@ class EnrichmentRunService:
 
     def _preflight_jobs(
         self,
-        jobs: list[Job],
-    ) -> tuple[list[Job], dict[str, str], list[_ExcludedTaxonomyGroup]]:
-        supported: list[Job] = []
+        jobs: Sequence[_PreflightJobT],
+    ) -> tuple[list[_PreflightJobT], dict[str, str], list[_ExcludedTaxonomyGroup]]:
+        supported: list[_PreflightJobT] = []
         excluded_reasons: dict[str, str] = {}
         grouped: dict[tuple[str | None, str | None, str], _ExcludedTaxonomyGroup] = {}
-        support_by_job_id = JobEnrichmentEvidence(self.db).inspect_support_batch(jobs)
+        support_by_job_id = JobEnrichmentEvidence(self.db).inspect_support_batch(
+            typing_cast(Iterable[Job], jobs)
+        )
         for job in jobs:
-            is_supported, failure_reason = support_by_job_id.get(
-                job.id, (False, "job_enrichment_not_supported")
+            is_supported, failure_reason = (
+                support_by_job_id.get(job.id, (False, "job_enrichment_not_supported"))
+                if isinstance(job.id, uuid.UUID)
+                else (False, "job_enrichment_not_supported")
             )
             if is_supported:
                 supported.append(job)
@@ -785,7 +791,7 @@ class EnrichmentRunService:
         )
         # Origin belongs to the pending Job, independently of optional paths.
         # A missing path/node yields a source-only option, including Manual Entry.
-        paths: dict[tuple[str, str | None], dict[str, object]] = {}
+        paths: dict[tuple[str, str | None], dict[str, Any]] = {}
         rep_path_ids: list[uuid.UUID] = []
         for source_site, raw_path_id in rep_rows:
             if raw_path_id is None:
@@ -956,9 +962,10 @@ class EnrichmentRunService:
         )
         run = EnrichmentRun(
             source_type=source_type,
-            trigger_crawl_job_id=uuid.UUID(str(trigger_crawl_job_id))
-            if trigger_crawl_job_id
-            else None,
+            trigger_crawl_job_id=typing_cast(
+                Any,
+                uuid.UUID(str(trigger_crawl_job_id)) if trigger_crawl_job_id else None,
+            ),
             status=effective_status,
             job_ids=normalized_job_ids,
             total_items=item_count,
@@ -1103,7 +1110,7 @@ class EnrichmentRunService:
         self.db.add(
             EnrichmentRunItem(
                 run_id=run.id,
-                job_id=job_uuid,
+                job_id=typing_cast(Any, job_uuid),
                 position=next_position,
                 status="pending",
             )
@@ -1134,6 +1141,7 @@ class EnrichmentRunService:
             gate = self.describe_pending_gate(run)
             if gate is None or gate.get("reason") != "queued_for_execution":
                 continue
+            assert isinstance(run.id, str)
             if self.request_run_execution(run.id, source_service=source_service):
                 requested_count += 1
         return requested_count
@@ -1160,6 +1168,7 @@ class EnrichmentRunService:
                 continue
             run.status = "pending"
             self.db.flush()
+            assert isinstance(run.id, str)
             self.request_run_execution(run.id, source_service=source_service)
             return run
         return None
@@ -1180,6 +1189,7 @@ class EnrichmentRunService:
         if run.status == "waiting":
             promoted = self.promote_next_ready_waiting_run()
             return promoted is not None and promoted.id == run.id
+        assert isinstance(run.id, str)
         return self.request_run_execution(run.id, source_service="enrichment-worker")
 
     def describe_pending_gate(
@@ -1627,6 +1637,7 @@ class EnrichmentRunService:
         )
         run.started_at = run.started_at or timestamp
         self.db.flush()
+        assert isinstance(run.id, str)
         counts = self._count_items_by_status(run.id)
         run.status = "cancelled"
         run.pending_items = 0
@@ -1823,7 +1834,7 @@ class EnrichmentRunService:
             )
             .first()
         )
-        if latest_running_item is None:
+        if latest_running_item is None or not isinstance(latest_running_item.job_id, uuid.UUID):
             return None
         return self._get_job_title(latest_running_item.job_id)
 
@@ -1893,7 +1904,7 @@ class EnrichmentRunService:
         run.current_job_title = job_title
         run.error_message = None
         if self._has_initialized_counters(run):
-            run.pending_items = max(int(run.pending_items) - 1, 0)
+            run.pending_items = max(int(run.pending_items or 0) - 1, 0)
         else:
             self.db.flush()
             counts = self._count_items_by_status(run_id)
@@ -1938,13 +1949,21 @@ class EnrichmentRunService:
             item.error_message = (
                 str(result.get("error")) if result.get("error") else None
             )
-            item.error_code = result.get("error_code")
-            if not defer_meilisearch_sync:
+            item.error_code = (
+                str(result.get("error_code"))
+                if result.get("error_code") is not None
+                else None
+            )
+            if not defer_meilisearch_sync and isinstance(item.job_id, uuid.UUID):
                 schedule_post_commit_job_sync(self.db, item.job_id)
         elif result.get("status") == "excluded":
             item.status = "excluded"
             item.error_message = str(result.get("error") or "job_enrichment_excluded")
-            item.error_code = result.get("error_code")
+            item.error_code = (
+                str(result.get("error_code"))
+                if result.get("error_code") is not None
+                else None
+            )
         else:
             item.status = "failed"
             item.error_message = str(
@@ -1957,11 +1976,11 @@ class EnrichmentRunService:
         self.db.flush()
         if self._has_initialized_counters(run):
             if item.status == "completed":
-                run.completed_items = int(run.completed_items) + 1
+                run.completed_items = int(run.completed_items or 0) + 1
             elif item.status == "excluded":
-                run.excluded_items = int(run.excluded_items) + 1
+                run.excluded_items = int(run.excluded_items or 0) + 1
             else:
-                run.failed_items = int(run.failed_items) + 1
+                run.failed_items = int(run.failed_items or 0) + 1
         else:
             counts = self._count_items_by_status(run_id)
             run.completed_items = counts["completed"]
@@ -2005,8 +2024,8 @@ class EnrichmentRunService:
         item.completed_at = timestamp
         self.db.flush()
         if self._has_initialized_counters(run):
-            run.pending_items = max(int(run.pending_items) - 1, 0)
-            run.excluded_items = int(run.excluded_items) + 1
+            run.pending_items = max(int(run.pending_items or 0) - 1, 0)
+            run.excluded_items = int(run.excluded_items or 0) + 1
         else:
             counts = self._count_items_by_status(run_id)
             run.completed_items = counts["completed"]
@@ -2316,7 +2335,7 @@ class EnrichmentRunService:
         concurrency_controller = AdaptiveConcurrencyController(
             max_concurrency=concurrency
         )
-        item_queue = asyncio.Queue()
+        item_queue: asyncio.Queue[tuple[Any, Any]] = asyncio.Queue()
         for item in items:
             item_queue.put_nowait(item)
 
@@ -2444,6 +2463,7 @@ class EnrichmentRunService:
         if not updated:
             return 0
         self.db.flush()
+        assert isinstance(run.id, str)
         counts = self._count_items_by_status(run.id)
         run.pending_items = 0
         run.completed_items = counts["completed"]

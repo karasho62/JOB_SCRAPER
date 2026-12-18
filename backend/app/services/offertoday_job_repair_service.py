@@ -127,6 +127,11 @@ class OfferTodayJobRepairService:
             return False
         return not str(getattr(job, "description", "") or "").strip()
 
+    def _require_db(self) -> Session:
+        if self.db is None:
+            raise ValueError("OfferTodayJobRepairService requires an active database session")
+        return self.db
+
     def _repair_query(self):
         return (
             self.db.query(Job)
@@ -156,8 +161,9 @@ class OfferTodayJobRepairService:
         return [OfferTodayRepairTarget(*row) for row in rows.limit(limit)]
 
     def _load_latest(self, keys: Sequence[str], *, completed: bool) -> dict[str, CrawlJobListing | None]:
+        db = self._require_db()
         row = CrawlJobListing
-        ranking = [row.updated_at.desc(), row.created_at.desc(), row.id.desc()]
+        ranking: list[Any] = [row.updated_at.desc(), row.created_at.desc(), row.id.desc()]
         if completed:
             ranking.insert(0, row.detail_completed_at.desc().nullslast())
         ranked = select(row.id, func.row_number().over(
@@ -165,10 +171,10 @@ class OfferTodayJobRepairService:
         ).label("rank")).where(row.source_site == "offertoday", row.source_job_id.in_(keys))
         if completed:
             ranked = ranked.where(row.detail_status == "completed", row.detail_payload.isnot(None))
-        ranked = ranked.subquery()
-        query = select(row).join(ranked, ranked.c.id == row.id).where(ranked.c.rank == 1)
+        ranked_subquery = ranked.subquery()
+        query = select(row).join(ranked_subquery, ranked_subquery.c.id == row.id).where(ranked_subquery.c.rank == 1)
         result = dict.fromkeys(keys)
-        result.update((item.source_job_id, item) for item in self.db.scalars(query))
+        result.update((str(item.source_job_id), item) for item in db.scalars(query))
         return result
 
     def current_jobs(
@@ -177,10 +183,12 @@ class OfferTodayJobRepairService:
         """Load bounded evidence, rechecking ownership after a browser wait."""
         if not targets:
             return
+        db = self._require_db()
         if lock:
             # Share the identity writer's lock only during the final DB phase.
+            assert self.crawl_job_listing_repository is not None
             self.crawl_job_listing_repository.acquire_staging_lock(
-                self.db, source_site="offertoday", crawl_job_id=None,
+                db, source_site="offertoday", crawl_job_id=None,
             )
         self._identity_scope = [target.source_job_id for target in targets]
         self._cached_identity_authority_index = None
@@ -196,7 +204,7 @@ class OfferTodayJobRepairService:
                 if lock:
                     row = CrawlJobListing
                     # A detail worker may have claimed a listing after selection.
-                    rows = self.db.execute(
+                    rows = db.execute(
                         select(row.source_job_id, row.detail_status, row.published_job_id)
                         .where(row.source_site == "offertoday", row.source_job_id.in_(keys))
                         .order_by(row.id).with_for_update(nowait=True)
@@ -226,13 +234,14 @@ class OfferTodayJobRepairService:
         if self.db is None:
             raise ValueError("repair_job requires an active database session")
 
+        source_job_id = str(job.source_job_id or "")
         listing = self.get_latest_completed_listing(
-            job.source_job_id
-        ) or self.get_latest_listing(job.source_job_id)
+            source_job_id
+        ) or self.get_latest_listing(source_job_id)
         identity = self.resolve_detail_identity(job, listing)
         detail_payload = getattr(listing, "detail_payload", None)
         # Failure payloads are error evidence, never Job content.
-        repair_payload = {}
+        repair_payload: Mapping[str, Any] = {}
         if getattr(listing, "detail_status", None) == "completed" and isinstance(detail_payload, Mapping):
             validate_offertoday_detail_identity(identity, detail_payload)
             repair_payload = detail_payload
@@ -262,7 +271,7 @@ class OfferTodayJobRepairService:
                 "repair_job_with_parsed_detail requires an active database session"
             )
 
-        listing = self.get_latest_listing(job.source_job_id)
+        listing = self.get_latest_listing(str(job.source_job_id or ""))
         expected_identity = self.resolve_detail_identity(job, listing)
         validate_offertoday_detail_identity(expected_identity, parsed_detail)
         canonical_detail = _with_canonical_identity(parsed_detail, expected_identity)
@@ -291,7 +300,7 @@ class OfferTodayJobRepairService:
                 "repair_job_with_detail_result requires an active database session"
             )
 
-        listing = self.get_latest_listing(job.source_job_id)
+        listing = self.get_latest_listing(str(job.source_job_id or ""))
         expected_identity = self.resolve_detail_identity(job, listing)
         if result.identity != expected_identity:
             raise OfferTodayIdentityError(
@@ -339,7 +348,7 @@ class OfferTodayJobRepairService:
             OfferTodayResponseKind.ID_MISMATCH: "identity_conflict",
         }.get(result.classification.kind, "failed")
         affected_listings = (
-            self.get_listings_for_canonical_id(job.source_job_id)
+            self.get_listings_for_canonical_id(str(job.source_job_id or ""))
             if detail_status in _AUTO_REPAIR_BLOCKING_DETAIL_STATUSES
             else ([listing] if listing is not None else [])
         )
@@ -376,9 +385,10 @@ class OfferTodayJobRepairService:
         canonical: CanonicalScrapedJob,
         listing: CrawlJobListing | Any | None,
     ) -> OfferTodayRepairResult:
+        db = self._require_db()
         company_data = build_offertoday_company_data(canonical)
         company, _company_action = self.company_repository.upsert_company(
-            self.db,
+            db,
             company_data,
             auto_commit=False,
         )
@@ -393,16 +403,17 @@ class OfferTodayJobRepairService:
             job_data["posted_date"] = job.posted_date
 
         repaired_job, action = self.job_repository.upsert_source_job(
-            self.db,
+            db,
             job_data,
             skip_existing=False,
             auto_commit=False,
         )
+        assert isinstance(repaired_job.id, UUID)
         if canonical.source_attribute_evidence is None:
             raise ValueError(
                 "OfferToday canonical repair has no Source Job Attribute evidence"
             )
-        SourceJobAttributes(self.db).project(
+        SourceJobAttributes(db).project(
             repaired_job.id,
             SourceJobAttributeEvidence.from_payload(
                 canonical.source_attribute_evidence
@@ -415,7 +426,7 @@ class OfferTodayJobRepairService:
             listing.published_job_id = repaired_job.id
             listing_attached = True
 
-        schedule_post_commit_job_sync(self.db, repaired_job.id)
+        schedule_post_commit_job_sync(db, repaired_job.id)
 
         return OfferTodayRepairResult(
             action=action,
@@ -601,6 +612,7 @@ class OfferTodayJobRepairService:
         # Canonical raw_data is already a normalized snapshot with a nested
         # upstream payload. Flatten only the snapshot layer on repeat repairs.
         existing = dict(getattr(job, "raw_data", None) or {})
+        posted_date = getattr(job, "posted_date", None)
         payload = {
             **existing,
             "source_site": "offertoday",
@@ -611,8 +623,8 @@ class OfferTodayJobRepairService:
             "salary_range": getattr(job, "salary_range", "") or "",
             "employment_type": getattr(job, "employment_type", "") or "",
             "posted_at": (
-                getattr(job, "posted_date", None).isoformat()
-                if getattr(job, "posted_date", None) is not None
+                posted_date.isoformat()
+                if posted_date is not None
                 else ""
             ),
             "company_name": getattr(getattr(job, "company", None), "name", None),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     JSON, DateTime, Float, Integer, String, and_, column, func, literal, or_, select, tuple_, update,
@@ -72,11 +73,11 @@ def record_keyword_evidence(
     db: Session, *, source_site: str, updates: Sequence[KeywordEvidence],
 ) -> int:
     """Lock matching entries only and leave authored keyword metadata intact."""
-    entry = {"linkedin": LinkedInKeywordEntry, "offertoday": OfferTodayKeywordEntry}[source_site]
+    entry: type[Any] = {"linkedin": LinkedInKeywordEntry, "offertoday": OfferTodayKeywordEntry}[source_site]
     if not updates:
         return 0
     now = utc_now()
-    by_key = {}
+    by_key: dict[tuple[str, str], tuple[datetime, KeywordEvidence]] = {}
     for item in updates:
         key = (item.classification_id, item.normalized_keyword)
         timestamp = as_utc(item.run_at or now)

@@ -448,6 +448,7 @@ class OfferTodayKeywordCatalog:
             review.requested_by != actor
             or review.csv_hash != csv_hash
             or review.consumed_at is not None
+            or review.expires_at is None
             or self._aware_utc(review.expires_at) <= now
             or review.catalog_fingerprint != self.catalog_fingerprint(for_update=True)
         ):
@@ -466,7 +467,9 @@ class OfferTodayKeywordCatalog:
             )
         }
         counts = {"added": 0, "updated": 0, "disabled": 0}
-        for change in review.change_set:
+        change_set = list(review.change_set or ())
+        resulting_enabled_counts = dict(review.resulting_enabled_counts or {})
+        for change in change_set:
             classification = classifications.get(change["classification_id"])
             if classification is None or str(classification.id) != change[
                 "source_classification_id"
@@ -515,8 +518,8 @@ class OfferTodayKeywordCatalog:
                 mutation_source="csv",
                 mutation_detail={
                     "action": "csv_confirm",
-                    "row_count": len(review.change_set),
-                    "resulting_enabled_counts": dict(review.resulting_enabled_counts),
+                    "row_count": len(change_set),
+                    "resulting_enabled_counts": resulting_enabled_counts,
                 },
             )
         )
@@ -534,7 +537,7 @@ class OfferTodayKeywordCatalog:
         return {
             **counts,
             "csv_hash": review.csv_hash,
-            "resulting_enabled_counts": dict(review.resulting_enabled_counts),
+            "resulting_enabled_counts": resulting_enabled_counts,
         }
 
     def create_entry(
@@ -1035,7 +1038,7 @@ class OfferTodayKeywordCatalog:
         if for_update:
             statement = statement.with_for_update()
         return {
-            row.classification_id: row
+            str(row.classification_id): row
             for row in self.db.scalars(statement)
         }
 
@@ -1113,6 +1116,7 @@ class OfferTodayKeywordCatalog:
         entry: OfferTodayKeywordEntry,
         classification: SourceClassification,
     ) -> dict[str, Any]:
+        assert entry.updated_at is not None
         return {
             "id": str(entry.id),
             "classification_id": classification.classification_id,

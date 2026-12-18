@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -114,7 +114,7 @@ class SourceClassificationRegistry:
             .with_for_update(key_share=True)
             .execution_options(populate_existing=True)
         )
-        return {row.classification_id: row for row in rows}
+        return {str(row.classification_id): row for row in rows}
 
     def _create_missing(
         self,
@@ -128,7 +128,7 @@ class SourceClassificationRegistry:
         missing = {item.classification_id: item for item in observations if item.classification_id not in existing}
         if not missing:
             return set()
-        values = [
+        values: list[dict[str, Any]] = [
             {
                 "source_site": source_site, "classification_id": item.classification_id,
                 "native_id": item.native_id,
@@ -158,7 +158,7 @@ class SourceClassificationRegistry:
             rows = [SourceClassification(**value) for value in values]
             self.db.add_all(rows)
             self.db.flush()
-        created = {row.classification_id: row for row in rows}
+        created = {str(row.classification_id): row for row in rows}
         existing.update(created)
         conflicts = missing.keys() - created.keys()
         if conflicts:
@@ -235,7 +235,7 @@ class SourceClassificationRegistry:
                 else None
             )
             if row.parent_id != (parent.id if parent is not None else None):
-                row.parent = parent
+                row.parent = cast(Any, parent)
                 if item.classification_id not in created_identities:
                     updated += 1
 

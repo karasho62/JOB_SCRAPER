@@ -1,5 +1,7 @@
 """Canonical Employer projections shared by browsing and enrichment (ADR 0008)."""
 
+from typing import Any
+
 from sqlalchemy import and_, case, exists, func, or_
 from sqlalchemy.orm import Session, aliased, joinedload, undefer
 
@@ -121,7 +123,8 @@ def ranked_employers(
     sib = aliased(Company)
     rep_ce = aliased(CanonicalEmployer) if has_employers else None
 
-    if has_employers:
+    updated: Any
+    if rep_ce is not None:
         missing = case(
             (
                 or_(
@@ -159,7 +162,7 @@ def ranked_employers(
         )
         .select_from(rep)
     )
-    if has_employers:
+    if rep_ce is not None:
         query = query.outerjoin(rep_ce, rep.canonical_employer_id == rep_ce.id)
 
     if matches:

@@ -175,7 +175,7 @@ class RetrievalService:
                 raw_job_id = hit.get("job_id") or hit.get("id")
                 if raw_job_id and str(raw_job_id) in by_job_id:
                     pair = by_job_id[str(raw_job_id)]
-            if pair is not None and pair[0].id not in seen_ids:
+            if pair is not None and isinstance(pair[0].id, UUID) and pair[0].id not in seen_ids:
                 seen_ids.add(pair[0].id)
                 ordered.append(pair)
         return ordered

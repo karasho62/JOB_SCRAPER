@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from sqlalchemy import func, literal, select
 from sqlalchemy.exc import IntegrityError
@@ -361,10 +361,10 @@ class ScraperPacingSettingsService:
             .one_or_none()
         )
         row = self._get_or_create(source, row)
-        row.interval_min_seconds = validated.interval_min_seconds
-        row.interval_max_seconds = validated.interval_max_seconds
+        row.interval_min_seconds = cast(Any, validated.interval_min_seconds)
+        row.interval_max_seconds = cast(Any, validated.interval_max_seconds)
         row.burst_size = validated.burst_size
-        row.burst_pause_seconds = validated.burst_pause_seconds
+        row.burst_pause_seconds = cast(Any, validated.burst_pause_seconds)
 
         has_listing_update = any(
             getattr(validated, field) is not None
@@ -380,28 +380,28 @@ class ScraperPacingSettingsService:
                 interval_min_seconds=(
                     validated.listing_interval_min_seconds
                     if validated.listing_interval_min_seconds is not None
-                    else float(row.listing_interval_min_seconds)
+                    else float(cast(Any, row.listing_interval_min_seconds))
                 ),
                 interval_max_seconds=(
                     validated.listing_interval_max_seconds
                     if validated.listing_interval_max_seconds is not None
-                    else float(row.listing_interval_max_seconds)
+                    else float(cast(Any, row.listing_interval_max_seconds))
                 ),
                 burst_size=(
                     validated.listing_burst_size
                     if validated.listing_burst_size is not None
-                    else int(row.listing_burst_size)
+                    else int(cast(Any, row.listing_burst_size))
                 ),
                 burst_pause_seconds=(
                     validated.listing_burst_pause_seconds
                     if validated.listing_burst_pause_seconds is not None
-                    else float(row.listing_burst_pause_seconds)
+                    else float(cast(Any, row.listing_burst_pause_seconds))
                 ),
             )
-            row.listing_interval_min_seconds = listing_cfg.interval_min_seconds
-            row.listing_interval_max_seconds = listing_cfg.interval_max_seconds
+            row.listing_interval_min_seconds = cast(Any, listing_cfg.interval_min_seconds)
+            row.listing_interval_max_seconds = cast(Any, listing_cfg.interval_max_seconds)
             row.listing_burst_size = listing_cfg.burst_size
-            row.listing_burst_pause_seconds = listing_cfg.burst_pause_seconds
+            row.listing_burst_pause_seconds = cast(Any, listing_cfg.burst_pause_seconds)
 
         if validated.listing_concurrency is not None:
             row.listing_concurrency = int(validated.listing_concurrency)
@@ -494,10 +494,10 @@ class ScraperPacingSettingsService:
         candidate = ScraperPacingSettings(
             source_site=source,
             **DEFAULT_DETAIL_PACING.model_dump(),
-            listing_interval_min_seconds=DEFAULT_LISTING_PACING.interval_min_seconds,
-            listing_interval_max_seconds=DEFAULT_LISTING_PACING.interval_max_seconds,
+            listing_interval_min_seconds=cast(Any, DEFAULT_LISTING_PACING.interval_min_seconds),
+            listing_interval_max_seconds=cast(Any, DEFAULT_LISTING_PACING.interval_max_seconds),
             listing_burst_size=DEFAULT_LISTING_PACING.burst_size,
-            listing_burst_pause_seconds=DEFAULT_LISTING_PACING.burst_pause_seconds,
+            listing_burst_pause_seconds=cast(Any, DEFAULT_LISTING_PACING.burst_pause_seconds),
             listing_concurrency=DEFAULT_WORKER_CONCURRENCY,
             detail_concurrency=DEFAULT_WORKER_CONCURRENCY,
             lightweight_page_mode=False,
@@ -563,14 +563,14 @@ def serialize_scraper_pacing_row(row: ScraperPacingSettings) -> dict[str, Any]:
     )
     return {
         "source_site": row.source_site,
-        "interval_min_seconds": float(row.interval_min_seconds),
-        "interval_max_seconds": float(row.interval_max_seconds),
-        "burst_size": int(row.burst_size),
-        "burst_pause_seconds": float(row.burst_pause_seconds),
-        "listing_interval_min_seconds": float(row.listing_interval_min_seconds),
-        "listing_interval_max_seconds": float(row.listing_interval_max_seconds),
-        "listing_burst_size": int(row.listing_burst_size),
-        "listing_burst_pause_seconds": float(row.listing_burst_pause_seconds),
+        "interval_min_seconds": float(cast(Any, row.interval_min_seconds)),
+        "interval_max_seconds": float(cast(Any, row.interval_max_seconds)),
+        "burst_size": int(cast(Any, row.burst_size)),
+        "burst_pause_seconds": float(cast(Any, row.burst_pause_seconds)),
+        "listing_interval_min_seconds": float(cast(Any, row.listing_interval_min_seconds)),
+        "listing_interval_max_seconds": float(cast(Any, row.listing_interval_max_seconds)),
+        "listing_burst_size": int(cast(Any, row.listing_burst_size)),
+        "listing_burst_pause_seconds": float(cast(Any, row.listing_burst_pause_seconds)),
         "listing_concurrency": clamp_worker_concurrency(
             getattr(row, "listing_concurrency", DEFAULT_WORKER_CONCURRENCY)
         ),

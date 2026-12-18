@@ -7,7 +7,7 @@ Orchestrates unified job insight enrichment with batch processing.
 import asyncio
 import logging
 import re
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
 from uuid import UUID
 
 from sqlalchemy import func, or_
@@ -167,6 +167,7 @@ class AIEnrichmentService:
             return None
         enrichment_input = inspection.enrichment_input
         assert enrichment_input is not None
+        skill_candidates: dict[str, Any]
         if frozen_related_job_ids is not None:
             # Batch publication validates against the exact candidates sent to
             # the provider, even if newer postings have changed the ranking.
@@ -176,7 +177,7 @@ class AIEnrichmentService:
             related_jobs_candidates = [{"id": value} for value in frozen_related_job_ids]
         else:
             role_mode = resolve_job_role_mode(
-                title=job.title,
+                title=str(job.title or ""),
                 source_subclassification_name=job.source_subclassification_name or "",
                 source_classification_name=job.source_classification_name or "",
             )
@@ -191,6 +192,7 @@ class AIEnrichmentService:
                 skill_candidates = skill_enrichment.build_skill_prompt(
                     role_mode=role_mode,
                 )
+            assert isinstance(job.id, UUID)
             related_jobs_candidates = JobRecommendationService(db).recommend_for_job(
                 job.id,
                 limit=10,
@@ -278,8 +280,8 @@ class AIEnrichmentService:
 
                 skills = [
                     {
-                        "name": code_labels.get(row.skill_code)
-                        or row.skill_code.rsplit(".", 1)[-1],
+                        "name": code_labels.get(str(row.skill_code or ""))
+                        or str(row.skill_code or "").rsplit(".", 1)[-1],
                         "disposition": "match_existing",
                         "existing_skill": row.skill_code,
                         "evidence": "Reused from verified identical posting",
@@ -359,7 +361,7 @@ class AIEnrichmentService:
                     if confidences
                     else 0.9
                 )
-                insight = {
+                insight: dict[str, Any] = {
                     "summary": str(donor.ai_summary).strip(),
                     "skills": skills,
                     "experience": {
@@ -372,10 +374,12 @@ class AIEnrichmentService:
                     "related_jobs": related_jobs,
                     "confidence": confidence,
                 }
-                llm_status = {
+                llm_status: dict[str, Any] = {
                     "active_provider": "reuse",
                     "active_model": "exact-content-reuse",
                 }
+                if not isinstance(donor.id, UUID):
+                    continue
                 return donor.id, insight, llm_status
             return None
         finally:
@@ -486,6 +490,7 @@ class AIEnrichmentService:
             operator_fields=operator_fields,
         )
 
+        assert isinstance(job.id, UUID)
         raw_confidence = insight.get("confidence")
         confidence = (
             float(raw_confidence)
@@ -512,14 +517,14 @@ class AIEnrichmentService:
         )
         results["related_jobs"] = related_jobs
         if enrichment_input.origin == "manual" and job.manual_evidence is not None:
-            job.manual_evidence.enriched_evidence_hash = (
+            cast(Any, job.manual_evidence).enriched_evidence_hash = (
                 enrichment_input.evidence.evidence_hash
             )
         elif (
             enrichment_input.origin == SOCIAL_POST_ORIGIN
             and job.social_post_evidence is not None
         ):
-            job.social_post_evidence.enriched_evidence_hash = (
+            cast(Any, job.social_post_evidence).enriched_evidence_hash = (
                 enrichment_input.evidence.evidence_hash
             )
         # Keep the handoff in the owned publication step. Cancellation can
@@ -718,7 +723,7 @@ class AIEnrichmentService:
             .limit(limit)
             .all()
         )
-        return [job.id for job in jobs]
+        return [job.id for job in jobs if isinstance(job.id, UUID)]
 
 
 _service: Optional[AIEnrichmentService] = None
