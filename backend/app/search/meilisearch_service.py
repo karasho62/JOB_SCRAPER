@@ -669,6 +669,19 @@ def _escape_filter_string(value: str) -> str:
     return f'"{escaped}"'
 
 
+def sanitize_finite_vector(vector: Sequence[Any] | None) -> list[float] | None:
+    """Return a clean list of finite floats or None if missing/empty/non-finite."""
+    if vector is None:
+        return None
+    try:
+        values = [float(item) for item in vector]
+    except (TypeError, ValueError):
+        return None
+    if not values or not all(math.isfinite(item) for item in values):
+        return None
+    return values
+
+
 def _build_in_filter(field: str, values: Sequence[str]) -> str:
     quoted = ", ".join(_escape_filter_string(v) for v in values)
     return f"{field} IN [{quoted}]"
@@ -949,6 +962,8 @@ class OnnxEmbeddingProvider:
                 pooled = sum_embeddings / sum_mask
             norms = np.linalg.norm(pooled, axis=1, keepdims=True)
             normalized = pooled / np.clip(norms, a_min=1e-12, a_max=None)
+            if not np.all(np.isfinite(normalized)):
+                raise RuntimeError("ONNX embedding output contained non-finite values")
             results.extend(
                 [[float(val) for val in row] for row in normalized.tolist()]
             )
@@ -1001,7 +1016,10 @@ class GeminiEmbeddingProvider:
                 response.raise_for_status()
                 payload = response.json()
                 values = payload["embedding"]["values"]
-                results.append([float(v) for v in values])
+                sanitized = sanitize_finite_vector(values)
+                if sanitized is None:
+                    raise RuntimeError("Gemini embedding API returned an empty or non-finite vector")
+                results.append(sanitized)
         return results
 
     def embed_query(self, text: str) -> list[float]:
@@ -2036,7 +2054,12 @@ class MeilisearchSyncService:
             return
         computed = provider.embed_texts([_build_embedding_source_text(doc) for doc in docs])
         for doc, vector in zip(docs, computed, strict=True):
-            doc["_vectors"] = {MEILISEARCH_EMBEDDER_NAME: [float(v) for v in vector]}
+            sanitized = sanitize_finite_vector(vector)
+            if sanitized is None:
+                raise MeilisearchSyncError(
+                    "Embedding provider returned an empty or non-finite vector"
+                )
+            doc["_vectors"] = {MEILISEARCH_EMBEDDER_NAME: sanitized}
 
     @staticmethod
     def _document_query(db: Session):
@@ -2185,9 +2208,14 @@ class MeilisearchSyncService:
         # The SDK accepts filters for batch deletion. UUIDs avoid both external
         # key collisions and unbounded filters when a caller requests a huge batch.
         for chunk in batched(ids, _SCOPE_BATCH_SIZE):
-            task = self.index.delete_documents(
-                filter=_build_in_filter("db_id", [str(uid) for uid in chunk]),
-            )
+            try:
+                task = self.index.delete_documents(
+                    filter=_build_in_filter("db_id", [str(uid) for uid in chunk]),
+                )
+            except MeilisearchApiError as exc:
+                if exc.code == "index_not_found":
+                    return
+                raise
             if wait:
                 self._wait_task(task)
 
@@ -2555,6 +2583,18 @@ class MeilisearchSyncService:
                         extract_meilisearch_query_text(scope)
                     )
                     return query_text, filter_expr, False, "lexical", None
+
+        if self.uses_user_provided_embedder or query_vector is not None:
+            sanitized_vector = sanitize_finite_vector(vector)
+            if sanitized_vector is None:
+                logger.warning(
+                    "Empty or non-finite query embedding; falling back to lexical search"
+                )
+                query_text = _prepare_meilisearch_query_text(
+                    extract_meilisearch_query_text(scope)
+                )
+                return query_text, filter_expr, False, "lexical", None
+            vector = sanitized_vector
 
         lexical_query = (
             _prepare_meilisearch_query_text(semantic_text)
@@ -3200,7 +3240,13 @@ class MeilisearchSyncService:
 
         hits: list[MeilisearchSimilarHit] = []
         for item in response.get("hits") or []:
-            ranking_score = float(item.get("_rankingScore", 0.5))
+            raw_score = item.get("_rankingScore")
+            try:
+                ranking_score = float(raw_score) if raw_score is not None else 0.5
+            except (TypeError, ValueError):
+                ranking_score = 0.5
+            if not math.isfinite(ranking_score):
+                ranking_score = 0.5
             # Meilisearch vector _rankingScore = (1 + cosine_similarity) / 2.
             cosine_score = max(0.0, min(1.0, (2.0 * ranking_score) - 1.0))
             hits.append(
