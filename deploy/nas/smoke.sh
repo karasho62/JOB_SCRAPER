@@ -95,6 +95,12 @@ for cname in postgres-db meilisearch prefect-server backend-api web-gateway; do
     pass "container ${cname} is healthy"
   else
     fail "container ${cname} health is '${status}' (expected healthy)"
+    if [[ "$status" != "missing" ]]; then
+      diag="$(docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}{{if .State.Health}}{{range .State.Health.Log}} last_hc={{.ExitCode}}:{{.Output}}{{end}}{{end}}' "$cname" 2>/dev/null | tr '\n' ' ' | cut -c1-240 || true)"
+      if [[ -n "$diag" ]]; then
+        echo "  [diag] container ${cname}: ${diag}" >&2
+      fi
+    fi
   fi
 done
 
