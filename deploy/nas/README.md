@@ -18,14 +18,14 @@ Develop, test, and run E2E suites on your local development machine and GitHub A
 | :--- | :--- | :--- |
 | `deploy/nas/deploy.sh` | Safe pull, pre-deploy snapshot (keep 3), rebuild/restart, and smoke check | `./deploy/nas/deploy.sh` / `--dry-run` / `--branch main` / `--redeploy` |
 | `deploy/nas/backup.sh` | Atomic compressed `pg_dump`, `pg_restore -l` integrity verification, rolling retention | `./deploy/nas/backup.sh --bucket daily --keep 3` |
-| `deploy/nas/smoke.sh` | 10-second read-only health, auth (`401`), API, Prefect, and loopback port audit | `./deploy/nas/smoke.sh` |
+| `deploy/nas/smoke.sh` | Read-only 27-check audit: container/worker health, `/app/runtime` & `/cache/huggingface` writeability, `401` headers (`-Server`, `nosniff`), `/health` JSON, Prefect pools, Alembic, and loopback ports (plus 4 authenticated checks when `SMOKE_BASIC_AUTH` is set) | `./deploy/nas/smoke.sh` / `--skip-port-check` |
 | `deploy/nas/rollback.sh` | Detached rollback to previous good commit (optional clean DB restore with `pre-rollback` safety snapshot) | `./deploy/nas/rollback.sh` / `--restore-db <dump> --yes` |
 
 ### Preparing the NAS
 
 Merge the keys from `deploy/nas/.env.nas.example` into the NAS-only `.env`. Set distinct production values for `POSTGRES_PASSWORD`, `MEILISEARCH_MASTER_KEY` and `APP_SECRET_KEY`. Use URL-safe database passwords and a Meilisearch key of at least 16 bytes. Keep the original application key so existing encrypted credentials stay readable. Changing a Compose variable does not rotate a password in an existing PostgreSQL data volume. Coordinate any required database credential change with the database owner before deploying. Generate the bcrypt entry for `deploy/nas/auth.caddy` using the example and keep the file private (mode 600).
 
-Set `NAS_UID` and `NAS_GID` to the account that owns that file and `backend/runtime` (defaults 1000 and 1000). During the first non-root upgrade, verify write access to existing runtime data and the Hugging Face cache volume for that account. Preserve browser profiles and cached models. Python and migration sources are mounted read-only. The gateway must be able to read its authentication file.
+Set `NAS_UID` and `NAS_GID` to the account that owns that file and `backend/runtime` (defaults 1000 and 1000). During the first non-root upgrade, verify write access to existing runtime data and the Hugging Face cache volume for that account. Preserve browser profiles and cached models; once the ONNX model is cached in `hf_cache`, you can set `HF_HUB_OFFLINE=1` to forbid Hugging Face network checks. Python and migration sources are mounted read-only. The gateway must be able to read its authentication file. Set `NAS_DEPLOY_HEALTH_WAIT_SECONDS` (default `180`) if the host needs a different post-deploy readiness window.
 
 Run `docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet` to check interpolation without printing secrets. The first rollout of these scripts starts with the previous checkout's deployment code. Verify the settings and permissions before that rollout.
 
@@ -34,7 +34,7 @@ Run `docker compose -f docker-compose.yml -f docker-compose.nas.yml config --qui
 Deploy and rollback build the target commit from a temporary Git archive. The archive keeps the project directory name so Compose resolves the same image names. Allow disk space in `TMPDIR` for a clean checkout. Compose reads the existing NAS environment file directly. A build failure leaves the live source tree and running containers untouched.
 
 - `--no-build` reloads bind-mounted Python changes. It runs migration and flow registration separately, then recreates the API and both workers. Image, gateway or Compose changes require a normal build. If a build was interrupted before verification, the next attempt must also rebuild. A successful smoke check clears the `.deploy-image-build` marker.
-- A verified unchanged commit skips backups and restarts. Use `--redeploy` for configuration-only changes. During retries `.deploy-pending` keeps the original code and backup together. A successful smoke check publishes `LAST_GOOD_COMMIT` to `.deploy-state` and clears the pending file.
+- A verified unchanged commit skips backups and restarts. Use `--redeploy` for configuration-only changes. Normal deploys also force-recreate `web-gateway` whenever `deploy/nas/Caddyfile` changes or `--redeploy` is passed, so bind-mounted Caddy configuration updates always take effect. During retries `.deploy-pending` keeps the original code and backup together. A successful smoke check publishes `LAST_GOOD_COMMIT` to `.deploy-state` and clears the pending file.
 - A code-only rollback requires the target to recognize the live Alembic revision. With `--restore-db`, reserve room for a second database and the safety dump. The script restores and checks a temporary database before stopping application writers. It swaps database names in one transaction and retains the former database as `jobsdb_before_rollback_*`. The Prefect database stays separate.
 - After a database swap, migrations and a full Meilisearch reindex must finish before the application resumes writes. If either fails, inspect the reported recovery database, migrations and index before restarting. Account for retained databases in the NAS disk budget and review them after verification.
 
@@ -63,7 +63,7 @@ Deployment and rollback share a lock. They check running, pending and cancelling
 
 ## Enabling the Manual GitHub Actions "Deploy to NAS" Button
 
-The `.github/workflows/deploy-nas.yml` workflow (`workflow_dispatch` only) lets repository maintainers deploy to the NAS without local Tailscale access. Configure once:
+The `.github/workflows/deploy-nas.yml` workflow (`workflow_dispatch` only; supports `branch`, `force`, `skip_backup`, `no_build`, `redeploy`, and `dry_run` inputs) lets repository maintainers deploy to the NAS without local Tailscale access. Configure once:
 
 1. **Tailscale ACL**: Define `tagOwners` for `tag:ci` and allow `tag:ci` to reach your NAS on TCP port `22`.
 2. **Tailscale OAuth Client**: In Tailscale Admin Console → **Settings → OAuth clients**, create a client with **`auth_keys` (write)** scope and tag `tag:ci`.
