@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { buildSafeDescriptionHtml, stripHtmlToSnippet } from './jobDescription';
-import { formatJobSalary, getSafeHttpUrl, jobPageSummary } from './jobsModel';
+import {
+  formatJobSalary,
+  getSafeHttpUrl,
+  jobPageSummary,
+  parseStrictOptionalNonNegativeInt,
+} from './jobsModel';
 import { decodeJobSearchResponse } from './useJobsSearch';
 import type { JobListItem } from './types';
 
@@ -11,6 +16,8 @@ describe('formatJobSalary', () => {
     expect(formatJobSalary({ ...job, salary_min: 600000, salary_max: 600000 })).toMatchObject({
       text: 'HKD 600k',
       inferredBadge: '~HKD',
+      isNormalizedMonthly: false,
+      rawSalaryEvidence: null,
     });
     expect(formatJobSalary({ ...job, salary_min: 150 })?.text).toBe('HKD 150+');
   });
@@ -20,13 +27,42 @@ describe('formatJobSalary', () => {
     expect(formatJobSalary({ ...job, salary_range: 'Negotiable' })?.text).toBe('Negotiable');
   });
 
-  it('never mixes a raw bound with monthly amounts', () => {
+  it('never mixes a raw bound with monthly amounts and preserves raw salary evidence', () => {
     const monthly = { ...job, salary_min: 480000, normalized_monthly_salary_max: 50000 };
     expect(formatJobSalary(monthly)?.text).toBe('HKD Up to 50k/mo');
     expect(formatJobSalary({ ...monthly, normalized_monthly_salary_min: 50000 })?.text)
       .toBe('HKD 50k/mo');
-    expect(formatJobSalary({ ...monthly, normalized_monthly_salary_min: 40000 })?.text)
-      .toBe('HKD 40k–50k/mo');
+    expect(formatJobSalary({ ...monthly, normalized_monthly_salary_min: 40000 })).toMatchObject({
+      text: 'HKD 40k–50k/mo',
+      isNormalizedMonthly: true,
+      rawSalaryEvidence: '480k+',
+    });
+    expect(
+      formatJobSalary({
+        ...job,
+        salary_currency: 'SGD',
+        effective_salary_currency: 'SGD',
+        currency_inferred: false,
+        salary_min: 72000,
+        salary_max: 84000,
+        salary_period: 'year',
+        salary_range: 'SGD 72,000 - 84,000 per annum',
+        normalized_monthly_salary_min: 6000,
+        normalized_monthly_salary_max: 7000,
+      }),
+    ).toMatchObject({
+      text: 'SGD 6k–7k/mo',
+      isNormalizedMonthly: true,
+      rawSalaryEvidence: 'SGD 72,000 - 84,000 per annum',
+    });
+  });
+
+  it('validates strict optional non-negative integers without silent drop', () => {
+    expect(parseStrictOptionalNonNegativeInt('')).toEqual({ valid: true, value: null });
+    expect(parseStrictOptionalNonNegativeInt(' 50000 ')).toEqual({ valid: true, value: 50000 });
+    expect(parseStrictOptionalNonNegativeInt('-100')).toEqual({ valid: false, value: null });
+    expect(parseStrictOptionalNonNegativeInt('12.5')).toEqual({ valid: false, value: null });
+    expect(parseStrictOptionalNonNegativeInt('abc')).toEqual({ valid: false, value: null });
   });
 });
 
