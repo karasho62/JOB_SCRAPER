@@ -1,6 +1,6 @@
 """Persistence helpers for current Automations and their executions."""
 
-from typing import Optional
+from typing import Any, Optional, cast
 from sqlalchemy.orm import Session
 from uuid import UUID
 
@@ -94,15 +94,15 @@ class ScheduleRepository:
                 "Schedule Execution Dispatch Plan fingerprint must be SHA-256"
             )
         execution = ScheduleExecution(
-            schedule_id=schedule_id,
-            crawl_job_id=crawl_job_id,
-            automation_id_snapshot=automation_id_snapshot,
+            schedule_id=cast(Any, schedule_id),
+            crawl_job_id=cast(Any, crawl_job_id),
+            automation_id_snapshot=cast(Any, automation_id_snapshot),
             automation_snapshot=(
                 dict(automation_snapshot)
                 if automation_snapshot is not None
                 else None
             ),
-            dispatch_plan_id=dispatch_plan_id,
+            dispatch_plan_id=cast(Any, dispatch_plan_id),
             dispatch_plan_fingerprint=dispatch_plan_fingerprint,
             status=status,
             started_at=utc_now(),

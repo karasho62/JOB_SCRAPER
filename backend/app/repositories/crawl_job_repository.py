@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import JSON, Row, String, and_, case, column, desc, func, or_, select, true
@@ -121,7 +121,7 @@ class CrawlJobRepository:
             .scalar_subquery()
         )
         event = CrawlJobEvent(
-            crawl_job_id=crawl_job_id, sequence_no=next_sequence,
+            crawl_job_id=crawl_job_id, sequence_no=cast(Any, next_sequence),
             event_type=event_type, payload=payload, emitted_by=emitted_by,
         )
         db.add(event)
@@ -166,7 +166,7 @@ class CrawlJobRepository:
         require_active_worker(row.status, crawl_job_id)
         if row.source_site != source_site:
             raise ValueError("Listing source differs from the current crawl job")
-        return row.trigger_type
+        return str(row.trigger_type)
 
     @staticmethod
     def lock_active_worker(db: Session, crawl_job_id) -> Row[Any]:
@@ -248,7 +248,7 @@ class CrawlJobRepository:
             .order_by(CrawlJob.queued_at.desc(), CrawlJob.id)
         )
         counts: dict[str, int] = defaultdict(int)
-        conflicts = {}
+        conflicts: dict[str, UUID] = {}
         for site, job_id, is_detail in result:
             source = str(site).strip().lower()
             counts[source] += 1
@@ -306,7 +306,7 @@ class CrawlJobRepository:
         crawl_job = self.lock_progress_row(db, crawl_job_id)
 
         if not runtime_transition_allowed(
-            current_status=crawl_job.status,
+            current_status=str(crawl_job.status or ""),
             next_status=status,
         ):
             if auto_commit:
@@ -511,7 +511,7 @@ class CrawlJobRepository:
         results = []
         for row in db.execute(query).mappings():
             event = {key: row[key] for key in metadata}
-            payload = {}
+            payload: dict[str, int | str] = {}
             for key in fields:
                 value = row[key]
                 if type(value) is int:

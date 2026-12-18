@@ -78,8 +78,8 @@ class SkillRepository:
             category = by_code.get(technology.parent_code or "") if technology else None
             results.append(
                 CurrentSkillSearchResult(
-                    id=row.code,
-                    name=_label(dict(row.labels)),
+                    id=str(row.code or ""),
+                    name=_label(dict(row.labels or {})),
                     category_name=_label(category.labels) if category else "",
                 )
             )

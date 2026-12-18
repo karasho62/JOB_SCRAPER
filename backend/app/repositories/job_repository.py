@@ -7,7 +7,7 @@ Handles job lookup, creation, updates, and upsert logic.
 import logging
 from datetime import UTC, datetime
 import json
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, cast
 from sqlalchemy import func, null, or_, select
 from sqlalchemy.orm import Session, load_only, undefer
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -322,6 +322,7 @@ class JobRepository:
 
         def load() -> dict[str, Job]:
             results: dict[str, Job] = {}
+            projection: tuple[Any, ...]
             if for_reconciliation:
                 columns = [Job.id, Job.source_job_id, Job.source_site]
                 if db.get_bind().dialect.name != "postgresql":
@@ -340,7 +341,9 @@ class JobRepository:
                     )
                     .all()
                 )
-                results.update((row.source_job_id.strip(), row) for row in rows)
+                results.update(
+                    (str(row.source_job_id or "").strip(), row) for row in rows
+                )
             return results
 
         if raise_on_error:
@@ -403,8 +406,9 @@ class JobRepository:
                 salary_max=job_data.get("salary_max"),
                 # Explicit SQL NULL defeats the legacy Column default for
                 # Source records whose currency evidence is unknown.
-                salary_currency=(
-                    raw_salary_currency if raw_salary_currency is not None else null()
+                salary_currency=cast(
+                    Any,
+                    raw_salary_currency if raw_salary_currency is not None else null(),
                 ),
                 country_code=resolved_country,
                 salary_period=job_data.get("salary_period"),
@@ -470,8 +474,11 @@ class JobRepository:
             "generic Job updates are retired; use upsert_source_job or ManualJobIntake"
         )
 
-    def _values_equal(self, left, right) -> bool:
-        return self._normalize_comparable_value(left) == self._normalize_comparable_value(right)
+    def _values_equal(self, left: Any, right: Any) -> bool:
+        return bool(
+            self._normalize_comparable_value(left)
+            == self._normalize_comparable_value(right)
+        )
 
     def _normalize_comparable_value(self, value):
         if isinstance(value, datetime):
