@@ -15,7 +15,8 @@ import json
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Literal
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
 
 from app.config import DEFAULT_RUNTIME_DIR, settings
 from app.manual_actions.live_browser_registry import (
@@ -133,11 +134,26 @@ def resolve_linkedin_social_browser_profile_path() -> str | None:
 
 def _fetch_cdp_json(url: str, *, timeout_s: float = 1.5) -> Any | None:
     try:
-        with urlopen(url, timeout=timeout_s) as response:
+        opener = build_opener(ProxyHandler({}))
+        with opener.open(url, timeout=timeout_s) as response:
             raw = response.read().decode("utf-8")
             return json.loads(raw)
     except (OSError, URLError, ValueError, TimeoutError):
         return None
+
+
+def _is_linkedin_tab_url(raw_url: str | None) -> bool:
+    raw = str(raw_url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").rstrip(".").lower()
+    return parsed.scheme.lower() in {"http", "https"} and (
+        host == "linkedin.com" or host.endswith(".linkedin.com")
+    )
 
 
 def classify_linkedin_social_tabs(
@@ -153,7 +169,7 @@ def classify_linkedin_social_tabs(
     linkedin_pages = [
         target
         for target in page_targets
-        if "linkedin.com" in str(target.get("url") or "").lower()
+        if _is_linkedin_tab_url(target.get("url"))
     ]
 
     if not linkedin_pages:

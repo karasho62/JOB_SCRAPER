@@ -145,6 +145,18 @@ def test_social_browser_profile_is_strictly_isolated_from_jobs_profile(
             [{"type": "page", "url": "https://example.com/", "title": "Example"}],
             "open_unverified",
         ),
+        (
+            [{"type": "page", "url": "https://evil-linkedin.com/feed/", "title": "Feed | LinkedIn"}],
+            "open_unverified",
+        ),
+        (
+            [{"type": "page", "url": "https://evil.com/?next=linkedin.com/feed", "title": "Feed | LinkedIn"}],
+            "open_unverified",
+        ),
+        (
+            [{"type": "page", "url": "https://[bad/feed/", "title": "Feed | LinkedIn"}],
+            "open_unverified",
+        ),
     ],
 )
 def test_classify_linkedin_social_tabs(
@@ -1147,6 +1159,31 @@ async def test_capture_runs_counts_failed_posts_and_triage_retry_failed(
         assert runs_after["pending_posts_count"] == 1
     finally:
         engine.dispose()
+
+
+def test_fetch_cdp_json_bypasses_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    from app.leads import cdp_session
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:9")
+
+    captured_handlers: list[Any] = []
+
+    class _FakeOpener:
+        def open(self, _url: str, timeout: float = 1.5):
+            assert timeout == 1.5
+            return io.BytesIO(b'{"Browser": "Chromium"}')
+
+    def _fake_build_opener(*handlers: Any):
+        captured_handlers.extend(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setattr(cdp_session, "build_opener", _fake_build_opener)
+    payload = cdp_session._fetch_cdp_json("http://127.0.0.1:49222/json/version")
+    assert payload == {"Browser": "Chromium"}
+    assert len(captured_handlers) == 1
+    assert captured_handlers[0].proxies == {}
 
 
 @pytest.mark.asyncio
