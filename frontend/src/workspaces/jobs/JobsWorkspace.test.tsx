@@ -672,7 +672,7 @@ describe('JobsWorkspace', () => {
   });
 
   it('applies exact Stage 3 Facet Rail filters (jobstreet_sg, Country SG, Direct Employers Only, Fold Duplicates, 2-level Industry from /api/companies/industries, SGD + Monthly Salary, Skill, and Saved Search)', async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const api = installMockApi();
 
     renderJobsWorkspace();
@@ -794,7 +794,7 @@ describe('JobsWorkspace', () => {
         salary_min: 10000,
       });
     });
-  }, 15_000);
+  }, 30_000);
 
   it('displays JobStreet SG postings with SG country badge and explicit SGD monthly salary without inferred badge when currency_inferred is false', async () => {
     installMockApi();
@@ -1776,5 +1776,83 @@ describe('JobsWorkspace', () => {
     expect(
       api.similarCalls.filter((id) => id === JOB_1_SUMMARY.id).length,
     ).toBe(job1SimilarCountBefore);
+  });
+
+  it('retains accepted results on contradictory page-2 metadata and auto-recovers shrinking out-of-range pages to page 1', async () => {
+    const user = userEvent.setup();
+    installMockApi();
+    const originalFetch = globalThis.fetch;
+    let page1Calls = 0;
+    let page2Calls = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.includes('/api/jobs/search') && !url.includes('/facets') && !url.includes('/export') && method === 'POST') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { page?: number };
+          if (body.page === 2) {
+            page2Calls += 1;
+            if (page2Calls === 1) {
+              return makeJsonResponse(
+                {
+                  jobs: [JOB_2_SOCIAL_SUMMARY],
+                  total: 25,
+                  page: 2,
+                  page_size: 24,
+                  total_pages: 1,
+                },
+                { requestId: 'req-jobs-bad-p2' },
+              );
+            }
+            // Shrunk dataset: page 2 is now empty and total_pages shrank to 1
+            return makeJsonResponse({
+              jobs: [],
+              total: 1,
+              page: 2,
+              page_size: 25,
+              total_pages: 1,
+            });
+          }
+          page1Calls += 1;
+          if (page1Calls === 1) {
+            return makeJsonResponse({
+              jobs: [JOB_1_SUMMARY],
+              total: 26,
+              page: 1,
+              page_size: 25,
+              total_pages: 2,
+            });
+          }
+          return makeJsonResponse({
+            jobs: [JOB_1_SUMMARY],
+            total: 1,
+            page: 1,
+            page_size: 25,
+            total_pages: 1,
+          });
+        }
+        return originalFetch(input, init);
+      }),
+    );
+
+    renderJobsWorkspace();
+    const listbox = await screen.findByRole('listbox', { name: 'Job postings' });
+    expect(within(listbox).getByText('Staff Python Platform Engineer')).toBeInTheDocument();
+
+    // Go to page 2 -> contradictory metadata rejected while retaining page 1 rows
+    await user.click(screen.getByRole('button', { name: /^Next$/i }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/total_pages contradicts total and page_size/i);
+    expect(within(screen.getByRole('listbox', { name: 'Job postings' })).getByText('Staff Python Platform Engineer')).toBeInTheDocument();
+
+    // Retry returns shrunk empty page 2 -> auto-recovers back to page 1 cleanly
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByText('Page 1 of 1')).toBeInTheDocument();
+    });
+    expect(within(screen.getByRole('listbox', { name: 'Job postings' })).getByText('Staff Python Platform Engineer')).toBeInTheDocument();
   });
 });

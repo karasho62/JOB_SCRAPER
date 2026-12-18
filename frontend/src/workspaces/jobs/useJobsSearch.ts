@@ -58,6 +58,216 @@ export interface EnrichJobResult {
   total_items?: number | null;
 }
 
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function invalidJobSearchResponse(
+  message: string,
+  requestId: string | null = null,
+): ApiRequestError {
+  return new ApiRequestError(message, {
+    code: 'INVALID_JOB_SEARCH_RESPONSE',
+    requestId,
+  });
+}
+
+/**
+ * Validates pagination and ranked-result bounds on POST /api/jobs/search
+ * responses before React Query commits them, preserving original row objects.
+ */
+export function decodeJobSearchResponse(
+  payload: unknown,
+  fallback: { page: number; pageSize: number },
+  requestId: string | null = null,
+): ExtendedJobSearchResponse {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response payload.',
+      requestId,
+    );
+  }
+
+  const record = payload as Record<string, unknown>;
+  if (!Array.isArray(record.jobs)) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: jobs must be an array.',
+      requestId,
+    );
+  }
+
+  const seenIds = new Set<string>();
+  for (const row of record.jobs) {
+    if (row && typeof row === 'object' && 'id' in row) {
+      const id = (row as { id?: unknown }).id;
+      if (typeof id === 'string' || typeof id === 'number') {
+        const key = String(id);
+        if (seenIds.has(key)) {
+          throw invalidJobSearchResponse(
+            'Invalid job search response: duplicate job ID in results.',
+            requestId,
+          );
+        }
+        seenIds.add(key);
+      }
+    }
+  }
+
+  if (!isNonNegativeSafeInt(record.total)) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: total must be a non-negative integer.',
+      requestId,
+    );
+  }
+
+  const page =
+    record.page === undefined
+      ? fallback.page
+      : isPositiveSafeInt(record.page)
+        ? record.page
+        : null;
+  if (page === null) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: page must be a positive integer.',
+      requestId,
+    );
+  }
+
+  const pageSize =
+    record.page_size === undefined
+      ? fallback.pageSize
+      : isPositiveSafeInt(record.page_size)
+        ? record.page_size
+        : null;
+  if (pageSize === null) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: page_size must be a positive integer.',
+      requestId,
+    );
+  }
+
+  const total = record.total;
+  if (record.jobs.length > pageSize || record.jobs.length > total) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: result rows exceed total or page_size.',
+      requestId,
+    );
+  }
+
+  const expectedTotalPages =
+    total === 0
+      ? 0
+      : Math.floor(total / pageSize) + (total % pageSize !== 0 ? 1 : 0);
+
+  let totalPages: number;
+  if (record.total_pages === undefined) {
+    totalPages = expectedTotalPages;
+  } else if (!isNonNegativeSafeInt(record.total_pages)) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: total_pages must be a non-negative integer.',
+      requestId,
+    );
+  } else if (total === 0) {
+    // Legacy/mock empty responses sometimes report total_pages: 1 with total: 0.
+    if (record.total_pages !== 0 && record.total_pages !== 1) {
+      throw invalidJobSearchResponse(
+        'Invalid job search response: empty result cannot have multiple pages.',
+        requestId,
+      );
+    }
+    totalPages = record.total_pages;
+  } else if (record.total_pages !== expectedTotalPages) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: total_pages contradicts total and page_size.',
+      requestId,
+    );
+  } else {
+    totalPages = record.total_pages;
+  }
+
+  if (record.jobs.length > 0 && page > expectedTotalPages) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: non-empty page exceeds total_pages.',
+      requestId,
+    );
+  }
+
+  const resultKind = record.result_kind ?? 'exhaustive';
+  if (resultKind !== 'exhaustive' && resultKind !== 'ranked') {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: unsupported result_kind.',
+      requestId,
+    );
+  }
+
+  if (
+    record.result_limit !== undefined &&
+    record.result_limit !== null &&
+    !isPositiveSafeInt(record.result_limit)
+  ) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: result_limit must be a positive integer.',
+      requestId,
+    );
+  }
+
+  if (
+    record.ranked_candidate_count !== undefined &&
+    record.ranked_candidate_count !== null &&
+    !isNonNegativeSafeInt(record.ranked_candidate_count)
+  ) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: ranked_candidate_count must be a non-negative integer.',
+      requestId,
+    );
+  }
+
+  if (
+    record.export_max_rows !== undefined &&
+    record.export_max_rows !== null &&
+    !isPositiveSafeInt(record.export_max_rows)
+  ) {
+    throw invalidJobSearchResponse(
+      'Invalid job search response: export_max_rows must be a positive integer.',
+      requestId,
+    );
+  }
+
+  if (resultKind === 'ranked') {
+    if (
+      typeof record.result_limit === 'number' &&
+      total > record.result_limit
+    ) {
+      throw invalidJobSearchResponse(
+        'Invalid job search response: ranked total exceeds result_limit.',
+        requestId,
+      );
+    }
+    if (
+      typeof record.ranked_candidate_count === 'number' &&
+      total > record.ranked_candidate_count
+    ) {
+      throw invalidJobSearchResponse(
+        'Invalid job search response: ranked total exceeds ranked_candidate_count.',
+        requestId,
+      );
+    }
+  }
+
+  return {
+    ...(record as unknown as ExtendedJobSearchResponse),
+    jobs: record.jobs as ExtendedJobSearchResponse['jobs'],
+    total,
+    page,
+    page_size: pageSize,
+    total_pages: totalPages,
+  };
+}
+
 export function useJobsSearchQuery(
   filters: JobsFilterState,
   page: number,
@@ -73,11 +283,16 @@ export function useJobsSearchQuery(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal,
-      })) as { data: ExtendedJobSearchResponse; requestId?: string | null };
+      })) as { data: unknown; requestId?: string | null };
 
+      const requestId = response.requestId ?? null;
       return {
-        data: response.data,
-        requestId: response.requestId ?? null,
+        data: decodeJobSearchResponse(
+          response.data,
+          { page, pageSize },
+          requestId,
+        ),
+        requestId,
       };
     },
     placeholderData: keepPreviousData,

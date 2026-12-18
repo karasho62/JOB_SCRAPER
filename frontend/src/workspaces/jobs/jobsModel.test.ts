@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildSafeDescriptionHtml, stripHtmlToSnippet } from './jobDescription';
 import { formatJobSalary, getSafeHttpUrl, jobPageSummary } from './jobsModel';
+import { decodeJobSearchResponse } from './useJobsSearch';
 import type { JobListItem } from './types';
 
 describe('formatJobSalary', () => {
@@ -80,5 +81,69 @@ describe('jobPageSummary', () => {
       pageCount: 1,
     });
     expect(jobPageSummary(jobs, 4, 1, 2, 2).pageCount).toBe(2);
+  });
+
+  it('never emits inverted ranges like Showing 51–25 on out-of-range empty pages', () => {
+    expect(jobPageSummary([], 25, 3, 25, 1)).toEqual({
+      label: '0 cards on this page · 25 source postings',
+      pageCount: 1,
+    });
+  });
+});
+
+describe('decodeJobSearchResponse', () => {
+  const row1 = { id: 'job-1', title: 'Engineer 1' } as JobListItem;
+  const row2 = { id: 'job-2', title: 'Engineer 2' } as JobListItem;
+
+  it('preserves valid exhaustive, ranked, empty, legacy, and empty out-of-range responses', () => {
+    const valid = decodeJobSearchResponse(
+      {
+        jobs: [row1, row2],
+        total: 50,
+        page: 1,
+        page_size: 2,
+        total_pages: 25,
+        result_kind: 'ranked',
+        result_limit: 1000,
+        ranked_candidate_count: 120,
+      },
+      { page: 1, pageSize: 25 },
+      'req-ok',
+    );
+    expect(valid.jobs[0]).toBe(row1);
+    expect(valid.total_pages).toBe(25);
+
+    const legacyEmpty = decodeJobSearchResponse(
+      { jobs: [], total: 0, page: 1, page_size: 25, total_pages: 1 },
+      { page: 1, pageSize: 25 },
+    );
+    expect(legacyEmpty.total).toBe(0);
+
+    const emptyOutOfRange = decodeJobSearchResponse(
+      { jobs: [], total: 25, page: 3, page_size: 25, total_pages: 1 },
+      { page: 3, pageSize: 25 },
+    );
+    expect(emptyOutOfRange.total_pages).toBe(1);
+  });
+
+  it('rejects contradictory pagination, duplicate IDs, and ranked bounds', () => {
+    const invalidCases: Array<[string, unknown]> = [
+      ['non-object', null],
+      ['duplicate ids', { jobs: [row1, row1], total: 2, page: 1, page_size: 25, total_pages: 1 }],
+      ['wrong ceil', { jobs: [row1], total: 25, page: 1, page_size: 24, total_pages: 1 }],
+      ['positive total zero pages', { jobs: [row1], total: 1, page: 1, page_size: 25, total_pages: 0 }],
+      ['rows exceed total', { jobs: [row1, row2], total: 1, page: 1, page_size: 25, total_pages: 1 }],
+      ['rows exceed page_size', { jobs: [row1, row2], total: 2, page: 1, page_size: 1, total_pages: 2 }],
+      ['non-empty past last page', { jobs: [row1], total: 25, page: 2, page_size: 25, total_pages: 1 }],
+      ['ranked exceeds limit', { jobs: [row1], total: 1001, page: 1, page_size: 25, total_pages: 41, result_kind: 'ranked', result_limit: 1000 }],
+      ['ranked exceeds candidates', { jobs: [row1], total: 2, page: 1, page_size: 25, total_pages: 1, result_kind: 'ranked', ranked_candidate_count: 0 }],
+    ];
+
+    for (const [label, payload] of invalidCases) {
+      expect(
+        () => decodeJobSearchResponse(payload, { page: 1, pageSize: 25 }, 'req-bad'),
+        label,
+      ).toThrow(/Invalid job search response/);
+    }
   });
 });
