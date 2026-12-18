@@ -49,7 +49,7 @@ class AutomationConfigurationV1(FrozenContract):
     def validate_timezone(cls, value: str) -> str:
         try:
             ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
+        except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
             raise ValueError(f"Invalid timezone identifier: {value}") from exc
         return value
 

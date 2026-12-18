@@ -64,7 +64,7 @@ def _parse_bounded_int(raw: Any, *, field_name: str, low: int, high: int) -> int
         )
     try:
         val = int(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise SocialCaptureError(
             "INVALID_PACING_LIMIT",
             f"{field_name} must be an integer between {low} and {high}",
@@ -84,7 +84,7 @@ def _parse_finite_float(raw: Any, *, code: str, message: str) -> float:
         raise SocialCaptureError(code, message, status_code=422)
     try:
         val = float(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise SocialCaptureError(code, message, status_code=422) from exc
     if not math.isfinite(val):
         raise SocialCaptureError(code, message, status_code=422)
@@ -92,8 +92,13 @@ def _parse_finite_float(raw: Any, *, code: str, message: str) -> float:
 
 
 def _float_attr(value: object, default: float) -> float:
-    if isinstance(value, (int, float, Decimal, str)) and not isinstance(value, bool):
-        parsed = float(value)
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float, Decimal, str)):
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
         if math.isfinite(parsed):
             return parsed
     return default
@@ -331,11 +336,14 @@ class SocialCaptureService:
                 )
                 setattr(config, field_name, val)
 
+        scroll_msg = (
+            "scroll_delay_min_s must be in [1.5, 15.0] and scroll_delay_max_s in [scroll_delay_min_s, 20.0]"
+        )
         next_scroll_min = (
             _parse_finite_float(
                 patch["scroll_delay_min_s"],
                 code="INVALID_SCROLL_DELAY",
-                message="scroll_delay_min_s must be in [1.5, 15.0] and scroll_delay_max_s in [scroll_delay_min_s, 20.0]",
+                message=scroll_msg,
             )
             if "scroll_delay_min_s" in patch and patch["scroll_delay_min_s"] is not None
             else _float_attr(config.scroll_delay_min_s, 2.5)
@@ -344,7 +352,7 @@ class SocialCaptureService:
             _parse_finite_float(
                 patch["scroll_delay_max_s"],
                 code="INVALID_SCROLL_DELAY",
-                message="scroll_delay_min_s must be in [1.5, 15.0] and scroll_delay_max_s in [scroll_delay_min_s, 20.0]",
+                message=scroll_msg,
             )
             if "scroll_delay_max_s" in patch and patch["scroll_delay_max_s"] is not None
             else _float_attr(config.scroll_delay_max_s, 6.0)
@@ -354,17 +362,20 @@ class SocialCaptureService:
         ):
             raise SocialCaptureError(
                 "INVALID_SCROLL_DELAY",
-                "scroll_delay_min_s must be in [1.5, 15.0] and scroll_delay_max_s in [scroll_delay_min_s, 20.0]",
+                scroll_msg,
                 status_code=422,
             )
         config.scroll_delay_min_s = cast(Any, next_scroll_min)
         config.scroll_delay_max_s = cast(Any, next_scroll_max)
 
+        query_msg = (
+            "query_delay_min_s must be in [3.0, 30.0] and query_delay_max_s in [query_delay_min_s, 60.0]"
+        )
         next_query_min = (
             _parse_finite_float(
                 patch["query_delay_min_s"],
                 code="INVALID_QUERY_DELAY",
-                message="query_delay_min_s must be in [3.0, 30.0] and query_delay_max_s in [query_delay_min_s, 60.0]",
+                message=query_msg,
             )
             if "query_delay_min_s" in patch and patch["query_delay_min_s"] is not None
             else _float_attr(config.query_delay_min_s, 6.0)
@@ -373,7 +384,7 @@ class SocialCaptureService:
             _parse_finite_float(
                 patch["query_delay_max_s"],
                 code="INVALID_QUERY_DELAY",
-                message="query_delay_min_s must be in [3.0, 30.0] and query_delay_max_s in [query_delay_min_s, 60.0]",
+                message=query_msg,
             )
             if "query_delay_max_s" in patch and patch["query_delay_max_s"] is not None
             else _float_attr(config.query_delay_max_s, 12.0)
@@ -383,14 +394,27 @@ class SocialCaptureService:
         ):
             raise SocialCaptureError(
                 "INVALID_QUERY_DELAY",
-                "query_delay_min_s must be in [3.0, 30.0] and query_delay_max_s in [query_delay_min_s, 60.0]",
+                query_msg,
                 status_code=422,
             )
         config.query_delay_min_s = cast(Any, next_query_min)
         config.query_delay_max_s = cast(Any, next_query_max)
 
         if "timezone" in patch and patch["timezone"] is not None:
-            tz_name = str(patch["timezone"]).strip() or "Asia/Hong_Kong"
+            raw_tz = patch["timezone"]
+            if not isinstance(raw_tz, str):
+                raise SocialCaptureError(
+                    "INVALID_TIMEZONE",
+                    f"Invalid timezone {raw_tz!r}",
+                    status_code=422,
+                )
+            tz_name = raw_tz.strip()
+            if not tz_name:
+                raise SocialCaptureError(
+                    "INVALID_TIMEZONE",
+                    f"Invalid timezone {raw_tz!r}",
+                    status_code=422,
+                )
             try:
                 ZoneInfo(tz_name)
             except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:

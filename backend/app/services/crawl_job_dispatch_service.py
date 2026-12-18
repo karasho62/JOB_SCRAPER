@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import weakref
@@ -893,6 +894,11 @@ class CrawlJobDispatchService:
         *,
         min_interval_seconds: float = 15.0,
     ) -> int:
+        if isinstance(min_interval_seconds, bool):
+            raise ValueError("min_interval_seconds must be a finite non-negative number")
+        interval = float(min_interval_seconds)
+        if not math.isfinite(interval) or interval < 0.0:
+            raise ValueError("min_interval_seconds must be a finite non-negative number")
         now_mono = time.monotonic()
         engine = _resolve_throttle_engine(db)
         with _SHARED_ORPHAN_RECONCILE_LOCK:
@@ -906,7 +912,7 @@ class CrawlJobDispatchService:
                     use_weak_map = False
             if not use_weak_map:
                 last_run = _SHARED_ORPHAN_RECONCILE_FALLBACK.get("default")
-            if last_run is not None and (now_mono - last_run) < min_interval_seconds:
+            if last_run is not None and (now_mono - last_run) < interval:
                 return 0
             if use_weak_map:
                 _SHARED_ORPHAN_RECONCILE_BY_BIND[engine] = now_mono
