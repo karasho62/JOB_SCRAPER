@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import timedelta
-from typing import Literal
+from typing import Any, Literal, NoReturn, Sequence
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -153,7 +153,7 @@ def _resolve_time_range_start(time_range: str):
     )
 
 
-def _raise_action_http_error(exc: Exception) -> None:
+def _raise_action_http_error(exc: Exception) -> NoReturn:
     if isinstance(exc, CrawlControlError):
         raise HTTPException(
             status_code=(
@@ -406,7 +406,7 @@ def reset_browser_profile(
     )
     manual_action = normalize_manual_action_payload(
         latest_payload.get("manual_action"),
-        source_site=crawl_job.source_site,
+        source_site=normalized_source or str(crawl_job.source_site or ""),
         request_payload=(
             latest_payload.get("request_payload") or crawl_job.request_payload or {}
         ),
@@ -543,6 +543,7 @@ def list_crawl_job_events(
             status_code=status.HTTP_404_NOT_FOUND, detail="Crawl job not found"
         )
 
+    events: Sequence[Any]
     if view == "summary":
         events = crawl_job_repository.list_event_summaries(db, crawl_job_id, limit=limit)
     else:

@@ -107,6 +107,7 @@ def _build_export_rows_from_results(results, *, db: Session | None = None):
     )
     rows = []
     for job, company in results:
+        governed_names = skill_states[job.id].get("governed_skill_names")
         rows.append(
             {
                 "job_id": job.job_id,
@@ -136,7 +137,9 @@ def _build_export_rows_from_results(results, *, db: Session | None = None):
                 if job.experience_max_years is None
                 else str(job.experience_max_years),
                 "experience_summary": job.experience_summary or "",
-                "skills": " | ".join(skill_states[job.id]["governed_skill_names"]),
+                "skills": " | ".join(str(name) for name in governed_names)
+                if isinstance(governed_names, (list, tuple))
+                else "",
                 "company_ai_description": effective_company_description(company) or "",
                 "description_text": _strip_html_text(job.description),
             }
