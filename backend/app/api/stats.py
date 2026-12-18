@@ -12,7 +12,10 @@ from app.models.current_taxonomy import (
     CurrentTaxonomyNodeRecord,
 )
 from app.models.job import Job
-from app.schemas.stats import DashboardSkillStatsSchema
+from app.schemas.stats import (
+    DashboardOverviewStatsSchema,
+    DashboardSkillStatsSchema,
+)
 from app.services.enrichment_run_service import EnrichmentRunService
 
 
@@ -76,7 +79,7 @@ def _dashboard_job_population_predicate():
     return Job.is_deleted.is_(False)
 
 
-@router.get("/overview")
+@router.get("/overview", response_model=DashboardOverviewStatsSchema)
 def get_overview(db: Session = Depends(get_db)) -> Dict[str, Any]:
     queue_counts = EnrichmentRunService(db).get_job_queue_counts()
     return {

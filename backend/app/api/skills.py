@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -8,7 +9,21 @@ from app.repositories.skill_repository import SkillRepository
 router = APIRouter(prefix="/skills", tags=["skills"])
 
 
-@router.get("/search")
+class SkillSearchItemSchema(BaseModel):
+    id: str
+    name: str
+    category: str | None = None
+
+
+class SkillSearchResponseSchema(BaseModel):
+    skills: list[SkillSearchItemSchema] = Field(default_factory=list)
+
+
+class SkillCategoriesResponseSchema(BaseModel):
+    categories: list[str] = Field(default_factory=list)
+
+
+@router.get("/search", response_model=SkillSearchResponseSchema)
 def search_skills(
     q: str,
     limit: int = Query(10, ge=0, le=POSTGRESQL_MAX_LIMIT),
@@ -29,7 +44,7 @@ def search_skills(
     }
 
 
-@router.get("/categories")
+@router.get("/categories", response_model=SkillCategoriesResponseSchema)
 def get_skill_categories(db: Session = Depends(get_db)):
     """Get all skill categories"""
     repo = SkillRepository()
