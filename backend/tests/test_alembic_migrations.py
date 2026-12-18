@@ -10,6 +10,7 @@ import pytest
 from alembic.script import ScriptDirectory
 from sqlalchemy import (
     Column,
+    DateTime,
     Index,
     Integer,
     MetaData,
@@ -19,7 +20,7 @@ from sqlalchemy import (
     inspect,
     text,
 )
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import IntegrityError
 
 import app.models  # noqa: F401
@@ -69,7 +70,7 @@ def _sqlite_migration_metadata() -> MetaData:
     return metadata
 
 
-def _read_versions(engine) -> list[str]:
+def _read_versions(engine: Engine) -> list[str]:
     with engine.connect() as connection:
         return list(
             connection.execute(
@@ -166,6 +167,191 @@ def test_migrate_database_fresh_db_creates_tables_seeds_employment_types_and_dow
     remaining = set(inspect(engine).get_table_names()) - {ALEMBIC_VERSION_TABLE}
     assert remaining == set()
     assert _read_versions(engine) == []
+
+
+def test_all_revisions_form_linear_chain_within_postgres_version_limit() -> None:
+    """Every revision ID must fit PostgreSQL VARCHAR(32) in one linear chain."""
+    cfg = build_alembic_config()
+    scripts = ScriptDirectory.from_config(cfg)
+    assert scripts.get_heads() == [HEAD_REVISION]
+    assert scripts.get_bases() == [INITIAL_REVISION]
+
+    revisions = list(reversed(list(scripts.walk_revisions("base", "heads"))))
+    assert len(revisions) >= 16
+    seen_ids: set[str] = set()
+    expected_prev: str | None = None
+    for rev in revisions:
+        assert 1 <= len(rev.revision) <= 32, f"Revision ID exceeds 32 chars: {rev.revision}"
+        assert rev.revision not in seen_ids
+        seen_ids.add(rev.revision)
+        assert rev.down_revision == expected_prev
+        expected_prev = rev.revision
+    assert expected_prev == HEAD_REVISION
+
+
+def test_every_revision_emits_non_empty_offline_upgrade_and_downgrade_sql() -> None:
+    """Every migration step must generate offline upgrade and downgrade SQL cleanly."""
+    scripts = ScriptDirectory.from_config(build_alembic_config())
+    revisions = list(reversed(list(scripts.walk_revisions("base", "heads"))))
+    pg_url = "postgresql://admin:dev_password@localhost:5432/jobsdb"
+
+    step_sql: dict[str, tuple[str, str]] = {}
+    for rev in revisions:
+        start = rev.down_revision if isinstance(rev.down_revision, str) else "base"
+        up_buf = io.StringIO()
+        dn_buf = io.StringIO()
+        command.upgrade(
+            build_alembic_config(database_url=pg_url, output_buffer=up_buf),
+            f"{start}:{rev.revision}",
+            sql=True,
+        )
+        command.downgrade(
+            build_alembic_config(database_url=pg_url, output_buffer=dn_buf),
+            f"{rev.revision}:{start}",
+            sql=True,
+        )
+        up_sql = up_buf.getvalue()
+        dn_sql = dn_buf.getvalue()
+        assert up_sql.strip(), f"Empty offline upgrade SQL for {rev.revision}"
+        assert dn_sql.strip(), f"Empty offline downgrade SQL for {rev.revision}"
+        step_sql[rev.revision] = (up_sql, dn_sql)
+
+    up_0016, dn_0016 = step_sql["0016_ai_pending_perf_indexes"]
+    for token in (
+        "source_enrichment_input_hash",
+        "compute_job_source_enrichment_input_hash",
+        "trg_jobs_sync_enrichment_input_hash",
+        "trg_job_source_attr_sync_enrichment_input_hash",
+        "ix_jobs_ai_enriched_at_active",
+        "ix_enrichment_run_items_active_job",
+    ):
+        assert token in up_0016
+        assert token in dn_0016
+
+
+def test_migrate_database_supports_upgrade_downgrade_reupgrade_roundtrip() -> None:
+    """Full upgrade -> downgrade base -> re-upgrade cycle must remain idempotent."""
+    engine = create_engine("sqlite:///:memory:")
+    metadata = _sqlite_migration_metadata()
+
+    assert migrate_database(db_engine=engine, metadata=metadata) == "upgraded"
+    with engine.connect() as connection:
+        command.downgrade(build_alembic_config(connection=connection, metadata=metadata), "base")
+    assert set(inspect(engine).get_table_names()) - {ALEMBIC_VERSION_TABLE} == set()
+    assert _read_versions(engine) == []
+
+    assert migrate_database(db_engine=engine, metadata=metadata) == "upgraded"
+    assert migrate_database(db_engine=engine, metadata=metadata) == "upgraded"
+    assert _read_versions(engine) == [HEAD_REVISION]
+    assert set(inspect(engine).get_table_names()) == {
+        *metadata.tables.keys(),
+        ALEMBIC_VERSION_TABLE,
+    }
+    table = metadata.tables["employment_types"]
+    with engine.connect() as connection:
+        rows = [
+            tuple(row)
+            for row in connection.execute(table.select().order_by(table.c.sort_order)).all()
+        ]
+    assert rows == list(EMPLOYMENT_TYPE_SEEDS)
+
+
+def test_revisions_0013_through_0016_roundtrip_idempotently_on_sqlite() -> None:
+    """Online SQLite migrations 0013..0016 must downgrade to 0012 and re-upgrade twice."""
+    engine = create_engine("sqlite:///:memory:")
+    metadata = MetaData()
+    Table(
+        "crawl_jobs",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("source_site", String(32)),
+        Column("updated_at", DateTime),
+    )
+    Table(
+        "crawl_job_executions",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("crawl_job_id", String(32)),
+        Column("status", String(32)),
+    )
+    Table(
+        "crawl_job_listings",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("crawl_job_id", String(32)),
+        Column("source_site", String(32)),
+        Column("listing_rank", Integer),
+        Column("detail_status", String(32)),
+    )
+    Table(
+        "social_capture_runs",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("status", String(32)),
+    )
+    Table("canonical_employers", metadata, Column("id", String(32), primary_key=True))
+    Table(
+        "company_enrichment_run_items",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("run_id", String(32)),
+        Column("canonical_employer_id", String(32)),
+    )
+    Table(
+        "jobs",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("ai_enriched_at", DateTime),
+        Column("source_enrichment_input_hash", String(64)),
+    )
+    Table(
+        "job_source_attribute_projections",
+        metadata,
+        Column("job_id", String(32), primary_key=True),
+        Column("evidence_hash", String(64)),
+    )
+    Table(
+        "enrichment_run_items",
+        metadata,
+        Column("id", String(32), primary_key=True),
+        Column("job_id", String(32)),
+        Column("run_id", String(32)),
+        Column("created_at", DateTime),
+    )
+    metadata.create_all(engine)
+
+    with engine.connect() as connection:
+        cfg = build_alembic_config(connection=connection, metadata=metadata)
+        command.stamp(cfg, HEAD_REVISION)
+        for _ in range(2):
+            command.downgrade(cfg, "0012_crawl_perf_indexes")
+            assert _read_versions(engine) == ["0012_crawl_perf_indexes"]
+            assert "source_enrichment_input_hash" not in {
+                col["name"] for col in inspect(engine).get_columns("jobs")
+            }
+            assert "canonical_employer_id" not in {
+                col["name"] for col in inspect(engine).get_columns("company_enrichment_run_items")
+            }
+            listing_indexes_down = {
+                idx["name"] for idx in inspect(engine).get_indexes("crawl_job_listings")
+            }
+            assert "ix_crawl_job_listings_job_status" in listing_indexes_down
+            assert "ix_crawl_job_listings_job_source_rank" not in listing_indexes_down
+
+            command.upgrade(cfg, "head")
+            assert _read_versions(engine) == [HEAD_REVISION]
+            assert "source_enrichment_input_hash" in {
+                col["name"] for col in inspect(engine).get_columns("jobs")
+            }
+            assert "canonical_employer_id" in {
+                col["name"] for col in inspect(engine).get_columns("company_enrichment_run_items")
+            }
+            listing_indexes_up = {
+                idx["name"] for idx in inspect(engine).get_indexes("crawl_job_listings")
+            }
+            assert "ix_crawl_job_listings_job_source_rank" in listing_indexes_up
+            assert "ix_crawl_job_listings_job_status_source" in listing_indexes_up
+            assert "ix_crawl_job_listings_job_status" not in listing_indexes_up
 
 
 def test_migrate_database_stamps_matching_legacy_schema_without_alembic_version() -> None:
@@ -308,7 +494,7 @@ def test_disposable_postgres_migrate_fresh_and_legacy_stamp() -> None:
 
 
 @pytest.mark.integration
-def test_upgrade_0012_preserves_historical_items_and_waits_for_captures():
+def test_upgrade_0012_preserves_historical_items_and_waits_for_captures() -> None:
     from app.models.canonical_employer import CanonicalEmployer
     from app.models.company import Company
     from app.models.company_enrichment_run import CompanyEnrichmentRun, CompanyEnrichmentRunItem
