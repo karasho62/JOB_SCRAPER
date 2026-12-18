@@ -435,10 +435,10 @@ def _decode_executions(
     return decoded
 
 
-def _recompute_variant_summaries(decoded_executions):
-    summaries = []
-    id_sets = {}
-    base = []
+def _recompute_variant_summaries(decoded_executions: Any) -> list[dict[str, Any]]:
+    summaries: list[dict[str, Any]] = []
+    id_sets: dict[str, set[str]] = {}
+    base: list[dict[str, Any]] = []
     available_variant_ids = {
         item[0]["variant_id"] for item in decoded_executions
     }
@@ -848,7 +848,11 @@ def recompute_pagination_bakeoff_summaries(
     return _recompute_variant_summaries(decoded_executions)
 
 
-def _verify_bakeoff(artifact_dir, manifest, events):
+def _verify_bakeoff(
+    artifact_dir: Path,
+    manifest: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> PaginationArtifactVerification:
     issues: list[str] = []
     metadata = manifest.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
@@ -1170,7 +1174,11 @@ def validate_pagination_comparison_parents(
         )
 
 
-def _verify_comparison(artifact_dir, manifest, events):
+def _verify_comparison(
+    artifact_dir: Path,
+    manifest: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> PaginationArtifactVerification:
     issues: list[str] = []
     metadata = manifest.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
@@ -1259,7 +1267,11 @@ def _verify_comparison(artifact_dir, manifest, events):
     )
 
 
-def _verify_candidate(artifact_dir, manifest, events):
+def _verify_candidate(
+    artifact_dir: Path,
+    manifest: dict[str, Any],
+    events: list[dict[str, Any]],
+) -> PaginationArtifactVerification:
     issues: list[str] = []
     metadata = manifest.get("metadata")
     metadata = metadata if isinstance(metadata, dict) else {}

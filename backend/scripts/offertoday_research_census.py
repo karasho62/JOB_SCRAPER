@@ -15,7 +15,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -1020,7 +1020,7 @@ def _require_accepted_smoke_artifact(artifact_dir: Path) -> dict[str, Any]:
         or summaries[0].get("request_budget") != expected_budget
     ):
         raise ValueError("smoke artifact is not an accepted 2/20 predecessor")
-    return manifest
+    return cast(dict[str, Any], manifest)
 
 
 def _require_accepted_calibration_variant(
@@ -1121,7 +1121,7 @@ def _require_accepted_pilot_artifact(
         or summaries[0].get("accepted_condition_count") != 31
     ):
         raise ValueError("pilot artifact is not an accepted 31-category predecessor")
-    return manifest, summaries[0]
+    return cast(dict[str, Any], manifest), summaries[0]
 
 
 def _require_census_candidate_artifact(
@@ -2362,7 +2362,7 @@ def _census_conservation_report(
 
 
 def _census_conservation_difference(report) -> int:
-    return (
+    return int(
         abs(report.raw_rows.difference)
         + abs(report.distinct_ids.difference)
         + len(report.partition_overlap_ids)
@@ -4606,7 +4606,7 @@ def _phase_d_staging_conservation_difference(
         return 1
     staged_rows_delta = end_snapshot.staged_rows - start_snapshot.staged_rows
     if staging.staging_mode == "noop":
-        return abs(staged_rows_delta)
+        return int(abs(staged_rows_delta))
 
     discovered_ids = {
         job_id for result in results for job_id in result.accepted_job_ids
@@ -4622,7 +4622,7 @@ def _phase_d_staging_conservation_difference(
         max(sum(job_id in cohort for cohort in cohorts) - 1, 0)
         for job_id in reconciled_ids
     )
-    return (
+    return int(
         len(discovered_ids.symmetric_difference(reconciled_ids))
         + overlap_count
         + abs(staged_rows_delta - staging.rows_created)
@@ -4719,10 +4719,13 @@ def _phase_d_live_command(
         _print_json({"error": str(exc)}, stream=sys.stderr)
         return EXIT_EVIDENCE_FAILURE
 
-    experiment = (
-        PHASE_D_CENSUS_EXPERIMENT
-        if args.command == "census-v2"
-        else PHASE_D_FIXED_REPEAT_EXPERIMENT
+    experiment: Literal["cursor-full-census-v2", "cursor-fixed-repeat-v2"] = cast(
+        Literal["cursor-full-census-v2", "cursor-fixed-repeat-v2"],
+        (
+            PHASE_D_CENSUS_EXPERIMENT
+            if args.command == "census-v2"
+            else PHASE_D_FIXED_REPEAT_EXPERIMENT
+        ),
     )
     candidate = candidate_evidence.candidate
     request_budget = _phase_d_request_budget(

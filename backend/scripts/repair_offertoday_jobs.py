@@ -218,7 +218,10 @@ async def repair_jobs(
                         break
                     if result.classification.stop_batch:
                         break
-        return await run_sync_step(_apply, targets, fetched, stream, blocked_id, execute)
+        return cast(
+            dict[str, int | str | None],
+            await run_sync_step(_apply, targets, fetched, stream, blocked_id, execute),
+        )
 
 
 def main() -> None:

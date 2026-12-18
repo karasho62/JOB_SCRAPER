@@ -131,7 +131,7 @@ def classify_persisted_detail_error(row: Any) -> str | None:
 def _isoformat(value: Any) -> str | None:
     if value is None:
         return None
-    return value.isoformat()
+    return str(value.isoformat())
 
 
 def _copy_json_mapping(value: Any) -> dict[str, Any]:
