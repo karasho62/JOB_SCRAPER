@@ -287,10 +287,17 @@ class CompanyRepository:
                     db.commit()
                     db.refresh(existing)
                     return existing
-            elif company_data.get("name"):
-                existing = self.get_company_by_name(db, company_data["name"])
-                if existing:
-                    return existing
+            else:
+                if company_data.get("company_id"):
+                    existing = self.get_company_by_company_id(
+                        db, company_data["company_id"]
+                    )
+                    if existing:
+                        return existing
+                if company_data.get("name"):
+                    existing = self.get_company_by_name(db, company_data["name"])
+                    if existing:
+                        return existing
             raise
         except Exception as e:
             if auto_commit:
