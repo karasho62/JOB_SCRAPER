@@ -13,6 +13,7 @@ import httpx
 
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
+    DEFAULT_HTTP_HEADERS,
     BaseSourceConnector,
     ConnectorCategory,
     ListingCard,
@@ -117,15 +118,17 @@ def decode_hkstp_payload(raw_payload: Any) -> list[dict[str, Any]]:
         break
 
     if isinstance(current, Mapping):
+        if current.get("success") is False:
+            raise ValueError("hkstp returned an unsuccessful OpenData response")
         for key in ("data", "records", "jobs", "items", "vacancies"):
             nested = current.get(key)
             if isinstance(nested, (list, str)):
                 return decode_hkstp_payload(nested)
-        return []
+        raise ValueError("hkstp returned an invalid OpenData payload")
 
     if isinstance(current, list):
         return [dict(item) for item in current if isinstance(item, Mapping)]
-    return []
+    raise ValueError("hkstp returned an invalid OpenData payload")
 
 
 def build_hkstp_description(record: Mapping[str, Any]) -> str:
@@ -357,7 +360,10 @@ class HKSTPOpenDataConnector(BaseSourceConnector):
 
         response = await client.get(
             HKSTP_OPENDATA_URL,
-            headers={"Accept": "application/json, text/plain, */*"},
+            headers={
+                **DEFAULT_HTTP_HEADERS,
+                "Accept": "application/json, text/plain, */*",
+            },
             follow_redirects=True,
         )
         blocked = detect_waf_or_block(

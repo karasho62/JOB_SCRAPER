@@ -69,7 +69,7 @@ _RESULTS_RANGE_RE = re.compile(
 )
 _ORDER_NO_RE = re.compile(r"\b(\d{2}-\d{2}-\d{7})\b")
 _SALARY_IN_TERM_RE = re.compile(
-    r"((?:HK)?\$\s?[\d,]+(?:\.\d+)?(?:\s*-\s*(?:HK)?\$\s?[\d,]+(?:\.\d+)?)?"
+    r"((?:HK)?\$\s?[\d,]+(?:\.\d+)?(?:\s*[-–—]\s*(?:(?:HK)?\$)?\s?[\d,]+(?:\.\d+)?)?"
     r"\s*(?:per\s+(?:month|hour|day|week|year|annum|session))?)",
     re.IGNORECASE,
 )
@@ -89,11 +89,11 @@ def _parse_hk_date_to_iso(raw_value: str | None) -> str | None:
 
 def _normalize_hk_salary(raw_value: str | None) -> str | None:
     cleaned = clean_text(raw_value)
-    if not cleaned or cleaned in {"-", "N/A"}:
+    if not cleaned or cleaned.lower() in {"-", "--", "n/a", "na"}:
         return None
-    # Prefix bare "$18,968" with "HK$" so downstream currency parsers resolve HKD unambiguously.
-    normalized = re.sub(r"(?<![A-Za-z])\$", "HK$", cleaned)
-    return clean_text(normalized)
+    # Preserve bare "$" per CONTEXT.md so Source Salary Currency stays unknown (None)
+    # and Effective Salary Currency projects HKD with currency_inferred=True.
+    return cleaned
 
 
 def _extract_order_no(raw_value: str | None) -> str | None:
@@ -142,6 +142,18 @@ def _parse_max_page(soup: BeautifulSoup) -> int | None:
                 nums.append(int(val))
         if nums:
             return max(nums)
+    return None
+
+
+def _parse_selected_page(soup: BeautifulSoup) -> int | None:
+    goto = soup.find("select", id="GoToPage")
+    if goto is None:
+        return None
+    for opt in goto.find_all("option"):
+        if opt.has_attr("selected"):
+            val = clean_text(opt.get("value")) or clean_text(opt.get_text(" ", strip=True))
+            if val and val.isdigit():
+                return int(val)
     return None
 
 
@@ -325,24 +337,35 @@ def parse_jobs_gov_hk_listing(
 
     _start_idx, end_idx, total_count = _parse_results_bounds(soup)
     max_page = _parse_max_page(soup)
+    observed_page = _parse_selected_page(soup)
 
-    if max_page is not None:
+    if not cards:
+        has_more = False
+    elif max_page is not None:
         has_more = page < max_page
     elif end_idx is not None and total_count is not None:
         has_more = end_idx < total_count
     else:
-        next_page_token = f"page={page + 1}"
+        next_page_re = re.compile(rf"(?:[?&]|^)page={page + 1}(?:&|$)")
         has_more = any(
-            next_page_token in str(a.get("href") or "")
+            not (
+                a.has_attr("disabled")
+                or str(a.get("aria-disabled") or "").lower() == "true"
+                or "disabled" in (a.get("class") or [])
+            )
+            and next_page_re.search(str(a.get("href") or "")) is not None
             for a in soup.find_all("a", href=True)
         )
 
-    return ListingPageResult(
+    result = ListingPageResult(
         cards=cards,
         has_more=has_more,
         next_page=(page + 1) if has_more else None,
         total_count=total_count,
+        observed_page=observed_page,
     )
+    result.require_page("jobs_gov_hk", page)
+    return result
 
 
 def parse_jobs_gov_hk_detail(
@@ -364,13 +387,27 @@ def parse_jobs_gov_hk_detail(
         return clean_text(node.get_text(" ", strip=True))
 
     raw_ord = _by_id("ordNo")
+    parsed_title = _by_id("jobTitle")
+    if (
+        soup.find(id="jobOrderTableContainer") is None
+        and parsed_title is None
+        and raw_ord is None
+    ):
+        raise ValueError("jobs_gov_hk detail page is missing job order content")
+
+    expected_order_no = str(fallback_job_id or card_map.get("source_job_id") or "").strip()
+    extracted_ord = _extract_order_no(raw_ord)
+    if expected_order_no and extracted_ord and extracted_ord != expected_order_no:
+        raise ValueError(
+            f"jobs_gov_hk detail returned order {extracted_ord} when {expected_order_no} was requested"
+        )
     order_no = (
-        _extract_order_no(raw_ord)
-        or str(fallback_job_id or card_map.get("source_job_id") or "").strip()
+        extracted_ord
+        or expected_order_no
         or stable_slug_id("jobs_gov_hk", source_url, fallback_title)
     )
     title = (
-        _by_id("jobTitle")
+        parsed_title
         or clean_text(fallback_title)
         or clean_text(card_map.get("title"))
         or ""
