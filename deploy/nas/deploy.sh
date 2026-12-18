@@ -245,17 +245,17 @@ else
 fi
 NEW_COMMIT="$(git rev-parse HEAD)"
 
-# Re-check the resolved config and task state immediately before restart.
-nas_validate_secrets "$REPO_DIR"
-nas_require_idle "$FORCE"
 if [[ "$NO_BUILD" == 0 ]]; then
   "${COMPOSE_CMD[@]}" up -d --no-build
+  if [[ "$REDEPLOY" -eq 1 ]] || { git cat-file -e "${PREV_COMMIT}^{commit}" 2>/dev/null && ! git diff --quiet "$PREV_COMMIT" "$NEW_COMMIT" -- deploy/nas/Caddyfile; }; then
+    "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate web-gateway
+  fi
 else
   nas_reload_apps "${COMPOSE_CMD[@]}"
 fi
 
 echo "[deploy] Waiting for core containers healthy and Prefect work pools READY (timeout ${HEALTH_WAIT_SECONDS}s)..."
-if ! nas_wait_for_stack_ready "$HEALTH_WAIT_SECONDS"; then
+if ! nas_wait_for_stack_ready "$HEALTH_WAIT_SECONDS" "$REPO_DIR"; then
   echo "WARNING: Timed out waiting for stack/work pools readiness; proceeding to smoke diagnostics." >&2
   "${COMPOSE_CMD[@]}" ps -a >&2 || true
 fi

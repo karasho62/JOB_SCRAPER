@@ -223,16 +223,19 @@ nas_reload_apps() {
 # Readiness includes the Prefect polling loop. A rollback to an older image
 # without a health check still has to pass the pool check below.
 nas_worker_ready() {
-  local service="$1" cid status
-  cid="$(docker compose -f "$REPO_DIR/docker-compose.yml" -f "$REPO_DIR/docker-compose.nas.yml" \
-    ps -q "$service")" || return 1
+  local service="$1" repo="${2:-${REPO_DIR:-}}" cid status
+  local -a compose_args=(-f "$repo/docker-compose.yml" -f "$repo/docker-compose.nas.yml")
+  if [[ -f "$repo/.env" ]]; then
+    compose_args=(--env-file "$repo/.env" "${compose_args[@]}")
+  fi
+  cid="$(docker compose "${compose_args[@]}" ps -q "$service")" || return 1
   [[ -n "$cid" ]] || return 1
   status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid")" || return 1
   [[ "$status" == healthy || "$status" == running ]]
 }
 
 nas_wait_for_stack_ready() {
-  local timeout_secs="${1:-180}"
+  local timeout_secs="${1:-180}" repo="${2:-${REPO_DIR:-}}"
   local deadline=$(( $(date +%s) + timeout_secs ))
 
   while true; do
@@ -246,7 +249,7 @@ nas_wait_for_stack_ready() {
       fi
     done
 
-    if [[ "$all_ok" -eq 1 ]] && nas_worker_ready prefect-worker-default && nas_worker_ready prefect-worker-crawler; then
+    if [[ "$all_ok" -eq 1 ]] && nas_worker_ready prefect-worker-default "$repo" && nas_worker_ready prefect-worker-crawler "$repo"; then
       local pools_json
       pools_json="$(curl -sS --max-time 5 -X POST http://127.0.0.1:4200/api/work_pools/filter \
         -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)"

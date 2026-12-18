@@ -141,7 +141,7 @@ chmod 600 "$TMP_FILE"
 mv -f "$TMP_FILE" "$FINAL_FILE"
 TMP_FILE=""
 
-SIZE_HUMAN="$(ls -lh "$FINAL_FILE" | awk '{print $5}')"
+SIZE_HUMAN="$(du -h "$FINAL_FILE" | awk '{print $1}')"
 echo "[backup] Verified backup saved: ${FINAL_FILE} (${SIZE_HUMAN})"
 
 # Never rotate out a verified rollback point, an in-progress recovery point,
