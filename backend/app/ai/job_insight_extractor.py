@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -1027,9 +1028,12 @@ class JobInsightExtractor:
         if isinstance(value, bool):
             return None
         try:
-            return max(0.0, min(1.0, float(value)))
+            parsed = float(value)
         except (TypeError, ValueError):
             return None
+        if not math.isfinite(parsed):
+            return None
+        return max(0.0, min(1.0, parsed))
 
 
 _insight_extractor: JobInsightExtractor | None = None
