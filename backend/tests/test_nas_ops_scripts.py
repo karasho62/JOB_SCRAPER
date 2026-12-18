@@ -232,9 +232,21 @@ elif [[ "$url" == *":4200/api/health"* ]]; then
   printf 'true'
 elif [[ "$url" == *":4200/api/work_pools/filter"* ]]; then
   printf '[{{"name":"default","status":"READY"}},{{"name":"crawler","status":"READY"}}]'
+elif [[ "$url" == *":4200/api/deployments/filter"* ]]; then
+  if [[ -n "${{PREFECT_DEPLOYMENTS_PAYLOAD:-}}" ]]; then
+    printf '%s' "$PREFECT_DEPLOYMENTS_PAYLOAD"
+  else
+    printf '[{{"name":"crawl-dispatch"}},{{"name":"scheduled-automation-dispatch"}},{{"name":"job-enrichment"}},{{"name":"canonical-employer-enrichment"}},{{"name":"poll-batch-enrichment-runs"}},{{"name":"linkedin-jobs-crawl"}},{{"name":"linkedin-posts-triage"}},{{"name":"linkedin-social-capture"}}]'
+  fi
 elif [[ "$url" == *":4200/api/flow_runs/filter"* ]]; then
   if [[ -n "${{PREFECT_RC:-}}" ]]; then exit "$PREFECT_RC"; fi
   if [[ -n "${{PREFECT_PAYLOAD:-}}" ]]; then printf '%s' "$PREFECT_PAYLOAD"; else printf '{prefect_runs}'; fi
+elif [[ "$url" == *":8000/api/ai/overview"* ]]; then
+  if [[ -n "${{AI_OVERVIEW_PAYLOAD:-}}" ]]; then
+    printf '%s' "$AI_OVERVIEW_PAYLOAD"
+  else
+    printf '{{"total_jobs":10,"enriched_jobs":8,"eligible_enriched_jobs":8,"ai_eligible_jobs":10,"ineligible_jobs":0,"pending_jobs":2,"manual_pending_jobs":0,"needs_job_description":0,"running_runs":0,"active_runs":0,"failed_jobs":1,"failed_items":1,"last_completed_run":null}}'
+  fi
 elif [[ "$url" == *":8000/health"* ]]; then
   if [[ -n "${{HEALTH_PAYLOAD:-}}" ]]; then
     printf '%s' "$HEALTH_PAYLOAD"
@@ -1195,6 +1207,11 @@ def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: P
     )
     assert res_ok.returncode == 0, f"smoke failed:\n{res_ok.stdout}\n{res_ok.stderr}"
     assert "gateway authenticated GET /api/jobs/search?limit=1 -> HTTP 200" in res_ok.stdout
+    assert "gateway authenticated GET /api/ai/overview -> HTTP 200" in res_ok.stdout
+    assert "backend GET /api/ai/overview -> HTTP 200" in res_ok.stdout
+    assert "backend GET /api/stats/overview -> HTTP 200" in res_ok.stdout
+    assert "backend /api/ai/overview JSON payload valid" in res_ok.stdout
+    assert "prefect deployments registered (8/8)" in res_ok.stdout
     assert "gateway 401 headers omit Server and enforce Basic challenge + nosniff" in res_ok.stdout
     assert "backend-api has write access to /app/runtime and /cache/huggingface" in res_ok.stdout
     assert "backend /health JSON payload valid" in res_ok.stdout
@@ -1229,6 +1246,59 @@ def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: P
     assert res_bad_health.returncode != 0
     assert "backend /health JSON payload invalid" in res_bad_health.stderr
 
+    res_bad_ai = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "AI_OVERVIEW_PAYLOAD": '{"total_jobs": 1}'},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_bad_ai.returncode != 0
+    assert "backend /api/ai/overview JSON payload invalid" in res_bad_ai.stderr
+
+    res_missing_dep = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "PREFECT_DEPLOYMENTS_PAYLOAD": '[{"name": "crawl-dispatch"}]'},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_missing_dep.returncode != 0
+    assert "prefect deployments missing" in res_missing_dep.stderr
+
+    res_bad_rev = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "REVISION": "0099_missing_head"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_bad_rev.returncode != 0
+    assert "not found in checkout" in res_bad_rev.stderr
+
+
+def test_deploy_redeploy_reloads_apps_and_dumps_diagnostic_logs_on_failure(
+    tmp_path: Path,
+) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    assert _run_nas(repo, fake).returncode == 0
+
+    log.unlink()
+    redeploy = _run_nas(repo, fake, "--redeploy")
+    assert redeploy.returncode == 0, redeploy.stderr
+    calls = log.read_text()
+    assert "--exit-code-from prefect-deploy prefect-deploy" in calls
+    assert "--force-recreate backend-api prefect-worker-default prefect-worker-crawler" in calls
+    assert "--force-recreate web-gateway" in calls
+
+    _new_remote_version(origin, tmp_path)
+    log.unlink()
+    failed = _run_nas(repo, fake, HEALTH_PAYLOAD="<html>502</html>")
+    assert failed.returncode != 0
+    assert "logs --no-color --tail=25 db-migrate prefect-deploy backend-api" in log.read_text()
+
 
 def test_python_healthchecks_use_loopback_ip_with_explicit_timeout_and_docs_stay_current() -> None:
     dockerfile_dev = (REPO_ROOT / "backend" / "Dockerfile.dev").read_text(encoding="utf-8")
@@ -1245,7 +1315,9 @@ def test_python_healthchecks_use_loopback_ip_with_explicit_timeout_and_docs_stay
 
     readme = (NAS_DIR / "README.md").read_text(encoding="utf-8")
     for token in (
-        "27-check",
+        "32-check",
+        "/api/ai/overview",
+        "/api/deployments/filter",
         "/app/runtime",
         "/cache/huggingface",
         "SMOKE_BASIC_AUTH",

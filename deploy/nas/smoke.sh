@@ -180,16 +180,18 @@ fi
 if [[ -n "${SMOKE_BASIC_AUTH:-}" ]]; then
   code_root="$(http_code_with_basic_auth "http://127.0.0.1:8080/" "$SMOKE_BASIC_AUTH")"
   code_api="$(http_code_with_basic_auth "http://127.0.0.1:8080/api/jobs/search?limit=1" "$SMOKE_BASIC_AUTH")"
+  code_ai="$(http_code_with_basic_auth "http://127.0.0.1:8080/api/ai/overview" "$SMOKE_BASIC_AUTH")"
   code_docs="$(http_code_with_basic_auth "http://127.0.0.1:8080/docs" "$SMOKE_BASIC_AUTH")"
   code_openapi="$(http_code_with_basic_auth "http://127.0.0.1:8080/openapi.json" "$SMOKE_BASIC_AUTH")"
   [[ "$code_root" == "200" ]] && pass "gateway authenticated GET / -> HTTP 200" || fail "gateway authenticated GET / -> HTTP ${code_root} (expected 200)"
   [[ "$code_api" == "200" ]] && pass "gateway authenticated GET /api/jobs/search?limit=1 -> HTTP 200" || fail "gateway authenticated GET /api/jobs/search?limit=1 -> HTTP ${code_api} (expected 200)"
+  [[ "$code_ai" == "200" ]] && pass "gateway authenticated GET /api/ai/overview -> HTTP 200" || fail "gateway authenticated GET /api/ai/overview -> HTTP ${code_ai} (expected 200)"
   [[ "$code_docs" == "404" ]] && pass "gateway blocked GET /docs -> HTTP 404" || fail "gateway GET /docs -> HTTP ${code_docs} (expected 404)"
   [[ "$code_openapi" == "404" ]] && pass "gateway blocked GET /openapi.json -> HTTP 404" || fail "gateway GET /openapi.json -> HTTP ${code_openapi} (expected 404)"
 fi
 
-# 5. Backend loopback API health
-for ep in "/health" "/api/jobs/search?limit=1" "/api/settings/ai" "/api/capabilities"; do
+# 5. Backend loopback API health & overview payload checks
+for ep in "/health" "/api/jobs/search?limit=1" "/api/ai/overview" "/api/ai/runs?limit=1" "/api/stats/overview" "/api/settings/ai" "/api/capabilities"; do
   code="$(http_code "http://127.0.0.1:8000${ep}")"
   if [[ "$code" == "200" ]]; then
     pass "backend GET ${ep} -> HTTP 200"
@@ -209,6 +211,35 @@ then
   pass "backend /health JSON payload valid"
 else
   fail "backend /health JSON payload invalid: '${health_body}'"
+fi
+
+ai_overview_body="$(curl -sS --max-time 10 "http://127.0.0.1:8000/api/ai/overview" 2>/dev/null || true)"
+if [[ -n "$ai_overview_body" ]] && python3 - "$ai_overview_body" <<'PY' 2>/dev/null
+import json, sys
+data = json.loads(sys.argv[1])
+if not isinstance(data, dict):
+    sys.exit(1)
+required_ints = (
+    "total_jobs",
+    "enriched_jobs",
+    "pending_jobs",
+    "running_runs",
+    "active_runs",
+    "failed_jobs",
+    "failed_items",
+)
+for key in required_ints:
+    val = data.get(key)
+    if type(val) is not int or val < 0:
+        sys.exit(1)
+last_run = data.get("last_completed_run")
+if last_run is not None and not isinstance(last_run, dict):
+    sys.exit(1)
+PY
+then
+  pass "backend /api/ai/overview JSON payload valid"
+else
+  fail "backend /api/ai/overview JSON payload invalid: '${ai_overview_body}'"
 fi
 
 # 6. Meilisearch health
@@ -245,11 +276,46 @@ else
   fail "prefect work pools not READY (got: ${pools_json})"
 fi
 
+deployments_json="$(curl -sS --max-time 10 -X POST http://127.0.0.1:4200/api/deployments/filter -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)"
+missing_deployments=""
+if [[ -n "$deployments_json" ]]; then
+  missing_deployments="$(python3 - "$deployments_json" <<'PY' 2>/dev/null || echo "__parse_error__"
+import json, sys
+expected = {
+    "crawl-dispatch",
+    "scheduled-automation-dispatch",
+    "job-enrichment",
+    "canonical-employer-enrichment",
+    "poll-batch-enrichment-runs",
+    "linkedin-jobs-crawl",
+    "linkedin-posts-triage",
+    "linkedin-social-capture",
+}
+data = json.loads(sys.argv[1])
+if not isinstance(data, list):
+    sys.exit(1)
+names = {d.get("name") for d in data if isinstance(d, dict)}
+missing = sorted(expected - names)
+if missing:
+    print(",".join(missing))
+PY
+)"
+else
+  missing_deployments="__empty_response__"
+fi
+if [[ -z "$missing_deployments" ]]; then
+  pass "prefect deployments registered (8/8)"
+else
+  fail "prefect deployments missing (${missing_deployments})"
+fi
+
 # 8. Postgres readiness & Alembic version
 if docker exec "$PG_CONTAINER" pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
   alembic_ver="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc "SELECT version_num FROM alembic_version;" 2>/dev/null | tr -d '[:space:]' || true)"
-  if [[ -n "$alembic_ver" ]]; then
+  if [[ -n "$alembic_ver" && -f "${REPO_DIR}/backend/alembic/versions/${alembic_ver}.py" ]]; then
     pass "postgres ready (alembic_version=${alembic_ver})"
+  elif [[ -n "$alembic_ver" ]]; then
+    fail "postgres alembic_version '${alembic_ver}' not found in checkout (${REPO_DIR}/backend/alembic/versions)"
   else
     fail "postgres ready but alembic_version could not be read"
   fi
