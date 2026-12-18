@@ -173,7 +173,7 @@ def _build_company_canonical_payloads(
 
         industry_code = employer.primary_industry_code if employer is not None else None
         industry: CompanyIndustry | CompanyIndustrySeed | None = (
-            cast(CompanyIndustry | None, employer.primary_industry)
+            employer.primary_industry
             if has_ci and employer is not None
             else None
         )

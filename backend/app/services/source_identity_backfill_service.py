@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import cast
 
 from sqlalchemy.orm import Session, undefer
 
@@ -100,7 +99,7 @@ class SourceIdentityBackfillService:
     def _group_jobs_for_company(self, company: Company) -> list[SourceCompanyGroup]:
         grouped: "OrderedDict[tuple[str, str], list[Job]]" = OrderedDict()
 
-        for job in cast(list[Job], company.jobs):
+        for job in company.jobs:
             source_site = normalize_source_site(job.source_site)
             source_company_id = derive_source_company_id_from_raw_data(source_site, job.raw_data)
             if not source_company_id:
