@@ -24,6 +24,7 @@ from app.sources.connectors.base import (
     clean_text,
     detect_waf_or_block,
     html_to_text,
+    normalize_listing_page,
     normalize_url,
     require_job_rows,
 )
@@ -280,7 +281,8 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             else None
         )
         raw_next_range = pagination.get("nextRange")
-        offset = max(0, (max(1, int(page)) - 1) * ADECCO_PAGE_SIZE)
+        page_num = normalize_listing_page(page)
+        offset = max(0, (page_num - 1) * ADECCO_PAGE_SIZE)
 
         if not cards:
             if total_count is not None and total_count > offset:
@@ -300,7 +302,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         return ListingPageResult(
             cards=cards,
             has_more=has_more,
-            next_page=(page + 1) if has_more else None,
+            next_page=(page_num + 1) if has_more else None,
             total_count=total_count,
         )
 
@@ -314,7 +316,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
     ) -> ListingPageResult:
         del browser_runner
         native_id, label = self._resolve_target_meta(target)
-        page_num = max(1, int(page))
+        page_num = normalize_listing_page(page)
         offset = (page_num - 1) * ADECCO_PAGE_SIZE
         query_string = (
             f"&fq=JobCategoryId:{native_id}"

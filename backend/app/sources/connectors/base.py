@@ -229,6 +229,7 @@ _URL_DISALLOWED_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f\\]")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _RESERVED_INTERNAL_TLDS = frozenset({"localhost", "local", "internal", "arpa"})
 _UNSAFE_PATH_SEGMENT_RE = re.compile(r"[\s/\\?#]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 def validate_connector_url(
@@ -303,11 +304,28 @@ def validate_safe_path_segment(value: Any, *, label: str = "source_job_id") -> s
     return text
 
 
+def normalize_listing_page(page: Any, *, label: str = "page") -> int:
+    """Normalize a 1-based listing page number while rejecting booleans."""
+    if isinstance(page, bool):
+        raise ValueError(f"{label} must be an integer, not bool")
+    try:
+        return max(1, int(page))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be an integer") from exc
+
+
 def normalize_url(href: str | None, base_url: str) -> str:
-    raw = str(href or "").strip()
-    if not raw:
+    raw = _CONTROL_CHARS_RE.sub("", str(href or "")).strip()
+    if not raw or raw.startswith("#"):
         return base_url
-    return urljoin(base_url, raw)
+    joined = urljoin(base_url, raw)
+    parsed = urlsplit(joined)
+    scheme = parsed.scheme.lower()
+    if scheme and scheme not in {"http", "https"}:
+        return base_url
+    if scheme in {"http", "https"} and not parsed.netloc:
+        return base_url
+    return joined
 
 
 def stable_slug_id(*parts: Any, prefix: str = "") -> str:
