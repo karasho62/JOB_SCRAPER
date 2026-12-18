@@ -1,7 +1,9 @@
 """Hold actual Job enrichment SQL on an owned Settings/Job generation fixture."""
 
 from contextlib import asynccontextmanager
+import importlib
 from threading import Event, get_ident
+from typing import Any
 
 from sqlalchemy.engine import make_url
 
@@ -14,11 +16,12 @@ def create_app():
         raise RuntimeError("Job enrichment browser fixture requires a dedicated *_test database")
     from sqlalchemy import event
     from app.database import engine
-    from insight_runtime_smoke_api import create_app as base_app
+    # Legacy optional fixture module (not tracked in repo).
+    base_app = importlib.import_module("insight_runtime_smoke_api").create_app
 
     app = base_app()
     release = Event()
-    state = {"phase": None, "entered": False, "expired": False, "locks": 0, "threads": []}
+    state: dict[str, Any] = {"phase": None, "entered": False, "expired": False, "locks": 0, "threads": []}
 
     def hold_sql(_connection, _cursor, statement, _params, _context, _many):
         if state["phase"] and "for update of jobs" in statement.lower():

@@ -5,7 +5,7 @@ from hashlib import sha256
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 
-from e2e.company_description_smoke_api import create_app as create_company_app
+from tests.e2e.company_description_smoke_api import create_app as create_company_app
 
 
 def create_app(*, empty_companies=False):

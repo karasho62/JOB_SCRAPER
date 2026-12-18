@@ -10,16 +10,16 @@ import uvicorn
 
 
 def create_app(*, size=120):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from app.config import settings
 
     if not (make_url(settings.database_url).database or "").endswith("_test"):
         raise RuntimeError("AI item smoke API requires a dedicated *_test database")
     from app.api.ai import router
     from app.database import SessionLocal, engine
-    from e2e.job_detail_evidence_smoke_api import evidence_snapshot
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
     from tests.db_test_helpers import bootstrap_database
-    from test_ai_run_item_pagination import seed_history
+    from tests.test_ai_run_item_pagination import seed_history
 
     @asynccontextmanager
     async def lifespan(_app):

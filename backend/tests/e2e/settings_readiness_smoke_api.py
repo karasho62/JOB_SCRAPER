@@ -97,13 +97,13 @@ def create_app():
     )
 
     control = {"failed_scope": None, "search_mode": "passed"}
-    calls = []
+    calls: list[dict[str, str]] = []
 
     def build_client(_self, scope, values):
         model = values.get("company_custom_model" if scope == "companies" else "custom_model")
         return DeterministicProfileClient(scope, model, control, calls)
 
-    AIRuntimeSettingsService.build_draft_client = build_client
+    setattr(AIRuntimeSettingsService, "build_draft_client", build_client)
 
     @asynccontextmanager
     async def lifespan(_app):

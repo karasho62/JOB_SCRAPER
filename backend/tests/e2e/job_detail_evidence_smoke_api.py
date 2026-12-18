@@ -4,7 +4,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import os
 import sys
-from uuid import uuid4
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI
 from sqlalchemy import inspect, text
@@ -107,7 +108,10 @@ def seed_evidence_state(db):
         ai_description="Saved generated Company description.",
     )
     if os.environ.get("MODAL_INTERACTION_EVIDENCE") == "1":
-        source_company.ai_description += " 中文與 English saved Company details." * 120
+        source_company.ai_description = (
+            (source_company.ai_description or "")
+            + " 中文與 English saved Company details." * 120
+        )
     manual_company = Company(
         company_id="manual:evidence-company",
         source_site="manual",
@@ -165,11 +169,13 @@ def seed_evidence_state(db):
         db.flush()
         jobs[kind] = job
         if kind != "unavailable":
+            assert job.id is not None
+            job_id = UUID(str(job.id))
             projection = SourceJobAttributes(db).project(
-                job.id, evidence(kind == "peer")
+                job_id, evidence(kind == "peer")
             )
             RelatedJobsService(db).replace_snapshot(
-                source_job_id=job.id,
+                source_job_id=job_id,
                 source_evidence_hash=source_enrichment_input_fingerprint(
                     job, projection.view.evidence_hash
                 ),
@@ -186,7 +192,7 @@ def seed_evidence_state(db):
     db.flush()
     db.add(
         CurrentJobSkillMention(
-            job_id=jobs["current"].id,
+            job_id=cast(Any, UUID(str(jobs["current"].id))),
             raw_name="Unmapped Toolkit",
             normalized_key="unmapped toolkit",
             resolution="candidate",
@@ -200,17 +206,18 @@ def seed_evidence_state(db):
     for kind in ("stale", "peer"):
         db.add(
             CurrentJobSkillAssignment(
-                job_id=jobs[kind].id,
+                job_id=cast(Any, UUID(str(jobs[kind].id))),
                 skill_code="backend.python",
                 source="ai-extraction",
                 provenance={"fixture": True},
             )
         )
-    projection = SourceJobAttributes(db).get(jobs["current"].id)
+    current_job_id = UUID(str(jobs["current"].id))
+    current_view = SourceJobAttributes(db).get(current_job_id)
     RelatedJobsService(db).replace_snapshot(
-        source_job_id=jobs["current"].id,
+        source_job_id=current_job_id,
         source_evidence_hash=source_enrichment_input_fingerprint(
-            jobs["current"], projection.evidence_hash
+            jobs["current"], current_view.evidence_hash
         ),
         model_provenance={"provider": "fixture"},
         selections=[{"job_id": str(manual.id), "reason": "Saved fixture review path"}],

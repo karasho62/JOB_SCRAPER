@@ -2,15 +2,15 @@
 
 from contextlib import asynccontextmanager
 
-from e2e.ai_run_item_smoke_api import create_app as create_item_app
+from tests.e2e.ai_run_item_smoke_api import create_app as create_item_app
 
 
 def create_app():
     app = create_item_app()  # Parsed *_test guard before production imports.
     from app.api.skills import router
     from app.database import SessionLocal
-    from e2e.job_detail_evidence_smoke_api import evidence_snapshot
-    from test_api_list_limit_validation import seed_skills
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
+    from tests.test_api_list_limit_validation import seed_skills
 
     original_lifespan = app.router.lifespan_context
 

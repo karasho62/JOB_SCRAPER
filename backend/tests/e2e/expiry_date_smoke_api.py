@@ -27,9 +27,9 @@ RAW_DEADLINES = {
 
 
 def create_app():
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from job_detail_evidence_smoke_api import create_app as evidence_app
-    from job_detail_evidence_smoke_api import evidence, evidence_snapshot
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tests.e2e.job_detail_evidence_smoke_api import create_app as evidence_app
+    from tests.e2e.job_detail_evidence_smoke_api import evidence, evidence_snapshot
 
     app = evidence_app()  # Parsed *_test and empty-schema guards precede writes.
     original_lifespan = app.router.lifespan_context
@@ -64,14 +64,18 @@ def create_app():
                     )
                     db.add(job)
                     db.flush()
-                    SourceJobAttributes(db).project(job.id, evidence())
-                    identities[label] = str(job.id)
+                    assert job.id is not None
+                    job_id = UUID(str(job.id))
+                    SourceJobAttributes(db).project(job_id, evidence())
+                    identities[label] = str(job_id)
                 labels = list(identities)
                 for index, label in enumerate(labels):
                     job = db.get(Job, UUID(identities[label]))
-                    projection = SourceJobAttributes(db).get(job.id)
+                    assert job is not None and job.id is not None
+                    job_id = UUID(str(job.id))
+                    projection = SourceJobAttributes(db).get(job_id)
                     RelatedJobsService(db).replace_snapshot(
-                        source_job_id=job.id,
+                        source_job_id=job_id,
                         source_evidence_hash=source_enrichment_input_fingerprint(
                             job, projection.evidence_hash
                         ),
