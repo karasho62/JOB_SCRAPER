@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, overload
 
 from sqlalchemy.orm import Session, object_session
 
@@ -49,6 +49,14 @@ from app.utils.source_identity import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@overload
+def _strip_nul_bytes(value: str) -> str: ...
+
+
+@overload
+def _strip_nul_bytes(value: Any) -> Any: ...
 
 
 def _strip_nul_bytes(value: Any) -> Any:
