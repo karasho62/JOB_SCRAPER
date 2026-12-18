@@ -81,7 +81,10 @@ export const aiLeadsKeys = {
   all: ['ai-leads'] as const,
   overview: resourceKeys.aiOverview,
   pendingFilters: () => ['ai-leads', 'pending-filters'] as const,
-  jobRuns: () => ['ai-leads', 'job-runs'] as const,
+  jobRuns: (status?: string, limit?: number) =>
+    status === undefined && limit === undefined
+      ? (['ai-leads', 'job-runs'] as const)
+      : (['ai-leads', 'job-runs', status ?? 'all', limit ?? 20] as const),
   jobRunItems: (runId: string, status?: string) =>
     ['ai-leads', 'job-run-items', runId, status ?? 'all'] as const,
   capabilities: () => CAPABILITIES_QUERY_KEY,
@@ -172,16 +175,28 @@ export function useAiPendingFilterOptionsQuery() {
   });
 }
 
-export function useAiRunsQuery(options?: { pollIntervalMs?: number }) {
+export function useAiRunsQuery(options?: {
+  pollIntervalMs?: number;
+  status?: string;
+  limit?: number;
+}) {
   const pollIntervalMs =
     options?.pollIntervalMs ?? DEFAULT_AI_POLL_INTERVAL_MS;
+  const statusFilter = options?.status;
+  const limit = options?.limit ?? 20;
 
   return useQuery<JobEnrichmentRun[]>({
-    queryKey: aiLeadsKeys.jobRuns(),
+    queryKey: aiLeadsKeys.jobRuns(
+      statusFilter,
+      options?.limit !== undefined || statusFilter !== undefined
+        ? limit
+        : undefined,
+    ),
     queryFn: async ({ signal }) => {
       const payload = await apiFetchTyped('/api/ai/runs', {
         query: {
-          limit: 20,
+          limit,
+          ...(statusFilter ? { status: statusFilter } : {}),
           include_job_ids: false,
           include_excluded_job_ids: false,
         },
@@ -214,9 +229,9 @@ export function useAiRunItemsQuery(
   const enabled = Boolean(runId) && (options?.enabled ?? true);
   const pollIntervalMs =
     options?.pollIntervalMs ?? DEFAULT_AI_POLL_INTERVAL_MS;
-  const runsData = queryClient.getQueryData<JobEnrichmentRun[]>(
-    aiLeadsKeys.jobRuns(),
-  );
+  const runsData = queryClient
+    .getQueriesData<JobEnrichmentRun[]>({ queryKey: aiLeadsKeys.jobRuns() })
+    .flatMap(([, rows]) => (Array.isArray(rows) ? rows : []));
   const parentRun = runId
     ? runsData?.find((item) => item.id === runId) ?? null
     : null;
