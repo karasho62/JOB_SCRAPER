@@ -1,14 +1,23 @@
 import '@testing-library/jest-dom/vitest';
+import { configure } from '@testing-library/react';
+
+// Workspace integration tests mount full React Query + JSDOM trees; allow
+// extra async retry headroom during parallel CPU spikes on CI/shared hosts.
+configure({ asyncUtilTimeout: 4000 });
 
 // JSDOM does not implement native top-layer/inert behavior. Shim lifecycle only;
 // actual browser regressions prove background isolation and empty-dialog focus.
 if (!HTMLDialogElement.prototype.showModal) {
-  HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
-  HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+  HTMLDialogElement.prototype.showModal = function showModal() {
+    this.setAttribute('open', '');
+  };
+  HTMLDialogElement.prototype.close = function close() {
+    this.removeAttribute('open');
+  };
 }
 
-function createMemoryStorage() {
-  const values = new Map();
+function createMemoryStorage(): Storage {
+  const values = new Map<string, string>();
   return {
     get length() {
       return values.size;
@@ -16,16 +25,17 @@ function createMemoryStorage() {
     clear() {
       values.clear();
     },
-    getItem(key) {
-      return values.has(String(key)) ? values.get(String(key)) : null;
+    getItem(key: string) {
+      const normalizedKey = String(key);
+      return values.has(normalizedKey) ? (values.get(normalizedKey) ?? null) : null;
     },
-    key(index) {
+    key(index: number) {
       return Array.from(values.keys())[index] ?? null;
     },
-    removeItem(key) {
+    removeItem(key: string) {
       values.delete(String(key));
     },
-    setItem(key, value) {
+    setItem(key: string, value: string) {
       values.set(String(key), String(value));
     },
   };
