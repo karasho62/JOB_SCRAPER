@@ -17,6 +17,7 @@ from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import numpy as np
@@ -510,9 +511,12 @@ def test_build_facets_for_scope_groups_identical_filters_and_search_scope_piggyb
                 resp["facetDistribution"] = dist
             return resp
 
-        service._client = SimpleNamespace(
-            multi_search=fake_multi_search,
-            index=lambda _name: SimpleNamespace(search=fake_search),
+        service._client = cast(
+            Any,
+            SimpleNamespace(
+                multi_search=fake_multi_search,
+                index=lambda _name: SimpleNamespace(search=fake_search),
+            ),
         )
 
         # Case 1: Unfiltered build_facets_for_scope -> 1 single query with all 6 facets!
@@ -664,10 +668,10 @@ def test_sort_by_schema_validation_and_blank_normalization() -> None:
     req_default = JobSearchRequestSchema(scope=_scope())
     assert req_default.sort_by == "relevance"
 
-    req_blank = JobSearchRequestSchema(scope=_scope(), sort_by="")  # type: ignore[arg-type]
+    req_blank = JobSearchRequestSchema(scope=_scope(), sort_by="")
     assert req_blank.sort_by == "relevance"
 
-    req_upper = JobSearchRequestSchema(scope=_scope(), sort_by="SALARY_DESC")  # type: ignore[arg-type]
+    req_upper = JobSearchRequestSchema(scope=_scope(), sort_by="SALARY_DESC")
     assert req_upper.sort_by == "salary_desc"
 
     for allowed in (
@@ -680,10 +684,10 @@ def test_sort_by_schema_validation_and_blank_normalization() -> None:
         "experience_asc",
         "experience_desc",
     ):
-        assert JobSearchRequestSchema(scope=_scope(), sort_by=allowed).sort_by == allowed  # type: ignore[arg-type]
+        assert JobSearchRequestSchema(scope=_scope(), sort_by=allowed).sort_by == allowed
 
     with pytest.raises(ValidationError):
-        JobSearchRequestSchema(scope=_scope(), sort_by="random_order")  # type: ignore[arg-type]
+        JobSearchRequestSchema(scope=_scope(), sort_by="random_order")
 
 
 def test_resolve_meilisearch_sort_and_forwarding_in_search_and_collect() -> None:
@@ -706,15 +710,15 @@ def test_resolve_meilisearch_sort_and_forwarding_in_search_and_collect() -> None
         "posted_date_ts:asc",
         "created_at_ts:asc",
     ]
-    assert resolve("salary_desc", effective_mode="hybrid", query_text="Python")[0] == (
-        "normalized_monthly_salary_max:desc"
-    )
-    assert resolve("salary_asc", effective_mode="lexical", query_text="Python")[0] == (
-        "normalized_monthly_salary_min:asc"
-    )
-    assert resolve("created_at_desc", effective_mode="lexical", query_text="Python")[0] == (
-        "created_at_ts:desc"
-    )
+    salary_desc_sort = resolve("salary_desc", effective_mode="hybrid", query_text="Python")
+    assert salary_desc_sort is not None
+    assert salary_desc_sort[0] == "normalized_monthly_salary_max:desc"
+    salary_asc_sort = resolve("salary_asc", effective_mode="lexical", query_text="Python")
+    assert salary_asc_sort is not None
+    assert salary_asc_sort[0] == "normalized_monthly_salary_min:asc"
+    created_desc_sort = resolve("created_at_desc", effective_mode="lexical", query_text="Python")
+    assert created_desc_sort is not None
+    assert created_desc_sort[0] == "created_at_ts:desc"
     assert resolve("experience_asc", effective_mode="lexical", query_text="Python") == [
         "experience_min_years:asc",
         "posted_date_ts:desc",
@@ -739,8 +743,11 @@ def test_resolve_meilisearch_sort_and_forwarding_in_search_and_collect() -> None
         service = MeilisearchSyncService(
             embedding_backend="gemini", gemini_api_key="AIzaLiveKeyForTest123"
         )
-        service._client = SimpleNamespace(
-            index=lambda _name: SimpleNamespace(search=fake_search)
+        service._client = cast(
+            Any,
+            SimpleNamespace(
+                index=lambda _name: SimpleNamespace(search=fake_search)
+            ),
         )
 
         service.search_scope(
@@ -928,7 +935,7 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
         # 4 jobs: job_1 & job_2 are cross-source duplicates; job_3 & job_4 are distinct
         jobs = [
             Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:1",
                 source_site="jobsdb",
                 source_job_id="1",
@@ -936,7 +943,7 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
                 title="Senior Python Engineer",
             ),
             Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="ctgoodjobs:1",
                 source_site="ctgoodjobs",
                 source_job_id="1",
@@ -944,7 +951,7 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
                 title="Senior Python Engineer",
             ),
             Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:2",
                 source_site="jobsdb",
                 source_job_id="2",
@@ -952,7 +959,7 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
                 title="Data Platform Architect",
             ),
             Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:3",
                 source_site="jobsdb",
                 source_job_id="3",
@@ -964,7 +971,11 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
         db.commit()
 
         all_hits = [
-            {"id": j.job_id.replace(":", "__"), "db_id": str(j.id), "job_id": j.job_id}
+            {
+                "id": (j.job_id or "").replace(":", "__"),
+                "db_id": str(j.id),
+                "job_id": j.job_id,
+            }
             for j in jobs
         ]
         recorded_hits_per_page: list[int] = []
@@ -977,8 +988,11 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
             offset = (int(params.get("page", 1)) - 1) * hpp
             return {"hits": all_hits[offset:offset + hpp], "totalHits": len(all_hits)}
 
-        service._client = SimpleNamespace(
-            index=lambda _name: SimpleNamespace(search=fake_search)
+        service._client = cast(
+            Any,
+            SimpleNamespace(
+                index=lambda _name: SimpleNamespace(search=fake_search)
+            ),
         )
 
         # Force deterministic folding of jobsdb:1 + ctgoodjobs:1
@@ -1033,7 +1047,7 @@ def test_duplicate_folding_page_fill_buffer_returns_full_page_after_folding(
 
         extra = [
             Job(
-                id=uuid4(), job_id=f"jobsdb:{i}", source_site="jobsdb",
+                id=cast(Any, uuid4()), job_id=f"jobsdb:{i}", source_site="jobsdb",
                 source_job_id=str(i), company_id=comp_a.id, title=f"Distinct role {i}",
             )
             for i in range(4, 11)
@@ -1201,7 +1215,7 @@ def test_live_meilisearch_relevance_typo_guard_synonyms_short_tokens_and_sorting
             res = retrieval.search(
                 JobSearchRequestSchema(
                     scope=_scope(q),
-                    sort_by=sort_by,  # type: ignore[arg-type]
+                    sort_by=sort_by,
                     include_facets=True,
                     fold_duplicates=False,
                 )
@@ -1299,8 +1313,8 @@ def test_reindex_all_reset_clears_docs_before_enabling_embedders_and_defers_on_u
             index_name="jobs_test",
             embedding_backend="none",
         )
-        service._client = _FakeClient()  # type: ignore[assignment]
-        service._index = _FakeIndex()  # type: ignore[assignment]
+        service._client = cast(Any, _FakeClient())
+        setattr(service, "_index", _FakeIndex())
 
         # 1. reset_index=True MUST clear documents BEFORE calling update_settings
         service.reindex_all(db, batch_size=10, reset_index=True, wait=True)
@@ -1355,7 +1369,7 @@ def test_sorted_hybrid_uses_threshold_and_sorted_semantic_sorts_topk_pool_nulls_
                 "estimatedTotalHits": 3,
             }
 
-        service.search_documents = fake_search_documents  # type: ignore[method-assign]
+        setattr(service, "search_documents", fake_search_documents)
 
         # 1. Sorted hybrid passes semantic_ratio=0.35 + ranking_score_threshold=0.72
         res_hybrid = service.search_scope(

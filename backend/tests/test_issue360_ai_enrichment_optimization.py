@@ -7,6 +7,7 @@ import inspect
 import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -283,7 +284,7 @@ def test_skill_prompt_prefiltering_includes_guidance_direct_hits_siblings_and_fu
             db.commit()
 
             enrichment = CurrentSkillEnrichment(db)
-            prompt = enrichment.build_skill_prompt(
+            prompt: dict[str, Any] = enrichment.build_skill_prompt(
                 role_mode="technical_heavy",
                 job_text="Senior Platform Engineer using K8s, Python, and C#. Experience at Google Cloud.",
                 max_candidate_skills=25,
@@ -311,7 +312,7 @@ def test_skill_prompt_prefiltering_includes_guidance_direct_hits_siblings_and_fu
 
             # Word-boundary short-term check: "Google" should NOT match short key "Go",
             # and "React" / "C#" should NOT match short key "C" as a direct hit.
-            no_go_prompt = enrichment.build_skill_prompt(
+            no_go_prompt: dict[str, Any] = enrichment.build_skill_prompt(
                 role_mode="technical_heavy",
                 job_text="Work at Google with React and C#.",
                 max_candidate_skills=12,
@@ -328,7 +329,7 @@ def test_skill_prompt_prefiltering_includes_guidance_direct_hits_siblings_and_fu
             assert len(no_go_prompt["existing_skills"]) <= 12
 
             # Without job_text, preserve full skill list cleanly.
-            full_prompt = enrichment.build_skill_prompt(role_mode="product_ba_support")
+            full_prompt: dict[str, Any] = enrichment.build_skill_prompt(role_mode="product_ba_support")
             assert len(full_prompt["existing_skills"]) == 160
             assert "product / ba / support" in str(full_prompt["role_mode_guidance"]).lower()
     finally:
@@ -421,7 +422,7 @@ def test_replace_job_skills_upgrades_unresolved_exact_matches_and_curated_terms(
 
             job_id = uuid4()
             enrichment = CurrentSkillEnrichment(db)
-            projection = enrichment.replace_job_skills(
+            projection: dict[str, Any] = enrichment.replace_job_skills(
                 job_id=job_id,
                 extracted_skills=[
                     # Exact match (AngularJS) emitted as unresolved -> upgrade to match_existing!
@@ -872,7 +873,7 @@ async def test_ai_enrichment_service_reuses_identical_enrichment_and_defers_meil
                 )
             )
             donor = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:donor-1",
                 source_site="jobsdb",
                 source_job_id="donor-1",
@@ -885,10 +886,10 @@ async def test_ai_enrichment_service_reuses_identical_enrichment_and_defers_meil
                 experience_min_years=5,
                 experience_max_years=8,
                 experience_summary="5-8 years backend engineering.",
-                experience_evidence=["5+ years Python"],
             )
+            donor.experience_evidence = ["5+ years Python"]
             target = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:target-1",
                 source_site="jobsdb",
                 source_job_id="target-1",
@@ -897,7 +898,7 @@ async def test_ai_enrichment_service_reuses_identical_enrichment_and_defers_meil
                 description=long_desc,
             )
             related = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:related-1",
                 source_site="jobsdb",
                 source_job_id="related-1",
@@ -916,11 +917,11 @@ async def test_ai_enrichment_service_reuses_identical_enrichment_and_defers_meil
             )
             db.add(
                 CurrentJobSkillAssignment(
-                    job_id=donor.id,
+                    job_id=cast(Any, donor.id),
                     skill_code="backend.python",
                     taxonomy="skill",
                     source="ai-extraction",
-                    confidence=0.95,
+                    confidence=cast(Any, 0.95),
                     provenance={},
                     mention_count=1,
                 )
@@ -1014,7 +1015,7 @@ def test_enrichment_run_incremental_counters_skip_group_by_per_item() -> None:
             db.flush()
             jobs = [
                 Job(
-                    id=uuid4(),
+                    id=cast(Any, uuid4()),
                     job_id=f"jobsdb:inc-{i}",
                     source_site="jobsdb",
                     source_job_id=f"inc-{i}",
@@ -1028,7 +1029,11 @@ def test_enrichment_run_incremental_counters_skip_group_by_per_item() -> None:
             svc = EnrichmentRunService(db)
             run = svc._create_run("manual_pending", [str(j.id) for j in jobs], initial_status="running")
             db.commit()
+            assert run.id is not None
             items = svc.list_run_items(run.id)
+            assert items[0].id is not None
+            assert items[1].id is not None
+            assert items[2].id is not None
 
             group_by_queries.clear()
             svc._update_item_started(run.id, items[0].id, jobs[0].title)
@@ -1115,7 +1120,7 @@ async def test_company_enrichment_supports_batched_meilisearch_sync_buffer(monke
             db.add(c1)
             db.flush()
             j1 = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="j1",
                 source_site="jobsdb",
                 source_job_id="j1",
@@ -1244,7 +1249,7 @@ async def test_execute_run_caches_llm_runtime_once_and_batches_meilisearch_sync(
             jobs = []
             for idx in range(2):
                 job = Job(
-                    id=uuid4(),
+                    id=cast(Any, uuid4()),
                     job_id=f"jobsdb:cache-{idx}",
                     source_site="jobsdb",
                     source_job_id=f"cache-{idx}",
@@ -1265,6 +1270,7 @@ async def test_execute_run_caches_llm_runtime_once_and_batches_meilisearch_sync(
             run_svc = EnrichmentRunService(db)
             run = run_svc._create_run("manual_pending", [str(j.id) for j in jobs])
             db.commit()
+            assert run.id is not None
             run_id = run.id
             expected_ids = {j.id for j in jobs}
 
@@ -1337,7 +1343,7 @@ async def test_execute_run_caches_llm_runtime_once_and_batches_meilisearch_sync(
 
         with factory() as db:
             run_svc = EnrichmentRunService(db)
-            run_svc._resolve_run_concurrency = lambda: 2
+            setattr(run_svc, "_resolve_run_concurrency", lambda: 2)
             finalized = await run_svc.execute_run(
                 run_id,
                 enrichment_service=ai_svc,
@@ -1380,7 +1386,7 @@ async def test_job_enrichment_run_flow_batches_sync_without_triple_syncing(
             jobs = []
             for idx in range(2):
                 job = Job(
-                    id=uuid4(),
+                    id=cast(Any, uuid4()),
                     job_id=f"manual:flow-{idx}",
                     source_site="manual",
                     source_job_id=f"flow-{idx}",
@@ -1402,15 +1408,20 @@ async def test_job_enrichment_run_flow_batches_sync_without_triple_syncing(
                 "manual_pending", [str(j.id) for j in jobs]
             )
             db.commit()
+            assert run.id is not None
             run_id = run.id
             expected_ids = {str(j.id) for j in jobs}
 
         sync_calls: list[list[str]] = []
+
+        def _sync_meili(job_ids: list[str], **_kw: Any) -> dict[str, Any]:
+            sync_calls.append(list(job_ids))
+            return {"synced_count": len(job_ids), "job_ids": list(job_ids)}
+
         monkeypatch.setattr(
             enrichment_flows,
             "sync_meilisearch_task",
-            lambda job_ids, **_kw: sync_calls.append(list(job_ids))
-            or {"synced_count": len(job_ids), "job_ids": list(job_ids)},
+            _sync_meili,
         )
         monkeypatch.setattr(
             EnrichmentRunService,
