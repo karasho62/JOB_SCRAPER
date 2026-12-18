@@ -196,7 +196,8 @@ def _dispatch_current_listing(client, *, requested_by: str) -> UUID:
             max_pages=1,
             requested_by=requested_by,
         )
-        return result.crawl_job.id
+        assert result.crawl_job.id is not None
+        return UUID(str(result.crawl_job.id))
     finally:
         db.close()
 

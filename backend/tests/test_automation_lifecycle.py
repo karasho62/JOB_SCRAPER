@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -113,7 +114,7 @@ def _detail_configuration(*, entire_snapshot: bool = False):
 
 
 def _service(db) -> AutomationService:
-    return AutomationService(db, scope_service=StubScopeService())
+    return AutomationService(db, scope_service=cast(Any, StubScopeService()))
 
 
 def test_automation_contract_requires_one_phase_and_valid_timezone():

@@ -217,7 +217,7 @@ def test_invalid_page_parameters_retain_validation(client, query):
 
 
 def test_pages_do_not_mutate_full_persisted_state(client, database):
-    from e2e.job_detail_evidence_smoke_api import evidence_snapshot
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
 
     extra = (
         "company_enrichment_runs",
@@ -346,7 +346,7 @@ def test_compact_empty_missing_invalid_and_monitor_contract(client):
 
 
 def test_compact_metadata_reads_preserve_full_persisted_state(client, database):
-    from e2e.job_detail_evidence_smoke_api import evidence_snapshot
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
 
     extra = ("company_enrichment_runs", "company_enrichment_run_items", "app_runtime_settings")
     with database() as db:

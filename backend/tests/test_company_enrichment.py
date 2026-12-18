@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any, cast
 import uuid
 import os
 
@@ -109,7 +110,7 @@ def _stored_company(
     description_updated_at: datetime | None = None,
 ):
     company = Company(
-        id=uuid.UUID(row_id),
+        id=cast(Any, uuid.UUID(row_id)),
         company_id=identity,
         source_site="jobsdb",
         source_company_id=identity,
@@ -129,7 +130,7 @@ async def _generate_with_search_flag(enabled: bool):
     service = CompanyEnrichmentService(llm=llm)
     result = await service._generate_company_description(
         _company(),
-        _EmptyJobsDB(),
+        cast(Any, _EmptyJobsDB()),
         web_search_enabled=enabled,
     )
     return llm, result

@@ -15,8 +15,8 @@ from app.database import Base, build_application_session_factory, get_db
 from app.models import EnrichmentRun, EnrichmentRunItem
 from app.services.enrichment_run_service import EnrichmentRunService
 from tests.db_test_helpers import bootstrap_database
-from test_ai_origin_filter_options import add_source
-from test_salary_search_ranges import snapshot
+from tests.test_ai_origin_filter_options import add_source
+from tests.test_salary_search_ranges import snapshot
 
 pytestmark = pytest.mark.integration
 

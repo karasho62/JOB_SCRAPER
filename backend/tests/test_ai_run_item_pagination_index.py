@@ -15,7 +15,7 @@ from app.api.ai import router
 from app.database import Base, get_db
 from app.models import Company, EnrichmentRun, EnrichmentRunItem, Job
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
-from test_salary_search_ranges import snapshot
+from tests.test_salary_search_ranges import snapshot
 
 pytestmark = pytest.mark.integration
 
