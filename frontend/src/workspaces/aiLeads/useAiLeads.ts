@@ -398,13 +398,13 @@ export function useCompanyRunItemsQuery(
 
   const wasActiveRef = React.useRef(isRunActive);
   React.useEffect(() => {
-    if (wasActiveRef.current && !isRunActive && runId && enabled) {
+    if (wasActiveRef.current && !isRunActive && runId) {
       void queryClient.invalidateQueries({
         queryKey: aiLeadsKeys.companyRunItems(runId),
       });
     }
     wasActiveRef.current = isRunActive;
-  }, [enabled, isRunActive, queryClient, runId]);
+  }, [isRunActive, queryClient, runId]);
 
   return useQuery<CompanyEnrichmentRunItemsResponse>({
     queryKey: aiLeadsKeys.companyRunItems(runId ?? ''),

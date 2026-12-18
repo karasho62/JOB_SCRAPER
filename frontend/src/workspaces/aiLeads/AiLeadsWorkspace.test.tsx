@@ -1418,8 +1418,9 @@ describe('AiLeadsWorkspace', () => {
   });
 
   it('auto-refreshes expanded RunItemsPanel while Job AI run is active and clears collectionNotice / renders promoted job link in LeadInboxTab', async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let itemFetchCount = 0;
+    let itemCompleted = false;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = new URL(
@@ -1464,7 +1465,7 @@ describe('AiLeadsWorkspace', () => {
               run_id: 'run-live-items',
               job_id: 'job-live-1',
               position: 1,
-              status: itemFetchCount >= 2 ? 'completed' : 'pending',
+              status: itemCompleted ? 'completed' : 'pending',
               error_message: null,
             },
           ],
@@ -1516,6 +1517,7 @@ describe('AiLeadsWorkspace', () => {
 
     const itemsTable = await screen.findByRole('table');
     expect(within(itemsTable).getByText('Queued')).toBeInTheDocument();
+    itemCompleted = true;
     expect(
       await within(itemsTable).findByText('Completed'),
     ).toBeInTheDocument();
@@ -1551,7 +1553,8 @@ describe('AiLeadsWorkspace', () => {
 
   it('auto-refreshes expanded EmployerEnrichmentTab items while company run is active and invalidates on completion', async () => {
     const user = userEvent.setup({ delay: null });
-    let runFetchCount = 0;
+    let runDone = false;
+    let itemCompleted = false;
     let itemFetchCount = 0;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -1571,20 +1574,18 @@ describe('AiLeadsWorkspace', () => {
         });
       }
       if (url.pathname === '/api/companies/enrichment-runs/current') {
-        runFetchCount += 1;
-        const done = runFetchCount >= 3;
         return jsonResponse({
           id: 'comp-run-live',
-          status: done ? 'completed' : 'running',
+          status: runDone ? 'completed' : 'running',
           total_items: 1,
-          pending_items: done ? 0 : 1,
-          completed_items: done ? 1 : 0,
+          pending_items: runDone ? 0 : 1,
+          completed_items: runDone ? 1 : 0,
           failed_items: 0,
           mode: 'generate_missing',
           requested_limit: 1,
           web_search_enabled: false,
           execution_mode: 'interactive',
-          current_company_name: done ? null : 'Acme Cloud',
+          current_company_name: runDone ? null : 'Acme Cloud',
         });
       }
       if (
@@ -1599,7 +1600,7 @@ describe('AiLeadsWorkspace', () => {
               run_id: 'comp-run-live',
               company_id: 'comp-acme-uuid',
               position: 1,
-              status: itemFetchCount >= 2 ? 'completed' : 'pending',
+              status: itemCompleted ? 'completed' : 'pending',
               error_message: null,
             },
           ],
@@ -1627,11 +1628,16 @@ describe('AiLeadsWorkspace', () => {
 
     const itemsTable = await screen.findByRole('table');
     expect(within(itemsTable).getByText('Queued')).toBeInTheDocument();
+    itemCompleted = true;
     expect(
       await within(itemsTable).findByText('Completed'),
     ).toBeInTheDocument();
     expect(itemFetchCount).toBeGreaterThanOrEqual(2);
 
+    runDone = true;
+    await waitFor(() =>
+      expect(screen.queryByText(/Polling run progress/i)).not.toBeInTheDocument(),
+    );
     const settledFetchCount = itemFetchCount;
     await new Promise((resolve) => setTimeout(resolve, 160));
     expect(itemFetchCount).toBeLessThanOrEqual(settledFetchCount + 1);
