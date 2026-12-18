@@ -187,6 +187,8 @@ export function CrawlRunsPanel({
   >(null);
   const resumingRunIdsRef = React.useRef<Set<string>>(new Set());
   const [resumingRunIds, setResumingRunIds] = React.useState<string[]>([]);
+  const runActionLockRef = React.useRef(false);
+  const helperActionLockRef = React.useRef(false);
 
   React.useEffect(() => {
     if (focusedRunId) {
@@ -410,6 +412,8 @@ export function CrawlRunsPanel({
     label: string,
     fn: () => Promise<unknown>,
   ) => {
+    if (runActionLockRef.current) return;
+    runActionLockRef.current = true;
     setActionError(null);
     setActionFeedback(null);
     try {
@@ -417,6 +421,8 @@ export function CrawlRunsPanel({
       if (activeRun.current === selectedRunId) setActionFeedback(label);
     } catch (error) {
       if (activeRun.current === selectedRunId) setActionError(extractErrorInfo(error));
+    } finally {
+      runActionLockRef.current = false;
     }
   };
 
@@ -463,7 +469,8 @@ export function CrawlRunsPanel({
       : crawlJobId;
 
   const handleOpenVerificationBrowser = async () => {
-    if (!selectedRunId || !retryReadyNow()) return;
+    if (!selectedRunId || !retryReadyNow() || helperActionLockRef.current) return;
+    helperActionLockRef.current = true;
     setHelperFeedback(null);
     try {
       const opened = await openBrowserMutation.mutateAsync(
@@ -489,11 +496,14 @@ export function CrawlRunsPanel({
         kind: 'error',
         text: extractErrorInfo(error).message,
       });
+    } finally {
+      helperActionLockRef.current = false;
     }
   };
 
   const handleCheckBrowserReuseStatus = async () => {
-    if (!selectedRunId) return;
+    if (!selectedRunId || helperActionLockRef.current) return;
+    helperActionLockRef.current = true;
     setHelperFeedback(null);
     try {
       const status = await reuseStatusMutation.mutateAsync(
@@ -539,11 +549,14 @@ export function CrawlRunsPanel({
         kind: 'error',
         text: extractErrorInfo(error).message,
       });
+    } finally {
+      helperActionLockRef.current = false;
     }
   };
 
   const handleCloseProfileWindows = async () => {
-    if (!selectedRunId) return;
+    if (!selectedRunId || helperActionLockRef.current) return;
+    helperActionLockRef.current = true;
     setHelperFeedback(null);
     try {
       const result = await closeWindowsMutation.mutateAsync(
@@ -566,6 +579,8 @@ export function CrawlRunsPanel({
         kind: 'error',
         text: extractErrorInfo(error).message,
       });
+    } finally {
+      helperActionLockRef.current = false;
     }
   };
 
@@ -721,7 +736,7 @@ export function CrawlRunsPanel({
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               <span>Loading crawl runs…</span>
             </div>
-          ) : tasks.length === 0 ? (
+          ) : tasksQuery.isError && tasks.length === 0 ? null : tasks.length === 0 ? (
             <div className="rounded-lg border border-border-subtle bg-surface-1 p-6 text-sm text-ink-secondary">
               No crawl runs match the current filters.
             </div>

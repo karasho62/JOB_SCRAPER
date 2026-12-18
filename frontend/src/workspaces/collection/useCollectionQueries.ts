@@ -598,6 +598,7 @@ export function useDismissFailedAttentionMutation() {
 // ---------------------------------------------------------------------------
 
 const MANUAL_ACTION_HELPER_HEALTH_TIMEOUT_MS = 2500;
+const MANUAL_ACTION_HELPER_ACTION_TIMEOUT_MS = 30_000;
 
 async function postManualActionHelper<T>(
   path: string,
@@ -611,17 +612,31 @@ async function postManualActionHelper<T>(
     bodyPayload.worker_count = workerCount;
   }
 
+  const timeoutController = new AbortController();
+  const timeoutId = setTimeout(
+    () => timeoutController.abort(),
+    MANUAL_ACTION_HELPER_ACTION_TIMEOUT_MS,
+  );
+
   let response: Response;
   try {
     response = await fetch(`${MANUAL_ACTION_HELPER_URL}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(bodyPayload),
+      signal: timeoutController.signal,
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error(
+        `Host helper request timed out after ${MANUAL_ACTION_HELPER_ACTION_TIMEOUT_MS / 1000}s. Check the helper terminal and retry.`,
+      );
+    }
     throw new Error(
       `Could not reach local host helper at ${MANUAL_ACTION_HELPER_URL}. Start it and retry.`,
     );
+  } finally {
+    clearTimeout(timeoutId);
   }
 
   const data = (await response.json().catch(() => null)) as {
