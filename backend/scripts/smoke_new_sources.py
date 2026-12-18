@@ -67,7 +67,11 @@ async def smoke_one_source(
         }
 
         async def _execute() -> dict[str, Any]:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(
+                timeout=20.0,
+                follow_redirects=True,
+                trust_env=False,
+            ) as client:
                 if spec.is_browser_backed:
                     async with GenericBrowserSourceRunner(
                         source_site=source_site,
