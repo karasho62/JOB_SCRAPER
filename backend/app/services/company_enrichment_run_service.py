@@ -647,6 +647,8 @@ class CompanyEnrichmentRunService:
                                         web_search_enabled=context.web_search_enabled,
                                     )
                         except Exception as exc:
+                            if getattr(exc, "abort_run", False):
+                                raise
                             error_message = safe_llm_error_message(exc)
                         await db_step(
                             self._update_item_finished,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Literal
 
@@ -160,8 +161,10 @@ class JobInsightExperienceOutput(BaseModel):
     @field_validator("experience_level", mode="before")
     @classmethod
     def _normalize_level(cls, value: Any) -> Any:
+        if value is None:
+            return "not_specified"
         if isinstance(value, str):
-            return value.strip().lower()
+            return value.strip().lower() or "not_specified"
         return value
 
     @field_validator("experience_min_years", "experience_max_years", mode="before")
@@ -186,11 +189,20 @@ class JobInsightExperienceOutput(BaseModel):
     @field_validator("evidence", mode="before")
     @classmethod
     def _validate_evidence(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return [cleaned] if cleaned else []
         if not isinstance(value, list):
-            raise TypeError("experience.evidence must be a list of at most three strings")
-        if len(value) > 3 or any(not isinstance(item, str) for item in value):
-            raise ValueError("experience.evidence must be a list of at most three strings")
-        return [item.strip() for item in value if item.strip()]
+            raise TypeError("experience.evidence must be a list of strings")
+        if any(item is not None and not isinstance(item, str) for item in value):
+            raise ValueError("experience.evidence must be a list of strings")
+        return [
+            item.strip()
+            for item in value
+            if isinstance(item, str) and item.strip()
+        ][:3]
 
     @model_validator(mode="after")
     def _check_bounds(self) -> JobInsightExperienceOutput:
@@ -251,6 +263,98 @@ class JobInsightOutput(BaseModel):
         max_length=5,
     )
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @field_validator("skills", mode="before")
+    @classmethod
+    def _normalize_skills_input(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned or cleaned.lower() in {"none", "null"}:
+                return []
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                return value
+            if parsed is None:
+                return []
+            value = parsed
+        if not isinstance(value, list):
+            return value
+        normalized: list[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                text = item.strip()
+                if text:
+                    normalized.append({"name": text, "disposition": "unresolved"})
+            else:
+                normalized.append(item)
+            if len(normalized) >= 20:
+                break
+        return normalized
+
+    @field_validator("experience", mode="before")
+    @classmethod
+    def _normalize_experience_input(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned or cleaned.lower() in {
+                "none",
+                "null",
+                "n/a",
+                "not_specified",
+                "not specified",
+            }:
+                return {}
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                return {
+                    "experience_level": "not_specified",
+                    "experience_min_years": None,
+                    "experience_max_years": None,
+                    "summary": cleaned,
+                    "evidence": [cleaned],
+                }
+            if parsed is None:
+                return {}
+            value = parsed
+        if isinstance(value, list):
+            if len(value) == 1 and isinstance(value[0], dict):
+                return value[0]
+            if all(item is None or isinstance(item, str) for item in value):
+                cleaned_items = [
+                    item.strip()
+                    for item in value
+                    if isinstance(item, str) and item.strip()
+                ]
+                return {
+                    "experience_level": "not_specified",
+                    "experience_min_years": None,
+                    "experience_max_years": None,
+                    "summary": cleaned_items[0] if cleaned_items else None,
+                    "evidence": cleaned_items[:3],
+                }
+        return value
+
+    @field_validator("related_jobs", mode="before")
+    @classmethod
+    def _normalize_related_jobs_input(cls, value: Any) -> Any:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned or cleaned.lower() in {"none", "null"}:
+                return []
+            try:
+                parsed = json.loads(cleaned)
+            except json.JSONDecodeError:
+                return value
+            return [] if parsed is None else parsed
+        return value
 
     @field_validator("summary")
     @classmethod
@@ -336,6 +440,17 @@ class CanonicalEmployerProfileOutput(BaseModel):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence(cls, value: Any) -> float:
+        if value is None or isinstance(value, bool):
+            return 0.8
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return 0.8
+        return max(0.0, min(1.0, numeric))
 
     @field_validator("primary_industry_code", mode="before")
     @classmethod

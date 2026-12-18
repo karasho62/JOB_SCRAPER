@@ -15,11 +15,13 @@ import inspect
 import json
 import logging
 import os
+import re
 import sys
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -58,6 +60,13 @@ DEFAULT_ANTHROPIC_HEADERS = {
 }
 
 TRANSIENT_STATUS_CODES = {429, 500, 502, 503, 504}
+AUTH_ERROR_STATUS_CODES = frozenset({401, 403})
+AUTH_ERROR_EXCEPTION_CLASS_NAMES = frozenset({
+    "AuthenticationError",
+    "PermissionDeniedError",
+})
+AUTH_CIRCUIT_BREAKER_THRESHOLD = 3
+AUTH_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 60.0
 TRANSIENT_ERROR_TERMS = (
     "timeout",
     "timed out",
@@ -95,7 +104,8 @@ TRANSIENT_EXCEPTION_CLASS_NAMES = {
     "WriteTimeout",
 }
 RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
-CUSTOM_RETRY_DELAYS_SECONDS = (1.0,)
+CUSTOM_RETRY_DELAYS_SECONDS = (1.0, 2.0)
+RATE_LIMIT_RETRY_DELAYS_SECONDS = (2.0, 5.0, 10.0)
 DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS = 300.0
 WEB_SEARCH_CUSTOM_RESPONSE_TIMEOUT_SECONDS = 300.0
 DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS = 4096
@@ -111,11 +121,13 @@ class LLMUpstreamError(RuntimeError):
         provider_name: str,
         retryable: bool,
         status_code: int | None = None,
+        abort_run: bool = False,
     ):
         super().__init__(message)
         self.provider_name = provider_name
         self.retryable = retryable
         self.status_code = status_code
+        self.abort_run = abort_run
 
 
 class LLMCapabilityError(RuntimeError):
@@ -185,7 +197,14 @@ class LLMResponseFormatError(LLMUpstreamError):
 class LLMResponseShapeError(LLMUpstreamError):
     """Raised when a successful provider response has no usable final output."""
 
-    def __init__(self, *, provider_name: str, detail: str, raw_response: str):
+    def __init__(
+        self,
+        *,
+        provider_name: str,
+        detail: str,
+        raw_response: str,
+        retryable: bool = False,
+    ):
         body_hash = hashlib.sha256(raw_response.encode("utf-8")).hexdigest()
         super().__init__(
             (
@@ -194,7 +213,7 @@ class LLMResponseShapeError(LLMUpstreamError):
                 f"body_sha256={body_hash}"
             ),
             provider_name=provider_name,
-            retryable=False,
+            retryable=retryable,
             status_code=None,
         )
         self.raw_response = raw_response
@@ -223,10 +242,31 @@ def _extract_status_code(exc: Exception) -> int | None:
     return None
 
 
-def _is_transient_upstream_exception(exc: Exception) -> bool:
+def _is_auth_upstream_exception(exc: Exception) -> bool:
+    if isinstance(exc, LLMUpstreamError):
+        if exc.status_code in AUTH_ERROR_STATUS_CODES:
+            return True
+        if getattr(exc, "is_auth_error", False):
+            return True
     status_code = _extract_status_code(exc)
-    if status_code in TRANSIENT_STATUS_CODES:
+    if status_code in AUTH_ERROR_STATUS_CODES:
         return True
+    return any(
+        cls.__name__ in AUTH_ERROR_EXCEPTION_CLASS_NAMES
+        for cls in type(exc).__mro__
+    )
+
+
+def _is_transient_upstream_exception(exc: Exception) -> bool:
+    if _is_auth_upstream_exception(exc):
+        return False
+
+    status_code = _extract_status_code(exc)
+    if status_code is not None:
+        if status_code in TRANSIENT_STATUS_CODES:
+            return True
+        if 400 <= status_code < 500 and status_code != 408:
+            return False
 
     if any(
         cls.__name__ in TRANSIENT_EXCEPTION_CLASS_NAMES
@@ -238,6 +278,23 @@ def _is_transient_upstream_exception(exc: Exception) -> bool:
     return any(term in message for term in TRANSIENT_ERROR_TERMS)
 
 
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers is None:
+        return None
+    raw_value = headers.get("retry-after") or headers.get("Retry-After")
+    if raw_value is None:
+        return None
+    try:
+        parsed = float(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return None
+    if parsed <= 0:
+        return None
+    return max(0.5, min(30.0, parsed))
+
+
 def _raise_upstream_error(provider_name: str, exc: Exception) -> None:
     status_code = _extract_status_code(exc)
     retryable = _is_transient_upstream_exception(exc)
@@ -245,12 +302,15 @@ def _raise_upstream_error(provider_name: str, exc: Exception) -> None:
     if status_code is not None:
         message += f" with status {status_code}"
     message += f" (error_type={type(exc).__name__})"
-    raise LLMUpstreamError(
+    error = LLMUpstreamError(
         message,
         provider_name=provider_name,
         retryable=retryable,
         status_code=status_code,
-    ) from exc
+    )
+    if _is_auth_upstream_exception(exc):
+        error.is_auth_error = True  # type: ignore[attr-defined]
+    raise error from exc
 
 
 async def _call_with_retry(
@@ -260,22 +320,65 @@ async def _call_with_retry(
     retry_delays: tuple[float, ...] = RETRY_DELAYS_SECONDS,
 ) -> Any:
     """Retry transient upstream failures with bounded backoff."""
-    max_attempts = len(retry_delays) + 1
+    standard_max_attempts = len(retry_delays) + 1
+    rate_limit_max_attempts = max(len(retry_delays), len(RATE_LIMIT_RETRY_DELAYS_SECONDS)) + 1
 
-    for attempt in range(1, max_attempts + 1):
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             result = operation()
             if inspect.isawaitable(result):
                 result = await result
             return result
-        except (LLMUpstreamError, LLMCapabilityError):
+        except LLMCapabilityError:
             raise
+        except LLMUpstreamError as exc:
+            status_code = exc.status_code
+            max_attempts = (
+                rate_limit_max_attempts
+                if status_code == 429
+                else standard_max_attempts
+            )
+            if not exc.retryable or attempt >= max_attempts:
+                raise
+            delay = (
+                RATE_LIMIT_RETRY_DELAYS_SECONDS[
+                    min(attempt - 1, len(RATE_LIMIT_RETRY_DELAYS_SECONDS) - 1)
+                ]
+                if status_code == 429
+                else retry_delays[min(attempt - 1, len(retry_delays) - 1)]
+            )
+            logger.warning(
+                "Retryable %s upstream shape/error on attempt %s/%s "
+                "error_type=%s status=%s; retrying in %.1fs",
+                provider_name,
+                attempt,
+                max_attempts,
+                type(exc).__name__,
+                status_code,
+                delay,
+            )
+            await asyncio.sleep(delay)
         except Exception as exc:  # noqa: BLE001
             retryable = _is_transient_upstream_exception(exc)
-            if not retryable or attempt == max_attempts:
+            status_code = _extract_status_code(exc)
+            max_attempts = (
+                rate_limit_max_attempts
+                if status_code == 429
+                else standard_max_attempts
+            )
+            if not retryable or attempt >= max_attempts:
                 _raise_upstream_error(provider_name, exc)
 
-            delay = retry_delays[attempt - 1]
+            if status_code == 429:
+                rate_delay = RATE_LIMIT_RETRY_DELAYS_SECONDS[
+                    min(attempt - 1, len(RATE_LIMIT_RETRY_DELAYS_SECONDS) - 1)
+                ]
+                retry_after = _extract_retry_after_seconds(exc)
+                delay = max(rate_delay, retry_after) if retry_after is not None else rate_delay
+            else:
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
             logger.warning(
                 "Transient %s upstream error on attempt %s/%s "
                 "error_type=%s status=%s; retrying in %.1fs",
@@ -283,7 +386,7 @@ async def _call_with_retry(
                 attempt,
                 max_attempts,
                 type(exc).__name__,
-                _extract_status_code(exc),
+                status_code,
                 delay,
             )
             await asyncio.sleep(delay)
@@ -373,6 +476,17 @@ def _consume_image_kwargs(
     }
 
 
+_WRAPPER_JSON_KEYS = frozenset({
+    "data",
+    "result",
+    "output",
+    "response",
+    "insight",
+    "payload",
+})
+_FENCE_BLOCK_RE = re.compile(r"```(?:json)?\s*\n?(.*?)```", re.IGNORECASE | re.DOTALL)
+
+
 def _strip_markdown_code_fence(text: str) -> str:
     cleaned = text.strip()
     if cleaned.startswith("```json"):
@@ -380,12 +494,149 @@ def _strip_markdown_code_fence(text: str) -> str:
         end = inner.rfind("```")
         if end != -1:
             return inner[:end].strip()
+        return inner.strip()
     if cleaned.startswith("```"):
         inner = cleaned[3:]
         end = inner.rfind("```")
         if end != -1:
             return inner[:end].strip()
+        return inner.strip()
     return cleaned
+
+
+def _strip_trailing_commas_outside_strings(text: str) -> str:
+    """Remove trailing commas before ``}`` or ``]`` outside JSON string literals."""
+    out: list[str] = []
+    in_string = False
+    escape = False
+    length = len(text)
+    index = 0
+    while index < length:
+        ch = text[index]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            index += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            index += 1
+            continue
+        if ch == ",":
+            lookahead = index + 1
+            while lookahead < length and text[lookahead].isspace():
+                lookahead += 1
+            if lookahead < length and text[lookahead] in "}]":
+                index += 1
+                continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _extract_fenced_segments(text: str) -> list[str]:
+    segments = [match.group(1).strip() for match in _FENCE_BLOCK_RE.finditer(text) if match.group(1).strip()]
+    if not segments and "```" in text:
+        marker = "```json" if "```json" in text.lower() else "```"
+        lower_idx = text.lower().find(marker)
+        if lower_idx != -1:
+            remainder = text[lower_idx + len(marker) :].strip()
+            if remainder:
+                segments.append(remainder)
+    return segments
+
+
+def _iter_json_candidates(text: str) -> list[Any]:
+    raw = text.strip()
+    if not raw:
+        return []
+    candidates: list[str] = []
+    candidates.extend(_extract_fenced_segments(raw))
+    stripped = _strip_markdown_code_fence(raw)
+    if stripped and stripped not in candidates:
+        candidates.append(stripped)
+    if raw not in candidates:
+        candidates.append(raw)
+
+    parsed_values: list[Any] = []
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        for variant in (candidate, _strip_trailing_commas_outside_strings(candidate)):
+            try:
+                parsed_values.append(json.loads(variant))
+                break
+            except json.JSONDecodeError:
+                pass
+        else:
+            for variant in (candidate, _strip_trailing_commas_outside_strings(candidate)):
+                found = False
+                for idx, ch in enumerate(variant):
+                    if ch not in "{[":
+                        continue
+                    try:
+                        value, _end = decoder.raw_decode(variant, idx)
+                        parsed_values.append(value)
+                        found = True
+                        break
+                    except json.JSONDecodeError:
+                        continue
+                if found:
+                    break
+    return parsed_values
+
+
+def _unwrap_json_object(
+    payload: Any,
+    *,
+    output_type: type[BaseModel] | None = None,
+) -> dict[str, Any] | None:
+    if isinstance(payload, list):
+        if len(payload) == 1 and isinstance(payload[0], dict):
+            payload = payload[0]
+        else:
+            return None
+    if not isinstance(payload, dict):
+        return None
+    if output_type is not None:
+        model_fields = set(output_type.model_fields.keys())
+        if not model_fields.intersection(payload.keys()) and len(payload) == 1:
+            wrapper_key, inner = next(iter(payload.items()))
+            if (
+                str(wrapper_key).strip().lower() in _WRAPPER_JSON_KEYS
+                and isinstance(inner, dict)
+                and model_fields.intersection(inner.keys())
+            ):
+                return inner
+    return payload
+
+
+def _try_extract_json_payload(
+    text: str,
+    *,
+    output_type: type[BaseModel] | None = None,
+) -> dict[str, Any] | None:
+    for parsed in _iter_json_candidates(text):
+        unwrapped = _unwrap_json_object(parsed, output_type=output_type)
+        if unwrapped is not None:
+            return unwrapped
+    return None
+
+
+def _normalize_structured_json_text(
+    raw_text: str,
+    *,
+    output_type: type[BaseModel] | None = None,
+) -> str:
+    payload = _try_extract_json_payload(raw_text, output_type=output_type)
+    if payload is not None:
+        return json.dumps(payload, ensure_ascii=False)
+    return _strip_markdown_code_fence(raw_text)
 
 
 def _extract_json_payload(
@@ -393,33 +644,12 @@ def _extract_json_payload(
     *,
     provider_name: str,
     raw_response: str | None = None,
+    output_type: type[BaseModel] | None = None,
 ) -> dict[str, Any]:
-    cleaned = text.strip()
-    if "```json" in cleaned:
-        start = cleaned.find("```json") + 7
-        end = cleaned.find("```", start)
-        if end != -1:
-            cleaned = cleaned[start:end].strip()
-    elif "```" in cleaned:
-        start = cleaned.find("```") + 3
-        end = cleaned.find("```", start)
-        if end != -1:
-            cleaned = cleaned[start:end].strip()
-
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}") + 1
-        if start != -1 and end > start:
-            try:
-                parsed = json.loads(cleaned[start:end])
-                if isinstance(parsed, dict):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
+    cleaned = _strip_markdown_code_fence(text)
+    extracted = _try_extract_json_payload(text, output_type=output_type)
+    if extracted is not None:
+        return extracted
 
     raw_payload = raw_response if raw_response is not None else cleaned
     logger.warning(
@@ -778,6 +1008,20 @@ def _extract_responses_text(text: str) -> str:
     return "".join(deltas).strip()
 
 
+def _serialize_response_shape(response: Any) -> str:
+    if isinstance(response, dict):
+        return json.dumps(response, default=str)
+    model_dump = getattr(response, "model_dump", None)
+    if callable(model_dump):
+        try:
+            dumped = model_dump()
+            if isinstance(dumped, dict):
+                return json.dumps(dumped, default=str)
+        except Exception:
+            pass
+    return "{}"
+
+
 def _extract_completion_content(response: Any, *, provider_name: str) -> str:
     choices = (
         response.get("choices")
@@ -785,11 +1029,11 @@ def _extract_completion_content(response: Any, *, provider_name: str) -> str:
         else getattr(response, "choices", None)
     )
     if not isinstance(choices, list) or not choices:
-        raw = json.dumps(response, default=str) if isinstance(response, dict) else "{}"
         raise LLMResponseShapeError(
             provider_name=provider_name,
             detail="missing choices[0].message.content",
-            raw_response=raw,
+            raw_response=_serialize_response_shape(response),
+            retryable=True,
         )
     first = choices[0]
     message = (
@@ -802,19 +1046,30 @@ def _extract_completion_content(response: Any, *, provider_name: str) -> str:
         if isinstance(message, dict)
         else getattr(message, "content", None)
     )
+    if content is None:
+        content = (
+            first.get("text")
+            if isinstance(first, dict)
+            else getattr(first, "text", None)
+        )
     if isinstance(content, list):
-        text_parts = [
-            str(part.get("text") or "").strip()
-            for part in content
-            if isinstance(part, dict) and part.get("text")
-        ]
-        content = "\n".join(part for part in text_parts if part)
+        text_parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                part_text = part.strip()
+            elif isinstance(part, dict):
+                part_text = str(part.get("text") or "").strip()
+            else:
+                part_text = str(getattr(part, "text", None) or "").strip()
+            if part_text:
+                text_parts.append(part_text)
+        content = "\n".join(text_parts)
     if not isinstance(content, str) or not content.strip():
-        raw = json.dumps(response, default=str) if isinstance(response, dict) else "{}"
         raise LLMResponseShapeError(
             provider_name=provider_name,
             detail="missing choices[0].message.content",
-            raw_response=raw,
+            raw_response=_serialize_response_shape(response),
+            retryable=True,
         )
     return content.strip()
 
@@ -831,6 +1086,8 @@ class GatewayLLMClient(LLMClient):
         api_base: str | None = None,
         api_format: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        auth_circuit_threshold: int = AUTH_CIRCUIT_BREAKER_THRESHOLD,
+        auth_circuit_cooldown_seconds: float = AUTH_CIRCUIT_BREAKER_COOLDOWN_SECONDS,
     ):
         self.provider = provider.strip().lower()
         self.model = model
@@ -843,6 +1100,78 @@ class GatewayLLMClient(LLMClient):
         self.litellm_model = _format_litellm_model(
             self.provider, self.model, self.api_format
         )
+        self._circuit_lock = Lock()
+        self._auth_circuit_threshold = max(1, int(auth_circuit_threshold))
+        self._auth_circuit_cooldown_seconds = max(0.0, float(auth_circuit_cooldown_seconds))
+        self._consecutive_auth_failures = 0
+        self._auth_circuit_opened_at: float | None = None
+        self._auth_circuit_last_status_code: int | None = None
+        self._auth_circuit_last_error_type: str | None = None
+
+    def reset_circuit_breaker(self) -> None:
+        """Reset consecutive auth failure tracking and close the circuit."""
+        with self._circuit_lock:
+            self._consecutive_auth_failures = 0
+            self._auth_circuit_opened_at = None
+            self._auth_circuit_last_status_code = None
+            self._auth_circuit_last_error_type = None
+
+    def _check_auth_circuit(self) -> None:
+        with self._circuit_lock:
+            if self._auth_circuit_opened_at is None:
+                return
+            elapsed = time.monotonic() - self._auth_circuit_opened_at
+            if elapsed < self._auth_circuit_cooldown_seconds:
+                status_info = (
+                    f"status={self._auth_circuit_last_status_code}"
+                    if self._auth_circuit_last_status_code is not None
+                    else "status=auth_error"
+                )
+                error_type = self._auth_circuit_last_error_type or "AuthError"
+                raise LLMUpstreamError(
+                    (
+                        f"{self._error_provider_name} auth circuit breaker open after "
+                        f"{self._consecutive_auth_failures} consecutive auth failures "
+                        f"({status_info}, error_type={error_type})"
+                    ),
+                    provider_name=self._error_provider_name,
+                    retryable=False,
+                    status_code=self._auth_circuit_last_status_code,
+                    abort_run=True,
+                )
+            # Half-open after cooldown: allow one probe attempt.
+            self._auth_circuit_opened_at = None
+            self._consecutive_auth_failures = max(0, self._auth_circuit_threshold - 1)
+
+    def _record_auth_success(self) -> None:
+        with self._circuit_lock:
+            if self._consecutive_auth_failures or self._auth_circuit_opened_at is not None:
+                self._consecutive_auth_failures = 0
+                self._auth_circuit_opened_at = None
+                self._auth_circuit_last_status_code = None
+                self._auth_circuit_last_error_type = None
+
+    def _record_auth_failure(self, exc: LLMUpstreamError) -> LLMUpstreamError:
+        cause = exc.__cause__
+        error_type = type(cause).__name__ if cause is not None else type(exc).__name__
+        with self._circuit_lock:
+            self._consecutive_auth_failures += 1
+            self._auth_circuit_last_status_code = exc.status_code
+            self._auth_circuit_last_error_type = error_type
+            tripped = self._consecutive_auth_failures >= self._auth_circuit_threshold
+            if tripped and self._auth_circuit_opened_at is None:
+                self._auth_circuit_opened_at = time.monotonic()
+                logger.error(
+                    "Auth circuit breaker opened for provider=%s after %s consecutive auth failures "
+                    "(status=%s, error_type=%s)",
+                    self._error_provider_name,
+                    self._consecutive_auth_failures,
+                    exc.status_code,
+                    error_type,
+                )
+        if tripped:
+            exc.abort_run = True
+        return exc
 
     @classmethod
     def from_config(cls, config: GatewayModelConfig) -> GatewayLLMClient:
@@ -1025,129 +1354,148 @@ class GatewayLLMClient(LLMClient):
                 f"{self._error_provider_name} client does not support image-assisted requests"
             )
 
-        if self.api_format == "openai_responses" or web_search:
-            text_parts: list[str] = []
-            collected_image_urls: list[str] = list(explicit_image_urls)
-            for m in messages:
-                role = m.get("role", "user").upper()
-                content = m.get("content", "")
-                if isinstance(content, list):
-                    block_texts: list[str] = []
-                    for block in content:
-                        if not isinstance(block, dict):
-                            block_texts.append(str(block))
-                        elif block.get("type") == "text":
-                            block_texts.append(str(block.get("text") or ""))
-                        elif block.get("type") == "image_url":
-                            img_val = block.get("image_url")
-                            url_str = (
-                                img_val.get("url")
-                                if isinstance(img_val, dict)
-                                else img_val
-                            )
-                            if isinstance(url_str, str) and url_str.strip():
-                                collected_image_urls.append(url_str.strip())
-                    rendered = "\n".join(part for part in block_texts if part)
+        self._check_auth_circuit()
+
+        try:
+            if self.api_format == "openai_responses" or web_search:
+                text_parts: list[str] = []
+                collected_image_urls: list[str] = list(explicit_image_urls)
+                for m in messages:
+                    role = m.get("role", "user").upper()
+                    content = m.get("content", "")
+                    if isinstance(content, list):
+                        block_texts: list[str] = []
+                        for block in content:
+                            if not isinstance(block, dict):
+                                block_texts.append(str(block))
+                            elif block.get("type") == "text":
+                                block_texts.append(str(block.get("text") or ""))
+                            elif block.get("type") == "image_url":
+                                img_val = block.get("image_url")
+                                url_str = (
+                                    img_val.get("url")
+                                    if isinstance(img_val, dict)
+                                    else img_val
+                                )
+                                if isinstance(url_str, str) and url_str.strip():
+                                    collected_image_urls.append(url_str.strip())
+                        rendered = "\n".join(part for part in block_texts if part)
+                    else:
+                        rendered = str(content)
+                    text_parts.append(
+                        f"{role}: {rendered}" if len(messages) > 1 else rendered
+                    )
+                flattened = "\n\n".join(text_parts)
+                req_kwargs = dict(kwargs)
+                if web_search:
+                    req_kwargs["web_search"] = True
+                if image_payload is not None:
+                    req_kwargs.update(image_payload)
+                if collected_image_urls:
+                    req_kwargs["image_urls"] = collected_image_urls
+                delays = self._retry_delays()
+                for attempt in range(len(delays) + 1):
+                    raw_response = await self._request_responses_text(
+                        flattened, **req_kwargs
+                    )
+                    text = _extract_responses_text(raw_response)
+                    if text:
+                        self._record_auth_success()
+                        return text
+                    if attempt < len(delays):
+                        await asyncio.sleep(delays[attempt])
+                        continue
+                    raise LLMResponseShapeError(
+                        provider_name="custom",
+                        detail="missing final message text",
+                        raw_response=raw_response,
+                        retryable=True,
+                    )
+
+            prepared_messages = [dict(m) for m in messages]
+            if (image_payload is not None or explicit_image_urls) and prepared_messages:
+                last = prepared_messages[-1]
+                existing_content = last.get("content")
+                if isinstance(existing_content, list):
+                    content_blocks = list(existing_content)
                 else:
-                    rendered = str(content)
-                text_parts.append(
-                    f"{role}: {rendered}" if len(messages) > 1 else rendered
+                    content_blocks = [
+                        {"type": "text", "text": str(existing_content or "")}
+                    ]
+                if image_payload is not None:
+                    content_blocks.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": (
+                                    f"data:{image_payload['image_media_type']};base64,"
+                                    f"{image_payload['image_base64']}"
+                                )
+                            },
+                        }
+                    )
+                for img_url in explicit_image_urls:
+                    content_blocks.append(
+                        {"type": "image_url", "image_url": {"url": img_url}}
+                    )
+                last["content"] = content_blocks
+
+            litellm = _import_litellm()
+            call_kwargs: dict[str, Any] = {
+                "model": self.litellm_model,
+                "messages": prepared_messages,
+                "api_key": self.api_key,
+                "max_tokens": kwargs.get("max_tokens", DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS),
+                "timeout": kwargs.get("timeout", DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS),
+                "num_retries": 0,
+            }
+            if self.api_base:
+                call_kwargs["api_base"] = self.api_base
+            if self.extra_headers:
+                call_kwargs["extra_headers"] = dict(self.extra_headers)
+            if (
+                "temperature" in kwargs
+                and kwargs["temperature"] is not None
+                and not self._omit_temperature
+            ):
+                call_kwargs["temperature"] = kwargs["temperature"]
+                # Allow LiteLLM to drop unsupported params (e.g. temperature=0.0 on
+                # reasoning / claude-*-5-* models that only accept default temperature).
+                call_kwargs["drop_params"] = True
+            if "response_format" in kwargs and kwargs["response_format"] is not None:
+                call_kwargs["response_format"] = kwargs["response_format"]
+
+            async def do_completion():
+                try:
+                    response = await litellm.acompletion(**call_kwargs)
+                except Exception as exc:
+                    err_name = type(exc).__name__
+                    err_text = str(exc).lower()
+                    if "temperature" in call_kwargs and (
+                        "unsupportedparam" in err_name.lower()
+                        or "temperature" in err_text
+                    ):
+                        self._omit_temperature = True
+                        retry_kwargs = dict(call_kwargs)
+                        retry_kwargs.pop("temperature", None)
+                        response = await litellm.acompletion(**retry_kwargs)
+                    else:
+                        raise
+                return _extract_completion_content(
+                    response, provider_name=self._error_provider_name
                 )
-            flattened = "\n\n".join(text_parts)
-            req_kwargs = dict(kwargs)
-            if web_search:
-                req_kwargs["web_search"] = True
-            if image_payload is not None:
-                req_kwargs.update(image_payload)
-            if collected_image_urls:
-                req_kwargs["image_urls"] = collected_image_urls
-            raw_response = await self._request_responses_text(flattened, **req_kwargs)
-            text = _extract_responses_text(raw_response)
-            if not text:
-                raise LLMResponseShapeError(
-                    provider_name="custom",
-                    detail="missing final message text",
-                    raw_response=raw_response,
-                )
+
+            text = await _call_with_retry(
+                self._error_provider_name,
+                do_completion,
+                retry_delays=self._retry_delays(),
+            )
+            self._record_auth_success()
             return text
-
-        prepared_messages = [dict(m) for m in messages]
-        if (image_payload is not None or explicit_image_urls) and prepared_messages:
-            last = prepared_messages[-1]
-            existing_content = last.get("content")
-            if isinstance(existing_content, list):
-                content_blocks = list(existing_content)
-            else:
-                content_blocks = [
-                    {"type": "text", "text": str(existing_content or "")}
-                ]
-            if image_payload is not None:
-                content_blocks.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": (
-                                f"data:{image_payload['image_media_type']};base64,"
-                                f"{image_payload['image_base64']}"
-                            )
-                        },
-                    }
-                )
-            for img_url in explicit_image_urls:
-                content_blocks.append(
-                    {"type": "image_url", "image_url": {"url": img_url}}
-                )
-            last["content"] = content_blocks
-
-        litellm = _import_litellm()
-        call_kwargs: dict[str, Any] = {
-            "model": self.litellm_model,
-            "messages": prepared_messages,
-            "api_key": self.api_key,
-            "max_tokens": kwargs.get("max_tokens", DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS),
-            "timeout": kwargs.get("timeout", DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS),
-            "num_retries": 0,
-        }
-        if self.api_base:
-            call_kwargs["api_base"] = self.api_base
-        if self.extra_headers:
-            call_kwargs["extra_headers"] = dict(self.extra_headers)
-        if (
-            "temperature" in kwargs
-            and kwargs["temperature"] is not None
-            and not self._omit_temperature
-        ):
-            call_kwargs["temperature"] = kwargs["temperature"]
-            # Allow LiteLLM to drop unsupported params (e.g. temperature=0.0 on
-            # reasoning / claude-*-5-* models that only accept default temperature).
-            call_kwargs["drop_params"] = True
-        if "response_format" in kwargs and kwargs["response_format"] is not None:
-            call_kwargs["response_format"] = kwargs["response_format"]
-
-        async def do_completion():
-            try:
-                return await litellm.acompletion(**call_kwargs)
-            except Exception as exc:
-                err_name = type(exc).__name__
-                err_text = str(exc).lower()
-                if "temperature" in call_kwargs and (
-                    "unsupportedparam" in err_name.lower()
-                    or "temperature" in err_text
-                ):
-                    self._omit_temperature = True
-                    retry_kwargs = dict(call_kwargs)
-                    retry_kwargs.pop("temperature", None)
-                    return await litellm.acompletion(**retry_kwargs)
-                raise
-
-        response = await _call_with_retry(
-            self._error_provider_name,
-            do_completion,
-            retry_delays=self._retry_delays(),
-        )
-        return _extract_completion_content(
-            response, provider_name=self._error_provider_name
-        )
+        except LLMUpstreamError as exc:
+            if _is_auth_upstream_exception(exc):
+                raise self._record_auth_failure(exc)
+            raise
 
     async def generate(self, prompt: str, **kwargs) -> str:
         return await self.complete_messages(
@@ -1169,7 +1517,14 @@ class GatewayLLMClient(LLMClient):
         if not self.supports_web_search():
             raise LLMCapabilityError("This provider does not support web search")
 
-        raw_response = await self._request_responses_text(prompt, web_search=True)
+        self._check_auth_circuit()
+        try:
+            raw_response = await self._request_responses_text(prompt, web_search=True)
+        except LLMUpstreamError as exc:
+            if _is_auth_upstream_exception(exc):
+                raise self._record_auth_failure(exc)
+            raise
+        self._record_auth_success()
         try:
             payload = json.loads(raw_response)
         except json.JSONDecodeError as exc:
@@ -1640,7 +1995,9 @@ async def run_structured_output[T: BaseModel](
                 chat_messages,
                 **complete_kwargs,
             )
-            cleaned = _strip_markdown_code_fence(raw_text)
+            cleaned = _normalize_structured_json_text(
+                raw_text, output_type=output_type
+            )
             last_raw_text[:] = [cleaned]
             return ModelResponse(parts=[TextPart(cleaned)])
 
@@ -1707,6 +2064,17 @@ async def run_structured_output[T: BaseModel](
         if accepts_image_urls:
             call_kwargs["image_urls"] = normalized_image_urls
     raw_payload = await generate_json(prompt, **call_kwargs)
+    if isinstance(raw_payload, str):
+        raw_payload = _extract_json_payload(
+            raw_payload,
+            provider_name=getattr(resolved_client, "_error_provider_name", "gateway"),
+            raw_response=raw_payload,
+            output_type=output_type,
+        )
+    else:
+        unwrapped = _unwrap_json_object(raw_payload, output_type=output_type)
+        if unwrapped is not None:
+            raw_payload = unwrapped
     validated = output_type.model_validate(raw_payload)
     if validator is not None:
         updated = validator(validated)
@@ -1716,6 +2084,7 @@ async def run_structured_output[T: BaseModel](
 
 
 __all__ = [
+    "AUTH_CIRCUIT_BREAKER_THRESHOLD",
     "CUSTOM_RETRY_DELAYS_SECONDS",
     "DEFAULT_ANTHROPIC_HEADERS",
     "DEFAULT_ANTHROPIC_MODEL",
@@ -1723,6 +2092,7 @@ __all__ = [
     "DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS",
     "DEFAULT_GEMINI_MODEL",
     "DEFAULT_ZHIPU_MODEL",
+    "RATE_LIMIT_RETRY_DELAYS_SECONDS",
     "RETRY_DELAYS_SECONDS",
     "WEB_SEARCH_CUSTOM_RESPONSE_TIMEOUT_SECONDS",
     "ZHIPU_OPENAI_BASE_URL",

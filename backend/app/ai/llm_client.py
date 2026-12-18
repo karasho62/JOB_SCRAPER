@@ -14,8 +14,10 @@ from types import SimpleNamespace
 from typing import Any
 
 from app.ai.gateway import (
+    AUTH_CIRCUIT_BREAKER_THRESHOLD,
     CUSTOM_RETRY_DELAYS_SECONDS,
     DEFAULT_ANTHROPIC_HEADERS,
+    RATE_LIMIT_RETRY_DELAYS_SECONDS,
     RETRY_DELAYS_SECONDS,
     AnthropicClient,
     GatewayLLMClient,
@@ -375,9 +377,11 @@ def reset_client(scope: str | None = None) -> None:
 
 
 __all__ = [
+    "AUTH_CIRCUIT_BREAKER_THRESHOLD",
     "CUSTOM_RETRY_DELAYS_SECONDS",
     "DEFAULT_ANTHROPIC_HEADERS",
     "PROVIDER_REGISTRY",
+    "RATE_LIMIT_RETRY_DELAYS_SECONDS",
     "RETRY_DELAYS_SECONDS",
     "AnthropicClient",
     "GatewayLLMClient",

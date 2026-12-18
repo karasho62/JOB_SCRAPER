@@ -126,6 +126,9 @@ class AIEnrichmentService:
             await run_sync_step(db.rollback)
             raise
         except Exception as exc:
+            if getattr(exc, "abort_run", False):
+                await run_sync_step(db.rollback)
+                raise
             # Never re-serialize the response envelope. Fields outside output
             # may include echoed prompts, job text, request headers or credentials.
             # Local contract errors contain field names and indexes only.

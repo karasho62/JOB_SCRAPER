@@ -398,13 +398,83 @@ class JobInsightExtractor:
             logger.error("Unified insight extraction failed for '%s': %s", title, exc)
             raise
 
+        normalized = self._normalize_raw_insight_payload(result)
         self.validate_result(
-            result,
+            normalized,
             skill_taxonomy_candidates=skill_candidates,
             related_jobs_candidates=related_candidates,
         )
-        validated = JobInsightOutput.model_validate(result)
+        validated = JobInsightOutput.model_validate(normalized)
         return validated.to_insight_dict()
+
+    @staticmethod
+    def _normalize_raw_insight_payload(result: Any) -> Any:
+        if isinstance(result, list) and len(result) == 1 and isinstance(result[0], dict):
+            result = result[0]
+        if not isinstance(result, dict):
+            return result
+        normalized = dict(result)
+        if "experience" in normalized:
+            exp = normalized["experience"]
+            if exp is None:
+                normalized["experience"] = {
+                    "experience_level": "not_specified",
+                    "experience_min_years": None,
+                    "experience_max_years": None,
+                    "summary": None,
+                    "evidence": [],
+                }
+            elif isinstance(exp, str):
+                cleaned = exp.strip()
+                if not cleaned or cleaned.lower() in {
+                    "none",
+                    "null",
+                    "n/a",
+                    "not_specified",
+                    "not specified",
+                }:
+                    normalized["experience"] = {
+                        "experience_level": "not_specified",
+                        "experience_min_years": None,
+                        "experience_max_years": None,
+                        "summary": None,
+                        "evidence": [],
+                    }
+                else:
+                    try:
+                        parsed_exp = json.loads(cleaned)
+                    except json.JSONDecodeError:
+                        normalized["experience"] = {
+                            "experience_level": "not_specified",
+                            "experience_min_years": None,
+                            "experience_max_years": None,
+                            "summary": cleaned,
+                            "evidence": [cleaned],
+                        }
+                    else:
+                        if parsed_exp is None:
+                            normalized["experience"] = {
+                                "experience_level": "not_specified",
+                                "experience_min_years": None,
+                                "experience_max_years": None,
+                                "summary": None,
+                                "evidence": [],
+                            }
+                        elif isinstance(parsed_exp, dict):
+                            normalized["experience"] = parsed_exp
+            if isinstance(normalized.get("experience"), dict):
+                exp_dict = dict(normalized["experience"])
+                ev = exp_dict.get("evidence")
+                if isinstance(ev, list) and all(
+                    item is None or isinstance(item, str) for item in ev
+                ):
+                    exp_dict["evidence"] = [
+                        item.strip()
+                        for item in ev
+                        if isinstance(item, str) and item.strip()
+                    ][:3]
+                normalized["experience"] = exp_dict
+        return normalized
 
     @staticmethod
     def _repair_output_skills(
@@ -611,11 +681,10 @@ class JobInsightExtractor:
         evidence = experience["evidence"]
         if (
             not isinstance(evidence, list)
-            or len(evidence) > 3
             or any(not isinstance(item, str) for item in evidence)
         ):
             raise JobInsightValidationError(
-                "experience.evidence must be a list of at most three strings"
+                "experience.evidence must be a list of strings"
             )
 
         allowed_skill_codes = {
