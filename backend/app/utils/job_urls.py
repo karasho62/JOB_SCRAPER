@@ -22,6 +22,17 @@ def build_job_url(source_site: str | None, job_id: str | None) -> str | None:
     )
 
 
+def _clean_http_url(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+        return None
+    if candidate.startswith(("http://", "https://")):
+        return candidate
+    return None
+
+
 def resolve_original_job_url(
     *,
     job_id: str | None,
@@ -39,25 +50,24 @@ def resolve_original_job_url(
             raw_data = None
     if source == "social_post":
         if isinstance(raw_data, dict):
-            post_url = raw_data.get("post_url")
-            if isinstance(post_url, str) and post_url.startswith(
-                ("http://", "https://")
-            ):
-                return post_url
+            return _clean_http_url(raw_data.get("post_url"))
         return None
-    if not job_id:
+    cleaned_job_id = job_id.strip() if isinstance(job_id, str) else ""
+    if not cleaned_job_id:
         return None
     if isinstance(raw_data, dict):
         for key in ("canonical_job_url", "job_url", "url"):
-            value = raw_data.get(key)
-            if isinstance(value, str) and value.startswith(("http://", "https://")):
-                return value
+            cleaned_url = _clean_http_url(raw_data.get(key))
+            if cleaned_url is not None:
+                return cleaned_url
     prefix = f"{source}:"
     identity = (
-        job_id[len(prefix) :]
-        if source != "jobsdb" and job_id.lower().startswith(prefix)
-        else job_id
+        cleaned_job_id[len(prefix) :].strip()
+        if cleaned_job_id.lower().startswith(prefix)
+        else cleaned_job_id
     )
+    if not identity:
+        return None
     base_url = _SOURCE_JOB_BASE_URLS.get(source)
     if base_url is None:
         return None
