@@ -12,6 +12,7 @@ from app.job_intelligence.source_attributes import (
     SourceClassificationContext,
 )
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL
+from app.sources.connectors.base import _clean_salary_amount_text, format_json_ld_salary
 from app.utils.time import utc_now
 
 
@@ -319,20 +320,17 @@ def _join_names(items: Any) -> str | None:
     return ", ".join(names) if names else None
 
 
+def _clean_ctgoodjobs_salary_scalar(raw: Any) -> str | None:
+    text, _ = _clean_salary_amount_text(raw)
+    return text
+
+
 def _salary_value(salary_obj: Any) -> str | None:
     if not isinstance(salary_obj, dict):
         return None
     value = salary_obj.get("salaryValue")
-    raw: Any
-    if isinstance(value, dict):
-        raw = value.get("value")
-    else:
-        raw = value
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
-    if isinstance(raw, (int, float)):
-        return str(raw)
-    return None
+    raw = value.get("value") if isinstance(value, dict) else value
+    return _clean_ctgoodjobs_salary_scalar(raw)
 
 
 def _first_salary_value(items: Any) -> str | None:
@@ -349,18 +347,13 @@ def _job_posting_salary_value(job_posting: dict[str, Any] | None) -> str | None:
     if not isinstance(job_posting, dict):
         return None
     base_salary = job_posting.get("baseSalary")
-    if not isinstance(base_salary, dict):
-        return None
-    value = base_salary.get("value")
-    if isinstance(value, dict):
-        raw = value.get("value")
-    else:
-        raw = value
-    if isinstance(raw, str) and raw.strip():
-        return raw.strip()
-    if isinstance(raw, (int, float)):
-        return str(raw)
-    return None
+    if isinstance(base_salary, dict):
+        value = base_salary.get("value")
+        raw = value.get("value") if isinstance(value, dict) else value
+        scalar = _clean_ctgoodjobs_salary_scalar(raw)
+        if scalar is not None:
+            return scalar
+    return format_json_ld_salary(base_salary)
 
 
 def _job_posting_employment_type(job_posting: dict[str, Any] | None) -> str | None:
@@ -595,16 +588,27 @@ def parse_detail_page(
         if isinstance(job_content.get("companyUrl"), str)
         else None
     )
+    raw_start_post = job_content.get("startPostDate")
     posted_date = (
-        job_content.get("startPostDate")
-        if isinstance(job_content.get("startPostDate"), str)
+        raw_start_post.strip() or None
+        if isinstance(raw_start_post, str)
         else None
     )
+    if posted_date is None and isinstance(job_posting, dict):
+        raw_date_posted = job_posting.get("datePosted")
+        if isinstance(raw_date_posted, str) and raw_date_posted.strip():
+            posted_date = raw_date_posted.strip()
+
+    raw_end_post = job_content.get("endPostDate")
     expiry_date = (
-        job_content.get("endPostDate")
-        if isinstance(job_content.get("endPostDate"), str)
+        raw_end_post.strip() or None
+        if isinstance(raw_end_post, str)
         else None
     )
+    if expiry_date is None and isinstance(job_posting, dict):
+        raw_valid_through = job_posting.get("validThrough")
+        if isinstance(raw_valid_through, str) and raw_valid_through.strip():
+            expiry_date = raw_valid_through.strip()
     employment_type = (
         _join_names(job_content.get("workTypes"))
         or _join_names(basic_info.get("empTypes"))

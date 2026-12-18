@@ -37,11 +37,26 @@ HK_JOBSPY_VERTICALS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+def _positive_jobspy_amount(raw: Any) -> tuple[str | None, float | None]:
+    formatted = jobspy_amount(raw)
+    if formatted is None:
+        return None, None
+    try:
+        numeric = float(formatted.replace(",", ""))
+    except ValueError:
+        return None, None
+    if numeric <= 0:
+        return None, None
+    return formatted, numeric
+
+
 def _format_jobspy_salary(row: Mapping[str, Any]) -> str | None:
-    min_val = jobspy_amount(row.get("min_amount"))
-    max_val = jobspy_amount(row.get("max_amount"))
+    min_val, min_num = _positive_jobspy_amount(row.get("min_amount"))
+    max_val, max_num = _positive_jobspy_amount(row.get("max_amount"))
     currency = jobspy_text(row.get("currency")) or ""
     interval = jobspy_text(row.get("interval")) or ""
+    if min_num is not None and max_num is not None and min_num > max_num:
+        return None
     if min_val is None and max_val is None:
         return None
     interval_map = {

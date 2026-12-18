@@ -10,6 +10,7 @@ import html as html_lib
 from html.parser import HTMLParser
 import ipaddress
 import json
+import math
 import re
 from typing import Any, TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
@@ -528,27 +529,71 @@ def extract_json_ld_job_postings(
     return [job for job, _ in iter_json_ld_job_postings(raw_html, strict=strict)]
 
 
+_NUMERIC_SALARY_TOKEN_RE = re.compile(
+    r"^(?:[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?|[+-]?inf|nan)$",
+    re.IGNORECASE,
+)
+
+
+def _clean_salary_amount_text(raw: Any) -> tuple[str | None, float | None]:
+    """Return `(formatted_text, numeric_value)` while rejecting bool/non-finite/non-positive numbers."""
+    if raw is None or isinstance(raw, bool):
+        return None, None
+    if isinstance(raw, (int, float)):
+        num = float(raw)
+        if not math.isfinite(num) or num <= 0:
+            return None, None
+        text = str(int(raw)) if isinstance(raw, int) or num.is_integer() else str(raw)
+        return text, num
+    if not isinstance(raw, str):
+        return None, None
+    cleaned = clean_text(raw)
+    if not cleaned:
+        return None, None
+    if _NUMERIC_SALARY_TOKEN_RE.fullmatch(cleaned):
+        try:
+            num = float(cleaned.replace(",", ""))
+        except ValueError:
+            return None, None
+        if not math.isfinite(num) or num <= 0:
+            return None, None
+        return cleaned, num
+    return cleaned, None
+
+
 def format_json_ld_salary(base_salary: Any) -> str | None:
+    if base_salary is None or isinstance(base_salary, bool):
+        return None
     if isinstance(base_salary, str):
-        return clean_text(base_salary)
+        text, _ = _clean_salary_amount_text(base_salary)
+        return text
     if not isinstance(base_salary, Mapping):
         return None
-    currency = clean_text(base_salary.get("currency")) or ""
+    raw_currency = base_salary.get("currency")
+    currency = clean_text(raw_currency) if isinstance(raw_currency, str) else ""
+    currency = currency or ""
     value = base_salary.get("value")
     if isinstance(value, Mapping):
-        min_v = value.get("minValue")
-        max_v = value.get("maxValue")
-        single_v = value.get("value")
-        unit = clean_text(value.get("unitText")) or ""
+        min_text, min_num = _clean_salary_amount_text(value.get("minValue"))
+        max_text, max_num = _clean_salary_amount_text(value.get("maxValue"))
+        single_text, _ = _clean_salary_amount_text(value.get("value"))
+        if min_num is not None and max_num is not None and min_num > max_num:
+            return None
+        raw_unit = value.get("unitText")
+        unit = clean_text(raw_unit) if isinstance(raw_unit, str) else ""
         unit_suffix = f" per {unit.lower()}" if unit else ""
-        if min_v is not None and max_v is not None:
-            return clean_text(f"{currency} {min_v} - {max_v}{unit_suffix}")
-        if min_v is not None:
-            return clean_text(f"{currency} {min_v}+{unit_suffix}")
-        if single_v is not None:
-            return clean_text(f"{currency} {single_v}{unit_suffix}")
+        if min_text is not None and max_text is not None:
+            return clean_text(f"{currency} {min_text} - {max_text}{unit_suffix}")
+        if min_text is not None:
+            return clean_text(f"{currency} {min_text}+{unit_suffix}")
+        if max_text is not None:
+            return clean_text(f"{currency} Up to {max_text}{unit_suffix}")
+        if single_text is not None:
+            return clean_text(f"{currency} {single_text}{unit_suffix}")
     elif value is not None:
-        return clean_text(f"{currency} {value}")
+        single_text, _ = _clean_salary_amount_text(value)
+        if single_text is not None:
+            return clean_text(f"{currency} {single_text}")
     return None
 
 
