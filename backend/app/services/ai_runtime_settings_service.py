@@ -279,7 +279,10 @@ class AIRuntimeSettingsService:
         for field_name, value in candidate.items():
             if field_name in SECRET_FIELD_NAMES:
                 updated_secret = (
-                    self._normalize_secret_update(payload.get(field_name))
+                    self._resolve_secret_update(
+                        payload.get(field_name),
+                        existing_plaintext=decrypted_values.get(field_name),
+                    )
                     if field_name in payload
                     else None
                 )
@@ -770,8 +773,9 @@ class AIRuntimeSettingsService:
             if effective_field_name not in payload:
                 continue
             if persisted_field_name in SECRET_FIELD_NAMES:
-                normalized_secret = self._normalize_secret_update(
-                    payload.get(effective_field_name)
+                normalized_secret = self._resolve_secret_update(
+                    payload.get(effective_field_name),
+                    existing_plaintext=candidate.get(persisted_field_name),
                 )
                 if normalized_secret is not None:
                     candidate[persisted_field_name] = normalized_secret
@@ -797,7 +801,10 @@ class AIRuntimeSettingsService:
 
             value = payload[field_name]
             if field_name in SECRET_FIELD_NAMES:
-                normalized_secret = self._normalize_secret_update(value)
+                normalized_secret = self._resolve_secret_update(
+                    value,
+                    existing_plaintext=candidate.get(field_name),
+                )
                 if normalized_secret is not None:
                     candidate[field_name] = normalized_secret
                 continue
@@ -1097,6 +1104,34 @@ class AIRuntimeSettingsService:
             return str(value)
         stripped = value.strip()
         return stripped or None
+
+    @classmethod
+    def _is_masked_or_placeholder_secret(
+        cls, candidate: str, existing_plaintext: Optional[str] = None
+    ) -> bool:
+        if SecretCipher.is_encrypted(candidate):
+            return True
+        if len(candidate) >= 4 and all(ch in {"*", "•"} for ch in candidate):
+            return True
+        if existing_plaintext:
+            preview = cls._mask_secret(existing_plaintext)
+            if preview and candidate in {preview, preview.replace("...", "••••")}:
+                return True
+        return False
+
+    @classmethod
+    def _resolve_secret_update(
+        cls,
+        value: Any,
+        *,
+        existing_plaintext: Optional[str] = None,
+    ) -> Optional[str]:
+        normalized = cls._normalize_secret_update(value)
+        if normalized is None:
+            return None
+        if cls._is_masked_or_placeholder_secret(normalized, existing_plaintext):
+            return None
+        return normalized
 
     @staticmethod
     def _normalize_secret_value(value: Any) -> Optional[str]:
