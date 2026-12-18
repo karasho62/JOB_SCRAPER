@@ -14,6 +14,7 @@ import importlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -100,6 +101,8 @@ TRANSIENT_EXCEPTION_CLASS_NAMES = {
     "ServiceUnavailableError",
     "Timeout",
     "TimeoutError",
+    "TimeoutException",
+    "TransportError",
     "WriteError",
     "WriteTimeout",
 }
@@ -279,6 +282,10 @@ def _is_transient_upstream_exception(exc: Exception) -> bool:
 
 
 def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    explicit = getattr(exc, "retry_after_seconds", None)
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool):
+        if math.isfinite(float(explicit)) and float(explicit) > 0:
+            return max(0.5, min(30.0, float(explicit)))
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
     if headers is None:
@@ -290,9 +297,30 @@ def _extract_retry_after_seconds(exc: Exception) -> float | None:
         parsed = float(str(raw_value).strip())
     except (TypeError, ValueError):
         return None
-    if parsed <= 0:
+    if not math.isfinite(parsed) or parsed <= 0:
         return None
     return max(0.5, min(30.0, parsed))
+
+
+def _resolve_positive_timeout(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("timeout must be a positive finite number")
+    resolved = float(value)
+    if not math.isfinite(resolved) or resolved <= 0:
+        raise ValueError("timeout must be a positive finite number")
+    return resolved
+
+
+def _resolve_positive_token_budget(value: Any, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("max_tokens must be a positive integer")
+    if value <= 0:
+        raise ValueError("max_tokens must be a positive integer")
+    return value
 
 
 def _raise_upstream_error(provider_name: str, exc: Exception) -> None:
@@ -342,13 +370,14 @@ async def _call_with_retry(
             )
             if not exc.retryable or attempt >= max_attempts:
                 raise
-            delay = (
-                RATE_LIMIT_RETRY_DELAYS_SECONDS[
+            if status_code == 429:
+                rate_delay = RATE_LIMIT_RETRY_DELAYS_SECONDS[
                     min(attempt - 1, len(RATE_LIMIT_RETRY_DELAYS_SECONDS) - 1)
                 ]
-                if status_code == 429
-                else retry_delays[min(attempt - 1, len(retry_delays) - 1)]
-            )
+                retry_after = _extract_retry_after_seconds(exc)
+                delay = max(rate_delay, retry_after) if retry_after is not None else rate_delay
+            else:
+                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
             logger.warning(
                 "Retryable %s upstream shape/error on attempt %s/%s "
                 "error_type=%s status=%s; retrying in %.1fs",
@@ -922,6 +951,17 @@ def _extract_responses_text_from_json(payload: str) -> str | None:
             content = message.get("content")
             if isinstance(content, str) and content.strip():
                 return content.strip()
+            if isinstance(content, list):
+                text_parts: list[str] = []
+                for part in content:
+                    if isinstance(part, str) and part.strip():
+                        text_parts.append(part.strip())
+                    elif isinstance(part, dict):
+                        part_text = str(part.get("text") or "").strip()
+                        if part_text:
+                            text_parts.append(part_text)
+                if text_parts:
+                    return "\n".join(text_parts)
 
     response = data.get("response") if isinstance(data.get("response"), dict) else {}
     output = response.get("output") or data.get("output") or []
@@ -941,6 +981,39 @@ def _extract_responses_text_from_json(payload: str) -> str | None:
         ]
         if message_parts:
             last_message_text = " ".join(part for part in message_parts if part).strip()
+
+    if last_message_text is None:
+        raw_error = response.get("error") or data.get("error")
+        if raw_error is not None and raw_error != "" and raw_error != {}:
+            err_code = (
+                str(raw_error.get("code") or raw_error.get("type") or "").strip().lower()
+                if isinstance(raw_error, dict)
+                else ""
+            )
+            err_status = _coerce_int(
+                raw_error.get("status") or raw_error.get("status_code")
+                if isinstance(raw_error, dict)
+                else None
+            )
+            is_auth = err_status in AUTH_ERROR_STATUS_CODES or err_code in {
+                "invalid_api_key",
+                "authentication_error",
+                "permission_denied",
+                "unauthorized",
+                "forbidden",
+            }
+            is_retryable = (not is_auth) and (
+                err_status in TRANSIENT_STATUS_CODES
+                or err_code in {"rate_limit_error", "rate_limit_exceeded", "server_error", "overloaded", "timeout"}
+            )
+            detail_code = f" ({err_code})" if err_code else ""
+            raise LLMUpstreamError(
+                f"custom responses payload contained error{detail_code}",
+                provider_name="custom",
+                retryable=is_retryable,
+                status_code=err_status,
+                abort_run=is_auth,
+            )
 
     return last_message_text
 
@@ -1107,6 +1180,7 @@ class GatewayLLMClient(LLMClient):
         self._auth_circuit_opened_at: float | None = None
         self._auth_circuit_last_status_code: int | None = None
         self._auth_circuit_last_error_type: str | None = None
+        self._auth_circuit_probe_in_flight = False
 
     def reset_circuit_breaker(self) -> None:
         """Reset consecutive auth failure tracking and close the circuit."""
@@ -1115,11 +1189,29 @@ class GatewayLLMClient(LLMClient):
             self._auth_circuit_opened_at = None
             self._auth_circuit_last_status_code = None
             self._auth_circuit_last_error_type = None
+            self._auth_circuit_probe_in_flight = False
 
-    def _check_auth_circuit(self) -> None:
+    def _check_auth_circuit(self) -> bool:
         with self._circuit_lock:
+            if self._auth_circuit_probe_in_flight:
+                status_info = (
+                    f"status={self._auth_circuit_last_status_code}"
+                    if self._auth_circuit_last_status_code is not None
+                    else "status=auth_error"
+                )
+                error_type = self._auth_circuit_last_error_type or "AuthError"
+                raise LLMUpstreamError(
+                    (
+                        f"{self._error_provider_name} auth circuit breaker half-open probe "
+                        f"already in flight ({status_info}, error_type={error_type})"
+                    ),
+                    provider_name=self._error_provider_name,
+                    retryable=False,
+                    status_code=self._auth_circuit_last_status_code,
+                    abort_run=True,
+                )
             if self._auth_circuit_opened_at is None:
-                return
+                return False
             elapsed = time.monotonic() - self._auth_circuit_opened_at
             if elapsed < self._auth_circuit_cooldown_seconds:
                 status_info = (
@@ -1139,22 +1231,34 @@ class GatewayLLMClient(LLMClient):
                     status_code=self._auth_circuit_last_status_code,
                     abort_run=True,
                 )
-            # Half-open after cooldown: allow one probe attempt.
+            # Half-open after cooldown: serialize a single probe attempt.
             self._auth_circuit_opened_at = None
+            self._auth_circuit_probe_in_flight = True
             self._consecutive_auth_failures = max(0, self._auth_circuit_threshold - 1)
+            return True
+
+    def _release_auth_probe(self) -> None:
+        with self._circuit_lock:
+            self._auth_circuit_probe_in_flight = False
 
     def _record_auth_success(self) -> None:
         with self._circuit_lock:
-            if self._consecutive_auth_failures or self._auth_circuit_opened_at is not None:
+            if (
+                self._consecutive_auth_failures
+                or self._auth_circuit_opened_at is not None
+                or self._auth_circuit_probe_in_flight
+            ):
                 self._consecutive_auth_failures = 0
                 self._auth_circuit_opened_at = None
                 self._auth_circuit_last_status_code = None
                 self._auth_circuit_last_error_type = None
+                self._auth_circuit_probe_in_flight = False
 
     def _record_auth_failure(self, exc: LLMUpstreamError) -> LLMUpstreamError:
         cause = exc.__cause__
         error_type = type(cause).__name__ if cause is not None else type(exc).__name__
         with self._circuit_lock:
+            self._auth_circuit_probe_in_flight = False
             self._consecutive_auth_failures += 1
             self._auth_circuit_last_status_code = exc.status_code
             self._auth_circuit_last_error_type = error_type
@@ -1284,24 +1388,33 @@ class GatewayLLMClient(LLMClient):
             for img_url in extra_image_urls:
                 content_blocks.append({"type": "input_image", "image_url": img_url})
             input_payload = [{"role": "user", "content": content_blocks}]
+        raw_max_output = kwargs.get("max_output_tokens")
+        if raw_max_output is None:
+            raw_max_output = kwargs.get("max_tokens")
+        max_output_tokens = _resolve_positive_token_budget(
+            raw_max_output,
+            DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS,
+        )
+        default_timeout = (
+            WEB_SEARCH_CUSTOM_RESPONSE_TIMEOUT_SECONDS
+            if web_search
+            else DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS
+        )
+        timeout_seconds = _resolve_positive_timeout(
+            kwargs.get("timeout"),
+            default_timeout,
+        )
         payload: dict[str, Any] = {
             "model": self.model,
             "input": input_payload,
             "stream": False,
-            "max_output_tokens": kwargs.get(
-                "max_output_tokens", DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS
-            ),
+            "max_output_tokens": max_output_tokens,
         }
         if web_search:
             payload["tools"] = [{"type": "web_search"}]
             payload["reasoning"] = {"effort": "low"}
 
         async def do_request():
-            timeout_seconds = (
-                WEB_SEARCH_CUSTOM_RESPONSE_TIMEOUT_SECONDS
-                if web_search
-                else DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS
-            )
             started_at = time.perf_counter()
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
                 response = await client.post(
@@ -1354,7 +1467,7 @@ class GatewayLLMClient(LLMClient):
                 f"{self._error_provider_name} client does not support image-assisted requests"
             )
 
-        self._check_auth_circuit()
+        probe_acquired = self._check_auth_circuit()
 
         try:
             if self.api_format == "openai_responses" or web_search:
@@ -1445,8 +1558,14 @@ class GatewayLLMClient(LLMClient):
                 "model": self.litellm_model,
                 "messages": prepared_messages,
                 "api_key": self.api_key,
-                "max_tokens": kwargs.get("max_tokens", DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS),
-                "timeout": kwargs.get("timeout", DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS),
+                "max_tokens": _resolve_positive_token_budget(
+                    kwargs.get("max_tokens"),
+                    DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS,
+                ),
+                "timeout": _resolve_positive_timeout(
+                    kwargs.get("timeout"),
+                    DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS,
+                ),
                 "num_retries": 0,
             }
             if self.api_base:
@@ -1476,9 +1595,8 @@ class GatewayLLMClient(LLMClient):
                         or "temperature" in err_text
                     ):
                         self._omit_temperature = True
-                        retry_kwargs = dict(call_kwargs)
-                        retry_kwargs.pop("temperature", None)
-                        response = await litellm.acompletion(**retry_kwargs)
+                        call_kwargs.pop("temperature", None)
+                        response = await litellm.acompletion(**call_kwargs)
                     else:
                         raise
                 return _extract_completion_content(
@@ -1496,6 +1614,9 @@ class GatewayLLMClient(LLMClient):
             if _is_auth_upstream_exception(exc):
                 raise self._record_auth_failure(exc)
             raise
+        finally:
+            if probe_acquired:
+                self._release_auth_probe()
 
     async def generate(self, prompt: str, **kwargs) -> str:
         return await self.complete_messages(
@@ -1517,13 +1638,16 @@ class GatewayLLMClient(LLMClient):
         if not self.supports_web_search():
             raise LLMCapabilityError("This provider does not support web search")
 
-        self._check_auth_circuit()
+        probe_acquired = self._check_auth_circuit()
         try:
             raw_response = await self._request_responses_text(prompt, web_search=True)
         except LLMUpstreamError as exc:
             if _is_auth_upstream_exception(exc):
                 raise self._record_auth_failure(exc)
             raise
+        finally:
+            if probe_acquired:
+                self._release_auth_probe()
         self._record_auth_success()
         try:
             payload = json.loads(raw_response)
