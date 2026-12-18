@@ -84,6 +84,55 @@ def _normalize_proxy_url(value: str | None) -> str:
     return normalized
 
 
+def _looks_like_host_port_head(head: str) -> bool:
+    if not head or " " in head:
+        return False
+    if head.startswith("["):
+        return "]" in head
+    if ":" not in head:
+        return "." in head or head.lower() == "localhost"
+    host_part, port_part = head.split(":", 1)
+    if not (port_part.isdigit() and 1 <= int(port_part) <= 65535):
+        return False
+    return "." in host_part or host_part.lower() == "localhost"
+
+
+def _find_userinfo_separator(remainder: str) -> int:
+    if "@" not in remainder:
+        return -1
+
+    slash_idx = remainder.find("/")
+    question_idx = remainder.find("?")
+    hash_idx = remainder.find("#")
+    delimiters = [idx for idx in (slash_idx, question_idx, hash_idx) if idx != -1]
+    first_delim = min(delimiters) if delimiters else len(remainder)
+
+    at_before_delim = remainder.rfind("@", 0, first_delim)
+    if at_before_delim != -1:
+        return at_before_delim
+
+    # When an unescaped `/`, `?`, or `#` appears inside a password (before `@`),
+    # distinguish that from `@` in query/fragment (`host:8080?email=a@b.com`).
+    head = remainder[:first_delim]
+    if _looks_like_host_port_head(head):
+        return -1
+
+    search_limit = len(remainder)
+    idx = remainder.find("@")
+    while idx != -1 and idx < search_limit:
+        after = remainder[idx + 1 :]
+        next_delims = [
+            pos
+            for pos in (after.find("/"), after.find("?"), after.find("#"))
+            if pos != -1
+        ]
+        host_slice = after[: min(next_delims)] if next_delims else after
+        if host_slice and "@" not in host_slice:
+            return idx
+        idx = remainder.find("@", idx + 1)
+    return remainder.rfind("@")
+
+
 def redact_proxy_url(proxy_url: str | None) -> str:
     """Redact any embedded userinfo credentials, query, and fragment before logging or serializing."""
 
@@ -93,21 +142,18 @@ def redact_proxy_url(proxy_url: str | None) -> str:
     has_scheme = "://" in raw
     candidate = raw if has_scheme else f"http://{raw}"
     scheme, remainder = candidate.split("://", 1)
-    slash_index = remainder.find("/")
-    authority = remainder if slash_index == -1 else remainder[:slash_index]
-    rest = "" if slash_index == -1 else remainder[slash_index:]
-    had_userinfo = "@" in authority
+    userinfo_at = _find_userinfo_separator(remainder)
+    had_userinfo = userinfo_at != -1
     if had_userinfo:
-        host_part = authority.rsplit("@", 1)[-1]
-        redacted_authority = f"***@{host_part}"
+        redacted_remainder = f"***@{remainder[userinfo_at + 1 :]}"
     else:
-        redacted_authority = authority
-    sanitized = f"{scheme}://{redacted_authority}{rest}"
+        redacted_remainder = remainder
+    sanitized = f"{scheme}://{redacted_remainder}"
     try:
         parsed = urlsplit(sanitized)
     except ValueError:
         if had_userinfo:
-            safe_authority = redacted_authority.split("?", 1)[0].split("#", 1)[0]
+            safe_authority = redacted_remainder.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
             return f"{scheme}://{safe_authority}"
         return "***"
 
@@ -393,7 +439,7 @@ class ProxyPoolApiProvider:
         identity = payload.get("identity")
         redacted_identity = (
             redact_proxy_url(identity)
-            if isinstance(identity, str) and "@" in identity
+            if isinstance(identity, str) and ("@" in identity or "://" in identity)
             else identity
         )
         lease = ProxyLease(
