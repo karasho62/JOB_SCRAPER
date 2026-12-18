@@ -175,17 +175,17 @@ export function JobDetailPane({
           role="alert"
           className="flex flex-col gap-3 rounded-md border border-status-danger/40 bg-status-danger/10 p-4"
         >
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-2">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
               <AlertCircle
                 className="mt-0.5 h-4 w-4 shrink-0 text-status-danger"
                 aria-hidden="true"
               />
-              <div>
+              <div className="min-w-0 flex-1">
                 <p className="m-0 text-sm font-semibold text-ink-primary">
                   Could not load job details
                 </p>
-                <p className="mt-1 text-xs text-ink-secondary">
+                <p className="mt-1 break-words text-xs text-ink-secondary">
                   {detailError.message}
                 </p>
               </div>
@@ -193,6 +193,7 @@ export function JobDetailPane({
             <Button
               variant="secondary"
               size="sm"
+              className="shrink-0"
               disabled={detailQuery.isFetching}
               aria-busy={detailQuery.isFetching}
               onClick={() => void detailQuery.refetch()}
@@ -203,7 +204,7 @@ export function JobDetailPane({
           </div>
           {detailError.requestId && (
             <TechnicalDetails>
-              <span className="font-mono">
+              <span className="block break-all font-mono">
                 Diagnostic ID: {detailError.requestId}
               </span>
             </TechnicalDetails>
@@ -268,11 +269,14 @@ export function JobDetailPane({
           role="alert"
           className="flex flex-col gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-3"
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-ink-primary">{detailError.message}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 flex-1 break-words text-xs text-ink-primary">
+              {detailError.message}
+            </span>
             <Button
               variant="secondary"
               size="sm"
+              className="shrink-0"
               disabled={detailQuery.isFetching}
               aria-busy={detailQuery.isFetching}
               onClick={() => void detailQuery.refetch()}
@@ -282,7 +286,7 @@ export function JobDetailPane({
           </div>
           {detailError.requestId && (
             <TechnicalDetails>
-              <span className="font-mono">
+              <span className="block break-all font-mono">
                 Diagnostic ID: {detailError.requestId}
               </span>
             </TechnicalDetails>
@@ -433,10 +437,10 @@ export function JobDetailPane({
                 : 'border-status-success/40 bg-status-success/10 text-status-success',
             )}
           >
-            <span>{visibleFeedback.message}</span>
+            <span className="min-w-0 break-words">{visibleFeedback.message}</span>
             {visibleFeedback.tone === 'error' && visibleFeedback.requestId && (
               <TechnicalDetails>
-                <span className="font-mono">
+                <span className="block break-all font-mono">
                   Diagnostic ID: {visibleFeedback.requestId}
                 </span>
               </TechnicalDetails>
@@ -659,12 +663,15 @@ export function JobDetailPane({
               role="alert"
               className="flex flex-col gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-3 text-xs"
             >
-              <div className="flex items-center justify-between gap-2 text-ink-primary">
-                <span>{similarError.message}</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-ink-primary">
+                <span className="min-w-0 flex-1 break-words">
+                  {similarError.message}
+                </span>
                 <Button
                   type="button"
                   variant="secondary"
                   size="sm"
+                  className="shrink-0"
                   disabled={similarQuery.isFetching}
                   onClick={() => void similarQuery.refetch()}
                 >
@@ -673,7 +680,7 @@ export function JobDetailPane({
               </div>
               {similarError.requestId && (
                 <TechnicalDetails>
-                  <span className="font-mono">
+                  <span className="block break-all font-mono">
                     Diagnostic ID: {similarError.requestId}
                   </span>
                 </TechnicalDetails>
