@@ -13,6 +13,7 @@ import {
   apiFetchJson,
   apiFetchJsonResponse,
 } from '@/api/client';
+import type { paths } from '@/api/generated/schema';
 import { resourceKeys } from '@/api/workspaceQueries';
 export { useProxyPolicyQuery } from '@/api/workspaceQueries';
 import {
@@ -26,6 +27,7 @@ import {
   type AutomationReview,
   type AutomationReviewRequest,
   type AutomationUpdateRequest,
+  type BrowserProfileResetResponse,
   type BrowserReuseStatusResponse,
   type CloseProfileWindowsResponse,
   type CrawlJobEventsResponse,
@@ -88,16 +90,74 @@ export function resolveCollectionPollInterval(
   return activePollIntervalMs;
 }
 
+type OpenApiFetchOptions = RequestInit & {
+  timeoutMs?: number;
+  retryTransient?: boolean;
+};
+
+type SuccessJsonContent<Op> = Op extends {
+  responses: infer Responses;
+}
+  ? {
+      [Code in 200 | 201 | 202]: Code extends keyof Responses
+        ? Responses[Code] extends { content: { 'application/json': infer Body } }
+          ? Body
+          : never
+        : never;
+    }[200 | 201 | 202]
+  : never;
+
+type PathOperationResponse<
+  Path extends keyof paths,
+  Method extends keyof paths[Path],
+> = SuccessJsonContent<paths[Path][Method]>;
+
+async function fetchCollectionJson<
+  Path extends keyof paths,
+  Method extends keyof paths[Path],
+>(
+  _pathKey: Path,
+  _method: Method,
+  url: string,
+  options?: OpenApiFetchOptions,
+): Promise<PathOperationResponse<Path, Method>> {
+  return (await apiFetchJson(url, options)) as PathOperationResponse<
+    Path,
+    Method
+  >;
+}
+
+async function fetchCollectionJsonResponse<
+  Path extends keyof paths,
+  Method extends keyof paths[Path],
+>(
+  _pathKey: Path,
+  _method: Method,
+  url: string,
+  options?: OpenApiFetchOptions,
+): Promise<QueryWithRequestId<PathOperationResponse<Path, Method>>> {
+  const response = (await apiFetchJsonResponse(url, options)) as {
+    data: PathOperationResponse<Path, Method>;
+    requestId?: string | null;
+  };
+  return {
+    data: response.data,
+    requestId: response.requestId ?? null,
+  };
+}
+
 function jsonRequestInit(
   body: unknown,
   method: 'POST' | 'PUT' | 'PATCH' | 'DELETE' = 'POST',
   timeoutMs?: number,
-): RequestInit & { timeoutMs?: number } {
+  extraOptions?: { retryTransient?: boolean },
+): OpenApiFetchOptions {
   return {
     method,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...extraOptions,
   };
 }
 
@@ -116,14 +176,12 @@ export function useTaskControlBoardQuery(sourceSite: string) {
     queryKey: ['collection', 'board', sourceSite],
     queryFn: async ({ signal }) => {
       const params = new URLSearchParams({ source_site: sourceSite });
-      const response = (await apiFetchJsonResponse(
+      return fetchCollectionJsonResponse(
+        '/api/task-control-board',
+        'get',
         apiPath(`/task-control-board?${params.toString()}`),
         { signal },
-      )) as { data: TaskControlBoardProjection; requestId?: string | null };
-      return {
-        data: response.data,
-        requestId: response.requestId ?? null,
-      };
+      );
     },
     placeholderData: keepPreviousData,
     retry: false,
@@ -137,12 +195,13 @@ export function useSourceClassificationsQuery(
   return useQuery<SourceClassificationsResponse>({
     queryKey: ['collection', 'source-classifications', sourceSite],
     enabled,
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(
+    queryFn: ({ signal }) =>
+      fetchCollectionJson(
+        '/api/source-classifications/{source_site}',
+        'get',
         apiPath(`/source-classifications/${encodeURIComponent(sourceSite)}`),
         { signal },
-      )) as SourceClassificationsResponse;
-    },
+      ),
     staleTime: 5 * 60_000,
     retry: false,
   });
@@ -152,36 +211,39 @@ export function useAutomationDetailQuery(automationId: string | null) {
   return useQuery<AutomationProjection>({
     queryKey: ['collection', 'automation', automationId],
     enabled: Boolean(automationId),
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(
-        apiPath(`/automations/${encodeURIComponent(automationId as string)}`),
+    queryFn: ({ signal }) =>
+      fetchCollectionJson(
+        '/api/automations/{automation_id}',
+        'get',
+        apiPath(`/automations/${encodeURIComponent(automationId ?? '')}`),
         { signal },
-      )) as AutomationProjection;
-    },
+      ),
     retry: false,
   });
 }
 
 export function useReviewAutomationMutation() {
   return useMutation<AutomationReview, unknown, AutomationReviewRequest>({
-    mutationFn: async (request) => {
-      return (await apiFetchJson(
+    mutationFn: (request) =>
+      fetchCollectionJson(
+        '/api/automations/reviews',
+        'post',
         apiPath('/automations/reviews'),
         jsonRequestInit(request, 'POST', HEAVY_API_TIMEOUT_MS),
-      )) as AutomationReview;
-    },
+      ),
   });
 }
 
 export function useCreateAutomationMutation() {
   const queryClient = useQueryClient();
   return useMutation<AutomationProjection, unknown, AutomationCreateRequest>({
-    mutationFn: async (request) => {
-      return (await apiFetchJson(
+    mutationFn: (request) =>
+      fetchCollectionJson(
+        '/api/automations',
+        'post',
         apiPath('/automations'),
         jsonRequestInit(request, 'POST'),
-      )) as AutomationProjection;
-    },
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
     },
@@ -195,12 +257,13 @@ export function useUpdateAutomationMutation() {
     unknown,
     { automationId: string; payload: AutomationUpdateRequest }
   >({
-    mutationFn: async ({ automationId, payload }) => {
-      return (await apiFetchJson(
+    mutationFn: ({ automationId, payload }) =>
+      fetchCollectionJson(
+        '/api/automations/{automation_id}',
+        'put',
         apiPath(`/automations/${encodeURIComponent(automationId)}`),
         jsonRequestInit(payload, 'PUT'),
-      )) as AutomationProjection;
-    },
+      ),
     onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
       void queryClient.invalidateQueries({
@@ -223,12 +286,40 @@ export function useAutomationLifecycleMutation() {
     unknown,
     { automationId: string; action: AutomationLifecycleAction; activate?: boolean }
   >({
-    mutationFn: async ({ automationId, action, activate = false }) => {
+    mutationFn: ({ automationId, action, activate = false }) => {
+      const id = encodeURIComponent(automationId);
       const body = action === 'restore' ? { activate } : {};
-      return (await apiFetchJson(
-        apiPath(`/automations/${encodeURIComponent(automationId)}/${action}`),
-        jsonRequestInit(body, 'POST'),
-      )) as AutomationProjection;
+      const init = jsonRequestInit(body, 'POST');
+      if (action === 'pause') {
+        return fetchCollectionJson(
+          '/api/automations/{automation_id}/pause',
+          'post',
+          apiPath(`/automations/${id}/pause`),
+          init,
+        );
+      }
+      if (action === 'resume') {
+        return fetchCollectionJson(
+          '/api/automations/{automation_id}/resume',
+          'post',
+          apiPath(`/automations/${id}/resume`),
+          init,
+        );
+      }
+      if (action === 'archive') {
+        return fetchCollectionJson(
+          '/api/automations/{automation_id}/archive',
+          'post',
+          apiPath(`/automations/${id}/archive`),
+          init,
+        );
+      }
+      return fetchCollectionJson(
+        '/api/automations/{automation_id}/restore',
+        'post',
+        apiPath(`/automations/${id}/restore`),
+        init,
+      );
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
@@ -238,14 +329,15 @@ export function useAutomationLifecycleMutation() {
 
 export function useReviewAutomationDeleteMutation() {
   return useMutation<AutomationDeleteReviewGrant, unknown, string>({
-    mutationFn: async (automationId) => {
-      return (await apiFetchJson(
+    mutationFn: (automationId) =>
+      fetchCollectionJson(
+        '/api/automations/{automation_id}/delete-reviews',
+        'post',
         apiPath(
           `/automations/${encodeURIComponent(automationId)}/delete-reviews`,
         ),
         jsonRequestInit({}, 'POST', HEAVY_API_TIMEOUT_MS),
-      )) as AutomationDeleteReviewGrant;
-    },
+      ),
   });
 }
 
@@ -256,12 +348,13 @@ export function useDeleteAutomationMutation() {
     unknown,
     { automationId: string; reviewToken: string }
   >({
-    mutationFn: async ({ automationId, reviewToken }) => {
-      return (await apiFetchJson(
+    mutationFn: ({ automationId, reviewToken }) =>
+      fetchCollectionJson(
+        '/api/automations/{automation_id}',
+        'delete',
         apiPath(`/automations/${encodeURIComponent(automationId)}`),
         jsonRequestInit({ review_token: reviewToken }, 'DELETE'),
-      )) as AutomationDeleteImpact;
-    },
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['collection', 'board'] });
     },
@@ -275,12 +368,13 @@ export function usePrepareDispatchPlanMutation() {
     OneOffRunRequest | SavedAutomationRunRequest
   >({
     gcTime: 0,
-    mutationFn: async (request) => {
-      return (await apiFetchJson(
+    mutationFn: (request) =>
+      fetchCollectionJson(
+        '/api/dispatch-plans',
+        'post',
         apiPath('/dispatch-plans'),
         jsonRequestInit(request, 'POST', HEAVY_API_TIMEOUT_MS),
-      )) as DispatchPlanPreparation;
-    },
+      ),
   });
 }
 
@@ -304,12 +398,14 @@ export function useDispatchPlanMutation() {
   >({
     gcTime: 0,
     retry: false,
-    mutationFn: async ({
+    mutationFn: ({
       planId,
       expectedPlanFingerprint,
       confirmationToken = null,
-    }) => {
-      return (await apiFetchJson(
+    }) =>
+      fetchCollectionJson(
+        '/api/dispatch-plans/{plan_id}/dispatch',
+        'post',
         apiPath(`/dispatch-plans/${encodeURIComponent(planId)}/dispatch`),
         jsonRequestInit(
           {
@@ -319,8 +415,7 @@ export function useDispatchPlanMutation() {
           'POST',
           HEAVY_API_TIMEOUT_MS,
         ),
-      )) as DispatchPlanDispatchResponse;
-    },
+      ),
     onSettled: () => {
       invalidateCrawlState(queryClient);
     },
@@ -331,12 +426,13 @@ export function useMultiSourceBacklogSummaryQuery(enabled = true) {
   return useQuery<MultiSourceBacklogSummaryResponseV1>({
     queryKey: ['collection', 'multi-source-backlog-summary'],
     enabled,
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(
+    queryFn: ({ signal }) =>
+      fetchCollectionJson(
+        '/api/dispatch-plans/multi-source/backlog-summary',
+        'get',
         apiPath('/dispatch-plans/multi-source/backlog-summary'),
         { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as MultiSourceBacklogSummaryResponseV1;
-    },
+      ),
     retry: false,
   });
 }
@@ -348,12 +444,13 @@ export function useMultiSourceLaunchPreviewMutation() {
     MultiSourceLaunchPreviewRequestV1
   >({
     gcTime: 0,
-    mutationFn: async (request) => {
-      return (await apiFetchJson(
+    mutationFn: (request) =>
+      fetchCollectionJson(
+        '/api/dispatch-plans/multi-source/preview',
+        'post',
         apiPath('/dispatch-plans/multi-source/preview'),
         jsonRequestInit(request, 'POST', HEAVY_API_TIMEOUT_MS),
-      )) as MultiSourceLaunchPreviewResponseV1;
-    },
+      ),
   });
 }
 
@@ -373,12 +470,13 @@ export function useMultiSourceLaunchDispatchMutation() {
     mutationKey: multiSourceDispatchKey,
     gcTime: 0,
     retry: false,
-    mutationFn: async (request) => {
-      return (await apiFetchJson(
+    mutationFn: (request) =>
+      fetchCollectionJson(
+        '/api/dispatch-plans/multi-source/dispatch',
+        'post',
         apiPath('/dispatch-plans/multi-source/dispatch'),
         jsonRequestInit(request, 'POST', HEAVY_API_TIMEOUT_MS),
-      )) as MultiSourceLaunchDispatchResponseV1;
-    },
+      ),
     onSettled: () => {
       invalidateCrawlState(queryClient);
     },
@@ -412,14 +510,12 @@ export function useCrawlTasksQuery(filters: CrawlTasksFilter) {
       if (filters.status && filters.status !== 'all') {
         params.set('status', filters.status);
       }
-      const response = (await apiFetchJsonResponse(
+      return fetchCollectionJsonResponse(
+        '/api/crawl-jobs/tasks',
+        'get',
         apiPath(`/crawl-jobs/tasks?${params.toString()}`),
         { signal },
-      )) as { data: CrawlTaskListResponse; requestId?: string | null };
-      return {
-        data: response.data,
-        requestId: response.requestId ?? null,
-      };
+      );
     },
     refetchInterval: (query) => {
       const items = query.state.data?.data?.items ?? [];
@@ -442,16 +538,13 @@ export function useCrawlTaskDetailQuery(
   return useQuery<QueryWithRequestId<CrawlTaskDetailProjection>>({
     queryKey: ['collection', 'runs', 'detail', crawlJobId],
     enabled: Boolean(crawlJobId),
-    queryFn: async ({ signal }) => {
-      const response = (await apiFetchJsonResponse(
-        apiPath(`/crawl-jobs/tasks/${encodeURIComponent(crawlJobId as string)}`),
+    queryFn: ({ signal }) =>
+      fetchCollectionJsonResponse(
+        '/api/crawl-jobs/tasks/{crawl_job_id}',
+        'get',
+        apiPath(`/crawl-jobs/tasks/${encodeURIComponent(crawlJobId ?? '')}`),
         { signal },
-      )) as { data: CrawlTaskDetailProjection; requestId?: string | null };
-      return {
-        data: response.data,
-        requestId: response.requestId ?? null,
-      };
-    },
+      ),
     refetchInterval: (query) => {
       const detailStatus = query.state.data?.data?.run?.status;
       const isActive = isActiveOrCancellingStatus(detailStatus) ||
@@ -475,14 +568,15 @@ export function useCrawlJobEventsQuery(
   return useQuery<CrawlJobEventsResponse>({
     queryKey: ['collection', 'runs', 'events', crawlJobId],
     enabled: Boolean(crawlJobId),
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(
+    queryFn: ({ signal }) =>
+      fetchCollectionJson(
+        '/api/crawl-jobs/{crawl_job_id}/events',
+        'get',
         apiPath(
-          `/crawl-jobs/${encodeURIComponent(crawlJobId as string)}/events?limit=100&view=summary`,
+          `/crawl-jobs/${encodeURIComponent(crawlJobId ?? '')}/events?limit=100&view=summary`,
         ),
         { signal },
-      )) as CrawlJobEventsResponse;
-    },
+      ),
     refetchInterval: (query) =>
       resolveCollectionPollInterval(
         pollActive && (
@@ -506,10 +600,12 @@ export function useCrawlJobMetaQuery(
     enabled: Boolean(crawlJobId) && enabled,
     queryFn: async ({ signal }) => {
       try {
-        return (await apiFetchJson(
-          apiPath(`/crawl-jobs/${encodeURIComponent(crawlJobId as string)}`),
+        return await fetchCollectionJson(
+          '/api/crawl-jobs/{crawl_job_id}',
+          'get',
+          apiPath(`/crawl-jobs/${encodeURIComponent(crawlJobId ?? '')}`),
           { signal },
-        )) as CrawlJobRecord;
+        );
       } catch {
         return null;
       }
@@ -521,12 +617,13 @@ export function useCrawlJobMetaQuery(
 export function useCancelCrawlJobMutation() {
   const queryClient = useQueryClient();
   return useMutation<CrawlJobRecord, unknown, string>({
-    mutationFn: async (crawlJobId) => {
-      return (await apiFetchJson(
+    mutationFn: (crawlJobId) =>
+      fetchCollectionJson(
+        '/api/crawl-jobs/{crawl_job_id}/cancel',
+        'post',
         apiPath(`/crawl-jobs/${encodeURIComponent(crawlJobId)}/cancel`),
         jsonRequestInit({}, 'POST'),
-      )) as CrawlJobRecord;
-    },
+      ),
     onSuccess: () => {
       invalidateCrawlState(queryClient);
     },
@@ -540,12 +637,13 @@ export function useResumeCrawlJobMutation() {
     unknown,
     { crawlJobId: string; strategy: ResumeStrategy }
   >({
-    mutationFn: async ({ crawlJobId, strategy }) => {
-      return (await apiFetchJson(
+    mutationFn: ({ crawlJobId, strategy }) =>
+      fetchCollectionJson(
+        '/api/crawl-jobs/{crawl_job_id}/resume',
+        'post',
         apiPath(`/crawl-jobs/${encodeURIComponent(crawlJobId)}/resume`),
         jsonRequestInit({ strategy }, 'POST', HEAVY_API_TIMEOUT_MS),
-      )) as CrawlJobRecord;
-    },
+      ),
     onSuccess: () => {
       invalidateCrawlState(queryClient);
     },
@@ -554,15 +652,16 @@ export function useResumeCrawlJobMutation() {
 
 export function useResetBrowserProfileMutation() {
   const queryClient = useQueryClient();
-  return useMutation<Record<string, unknown>, unknown, string>({
-    mutationFn: async (crawlJobId) => {
-      return (await apiFetchJson(
+  return useMutation<BrowserProfileResetResponse, unknown, string>({
+    mutationFn: (crawlJobId) =>
+      fetchCollectionJson(
+        '/api/crawl-jobs/{crawl_job_id}/reset-browser-profile',
+        'post',
         apiPath(
           `/crawl-jobs/${encodeURIComponent(crawlJobId)}/reset-browser-profile`,
         ),
         jsonRequestInit({}, 'POST'),
-      )) as Record<string, unknown>;
-    },
+      ),
     onSuccess: () => {
       invalidateCrawlState(queryClient);
     },
@@ -576,8 +675,10 @@ export function useDismissFailedAttentionMutation() {
     unknown,
     { crawlJobId: string; expectedFailureEventSequence: number }
   >({
-    mutationFn: async ({ crawlJobId, expectedFailureEventSequence }) => {
-      return (await apiFetchJson(
+    mutationFn: ({ crawlJobId, expectedFailureEventSequence }) =>
+      fetchCollectionJson(
+        '/api/crawl-jobs/{crawl_job_id}/dismiss-failed-attention',
+        'post',
         apiPath(
           `/crawl-jobs/${encodeURIComponent(crawlJobId)}/dismiss-failed-attention`,
         ),
@@ -585,8 +686,7 @@ export function useDismissFailedAttentionMutation() {
           { expected_failure_event_sequence: expectedFailureEventSequence },
           'POST',
         ),
-      )) as DismissFailedAttentionResponse;
-    },
+      ),
     onSuccess: () => {
       invalidateCrawlState(queryClient);
     },
@@ -778,10 +878,17 @@ async function refreshKeywordPack(client: QueryClient, source: KeywordSourceSite
 export function useKeywordPacksQuery(source: KeywordSourceSite) {
   return useQuery<KeywordPackList>({
     queryKey: keywordPackKey(source),
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(apiPath(keywordPackBasePath(source)), {
-        signal,
-      })) as KeywordPackList;
+    queryFn: ({ signal }) => {
+      const pathKey =
+        source === 'linkedin'
+          ? '/api/linkedin-keyword-packs'
+          : '/api/offertoday-keyword-packs';
+      return fetchCollectionJson(
+        pathKey,
+        'get',
+        apiPath(keywordPackBasePath(source)),
+        { signal },
+      );
     },
     retry: false,
   });
@@ -790,11 +897,17 @@ export function useKeywordPacksQuery(source: KeywordSourceSite) {
 export function useCreateKeywordEntryMutation(source: KeywordSourceSite) {
   const queryClient = useQueryClient();
   return useMutation<KeywordInlineMutation, unknown, KeywordEntryCreateRequest>({
-    mutationFn: async (payload) => {
-      return (await apiFetchJson(
+    mutationFn: (payload) => {
+      const pathKey =
+        source === 'linkedin'
+          ? '/api/linkedin-keyword-packs/entries'
+          : '/api/offertoday-keyword-packs/entries';
+      return fetchCollectionJson(
+        pathKey,
+        'post',
         apiPath(`${keywordPackBasePath(source)}/entries`),
         jsonRequestInit(payload, 'POST'),
-      )) as KeywordInlineMutation;
+      );
     },
     onSuccess: () => refreshKeywordPack(queryClient, source),
   });
@@ -807,13 +920,19 @@ export function useUpdateKeywordEntryMutation(source: KeywordSourceSite) {
     unknown,
     { entryId: string; payload: KeywordEntryUpdateRequest }
   >({
-    mutationFn: async ({ entryId, payload }) => {
-      return (await apiFetchJson(
+    mutationFn: ({ entryId, payload }) => {
+      const pathKey =
+        source === 'linkedin'
+          ? '/api/linkedin-keyword-packs/entries/{entry_id}'
+          : '/api/offertoday-keyword-packs/entries/{entry_id}';
+      return fetchCollectionJson(
+        pathKey,
+        'patch',
         apiPath(
           `${keywordPackBasePath(source)}/entries/${encodeURIComponent(entryId)}`,
         ),
         jsonRequestInit(payload, 'PATCH'),
-      )) as KeywordInlineMutation;
+      );
     },
     onSuccess: () => refreshKeywordPack(queryClient, source),
   });
@@ -822,13 +941,19 @@ export function useUpdateKeywordEntryMutation(source: KeywordSourceSite) {
 export function useDeleteKeywordEntryMutation(source: KeywordSourceSite) {
   const queryClient = useQueryClient();
   return useMutation<KeywordInlineMutation, unknown, string>({
-    mutationFn: async (entryId) => {
-      return (await apiFetchJson(
+    mutationFn: (entryId) => {
+      const pathKey =
+        source === 'linkedin'
+          ? '/api/linkedin-keyword-packs/entries/{entry_id}'
+          : '/api/offertoday-keyword-packs/entries/{entry_id}';
+      return fetchCollectionJson(
+        pathKey,
+        'delete',
         apiPath(
           `${keywordPackBasePath(source)}/entries/${encodeURIComponent(entryId)}`,
         ),
         { method: 'DELETE' },
-      )) as KeywordInlineMutation;
+      );
     },
     onSuccess: () => refreshKeywordPack(queryClient, source),
   });
@@ -865,11 +990,17 @@ export async function downloadKeywordPackCsv(
 export function usePreviewKeywordCsvMutation(source: KeywordSourceSite) {
   return useMutation<KeywordCsvPreview, unknown, string>({
     gcTime: 0,
-    mutationFn: async (csvContent) => {
-      return (await apiFetchJson(
+    mutationFn: (csvContent) => {
+      const pathKey =
+        source === 'linkedin'
+          ? '/api/linkedin-keyword-packs/csv/preview'
+          : '/api/offertoday-keyword-packs/csv/preview';
+      return fetchCollectionJson(
+        pathKey,
+        'post',
         apiPath(`${keywordPackBasePath(source)}/csv/preview`),
         jsonRequestInit({ csv_content: csvContent }, 'POST', HEAVY_API_TIMEOUT_MS),
-      )) as KeywordCsvPreview;
+      );
     },
   });
 }
@@ -882,21 +1013,25 @@ export function useConfirmKeywordCsvMutation(source: KeywordSourceSite) {
     { confirmationToken: string; csvHash: string }
   >({
     gcTime: 0,
-    mutationFn: async ({ confirmationToken, csvHash }) => {
-      return (await apiFetchJson(
+    mutationFn: ({ confirmationToken, csvHash }) => {
+      const pathKey =
+        source === 'linkedin'
+          ? '/api/linkedin-keyword-packs/csv/confirm'
+          : '/api/offertoday-keyword-packs/csv/confirm';
+      return fetchCollectionJson(
+        pathKey,
+        'post',
         apiPath(`${keywordPackBasePath(source)}/csv/confirm`),
-        {
-          ...jsonRequestInit(
-            {
-              confirmation_token: confirmationToken,
-              csv_hash: csvHash,
-            },
-            'POST',
-            HEAVY_API_TIMEOUT_MS,
-          ),
-          retryTransient: false,
-        } as RequestInit,
-      )) as KeywordCsvConfirm;
+        jsonRequestInit(
+          {
+            confirmation_token: confirmationToken,
+            csv_hash: csvHash,
+          },
+          'POST',
+          HEAVY_API_TIMEOUT_MS,
+          { retryTransient: false },
+        ),
+      );
     },
     onSuccess: () => refreshKeywordPack(queryClient, source),
   });
@@ -926,11 +1061,13 @@ function updatePacingCache(
 export function useScraperPacingQuery() {
   return useQuery<ScraperPacingSettingsListResponse>({
     queryKey: pacingKey,
-    queryFn: async ({ signal }) => {
-      return (await apiFetchJson(apiPath('/settings/scraper-pacing'), {
-        signal,
-      })) as ScraperPacingSettingsListResponse;
-    },
+    queryFn: ({ signal }) =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing',
+        'get',
+        apiPath('/settings/scraper-pacing'),
+        { signal },
+      ),
     retry: false,
   });
 }
@@ -942,12 +1079,13 @@ export function useUpdateScraperPacingMutation() {
     unknown,
     { sourceSite: string; payload: ScraperPacingSettingsUpdate }
   >({
-    mutationFn: async ({ sourceSite, payload }) => {
-      return (await apiFetchJson(
+    mutationFn: ({ sourceSite, payload }) =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing/{source_site}',
+        'put',
         apiPath(`/settings/scraper-pacing/${encodeURIComponent(sourceSite)}`),
         jsonRequestInit(payload, 'PUT'),
-      )) as ScraperPacingSettings;
-    },
+      ),
     onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
@@ -955,14 +1093,15 @@ export function useUpdateScraperPacingMutation() {
 export function useResetScraperPacingMutation() {
   const queryClient = useQueryClient();
   return useMutation<ScraperPacingSettings, unknown, string>({
-    mutationFn: async (sourceSite) => {
-      return (await apiFetchJson(
+    mutationFn: (sourceSite) =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing/{source_site}/reset',
+        'post',
         apiPath(
           `/settings/scraper-pacing/${encodeURIComponent(sourceSite)}/reset`,
         ),
         jsonRequestInit({}, 'POST'),
-      )) as ScraperPacingSettings;
-    },
+      ),
     onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
@@ -974,12 +1113,13 @@ export function useUpdateGlobalBrowserBudgetMutation() {
     unknown,
     GlobalBrowserWorkerBudgetUpdate
   >({
-    mutationFn: async (payload) => {
-      return (await apiFetchJson(
+    mutationFn: (payload) =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing/browser-budget',
+        'put',
         apiPath('/settings/scraper-pacing/browser-budget'),
         jsonRequestInit(payload, 'PUT'),
-      )) as GlobalBrowserWorkerBudgetResponse;
-    },
+      ),
     onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
@@ -987,12 +1127,13 @@ export function useUpdateGlobalBrowserBudgetMutation() {
 export function useApplyAllPolitePacingMutation() {
   const queryClient = useQueryClient();
   return useMutation<ScraperPacingSettingsListResponse, unknown, void>({
-    mutationFn: async () => {
-      return (await apiFetchJson(
+    mutationFn: () =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing/polite-preset',
+        'post',
         apiPath('/settings/scraper-pacing/polite-preset'),
         jsonRequestInit({}, 'POST'),
-      )) as ScraperPacingSettingsListResponse;
-    },
+      ),
     onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
@@ -1000,14 +1141,15 @@ export function useApplyAllPolitePacingMutation() {
 export function useApplySourcePolitePacingMutation() {
   const queryClient = useQueryClient();
   return useMutation<ScraperPacingSettings, unknown, string>({
-    mutationFn: async (sourceSite) => {
-      return (await apiFetchJson(
+    mutationFn: (sourceSite) =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing/{source_site}/polite-preset',
+        'post',
         apiPath(
           `/settings/scraper-pacing/${encodeURIComponent(sourceSite)}/polite-preset`,
         ),
         jsonRequestInit({}, 'POST'),
-      )) as ScraperPacingSettings;
-    },
+      ),
     onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
@@ -1015,12 +1157,13 @@ export function useApplySourcePolitePacingMutation() {
 export function useApplyAllBalancedPacingMutation() {
   const queryClient = useQueryClient();
   return useMutation<ScraperPacingSettingsListResponse, unknown, void>({
-    mutationFn: async () => {
-      return (await apiFetchJson(
+    mutationFn: () =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing/balanced-preset',
+        'post',
         apiPath('/settings/scraper-pacing/balanced-preset'),
         jsonRequestInit({}, 'POST'),
-      )) as ScraperPacingSettingsListResponse;
-    },
+      ),
     onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
@@ -1028,14 +1171,15 @@ export function useApplyAllBalancedPacingMutation() {
 export function useApplySourceBalancedPacingMutation() {
   const queryClient = useQueryClient();
   return useMutation<ScraperPacingSettings, unknown, string>({
-    mutationFn: async (sourceSite) => {
-      return (await apiFetchJson(
+    mutationFn: (sourceSite) =>
+      fetchCollectionJson(
+        '/api/settings/scraper-pacing/{source_site}/balanced-preset',
+        'post',
         apiPath(
           `/settings/scraper-pacing/${encodeURIComponent(sourceSite)}/balanced-preset`,
         ),
         jsonRequestInit({}, 'POST'),
-      )) as ScraperPacingSettings;
-    },
+      ),
     onSuccess: (saved) => updatePacingCache(queryClient, saved),
   });
 }
