@@ -126,6 +126,8 @@ def _format_links_salary(item: Mapping[str, Any]) -> str | None:
     period_map = {"ANNUAL": "per annum", "MONTHLY": "per month"}
     suffix = f" {period_map[sal_type]}" if sal_type in period_map else ""
 
+    if sal_from > 0 and sal_to > 0 and sal_from > sal_to:
+        return None
     if sal_from > 0 and sal_to > 0:
         left = fmt_from or f"{int(sal_from):,}"
         right = fmt_to or f"{int(sal_to):,}"

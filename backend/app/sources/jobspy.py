@@ -22,7 +22,7 @@ def jobspy_records(result: Any) -> list[Mapping[str, Any]]:
 
 def jobspy_text(value: Any) -> str | None:
     """Pandas missing values must not become IDs or strings like '<NA>' and 'NaT'."""
-    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+    if value is None or isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
         return None
     text = str(value).strip()
     if not text or text.casefold() in {"nan", "none", "nat", "<na>", "null"}:
