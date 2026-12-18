@@ -3,6 +3,7 @@ import * as SheetPrimitive from '@radix-ui/react-dialog';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { useDialogFocusReturn } from './dialog';
 
 export const Sheet = SheetPrimitive.Root;
 export const SheetTrigger = SheetPrimitive.Trigger;
@@ -51,27 +52,48 @@ export interface SheetContentProps
 export const SheetContent = React.forwardRef<
   React.ElementRef<typeof SheetPrimitive.Content>,
   SheetContentProps
->(({ side = 'right', className, children, hideClose = false, ...props }, ref) => (
-  <SheetPortal>
-    <SheetOverlay />
-    <SheetPrimitive.Content
-      ref={ref}
-      className={cn(sheetVariants({ side }), className)}
-      {...props}
-    >
-      {children}
-      {!hideClose && (
-        <SheetPrimitive.Close
-          type="button"
-          aria-label="Close"
-          className="absolute top-4 right-4 inline-flex h-8 w-8 min-h-8 items-center justify-center rounded-md border border-transparent bg-transparent p-0 text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand cursor-pointer"
+>(
+  (
+    {
+      side = 'right',
+      className,
+      children,
+      hideClose = false,
+      onOpenAutoFocus,
+      onCloseAutoFocus,
+      ...props
+    },
+    ref,
+  ) => {
+    const { handleOpenAutoFocus, handleCloseAutoFocus } = useDialogFocusReturn(
+      onOpenAutoFocus,
+      onCloseAutoFocus,
+    );
+    return (
+      <SheetPortal>
+        <SheetOverlay />
+        <SheetPrimitive.Content
+          ref={ref}
+          onOpenAutoFocus={handleOpenAutoFocus}
+          onCloseAutoFocus={handleCloseAutoFocus}
+          className={cn(sheetVariants({ side }), className)}
+          {...props}
         >
-          <X className="h-4 w-4" aria-hidden="true" />
-        </SheetPrimitive.Close>
-      )}
-    </SheetPrimitive.Content>
-  </SheetPortal>
-));
+          {children}
+          {!hideClose && (
+            <SheetPrimitive.Close
+              type="button"
+              aria-label="Close"
+              className="absolute top-4 right-4 inline-flex h-8 w-8 min-h-8 items-center justify-center rounded-md border border-transparent bg-transparent p-0 text-ink-secondary transition-colors hover:bg-surface-2 hover:text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand cursor-pointer"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </SheetPrimitive.Close>
+          )}
+        </SheetPrimitive.Content>
+      </SheetPortal>
+    );
+  },
+);
 SheetContent.displayName = SheetPrimitive.Content.displayName;
 
 export function SheetHeader({

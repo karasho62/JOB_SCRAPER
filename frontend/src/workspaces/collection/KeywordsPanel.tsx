@@ -914,12 +914,12 @@ function KeywordCatalog({
           >
             <thead className="sr-only xl:not-sr-only">
               <tr className="border-b border-border-subtle text-xs font-medium text-ink-muted">
-                <th className="w-22 px-4 py-2.5">Enabled</th>
-                <th className="px-4 py-2.5">Keyword</th>
-                <th className="px-4 py-2.5">Category</th>
-                <th className="px-4 py-2.5">Notes</th>
-                <th className="px-4 py-2.5">Last Yield</th>
-                <th className="w-46 px-4 py-2.5 text-right">Actions</th>
+                <th scope="col" className="w-22 px-4 py-2.5">Enabled</th>
+                <th scope="col" className="px-4 py-2.5">Keyword</th>
+                <th scope="col" className="px-4 py-2.5">Category</th>
+                <th scope="col" className="px-4 py-2.5">Notes</th>
+                <th scope="col" className="px-4 py-2.5">Last Yield</th>
+                <th scope="col" className="w-46 px-4 py-2.5 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="grid gap-px bg-border-subtle md:grid-cols-2 xl:table-row-group xl:divide-y xl:divide-border-subtle xl:bg-transparent">

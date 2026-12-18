@@ -161,10 +161,10 @@ function RunItemsPanel({
           <table className="w-full border-collapse text-left text-xs">
             <thead className="sticky top-0 border-b border-border-subtle bg-surface-1 text-ink-muted">
               <tr>
-                <th className="px-3 py-2 font-medium">#</th>
-                <th className="px-3 py-2 font-medium">Job ID</th>
-                <th className="px-3 py-2 font-medium">Status</th>
-                <th className="px-3 py-2 font-medium">Details</th>
+                <th scope="col" className="px-3 py-2 font-medium">#</th>
+                <th scope="col" className="px-3 py-2 font-medium">Job ID</th>
+                <th scope="col" className="px-3 py-2 font-medium">Status</th>
+                <th scope="col" className="px-3 py-2 font-medium">Details</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle text-ink-secondary">
