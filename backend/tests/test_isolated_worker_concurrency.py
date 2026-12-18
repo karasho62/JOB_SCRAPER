@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
@@ -28,6 +29,7 @@ from app.crawl_control.task_control_board_contracts import (
 )
 from app.database import get_db
 from app.manual_actions.live_browser_registry import LiveBrowserRegistry
+from app.services.crawl_job_runtime import CrawlJobRuntime
 from app.models.scraper_pacing_settings import ScraperPacingSettings
 from app.schemas.scraper_pacing import (
     DetailPacingConfig,
@@ -236,9 +238,9 @@ def test_dispatch_plan_concurrency_and_projections() -> None:
         readiness=SimpleNamespace(capabilities={})
     )
 
-    assert DispatchPlanService.detail_concurrency(snapshot_with_5) == 5
-    assert DispatchPlanService.detail_concurrency(snapshot_over_max) == MAX_ISOLATED_WORKERS
-    assert DispatchPlanService.detail_concurrency(snapshot_missing) == 1
+    assert DispatchPlanService.detail_concurrency(cast(Any, snapshot_with_5)) == 5
+    assert DispatchPlanService.detail_concurrency(cast(Any, snapshot_over_max)) == MAX_ISOLATED_WORKERS
+    assert DispatchPlanService.detail_concurrency(cast(Any, snapshot_missing)) == 1
 
     plan = DetailRuntimePlan(
         crawl_job_id=uuid4(),
@@ -401,7 +403,7 @@ def test_host_manual_action_helper_multi_window_lifecycle(monkeypatch) -> None:
     monkeypatch.setattr(helper_module, "_load_manual_action_payload", fake_load_payload)
 
     app = helper_module.build_host_manual_action_helper_app(
-        session_factory=lambda: SimpleNamespace(close=lambda: None),
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
         live_browser_registry=registry,
         browser_launcher=fake_launcher,
         close_profile_windows=fake_close,
@@ -627,7 +629,7 @@ def test_jobsdb_detail_pool_stop_all_graceful_save_and_revert(monkeypatch) -> No
         )
 
         with pytest.raises(ManualActionRequiredError) as exc_info:
-            await jobsdb_crawl.run_detail_phase(args, FakeCrawlRuntime())
+            await jobsdb_crawl.run_detail_phase(args, cast(CrawlJobRuntime, FakeCrawlRuntime()))
 
         # 1. All 3 isolated worker slots started with distinct task/profile IDs
         assert set(worker_task_ids_seen) == {
@@ -693,7 +695,7 @@ def test_offertoday_listing_merge_combines_worker_results_losslessly() -> None:
     )
     merged = ot_crawl._merge_offertoday_listing_results(
         conditions_count=2,
-        worker_results=[r1, r2],
+        worker_results=cast(Any, [r1, r2]),
     )
     assert list(merged.ordered_job_ids) == ["ot-1", "ot-2", "ot-3"]
     assert set(merged.accepted_job_ids) == {"ot-1", "ot-2", "ot-3"}
@@ -985,7 +987,7 @@ def test_ctgoodjobs_detail_pool_launches_isolated_workers_for_slots_2_and_3(
 
         counts = await ct_crawl._run_detail_phase(
             args,
-            FakeCTRuntime(),
+            cast(CrawlJobRuntime, FakeCTRuntime()),
             primary_scraper,
             source_listing_crawl_job_id=None,
             detail_scope="all",
@@ -1074,6 +1076,7 @@ def test_prefect_resume_detects_orphaned_in_process_pause_after_worker_restart()
         body for method, path, body in calls if method == "POST" and path.endswith("/set_state")
     ]
     assert len(set_state_calls) == 1
+    assert set_state_calls[0] is not None
     assert set_state_calls[0]["state"]["type"] == "CRASHED"
 
     # Case 2: Worker existed BEFORE flow_run.start_time -> live pause; /resume proceeds normally.

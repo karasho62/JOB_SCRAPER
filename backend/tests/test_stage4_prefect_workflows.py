@@ -8,6 +8,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -70,7 +71,7 @@ def _compile_pg_uuid_sqlite(_type, _compiler, **_kwargs):
     return "CHAR(32)"
 
 
-def _mock_prefect_client(routes: dict[tuple[str, str], tuple[int, dict | list]]):
+def _mock_prefect_client(routes: dict[tuple[str, str], Any]):
     recorded: list[tuple[str, str, dict | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -291,7 +292,7 @@ def test_croniter_validation_and_one_way_schedule_sync() -> None:
     )
 
     sync_res = schedule_sync.sync_schedule_deployment(
-        fake_schedule, orchestrator=orchestrator
+        cast(Any, fake_schedule), orchestrator=orchestrator
     )
     assert sync_res["synced"] is True
     assert sync_res["active"] is True
@@ -370,6 +371,7 @@ def test_crawl_dispatch_flow_pauses_on_manual_action_without_mutating_plan(
             requested_by="operator@example.com",
         )
         crawl_job_id = str(dispatch_result.crawl_job.id)
+        assert dispatch_result.dispatch_plan is not None
         plan_id = str(dispatch_result.dispatch_plan.plan_id)
         assert dispatch_result.crawl_job.prefect_flow_run_id == "flow-run-authoritative-1"
 
@@ -388,10 +390,14 @@ def test_crawl_dispatch_flow_pauses_on_manual_action_without_mutating_plan(
             )
 
     monkeypatch.setattr(crawl_flows, "run_listing_task", FakeTaskHandle())
+    def _pause_for_manual_action(reason: str, timeout: int = 86400) -> bool:
+        paused_reasons.append(reason)
+        return True
+
     monkeypatch.setattr(
         crawl_flows,
         "_pause_for_manual_action",
-        lambda reason, timeout=86400: paused_reasons.append(reason) or True,
+        _pause_for_manual_action,
     )
 
     flow_outcome = crawl_flows.crawl_dispatch_flow.fn(
@@ -525,8 +531,8 @@ async def test_offertoday_modular_listing_tasks_and_slim_facade() -> None:
 
     class FakeObservationSink:
         def __init__(self) -> None:
-            self.attempts = []
-            self.outcomes = []
+            self.attempts: list[Any] = []
+            self.outcomes: list[Any] = []
 
         async def record_page_attempt(self, observation) -> None:
             self.attempts.append(observation)
@@ -536,7 +542,7 @@ async def test_offertoday_modular_listing_tasks_and_slim_facade() -> None:
 
     class FakeStagingSink:
         def __init__(self) -> None:
-            self.staged = []
+            self.staged: list[tuple[Any, int, int]] = []
 
         async def stage_page(self, *, condition, page, rows) -> None:
             self.staged.append((condition.condition_id, page, len(rows)))
@@ -585,7 +591,7 @@ async def test_enrichment_flow_lazy_imports_batch_adapter(monkeypatch) -> None:
             submitted_calls.append((run_id, list(job_ids)))
             return {"provider_batch_id": "gemini-batch-001"}
 
-    fake_module.BatchEnrichmentAdapter = FakeBatchAdapter
+    setattr(fake_module, "BatchEnrichmentAdapter", FakeBatchAdapter)
     monkeypatch.setitem(sys.modules, "app.ai.batch_adapter", fake_module)
 
     fake_run = SimpleNamespace(
@@ -696,7 +702,7 @@ async def test_enrichment_flows_integrate_with_stage4a_mock_batch_adapter(
         db.add(
             EnrichmentRunItem(
                 run_id=run.id,
-                job_id=job.id,
+                job_id=cast(Any, job.id),
                 position=0,
                 status="pending",
             )
@@ -721,11 +727,14 @@ async def test_enrichment_flows_integrate_with_stage4a_mock_batch_adapter(
         polls_until_complete=1,
     )
     synced_batches: list[list[str]] = []
+    def _sync_meili(job_ids: list[str], **_kwargs: Any) -> dict[str, Any]:
+        synced_batches.append(list(job_ids))
+        return {"synced_count": len(job_ids), "job_ids": list(job_ids)}
+
     monkeypatch.setattr(
         enrichment_flows,
         "sync_meilisearch_task",
-        lambda job_ids, **_kwargs: synced_batches.append(list(job_ids))
-        or {"synced_count": len(job_ids), "job_ids": list(job_ids)},
+        _sync_meili,
     )
 
     submit_res = await enrichment_flows.submit_job_batch_enrichment_task.fn(
@@ -832,6 +841,6 @@ def test_browser_profile_recovery_degrades_gracefully_without_psutil(monkeypatch
         isinstance(item, dict) and {"pid", "name", "cmdline", "status"} <= set(item)
         for item in processes
     )
-    assert prefect_runtime.ensure_crawl_runtime_ready(
+    prefect_runtime.ensure_crawl_runtime_ready(
         crawl_mode="headless", source_site="jobsdb"
-    ) is None
+    )

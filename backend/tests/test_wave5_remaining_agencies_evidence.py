@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from app.job_intelligence.source_attributes.adapters import GenericSourceEvidenceAdapter
@@ -11,10 +13,10 @@ from app.sources.connectors.agencies.robert_half import RobertHalfHKConnector
 from app.sources.connectors.agencies.robert_walters import RobertWaltersHKConnector
 
 
-def _extract_labels(source_site: str, payload: dict) -> tuple[list[str], list[str]]:
-    ev = GenericSourceEvidenceAdapter(source_site).extract(payload, provenance="detail")
+def _extract_labels(source_site: str, payload: dict[str, Any]) -> tuple[list[str], list[str]]:
+    ev = GenericSourceEvidenceAdapter(source_site).extract(payload, provenance=cast(Any, "detail"))
     cls_labels = [node.label for path in ev.classification_paths for node in path.nodes]
-    emp_labels = [item.raw_label for item in ev.employment_labels]
+    emp_labels = [item.raw_label for item in ev.employment_labels if item.raw_label is not None]
     return cls_labels, emp_labels
 
 

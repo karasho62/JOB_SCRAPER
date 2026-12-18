@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
@@ -203,7 +204,7 @@ async def test_linkedin_live_browser_target_closed_raises_reuse_unavailable(
             return None
 
     class _FakeContext:
-        pages = []
+        pages: list[Any] = []
 
         async def new_page(self) -> _FakePage:
             return _FakePage()

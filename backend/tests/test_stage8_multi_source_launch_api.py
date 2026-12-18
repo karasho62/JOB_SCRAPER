@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI
@@ -102,6 +103,10 @@ def _seed_all_source_classifications(db) -> None:
         )
 
 
+def _app_state(client: TestClient) -> Any:
+    return cast(FastAPI, client.app).state
+
+
 def _seed_listing_row(
     db,
     *,
@@ -112,7 +117,7 @@ def _seed_listing_row(
     listing_rank: int = 1,
 ) -> CrawlJobListing:
     row = CrawlJobListing(
-        crawl_job_id=crawl_job_id,
+        crawl_job_id=cast(Any, crawl_job_id),
         source_site=source_site,
         source_job_id=source_job_id,
         source_url=f"https://example.test/{source_site}/job/{source_job_id}",
@@ -264,7 +269,7 @@ def test_multi_source_routes_registered_in_openapi_and_before_plan_id_route():
 def test_backlog_summary_reports_pending_counts_conflicts_budget_and_defaults(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         listing_job_id = uuid4()
         # JobsDB: 2 distinct eligible targets (job-1 appears twice, job-2 failed, job-3 completed)
@@ -411,7 +416,7 @@ def test_backlog_summary_reports_pending_counts_conflicts_budget_and_defaults(
 def test_preview_detail_classifies_ready_conflict_empty_and_browser_slots(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         listing_job_id = uuid4()
         # JobsDB: pending item + active manual detail conflict
@@ -518,7 +523,7 @@ def test_preview_detail_classifies_ready_conflict_empty_and_browser_slots(
     assert rows["linkedin"]["confirmation_token"] is not None
 
     # Verify only the 2 ready single-Source Dispatch Plans were persisted (no blocked/empty plan pollution)
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         persisted_plans = db.query(CrawlDispatchPlan).all()
         assert len(persisted_plans) == 2
@@ -536,7 +541,7 @@ def test_preview_detail_classifies_ready_conflict_empty_and_browser_slots(
 def test_preview_listing_and_detail_expands_into_single_phase_plans(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         listing_job_id = uuid4()
         _seed_listing_row(
@@ -629,7 +634,7 @@ def test_preview_validates_request_constraints(multi_source_client: TestClient):
 def test_dispatch_launches_ready_plans_independently_and_isolates_failures(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         listing_job_id = uuid4()
         for source_site in ("ctgoodjobs", "linkedin", "jobstreet_sg", "jobsdb"):
@@ -660,7 +665,7 @@ def test_dispatch_launches_ready_plans_independently_and_isolates_failures(
     assert all(row["status"] == "ready" for row in preview_rows.values())
 
     # Simulate a conflict appearing on jobstreet_sg between preview and confirm
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         CrawlJobRepository().create_crawl_job(
             db,
@@ -730,12 +735,12 @@ def test_dispatch_launches_ready_plans_independently_and_isolates_failures(
 
     # Verify Prefect was triggered independently for both dispatched sources
     triggered_sources = [
-        call["source_site"] for call in multi_source_client.app.state.prefect_recorder.triggered_calls
+        call["source_site"] for call in _app_state(multi_source_client).prefect_recorder.triggered_calls
     ]
     assert triggered_sources == ["ctgoodjobs", "linkedin"]
 
     # Verify DB state: ctgoodjobs & linkedin plans consumed and linked to independent CrawlJobs
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         for source_key in ("ctgoodjobs", "linkedin"):
             job = (
@@ -753,7 +758,7 @@ def test_dispatch_launches_ready_plans_independently_and_isolates_failures(
 def test_dispatch_fails_source_mismatch_item_without_blocking_siblings(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         listing_job_id = uuid4()
         for source_site in ("ctgoodjobs", "linkedin"):
@@ -819,7 +824,7 @@ def test_dispatch_fails_source_mismatch_item_without_blocking_siblings(
 def test_preview_isolates_skipped_error_without_rolling_back_ready_siblings(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         _seed_listing_row(
             db,
@@ -862,7 +867,7 @@ def test_preview_isolates_skipped_error_without_rolling_back_ready_siblings(
 def test_listing_and_detail_preview_and_dispatch_launches_both_phases(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         _seed_listing_row(
             db,
@@ -906,7 +911,7 @@ def test_listing_and_detail_preview_and_dispatch_launches_both_phases(
     assert payload["failed_count"] == 0
 
     phases = [
-        call["crawl_phase"] for call in multi_source_client.app.state.prefect_recorder.triggered_calls
+        call["crawl_phase"] for call in _app_state(multi_source_client).prefect_recorder.triggered_calls
     ]
     assert phases == ["listing", "detail"]
 
@@ -914,7 +919,7 @@ def test_listing_and_detail_preview_and_dispatch_launches_both_phases(
 def test_dispatch_handles_duplicate_consumed_and_missing_plan_ids(
     multi_source_client: TestClient,
 ):
-    db = multi_source_client.app.state.session_factory()
+    db = _app_state(multi_source_client).session_factory()
     try:
         listing_job_id = uuid4()
         for source_site in ("ctgoodjobs", "linkedin"):
@@ -989,7 +994,7 @@ def test_parallel_submission_keeps_input_order_and_isolates_missing_and_lost_rec
     from threading import Barrier
 
     sites = ("jobsdb", "ctgoodjobs", "linkedin", "jobstreet_sg")
-    factory = multi_source_client.app.state.session_factory
+    factory = _app_state(multi_source_client).session_factory
     with factory.begin() as db:
         for site in sites:
             _seed_listing_row(
@@ -1021,7 +1026,7 @@ def test_parallel_submission_keeps_input_order_and_isolates_missing_and_lost_rec
             raise TimeoutError("lost response")
         return PrefectTriggerResult(triggered=True, flow_run_id=f"flow-{source_site}")
 
-    monkeypatch.setattr(multi_source_client.app.state.prefect_recorder, "trigger_crawl_flow", submit)
+    monkeypatch.setattr(_app_state(multi_source_client).prefect_recorder, "trigger_crawl_flow", submit)
     response = multi_source_client.post("/api/dispatch-plans/multi-source/dispatch", json={"items": items})
     assert response.status_code == 202
     data = response.json()

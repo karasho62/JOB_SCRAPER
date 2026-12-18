@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from app.job_intelligence.source_attributes.adapters import GenericSourceEvidenceAdapter
@@ -17,14 +19,14 @@ from app.sources.connectors.agencies.randstad import RandstadHKConnector
 from app.sources.contracts import build_generic_canonical_job
 
 
-def _extract_labels(source_site: str, parsed_job: dict) -> tuple[list[str], list[str]]:
-    ev = GenericSourceEvidenceAdapter(source_site).extract(parsed_job, provenance="detail")
+def _extract_labels(source_site: str, parsed_job: dict[str, Any]) -> tuple[list[str], list[str]]:
+    ev = GenericSourceEvidenceAdapter(source_site).extract(parsed_job, provenance=cast(Any, "detail"))
     cls_labels = [
         node.label
         for path in ev.classification_paths
         for node in path.nodes
     ]
-    emp_labels = [item.raw_label for item in ev.employment_labels]
+    emp_labels = [item.raw_label for item in ev.employment_labels if item.raw_label is not None]
     return cls_labels, emp_labels
 
 

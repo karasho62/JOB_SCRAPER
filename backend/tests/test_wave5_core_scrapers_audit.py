@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import pytest
 
 from app.scraper.manual_action import (
@@ -58,7 +60,7 @@ async def test_offertoday_headed_detail_waits_for_manual_verification_on_waf_cha
         headed=True,
     )
     fake_page = _FakePage()
-    scraper._page = fake_page
+    cast(Any, scraper)._page = fake_page
 
     result = await scraper.fetch_job_detail("ot-1", encrypted_job_id="enc-1")
 
@@ -77,7 +79,7 @@ async def test_offertoday_reuse_open_browser_target_closed_in_warmup_raises_manu
     runtime = OfferTodayBrowserRuntime(
         resume_strategy=RESUME_STRATEGY_REUSE_OPEN_BROWSER,
     )
-    runtime._page = _ClosedPage()
+    runtime._page = cast(Any, _ClosedPage())
 
     with pytest.raises(ManualActionRequiredError) as raised:
         await runtime._warmup_page()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -104,7 +105,7 @@ async def test_offertoday_target_crashed_triggers_context_lost_and_preflight_rec
                 return None
             raise RuntimeError("Page.evaluate: Target crashed")
 
-    runtime._page = _CrashingPage()
+    runtime._page = cast(Any, _CrashingPage())
     with pytest.raises(OfferTodayBrowserContextLostError):
         await runtime.fetch_listing_page({"keyword": "", "page": 1})
 
@@ -125,7 +126,7 @@ async def test_offertoday_target_crashed_triggers_context_lost_and_preflight_rec
     async def _fake_restart() -> None:
         nonlocal restart_calls
         restart_calls += 1
-        runtime._page = _HealthyPage()
+        runtime._page = cast(Any, _HealthyPage())
 
     runtime.restart_after_browser_loss = _fake_restart  # type: ignore[method-assign]
     result = await runtime.require_healthy_session()
@@ -158,7 +159,7 @@ async def test_offertoday_preflight_retries_invalid_payload_once_via_warmup() ->
         nonlocal warmup_calls
         warmup_calls += 1
 
-    runtime._page = _WarmupPage()
+    runtime._page = cast(Any, _WarmupPage())
     runtime._warmup_page = _fake_warmup  # type: ignore[method-assign]
 
     res = await runtime.require_healthy_session()
@@ -166,12 +167,15 @@ async def test_offertoday_preflight_retries_invalid_payload_once_via_warmup() ->
     assert res.healthy is True
 
     # Fails closed if invalid_payload persists after warmup retry
-    runtime._page = SimpleNamespace(
-        url="https://www.offertoday.com/hk/search",
-        evaluate=lambda script, _arg=None: _async_val(
-            None
-            if "document.cookie" in script
-            else {"httpStatus": 200, "responseUrl": "https://www.offertoday.com/hk/search", "text": "<html></html>"}
+    runtime._page = cast(
+        Any,
+        SimpleNamespace(
+            url="https://www.offertoday.com/hk/search",
+            evaluate=lambda script, _arg=None: _async_val(
+                None
+                if "document.cookie" in script
+                else {"httpStatus": 200, "responseUrl": "https://www.offertoday.com/hk/search", "text": "<html></html>"}
+            ),
         ),
     )
     with pytest.raises(RuntimeError, match="classification=invalid_payload"):
