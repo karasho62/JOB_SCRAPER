@@ -38,10 +38,13 @@ def transform_seek_job(
         classifications[0] if isinstance(classifications[0], dict) else {}
     )
     work_arrangements_container = raw_job.get("workArrangements") or {}
-    work_arrangements = (
-        work_arrangements_container.get("data", [])
+    raw_work_arrangements = (
+        work_arrangements_container.get("data")
         if isinstance(work_arrangements_container, dict)
-        else []
+        else None
+    )
+    work_arrangements = (
+        raw_work_arrangements if isinstance(raw_work_arrangements, list) else []
     )
     branding = raw_job.get("branding") or {}
     if not isinstance(branding, dict):
@@ -183,9 +186,13 @@ def parse_seek_detail_redux_data(
     """Parse one SEEK APAC `window.SEEK_REDUX_DATA` job detail payload."""
     config = get_seek_site_config(site_config)
     try:
-        job_details_container = redux_data.get("jobdetails", {})
-        result = job_details_container.get("result", {})
-        job = result.get("job", {})
+        job_details_container = redux_data.get("jobdetails")
+        result = (
+            job_details_container.get("result")
+            if isinstance(job_details_container, dict)
+            else None
+        )
+        job = result.get("job") if isinstance(result, dict) else None
 
         if not job or not isinstance(job, dict):
             return None
@@ -431,11 +438,14 @@ def normalize_seek_apollo_job_v7(
     if salary_label is None and not bool(cjs_salary.get("hideSalary")):
         s_min = public_salary.get("min")
         s_max = public_salary.get("max")
-        s_cur = str(public_salary.get("currency") or config.default_currency).strip()
+        s_cur = str(public_salary.get("currency") or "").strip()
         s_period = str(public_salary.get("period") or "").strip()
         if isinstance(s_min, (int, float)) and isinstance(s_max, (int, float)):
             suffix = f" per {s_period}" if s_period else ""
-            salary_label = f"{s_cur} {int(s_min):,} – {int(s_max):,}{suffix}"
+            if s_cur:
+                salary_label = f"{s_cur} {int(s_min):,} – {int(s_max):,}{suffix}"
+            else:
+                salary_label = f"${int(s_min):,} – ${int(s_max):,}{suffix}"
 
     product = cjs.get("product") if isinstance(cjs.get("product"), dict) else {}
     bullets = [

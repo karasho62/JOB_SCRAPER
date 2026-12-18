@@ -480,7 +480,7 @@ def parse_category_page(
         total_count = None
     else:
         num = item_list.get("numberOfItems")
-        total_count = num if isinstance(num, int) else None
+        total_count = num if isinstance(num, int) and not isinstance(num, bool) else None
         if total_count is None:
             errors.append("missing_number_of_items")
 
