@@ -164,7 +164,7 @@ def _skill_overlap_score(source_skills: set[str], candidate_skills: set[str]) ->
 
 
 def _safe_finite_score(value: Any) -> float:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return 0.0
     try:
         score = float(value)
@@ -179,9 +179,9 @@ def _combined_score(
     freshness_score: float,
 ) -> float:
     return (
-        (semantic_score * 0.80)
-        + (skill_overlap_score * 0.15)
-        + (freshness_score * 0.05)
+        (_safe_finite_score(semantic_score) * 0.80)
+        + (_safe_finite_score(skill_overlap_score) * 0.15)
+        + (_safe_finite_score(freshness_score) * 0.05)
     )
 
 

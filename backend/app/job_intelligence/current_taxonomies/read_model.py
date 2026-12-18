@@ -76,6 +76,16 @@ class CurrentJobSkillStateView:
     candidate_mentions: tuple[CurrentSkillCandidateMentionView, ...]
 
 
+def _finite_confidence(raw_conf: Any) -> float | None:
+    if raw_conf is None or isinstance(raw_conf, bool):
+        return None
+    try:
+        parsed = float(raw_conf)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
 class CurrentTaxonomyReader:
     """Read ordinary mutable taxonomies without release or revision identity."""
 
@@ -141,7 +151,7 @@ class CurrentTaxonomyReader:
                     code=node.code,
                     name=self._display_label(node.labels),
                     source=assignment.source,
-                    confidence=assignment.confidence,
+                    confidence=_finite_confidence(assignment.confidence),
                     provenance=dict(assignment.provenance),
                     mention_count=assignment.mention_count,
                 )
@@ -162,12 +172,6 @@ class CurrentTaxonomyReader:
         for mention in mention_rows:
             if mention.candidate_id is None:
                 continue
-            raw_conf = mention.confidence
-            parsed_conf: float | None = None
-            if raw_conf is not None:
-                cand_conf = float(raw_conf)
-                if math.isfinite(cand_conf):
-                    parsed_conf = cand_conf
             candidate_mentions[cast(UUID, mention.job_id)].append(
                 CurrentSkillCandidateMentionView(
                     id=cast(UUID, mention.id),
@@ -175,7 +179,7 @@ class CurrentTaxonomyReader:
                     normalized_key=str(mention.normalized_key or ""),
                     candidate_id=cast(UUID, mention.candidate_id),
                     source=str(mention.source or ""),
-                    confidence=parsed_conf,
+                    confidence=_finite_confidence(mention.confidence),
                     provenance=dict(mention.provenance or {}),
                 )
             )

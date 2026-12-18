@@ -671,15 +671,20 @@ def _escape_filter_string(value: str) -> str:
 
 def sanitize_finite_vector(vector: Sequence[Any] | None) -> list[float] | None:
     """Return a clean list of finite floats or None if missing/empty/non-finite."""
-    if vector is None:
+    if not isinstance(vector, Sequence) or isinstance(vector, (str, bytes, bytearray)):
         return None
-    try:
-        values = [float(item) for item in vector]
-    except (TypeError, ValueError):
-        return None
-    if not values or not all(math.isfinite(item) for item in values):
-        return None
-    return values
+    values: list[float] = []
+    for item in vector:
+        if isinstance(item, bool):
+            return None
+        try:
+            num = float(item)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(num):
+            return None
+        values.append(num)
+    return values or None
 
 
 def _build_in_filter(field: str, values: Sequence[str]) -> str:
