@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import logging
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -40,6 +41,8 @@ from app.services.crawl_snapshots.snapshot_metrics import (
 )
 from app.services.source_category_registry import get_source_category_registry
 from app.utils.time import utc_now
+
+logger = logging.getLogger(__name__)
 
 BASE_PROGRESS_CONTEXT_EVENT_TYPES = (
     PROGRESS_CONTEXT_EVENT_TYPES - DETAIL_PROGRESS_EVENT_TYPES - {"crawl.page_processed"}
@@ -256,7 +259,12 @@ def _resolve_category_lookup(
             categories = registry.list_categories(source_site=source_site, db=db)
         except TypeError:
             categories = registry.list_categories(source_site=source_site)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to resolve category lookup for %s (%s)",
+            source_site,
+            type(exc).__name__,
+        )
         return None
 
     lookup = {

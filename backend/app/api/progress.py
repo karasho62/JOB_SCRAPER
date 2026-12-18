@@ -113,7 +113,12 @@ def _resolve_category_lookup(
 
     try:
         categories = get_source_category_registry().list_categories(source_site=source_site)
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Failed to load category lookup for %s (%s)",
+            source_site,
+            type(exc).__name__,
+        )
         return None
 
     lookup = {

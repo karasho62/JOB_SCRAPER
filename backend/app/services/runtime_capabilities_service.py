@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -23,6 +24,7 @@ from app.workflows.prefect_runtime import (
 )
 
 _CAPABILITIES_CACHE_TTL_SECONDS = 15.0
+logger = logging.getLogger(__name__)
 _capabilities_cache_lock = threading.Lock()
 _capabilities_cache_entry: tuple[float, tuple[Any, ...], dict[str, Any]] | None = None
 
@@ -194,7 +196,11 @@ def _probe_meilisearch_health() -> dict[str, Any]:
                     isinstance(health_payload, dict)
                     and health_payload.get("status") == "available"
                 )
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Meilisearch health probe failed (%s)",
+                    type(exc).__name__,
+                )
                 healthy = False
         else:
             healthy = bool(service.is_available(force_check=False))
@@ -341,7 +347,11 @@ def _proxy_policy_capability() -> dict[str, Any]:
                     if "sources" in raw_summary and isinstance(raw_summary["sources"], dict)
                     else raw_summary
                 )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to build dynamic proxy policy summary (%s); using static defaults",
+            type(exc).__name__,
+        )
         sources = None
 
     if sources is None:
