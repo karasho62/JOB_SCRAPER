@@ -298,7 +298,7 @@ def test_github_actions_manual_deploy_workflow_structure() -> None:
     triggers = data.get("on", data.get(True))
     assert list(triggers.keys()) == ["workflow_dispatch"], "Must be manual workflow_dispatch only"
     inputs = triggers["workflow_dispatch"]["inputs"]
-    for key in ("branch", "force", "skip_backup", "no_build", "dry_run"):
+    for key in ("branch", "force", "skip_backup", "no_build", "redeploy", "dry_run"):
         assert key in inputs
     assert data["permissions"] == {"contents": "read"}
     assert data["concurrency"]["group"] == "deploy-nas"
@@ -308,6 +308,19 @@ def test_github_actions_manual_deploy_workflow_structure() -> None:
     assert len(ts_steps) == 1
     assert ts_steps[0]["uses"] == "tailscale/github-action@v4"
     assert ts_steps[0]["with"]["tags"] == "tag:ci"
+
+
+def test_ci_workflow_validates_infra_and_caddyfile_strips_server_before_auth() -> None:
+    ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    infra_steps = ci["jobs"]["infra"]["steps"]
+    infra_runs = "\n".join(str(step.get("run", "")) for step in infra_steps)
+    assert "bash -n" in infra_runs
+    assert "docker-compose.nas.yml" in infra_runs
+    assert "docker-compose.dev.yml" in infra_runs
+
+    caddyfile = (NAS_DIR / "Caddyfile").read_text(encoding="utf-8")
+    assert "route {" in caddyfile
+    assert caddyfile.index("-Server") < caddyfile.index("import /etc/caddy/auth.caddy")
 
 
 def test_backup_rolling_retention_same_second_safety_and_corrupt_archive(tmp_path: Path) -> None:
@@ -943,6 +956,9 @@ def test_compose_overlay_resolves_real_mounts_and_rejects_missing_secrets(tmp_pa
                     assert service["environment"][key] == env[key]
     assert services["backend-api"]["environment"]["CORS_ORIGINS"] == env["CORS_ORIGINS"]
     assert services["backend-api"]["environment"]["LOG_LEVEL"] == "WARNING"
+    assert services["prefect-worker-default"]["environment"]["LOG_LEVEL"] == "WARNING"
+    assert services["prefect-worker-crawler"]["environment"]["LOG_LEVEL"] == "WARNING"
+    assert services["prefect-server"]["environment"]["PREFECT_SERVER_ANALYTICS_ENABLED"] == "false"
     assert services["web-gateway"]["build"]["args"]["APP_UID"] == "1432"
 
 

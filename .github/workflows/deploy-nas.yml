@@ -23,6 +23,11 @@ on:
         required: false
         default: false
         type: boolean
+      redeploy:
+        description: "Reapply the same commit after a configuration-only change (--redeploy)"
+        required: false
+        default: false
+        type: boolean
       dry_run:
         description: "Preview incoming commits and active tasks without changing NAS"
         required: false
@@ -88,6 +93,7 @@ jobs:
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_SKIP_BACKUP: ${{ inputs.skip_backup }}
           INPUT_NO_BUILD: ${{ inputs.no_build }}
+          INPUT_REDEPLOY: ${{ inputs.redeploy }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
@@ -127,6 +133,7 @@ jobs:
           [[ "$INPUT_FORCE" == "true" ]] && REMOTE_ARGS+=(--force)
           [[ "$INPUT_SKIP_BACKUP" == "true" ]] && REMOTE_ARGS+=(--skip-backup)
           [[ "$INPUT_NO_BUILD" == "true" ]] && REMOTE_ARGS+=(--no-build)
+          [[ "$INPUT_REDEPLOY" == "true" ]] && REMOTE_ARGS+=(--redeploy)
           [[ "$INPUT_DRY_RUN" == "true" ]] && REMOTE_ARGS+=(--dry-run)
 
           if [[ "$APP_DIR" == "~/"* ]]; then
