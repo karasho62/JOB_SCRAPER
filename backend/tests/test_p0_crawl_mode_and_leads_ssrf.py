@@ -102,12 +102,17 @@ def _make_leads_sqlite_session_factory():
 
 def test_effective_crawl_mode_clause_compiles_for_postgresql_and_sqlite():
     repo = CrawlJobRepository()
-    for mode in ("headed", "headless", "HEADED"):
+    for mode in ("headed", "headless", "HEADED", " headed "):
         clause = repo._effective_crawl_mode_clause(mode)
         pg_sql = str(clause.compile(dialect=postgresql.dialect()))
         sqlite_sql = str(clause.compile(dialect=sqlite.dialect()))
         assert "->>" in pg_sql
         assert "JSON_EXTRACT" in sqlite_sql
+        assert "trim(" in pg_sql.lower() and "nullif(" in pg_sql.lower()
+        assert "trim(" in sqlite_sql.lower() and "nullif(" in sqlite_sql.lower()
+    for bad_mode in ("", "   ", "bogus"):
+        with pytest.raises(ValueError, match="Unsupported crawl_mode"):
+            repo._effective_crawl_mode_clause(bad_mode)
 
 
 def _build_source_target(source_site: str) -> SourceQueryTarget:
@@ -152,10 +157,12 @@ def _seed_crawl_job_with_plan(
     request_payload: dict,
     timestamp: datetime,
 ) -> CrawlJob:
-    effective_mode = (
-        str(request_payload.get("crawl_mode") or "").strip().lower()
-        or ("headed" if source_site in {"jobsdb", "ctgoodjobs"} else "headless")
-    )
+    raw_mode = request_payload.get("crawl_mode")
+    normalized_raw_mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+    if normalized_raw_mode in {"headed", "headless"}:
+        effective_mode = normalized_raw_mode
+    else:
+        effective_mode = "headed" if source_site in {"jobsdb", "ctgoodjobs"} else "headless"
     if source_site == "ctgoodjobs":
         effective_mode = "headed"
     service = DispatchPlanService(db, clock=lambda: timestamp)
@@ -310,6 +317,98 @@ def test_list_crawl_task_page_and_api_filter_by_crawl_mode_unmocked():
         assert {item["crawl_job_id"] for item in headless_data["items"]} == {
             str(jid) for jid in expected_headless_ids
         }
+    finally:
+        engine.dispose()
+
+
+def test_effective_crawl_mode_normalizes_whitespace_malformed_and_invalid_filters():
+    engine, factory = _make_crawl_sqlite_session_factory()
+    try:
+        t0 = datetime(2026, 12, 2, 10, 0, tzinfo=UTC)
+        repo = CrawlJobRepository()
+        cases = [
+            # (id_suffix, source_site, request_payload, expected_bucket)
+            ("01", "jobsdb", {"crawl_mode": " headless "}, "headless"),
+            ("02", "jobsdb", {"crawl_mode": " HEADED "}, "headed"),
+            ("03", "jobsdb", {"crawl_mode": "   "}, "headed"),
+            ("04", "jobsdb", {"crawl_mode": 123}, "headed"),
+            ("05", "jobsdb", {"crawl_mode": True}, "headed"),
+            ("06", "jobsdb", {"crawl_mode": "bogus"}, "headed"),
+            ("07", "ctgoodjobs", {"crawl_mode": ["headed"]}, "headed"),
+            ("08", "ctgoodjobs", {"crawl_mode": "bogus"}, "headed"),
+            ("09", "jobstreet_sg", {"crawl_mode": " headed "}, "headed"),
+            ("10", "indeed_hk", {"crawl_mode": "   "}, "headless"),
+            ("11", "indeed_hk", {"crawl_mode": {"mode": "headed"}}, "headless"),
+            ("12", "linkedin", {"crawl_mode": "bogus"}, "headless"),
+        ]
+        expected_headed = set()
+        expected_headless = set()
+        with factory() as db:
+            for offset, (suffix, src, payload, bucket) in enumerate(cases):
+                jid = UUID(f"bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbb{suffix}")
+                _seed_crawl_job_with_plan(
+                    db,
+                    job_id=jid,
+                    source_site=src,
+                    request_payload=payload,
+                    timestamp=t0 + timedelta(seconds=offset),
+                )
+                if bucket == "headed":
+                    expected_headed.add(jid)
+                else:
+                    expected_headless.add(jid)
+            db.commit()
+
+            headed_rows, headed_total = repo.list_crawl_task_page(
+                db, page=1, page_size=50, status=None, source_site=None, crawl_mode=" headed "
+            )
+            headless_rows, headless_total = repo.list_crawl_task_page(
+                db, page=1, page_size=50, status=None, source_site=None, crawl_mode="headless"
+            )
+            all_rows, all_total = repo.list_crawl_task_page(
+                db, page=1, page_size=50, status=None, source_site=None, crawl_mode="   "
+            )
+
+            assert headed_total == len(expected_headed)
+            assert {row.id for row in headed_rows} == expected_headed
+            assert headless_total == len(expected_headless)
+            assert {row.id for row in headless_rows} == expected_headless
+            assert all_total == len(cases)
+            assert len(all_rows) == len(cases)
+
+            with pytest.raises(ValueError, match="Unsupported crawl_mode"):
+                repo.list_crawl_task_page(
+                    db, page=1, page_size=50, status=None, source_site=None, crawl_mode="bogus"
+                )
+
+        app = FastAPI()
+        app.include_router(crawl_jobs_api.router, prefix="/api")
+
+        def override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_db
+        client = TestClient(app)
+
+        headed_resp = client.get("/api/crawl-jobs/tasks?crawl_mode=headed&page_size=50")
+        assert headed_resp.status_code == 200, headed_resp.text
+        assert {item["crawl_job_id"] for item in headed_resp.json()["items"]} == {
+            str(jid) for jid in expected_headed
+        }
+
+        headless_resp = client.get("/api/crawl-jobs/tasks?crawl_mode=headless&page_size=50")
+        assert headless_resp.status_code == 200, headless_resp.text
+        assert {item["crawl_job_id"] for item in headless_resp.json()["items"]} == {
+            str(jid) for jid in expected_headless
+        }
+
+        blank_resp = client.get("/api/crawl-jobs/tasks?crawl_mode=%20%20&page_size=50")
+        assert blank_resp.status_code == 200, blank_resp.text
+        assert blank_resp.json()["total"] == len(cases)
+
+        invalid_resp = client.get("/api/crawl-jobs/tasks?crawl_mode=bogus")
+        assert invalid_resp.status_code == 422
     finally:
         engine.dispose()
 

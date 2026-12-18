@@ -765,8 +765,10 @@ class CrawlJobRepository:
             query = query.filter(CrawlJob.source_site == source_site)
         if updated_since is not None:
             query = query.filter(CrawlJob.updated_at >= updated_since)
-        if crawl_mode:
-            query = query.filter(self._effective_crawl_mode_clause(crawl_mode))
+        if crawl_mode is not None:
+            normalized_crawl_mode = str(crawl_mode).strip().lower()
+            if normalized_crawl_mode:
+                query = query.filter(self._effective_crawl_mode_clause(normalized_crawl_mode))
 
         total = int(query.count() or 0)
         rows = (
@@ -783,17 +785,20 @@ class CrawlJobRepository:
 
     def _effective_crawl_mode_clause(self, crawl_mode: str):
         normalized_mode = str(crawl_mode or "").strip().lower()
-        payload_mode = func.lower(CrawlJob.request_payload["crawl_mode"].as_string())
+        if normalized_mode not in {"headed", "headless"}:
+            raise ValueError(f"Unsupported crawl_mode: {crawl_mode}")
+
+        payload_mode = func.nullif(
+            func.trim(func.lower(CrawlJob.request_payload["crawl_mode"].as_string())),
+            "",
+        )
         if normalized_mode == "headed":
             return or_(
                 and_(
                     CrawlJob.source_site == "jobsdb",
-                    or_(payload_mode == "headed", payload_mode.is_(None)),
+                    or_(payload_mode.is_(None), payload_mode != "headless"),
                 ),
-                and_(
-                    CrawlJob.source_site == "ctgoodjobs",
-                    or_(payload_mode == "headed", payload_mode == "headless", payload_mode.is_(None)),
-                ),
+                CrawlJob.source_site == "ctgoodjobs",
                 and_(
                     CrawlJob.source_site.in_(_HEADLESS_DEFAULT_CRAWL_SOURCES),
                     payload_mode == "headed",
@@ -804,7 +809,7 @@ class CrawlJobRepository:
             and_(CrawlJob.source_site == "jobsdb", payload_mode == "headless"),
             and_(
                 CrawlJob.source_site.in_(_HEADLESS_DEFAULT_CRAWL_SOURCES),
-                or_(payload_mode == "headless", payload_mode.is_(None)),
+                or_(payload_mode.is_(None), payload_mode != "headed"),
             ),
         )
 

@@ -386,6 +386,15 @@ def _extract_issue_stage(
     return None
 
 
+def _safe_resolve_crawl_mode(source_site: str | None, raw_mode: Any) -> str:
+    if isinstance(raw_mode, str):
+        try:
+            return resolve_crawl_mode(source_site, raw_mode)
+        except ValueError:
+            pass
+    return resolve_crawl_mode(source_site, None)
+
+
 def _derive_issue_metadata(
     latest_event,
     *,
@@ -868,7 +877,7 @@ def build_crawl_task_snapshot_with_control_run(
         "category_name": category_label,
         "category_ids": category_ids,
         "source_site": crawl_job.source_site,
-        "crawl_mode": resolve_crawl_mode(
+        "crawl_mode": _safe_resolve_crawl_mode(
             crawl_job.source_site, request_payload.get("crawl_mode")
         ),
         "trigger_type": crawl_job.trigger_type,
