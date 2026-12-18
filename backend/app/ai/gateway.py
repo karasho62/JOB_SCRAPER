@@ -1786,7 +1786,7 @@ class GatewayLLMClient(LLMClient):
             return text
         except LLMUpstreamError as exc:
             if _is_auth_upstream_exception(exc):
-                raise self._record_auth_failure(exc)
+                raise self._record_auth_failure(exc) from exc
             raise
         finally:
             if probe_acquired:
@@ -1817,7 +1817,7 @@ class GatewayLLMClient(LLMClient):
             raw_response = await self._request_responses_text(prompt, web_search=True)
         except LLMUpstreamError as exc:
             if _is_auth_upstream_exception(exc):
-                raise self._record_auth_failure(exc)
+                raise self._record_auth_failure(exc) from exc
             raise
         finally:
             if probe_acquired:

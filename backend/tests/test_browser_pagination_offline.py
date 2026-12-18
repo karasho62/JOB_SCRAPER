@@ -70,8 +70,8 @@ async def test_js_pagination_continues_and_recovers_on_a_fresh_profile(connector
                 await runner._context.route("**/*", serve)
                 click = runner.click_pagination_item
 
-                async def immediate(**kwargs):
-                    return await click(**kwargs, wait_ms=0)
+                async def immediate(*, click_fn=click, **kwargs):
+                    return await click_fn(**kwargs, wait_ms=0)
 
                 runner.click_pagination_item = immediate
                 ids = set()

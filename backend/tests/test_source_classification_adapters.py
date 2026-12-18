@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -503,7 +504,7 @@ async def test_classification_adapters_default_clients_disable_trust_env_under_s
         LinkedInSourceClassificationAdapter(),
     ]
     for adapter in adapters:
-        async with getattr(adapter, "_client_factory")() as client:
+        async with cast(Any, adapter)._client_factory() as client:
             assert client.trust_env is False
 
     async def fake_get(self, url, **kwargs):
