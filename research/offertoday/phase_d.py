@@ -25,7 +25,10 @@ from app.sources.offertoday.listing_contract import (
     OfferTodayListingPageEvidenceV2,
     offertoday_endpoint_contract,
 )
-from app.sources.offertoday.listing_runner import ListingRunResult
+from app.sources.offertoday.listing_runner import (
+    ListingPageObservation,
+    ListingRunResult,
+)
 from research.offertoday.live_contracts import (
     DiscoveryPolicyCandidateV2,
 )
@@ -1432,7 +1435,8 @@ def phase_d_condition_from_listing_result_contract(
     observations = tuple(
         observation
         for observation in result.observations
-        if observation.condition_id == condition.condition_id
+        if isinstance(observation, ListingPageObservation)
+        and observation.condition_id == condition.condition_id
     )
     if len(observations) != len(result.observations):
         raise ValueError("Phase D result contains cross-condition observations")

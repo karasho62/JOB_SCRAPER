@@ -898,7 +898,9 @@ def verify_phase_c_artifact(artifact_dir: Path) -> PhaseCArtifactVerification:
             raise ValueError("Phase C manifest metadata does not replay")
         expected_events = phase_c_artifact_events(
             payload,
-            created_at=(events[0].get("created_at") if events else ""),
+            created_at=(
+                str(events[0].get("created_at") or "") if events else ""
+            ),
         )
         if events != expected_events:
             raise ValueError("Phase C artifact events do not replay")

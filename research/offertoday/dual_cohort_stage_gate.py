@@ -155,6 +155,7 @@ def validate_dual_cohort_probe_artifact_payload(
     if payload["schema_version"] != 1:
         raise ValueError("dual-cohort probe artifact schema does not match")
     experiment = payload["experiment"]
+    execution: ResultPartitionProbeExecutionV2 | SupplementalCohortProbeExecutionV1
     if experiment == RESULT_PARTITION_PROBE_EXPERIMENT:
         execution = ResultPartitionProbeExecutionV2.from_payload(
             payload["execution"]
@@ -395,6 +396,7 @@ def dual_cohort_metadata(
     _nonblank(planner_version, "planner_version")
     value = _validate_payload(payload)
     experiment = payload["experiment"]
+    execution: ResultPartitionProbeExecutionV2 | SupplementalCohortProbeExecutionV1
     if experiment == RESULT_PARTITION_PROBE_EXPERIMENT:
         execution, parent, baseline, _ = value
         return {
@@ -516,6 +518,8 @@ def dual_cohort_metadata(
         }
     if experiment == SUPPLEMENTAL_COHORT_PROBE_EXPERIMENT:
         execution, parent, baseline, _ = value
+        if not isinstance(execution, SupplementalCohortProbeExecutionV1):
+            raise TypeError("expected SupplementalCohortProbeExecutionV1")
         if execution.run_id != run_id:
             raise ValueError("supplemental payload run_id does not match manifest")
         return {
@@ -706,6 +710,8 @@ def _load_dual_cohort_artifact(
     if not isinstance(metadata, dict):
         raise ValueError("dual-cohort manifest metadata must be an object")
     experiment = metadata.get("experiment")
+    if not isinstance(experiment, str):
+        raise ValueError("unsupported dual-cohort artifact experiment")
     try:
         file_name = _FILE_BY_EXPERIMENT[experiment]
     except (KeyError, TypeError) as exc:
@@ -752,7 +758,9 @@ def verify_dual_cohort_artifact(
             raise ValueError("dual-cohort manifest metadata does not replay")
         expected_events = dual_cohort_artifact_events(
             payload,
-            created_at=(events[0].get("created_at") if events else ""),
+            created_at=(
+                str(events[0].get("created_at") or "") if events else ""
+            ),
         )
         if events != expected_events:
             raise ValueError("dual-cohort artifact events do not replay")

@@ -116,6 +116,24 @@ def _nonblank(value: Any, field_name: str) -> str:
     return value
 
 
+def _require_str(value: Any, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    return value
+
+
+def _require_int(value: Any, field_name: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{field_name} must be an exact integer")
+    return value
+
+
+def _require_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a number")
+    return float(value)
+
+
 def _sha256(value: Any, field_name: str) -> str:
     if (
         not isinstance(value, str)
@@ -342,7 +360,7 @@ def evaluate_result_cohort_terminal(
             failing_gates.append("contiguous_final_restart_pages")
 
     cursor_continuity = bool(final_successful)
-    previous = None
+    previous: PhaseDPageAttempt | None = None
     for index, page in enumerate(final_successful):
         evidence = page.cursor_evidence
         current_valid = (
@@ -358,6 +376,7 @@ def evaluate_result_cohort_terminal(
                 and evidence.session_continuity == "initial"
             )
         else:
+            assert previous is not None
             previous_evidence = previous.cursor_evidence
             current_valid = current_valid and (
                 evidence.cursor_input_hash
@@ -552,11 +571,19 @@ class ResultPartitionProbePlanV2:
         if not isinstance(payload, Mapping):
             raise ValueError("result probe plan must be a mapping")
         value = cls(
-            endpoint_contract_id=payload.get("endpoint_contract_id"),
+            endpoint_contract_id=_require_str(
+                payload.get("endpoint_contract_id"), "endpoint_contract_id"
+            ),
             partition_ids=_string_tuple(payload.get("partition_ids"), "partition_ids"),
-            max_pages_per_condition=payload.get("max_pages_per_condition"),
-            max_attempts_per_page=payload.get("max_attempts_per_page"),
-            requested_page_size=payload.get("requested_page_size"),
+            max_pages_per_condition=_require_int(
+                payload.get("max_pages_per_condition"), "max_pages_per_condition"
+            ),
+            max_attempts_per_page=_require_int(
+                payload.get("max_attempts_per_page"), "max_attempts_per_page"
+            ),
+            requested_page_size=_require_int(
+                payload.get("requested_page_size"), "requested_page_size"
+            ),
         )
         if dict(payload) != value.to_payload():
             raise ValueError("result probe plan does not replay")
@@ -848,14 +875,22 @@ class SupplementalCohortProbePlanV1:
         if not isinstance(payload, Mapping):
             raise ValueError("supplemental probe plan must be a mapping")
         value = cls(
-            endpoint_contract_id=payload.get("endpoint_contract_id"),
+            endpoint_contract_id=_require_str(
+                payload.get("endpoint_contract_id"), "endpoint_contract_id"
+            ),
             seed_partition_ids=_string_tuple(
                 payload.get("seed_partition_ids"),
                 "seed_partition_ids",
             ),
-            max_pages_per_seed=payload.get("max_pages_per_seed"),
-            max_attempts_per_page=payload.get("max_attempts_per_page"),
-            requested_page_size=payload.get("requested_page_size"),
+            max_pages_per_seed=_require_int(
+                payload.get("max_pages_per_seed"), "max_pages_per_seed"
+            ),
+            max_attempts_per_page=_require_int(
+                payload.get("max_attempts_per_page"), "max_attempts_per_page"
+            ),
+            requested_page_size=_require_int(
+                payload.get("requested_page_size"), "requested_page_size"
+            ),
         )
         if dict(payload) != value.to_payload():
             raise ValueError("supplemental probe plan does not replay")
@@ -1505,14 +1540,16 @@ class ResultOnlyDiscoveryScopeV3:
             result_policy=ResultPartitionPolicyV1.from_payload(
                 payload.get("result_policy")
             ),
-            result_policy_artifact_hash=payload.get(
-                "result_policy_artifact_hash"
+            result_policy_artifact_hash=_require_str(
+                payload.get("result_policy_artifact_hash"),
+                "result_policy_artifact_hash",
             ),
             supplemental_gate=SupplementalGateStateV1.from_payload(
                 payload.get("supplemental_gate")
             ),
-            phase_b_comparison_artifact_hash=payload.get(
-                "phase_b_comparison_artifact_hash"
+            phase_b_comparison_artifact_hash=_require_str(
+                payload.get("phase_b_comparison_artifact_hash"),
+                "phase_b_comparison_artifact_hash",
             ),
         )
         if dict(payload) != value.to_payload():
@@ -1646,31 +1683,43 @@ class DualCohortDiscoveryPolicyCandidateV3:
         ):
             raise ValueError("dual-cohort candidate contract does not match v3")
         value = cls(
-            endpoint_contract_id=payload.get("endpoint_contract_id"),
-            endpoint_contract_hash=payload.get("endpoint_contract_hash"),
-            result_partition_policy_hash=payload.get(
-                "result_partition_policy_hash"
+            endpoint_contract_id=_require_str(
+                payload.get("endpoint_contract_id"), "endpoint_contract_id"
             ),
-            result_partition_policy_artifact_hash=payload.get(
-                "result_partition_policy_artifact_hash"
+            endpoint_contract_hash=_require_str(
+                payload.get("endpoint_contract_hash"), "endpoint_contract_hash"
             ),
-            supplemental_cohort_policy_hash=payload.get(
-                "supplemental_cohort_policy_hash"
+            result_partition_policy_hash=_require_str(
+                payload.get("result_partition_policy_hash"),
+                "result_partition_policy_hash",
             ),
-            supplemental_comparison_artifact_hash=payload.get(
-                "supplemental_comparison_artifact_hash"
+            result_partition_policy_artifact_hash=_require_str(
+                payload.get("result_partition_policy_artifact_hash"),
+                "result_partition_policy_artifact_hash",
             ),
-            supplemental_source_payload_hash=payload.get(
-                "supplemental_source_payload_hash"
+            supplemental_cohort_policy_hash=_require_str(
+                payload.get("supplemental_cohort_policy_hash"),
+                "supplemental_cohort_policy_hash",
             ),
-            supplemental_stable_ids_hash=payload.get(
-                "supplemental_stable_ids_hash"
+            supplemental_comparison_artifact_hash=_require_str(
+                payload.get("supplemental_comparison_artifact_hash"),
+                "supplemental_comparison_artifact_hash",
             ),
-            supplemental_canonical_seed_partition_id=payload.get(
-                "supplemental_canonical_seed_partition_id"
+            supplemental_source_payload_hash=_require_str(
+                payload.get("supplemental_source_payload_hash"),
+                "supplemental_source_payload_hash",
             ),
-            phase_b_comparison_artifact_hash=payload.get(
-                "phase_b_comparison_artifact_hash"
+            supplemental_stable_ids_hash=_require_str(
+                payload.get("supplemental_stable_ids_hash"),
+                "supplemental_stable_ids_hash",
+            ),
+            supplemental_canonical_seed_partition_id=_require_str(
+                payload.get("supplemental_canonical_seed_partition_id"),
+                "supplemental_canonical_seed_partition_id",
+            ),
+            phase_b_comparison_artifact_hash=_require_str(
+                payload.get("phase_b_comparison_artifact_hash"),
+                "phase_b_comparison_artifact_hash",
             ),
         )
         if dict(payload) != value.to_payload():
@@ -1941,13 +1990,15 @@ class ResultPartialPhaseDRunV3:
         ):
             raise ValueError("partial Phase D run contract does not match v3")
         value = cls(
-            experiment=payload.get("experiment"),
-            run_id=payload.get("run_id"),
-            run_index=payload.get("run_index"),
-            window_id=payload.get("window_id"),
-            captured_at=payload.get("captured_at"),
-            scope_hash=payload.get("scope_hash"),
-            duration_seconds=payload.get("duration_seconds"),
+            experiment=_require_str(payload.get("experiment"), "experiment"),
+            run_id=_require_str(payload.get("run_id"), "run_id"),
+            run_index=_require_int(payload.get("run_index"), "run_index"),
+            window_id=_require_str(payload.get("window_id"), "window_id"),
+            captured_at=_require_str(payload.get("captured_at"), "captured_at"),
+            scope_hash=_require_str(payload.get("scope_hash"), "scope_hash"),
+            duration_seconds=_require_float(
+                payload.get("duration_seconds"), "duration_seconds"
+            ),
             conditions=tuple(
                 ResultPartitionConditionEvidenceV2.from_payload(item)
                 for item in payload["conditions"]
@@ -2203,14 +2254,20 @@ class DualCohortPhaseDRunV3:
             raise ValueError("complete dual-cohort run contract does not match v3")
         raw_supplemental = payload.get("supplemental_condition")
         value = cls(
-            experiment=payload.get("experiment"),
-            run_id=payload.get("run_id"),
-            run_index=payload.get("run_index"),
-            window_id=payload.get("window_id"),
-            captured_at=payload.get("captured_at"),
-            candidate_hash=payload.get("candidate_hash"),
-            candidate_artifact_hash=payload.get("candidate_artifact_hash"),
-            duration_seconds=payload.get("duration_seconds"),
+            experiment=_require_str(payload.get("experiment"), "experiment"),
+            run_id=_require_str(payload.get("run_id"), "run_id"),
+            run_index=_require_int(payload.get("run_index"), "run_index"),
+            window_id=_require_str(payload.get("window_id"), "window_id"),
+            captured_at=_require_str(payload.get("captured_at"), "captured_at"),
+            candidate_hash=_require_str(
+                payload.get("candidate_hash"), "candidate_hash"
+            ),
+            candidate_artifact_hash=_require_str(
+                payload.get("candidate_artifact_hash"), "candidate_artifact_hash"
+            ),
+            duration_seconds=_require_float(
+                payload.get("duration_seconds"), "duration_seconds"
+            ),
             result_conditions=tuple(
                 ResultPartitionConditionEvidenceV2.from_payload(item)
                 for item in payload["result_conditions"]

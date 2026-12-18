@@ -2,17 +2,18 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from statistics import median
-from typing import Sequence
+from typing import Literal, Sequence
 
 from app.scraper.offertoday.category_registry import OFFERTODAY_CATEGORIES_L1
 from app.sources.offertoday.listing_runner import (
+    ListingPageObservation,
     ListingRunResult,
     OfferTodayListingCondition,
 )
 from research.offertoday.live_contracts import CensusCandidate
 
 _CALIBRATION_CATEGORY_IDS = (118000, 112000)
-_CALIBRATION_ENDPOINTS = ("search", "browse")
+_CALIBRATION_ENDPOINTS: tuple[Literal["search", "browse"], ...] = ("search", "browse")
 _CALIBRATION_RCD_TYPES = (7, None)
 _BATCH_STOP_CLASSIFICATIONS = {
     "auth_expired",
@@ -83,6 +84,9 @@ def build_pilot_conditions(
 ) -> tuple[OfferTodayListingCondition, ...]:
     if endpoint not in _CALIBRATION_ENDPOINTS:
         raise ValueError("endpoint must be 'search' or 'browse'")
+    resolved_endpoint: Literal["search", "browse"] = (
+        "browse" if endpoint == "browse" else "search"
+    )
     if rcd_type is not None and type(rcd_type) is not int:
         raise ValueError("rcd_type must be an int or None")
     return tuple(
@@ -90,7 +94,7 @@ def build_pilot_conditions(
             search_family="plan2_pilot",
             category_id=category.code,
             keyword="",
-            endpoint=endpoint,
+            endpoint=resolved_endpoint,
             rcd_type=rcd_type,
         )
         for category in OFFERTODAY_CATEGORIES_L1
@@ -247,6 +251,7 @@ def summarize_calibration_variants(
             observation
             for result in variant_results
             for observation in result.listing_result.observations
+            if isinstance(observation, ListingPageObservation)
         )
         ordered_job_ids: list[str] = []
         seen_job_ids: set[str] = set()

@@ -661,7 +661,7 @@ def _contains_sensitive_content(text: str) -> bool:
         raw_value = match.group("value").strip()
         quoted_match = re.match(r"(?i)^[rubf]{0,2}([\"'])", raw_value)
         is_quoted = quoted_match is not None
-        if is_quoted:
+        if quoted_match is not None:
             quote_index = quoted_match.end() - 1
             value = raw_value[quote_index + 1 : -1]
         else:
