@@ -125,7 +125,7 @@ class ListingPageProgress:
                 if unique:
                     skipped = set(result.published_source_job_ids).union(result.historical_source_job_ids)
                     new_skipped = sum(job not in self.published and job not in self.historical for job in skipped)
-                data = {
+                data: dict[str, Any] = {
                     "phase": 1,
                     "category_id": category_id,
                     "current_page": page,

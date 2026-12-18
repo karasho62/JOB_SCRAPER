@@ -226,7 +226,7 @@ class JobSearchFacets:
                 branch = branch.where(columns.employer_kind != "agency", identity.is_not(None))
             branches.append(branch)
 
-        counts = {dimension: {} for dimension in _FACET_DIMENSIONS}
+        counts: dict[str, dict[str, int]] = {dimension: {} for dimension in _FACET_DIMENSIONS}
         for dimension, identity, count in self.db.execute(union_all(*branches)):
             if identity is not None:
                 counts[dimension][str(identity)] = int(count or 0)

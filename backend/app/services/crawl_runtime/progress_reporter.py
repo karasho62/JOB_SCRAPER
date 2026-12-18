@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from itertools import batched
 from typing import Any
+from uuid import UUID
 
 from app.crawl_cancellation import require_active_worker
 from app.crawl_control.detail_runtime import (
@@ -127,6 +128,7 @@ class CrawlProgressReporter:
                 and plan.source_site == crawl_job.source_site == source_site
             ):
                 return plan
+        assert isinstance(crawl_job.id, UUID)
         authority = DispatchPlanService(db).load_execution_authority(crawl_job.id)
         assert authority is not None
         plan = build_detail_runtime_plan(authority, expected_source_site=source_site)
@@ -470,9 +472,14 @@ class CrawlProgressReporter:
             db, detail_crawl_job_id,
         )
         if getattr(crawl_job, "dispatch_plan_id", None) is not None:
+            assert isinstance(crawl_job.dispatch_plan_id, UUID)
+            assert isinstance(crawl_job.id, UUID)
             snapshot = DispatchPlanRepository.detail_progress_snapshot(
-                db, plan_id=crawl_job.dispatch_plan_id, job_id=crawl_job.id,
-                fingerprint=crawl_job.dispatch_plan_fingerprint, source_site=crawl_job.source_site,
+                db,
+                plan_id=crawl_job.dispatch_plan_id,
+                job_id=crawl_job.id,
+                fingerprint=str(crawl_job.dispatch_plan_fingerprint or ""),
+                source_site=str(crawl_job.source_site or ""),
             )
             runtime_plan = self._progress_plan(
                 db, crawl_job, source_site, snapshot.version if snapshot else None,

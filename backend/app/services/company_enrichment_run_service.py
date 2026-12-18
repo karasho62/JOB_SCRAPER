@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from types import SimpleNamespace
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.orm import Session
@@ -58,13 +58,19 @@ class CompanyEnrichmentRunService:
     ) -> list[tuple[uuid.UUID, uuid.UUID | None]]:
         # Preserve request order while charging at most one item per employer.
         ordered = list(dict.fromkeys(uuid.UUID(str(value)) for value in company_ids))
-        available = {}
+        available: dict[uuid.UUID, uuid.UUID | None] = {}
         for start in range(0, len(ordered), 500):
-            available.update(dict(self.db.query(Company.id, Company.canonical_employer_id).filter(
+            for company_id, employer_id in self.db.query(
+                Company.id, Company.canonical_employer_id
+            ).filter(
                 Company.id.in_(ordered[start : start + 500]),
                 Company.is_deleted.is_(False),
-            ).all()))
-        targets = {}
+            ).all():
+                if isinstance(company_id, uuid.UUID):
+                    available[company_id] = (
+                        employer_id if isinstance(employer_id, uuid.UUID) else None
+                    )
+        targets: dict[uuid.UUID, tuple[uuid.UUID, uuid.UUID | None]] = {}
         for company_id in ordered:
             if company_id in available:
                 employer_id = available[company_id]
@@ -206,15 +212,17 @@ class CompanyEnrichmentRunService:
         if not candidate_run_ids:
             return []
 
-        item_counts = dict(
-            self.db.query(
+        item_counts: dict[str, int] = {
+            str(run_id_val): int(count_val or 0)
+            for run_id_val, count_val in self.db.query(
                 CompanyEnrichmentRunItem.run_id,
                 func.count(CompanyEnrichmentRunItem.id),
             )
             .filter(CompanyEnrichmentRunItem.run_id.in_(candidate_run_ids))
             .group_by(CompanyEnrichmentRunItem.run_id)
             .all()
-        )
+            if run_id_val is not None
+        }
         # A normal pending run always freezes at least one Company. Treat rows
         # without items as corrupt data instead of turning them into a no-op run.
         return [run_id for run_id in candidate_run_ids if item_counts.get(run_id, 0) > 0]
@@ -380,7 +388,7 @@ class CompanyEnrichmentRunService:
         )
         if run is None:
             return False
-        run.pending_items -= 1
+        run.pending_items = int(run.pending_items or 0) - 1
         run.current_company_name = company_name
         run.error_message = None
         self.db.commit()
@@ -401,13 +409,22 @@ class CompanyEnrichmentRunService:
         )
         if run is None:
             return
-        running = run.total_items - run.pending_items - run.completed_items - run.failed_items
+        running = (
+            int(run.total_items or 0)
+            - int(run.pending_items or 0)
+            - int(run.completed_items or 0)
+            - int(run.failed_items or 0)
+        )
         current_id = self._resolve_latest_running_company_id(run_id) if running > 1 else None
         if error_message is None:
-            run.completed_items += 1
+            run.completed_items = int(run.completed_items or 0) + 1
         else:
-            run.failed_items += 1
-        run.current_company_name = company_names_by_id.get(current_id)
+            run.failed_items = int(run.failed_items or 0) + 1
+        run.current_company_name = (
+            company_names_by_id.get(current_id)
+            if isinstance(current_id, uuid.UUID)
+            else None
+        )
         self.db.commit()
 
     def create_pending_run(
@@ -488,9 +505,10 @@ class CompanyEnrichmentRunService:
         )
         counts = self._count_items_by_status(run_id)
         completed_items, failed_items = counts["completed"], counts["failed"]
+        final_error: str | None = error_message
         if failed_items == 0 and completed_items == run.total_items:
             run.status = "completed"
-            error_message = None
+            final_error = None
         else:
             run.status = "failed" if completed_items == 0 else "completed_with_failures"
         run.pending_items = 0
@@ -499,7 +517,7 @@ class CompanyEnrichmentRunService:
         run.started_at = run.started_at or timestamp
         run.completed_at = timestamp
         run.current_company_name = None
-        run.error_message = error_message
+        run.error_message = final_error
         self.db.flush()
         return run
 
@@ -597,7 +615,7 @@ class CompanyEnrichmentRunService:
             raise
         if context is None:
             return existing
-        item_queue = asyncio.Queue()
+        item_queue: asyncio.Queue[CompanyEnrichmentRunItem] = asyncio.Queue()
         for item in context.items:
             item_queue.put_nowait(item)
 
@@ -653,7 +671,7 @@ class CompanyEnrichmentRunService:
                             if company is None:
                                 raise NoResultFound(f"Company not found for enrichment run item {item.id}")
                             if hasattr(service, "enrich_company_id"):
-                                extra = {}
+                                extra: dict[str, Any] = {}
                                 if supports_buffer_on_id:
                                     extra["meilisearch_sync_buffer"] = sync_buffer
                                 if supports_employer_id:
@@ -793,8 +811,8 @@ class CompanyEnrichmentRunService:
         if not failed_ids:
             raise ValueError(f"Run {run_id} has no failed items to retry")
         return self.create_pending_run(
-            mode=original.mode,
-            requested_limit=original.requested_limit,
+            mode=str(original.mode or "generate_missing"),
+            requested_limit=int(original.requested_limit or len(failed_ids)),
             company_ids=failed_ids,
             web_search_enabled=bool(original.web_search_enabled),
             execution_mode=getattr(original, "execution_mode", "interactive")

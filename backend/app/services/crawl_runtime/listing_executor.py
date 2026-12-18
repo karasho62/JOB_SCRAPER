@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
 from app.crawl_phases import DEFAULT_DETAIL_RETRY_STATUSES
 from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository
@@ -347,7 +348,7 @@ class CrawlListingExecutor:
                     )
 
             skipped_existing = 0
-            cards = []
+            cards: list[dict[str, Any]] = []
             previous_max_rank = None
 
             # Keep the first observation for OfferToday after validating all
@@ -508,7 +509,7 @@ class CrawlListingExecutor:
             self.crawl_job_repository.get_active_listing_trigger(
                 db, crawl_job_id, source_site="offertoday",
             )
-            affected_batches = set()
+            affected_batches: set[UUID] = set()
             rows_deferred = self.crawl_job_listing_repository.defer_identity_conflicts(
                 db,
                 source_site="offertoday",

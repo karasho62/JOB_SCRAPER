@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import json
-from typing import Any, Literal
+from typing import Any, Literal, cast
 import uuid
 
 from sqlalchemy import func, null, or_
@@ -96,6 +97,7 @@ class ManualJobIntake:
         )
 
         if company is None:
+            assert isinstance(command.company, NewCompanyChoiceSchema)
             company = self._create_company(command.company)
 
         country_code = self._resolve_country_code(command, company)
@@ -114,7 +116,7 @@ class ManualJobIntake:
             salary_range=None,
             salary_min=command.salary_min,
             salary_max=command.salary_max,
-            salary_currency=salary_currency if salary_currency is not None else null(),
+            salary_currency=salary_currency if salary_currency is not None else cast(Any, null()),
             country_code=country_code,
             salary_period=projection.salary_period,
             effective_salary_currency=projection.effective_salary_currency,
@@ -192,6 +194,7 @@ class ManualJobIntake:
             job_candidates=job_candidates,
         )
         if company is None:
+            assert isinstance(command.company, NewCompanyChoiceSchema)
             company = self._create_company(command.company)
 
         country_code = self._resolve_country_code(command, company)
@@ -450,7 +453,7 @@ class ManualJobIntake:
             },
         )
 
-    def _validate_employment_types(self, requested: list[str]) -> list[str]:
+    def _validate_employment_types(self, requested: Sequence[str]) -> list[str]:
         codes = list(dict.fromkeys(requested))
         if not codes:
             return []

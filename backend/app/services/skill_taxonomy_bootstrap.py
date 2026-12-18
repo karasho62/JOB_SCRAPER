@@ -56,21 +56,20 @@ def synchronize_initial_skill_taxonomy(db: Session) -> dict[str, int | bool]:
     for node in snapshot.nodes:
         if node.code in existing_nodes:
             continue
-        db.add(
-            CurrentTaxonomyNodeRecord(
-                taxonomy=node.taxonomy,
-                code=node.code,
-                parent_code=node.parent_code,
-                level=node.level,
-                labels=dict(node.labels),
-                sort_order=node.order,
-                is_assignable=node.is_assignable,
-                is_active=node.is_active,
-            )
+        node_record = CurrentTaxonomyNodeRecord(
+            taxonomy=node.taxonomy,
+            code=node.code,
+            parent_code=node.parent_code,
+            level=node.level,
+            labels=dict(node.labels),
+            sort_order=node.order,
+            is_assignable=node.is_assignable,
+            is_active=node.is_active,
         )
+        db.add(node_record)
         db.flush()
-        existing_nodes[node.code] = db.get(
-            CurrentTaxonomyNodeRecord, ("skill", node.code)
+        existing_nodes[node.code] = (
+            db.get(CurrentTaxonomyNodeRecord, ("skill", node.code)) or node_record
         )
         added_nodes += 1
 

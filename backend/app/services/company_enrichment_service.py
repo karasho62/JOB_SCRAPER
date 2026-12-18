@@ -8,7 +8,7 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from sqlalchemy import case, func, or_
@@ -233,13 +233,16 @@ class CompanyEnrichmentService:
             child.code
             for child in COMPANY_INDUSTRY_CHILDREN_BY_PARENT.get("technology_software", ())
         }
+        resolved_kind: Literal["direct", "agency"] = (
+            "agency" if employer_kind == "agency" else "direct"
+        )
         for hint in (
             getattr(company, "industry", None),
             description,
             getattr(company, "name", None),
         ):
             candidate = map_source_industry_label_to_code(
-                hint, employer_kind=employer_kind
+                hint, employer_kind=resolved_kind
             )
             if candidate in allowed_children:
                 return candidate
@@ -323,7 +326,7 @@ class CompanyEnrichmentService:
                 for sibling in siblings:
                     sibling.ai_description = description
                     sibling.ai_description_updated_at = now
-                    if sibling.id not in seen_ids:
+                    if isinstance(sibling.id, UUID) and sibling.id not in seen_ids:
                         seen_ids.add(sibling.id)
                         linked_company_ids.append(sibling.id)
 
@@ -718,6 +721,7 @@ class CompanyEnrichmentService:
 
     def build_batch_user_prompt(self, company: Company, db: Session) -> str:
         """Build the dynamic prompt slice paired with build_batch_system_prompt."""
+        assert isinstance(company.id, UUID)
         return self.build_batch_user_prompts([company], db)[company.id]
 
     @staticmethod
@@ -741,15 +745,22 @@ class CompanyEnrichmentService:
                 .order_by(Company.created_at, Company.id)
             )
             for sibling in siblings:
-                by_employer.setdefault(sibling.canonical_employer_id, []).append(sibling)
+                if isinstance(sibling.canonical_employer_id, UUID):
+                    by_employer.setdefault(sibling.canonical_employer_id, []).append(sibling)
 
         cohorts = {
-            c.id: by_employer.get(c.canonical_employer_id) or [c] for c in companies
+            c.id: (
+                by_employer.get(c.canonical_employer_id)
+                if isinstance(c.canonical_employer_id, UUID)
+                else None
+            )
+            or [c]
+            for c in companies
         }
         source_ids = {c.id for cohort in cohorts.values() for c in cohort}
         # Rank narrow rows before reading descriptions. An unlinked company forms
         # its own cohort, even when multiple source companies have no employer.
-        partition = [Job.company_id]
+        partition: list[Any] = [Job.company_id]
         if by_employer:
             partition = [
                 Company.canonical_employer_id,
@@ -769,11 +780,12 @@ class CompanyEnrichmentService:
             .filter(ranked.c.position <= 5)
             .order_by(ranked.c.position)
         )
-        recent_by_source = {}
+        recent_by_source: dict[Any, list[Any]] = {}
         for row in rows:
             recent_by_source.setdefault(row.company_id, []).append(row)
-        prompts = {}
+        prompts: dict[UUID, str] = {}
         for company in companies:
+            assert isinstance(company.id, UUID)
             cohort = cohorts[company.id]
             jobs = [job for c in cohort for job in recent_by_source.get(c.id, ())]
             jobs.sort(key=lambda row: row.position)

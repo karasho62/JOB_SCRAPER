@@ -28,7 +28,7 @@ def read_keyword_catalog(
     db: Session, *, source_site: str, include_evidence: bool = False, for_update: bool = False,
 ) -> KeywordCatalogSnapshot:
     """Include empty active packs and retain authored rows on inactive classifications."""
-    entry = {"linkedin": LinkedInKeywordEntry, "offertoday": OfferTodayKeywordEntry}[source_site]
+    entry: type[Any] = {"linkedin": LinkedInKeywordEntry, "offertoday": OfferTodayKeywordEntry}[source_site]
     owner = SourceClassification
     active = and_(owner.is_active.is_(True), owner.is_top_level.is_(True))
     columns = [

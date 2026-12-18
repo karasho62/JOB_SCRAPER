@@ -111,6 +111,7 @@ def _string_values(*values: Any) -> tuple[str, ...]:
     result: list[str] = []
     seen: set[str] = set()
     for value in values:
+        candidates: list[Any] | tuple[Any, ...]
         if isinstance(value, set):
             candidates = sorted(value, key=lambda item: str(item))
         else:

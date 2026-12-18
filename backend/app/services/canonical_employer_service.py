@@ -18,7 +18,7 @@ import unicodedata
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from difflib import SequenceMatcher
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import case
@@ -470,7 +470,7 @@ def resolve_or_create_canonical_employer(
     # Linking a new source company may also contribute a description or
     # classification. Check the latest operator flags before changing either.
     db.flush()
-    facts = dict(
+    facts: dict[str, Any] = dict(
         canonical_name=str(company.name or "").strip() or normalized_key,
         normalized_key=normalized_key,
         employer_kind=detected_kind,
@@ -518,7 +518,7 @@ def resolve_or_create_canonical_employer(
             mapped_industry=mapped_industry,
         )
 
-    company.canonical_employer = employer
+    company.canonical_employer = cast(Any, employer)
     if auto_commit:
         db.commit()
         db.refresh(employer)
@@ -652,6 +652,7 @@ def update_employer_classification(
         canonical_id = employer.id
         db.commit()
         if trigger_search_sync:
+            assert isinstance(canonical_id, UUID)
             _sync_canonical_employer_jobs_best_effort(db, canonical_id)
         db.refresh(employer)
         if company is not None:

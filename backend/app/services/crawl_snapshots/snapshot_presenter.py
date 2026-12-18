@@ -319,7 +319,7 @@ def _extract_issue_text(
         else {}
     )
     resolved_manual_action = manual_action or _event_manual_action(latest_event)
-    candidates = (
+    candidates: tuple[Any, ...] = (
         resolved_manual_action.get("reason"),
         resolved_manual_action.get("message"),
         event_payload.get("error"),

@@ -63,11 +63,12 @@ def reset_table_existence_cache() -> None:
 
 
 def _has_table_cached(db: Session, table_name: str) -> bool:
+    raw_bind: Any
     try:
         raw_bind = db.get_bind()
     except Exception:  # noqa: BLE001
         raw_bind = getattr(db, "bind", None)
-    engine = getattr(raw_bind, "engine", raw_bind) if raw_bind is not None else None
+    engine: Any = getattr(raw_bind, "engine", raw_bind) if raw_bind is not None else None
     if getattr(getattr(engine, "dialect", None), "name", None) == "postgresql":
         return table_name in runtime_table_names(db)
     if engine is not None:
@@ -414,6 +415,7 @@ def compose_current_job_detail_by_id(
 
 def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
     """Read facts, saved input markers and alternate sources in one snapshot."""
+    assert isinstance(job.id, UUID)
     has_social = _has_table_cached(db, SocialPostJobEvidence.__tablename__)
     has_canonical_employers = _has_table_cached(db, "canonical_employers")
     statement = _build_detail_statement(

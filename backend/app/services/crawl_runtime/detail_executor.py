@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from app.crawl_control.detail_runtime import (
     DetailRuntimePlan,
@@ -331,7 +332,7 @@ class CrawlDetailExecutor:
                 )
                 detail_scope = detail_runtime_plan.backlog_scope_kind
                 detail_limit = None
-                category_ids = detail_runtime_plan.classification_ids
+                category_ids: Sequence[Any] = detail_runtime_plan.classification_ids
             else:
                 selected_rows = None
                 source_job_ids_present = "source_job_ids" in payload
@@ -677,13 +678,14 @@ class CrawlDetailExecutor:
             for target in runtime_targets
             for listing_id in target.listing_ids
         )
-        rows_by_id = {
+        rows_by_id: dict[UUID, Any] = {
             row.id: row
             for row in self.crawl_job_listing_repository.list_by_ids(
                 db,
                 listing_ids=requested_listing_ids,
                 include_detail_payload=include_detail_payload,
             )
+            if isinstance(row.id, UUID)
         }
         if len(rows_by_id) != len(requested_listing_ids):
             raise DispatchPlanStaleError(

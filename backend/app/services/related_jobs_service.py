@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import delete, or_, select
@@ -58,7 +58,8 @@ class RelatedJobsService:
         now = utc_now()
         if snapshot is None:
             snapshot = JobRelatedJobsSnapshot(
-                source_job_id=source_job_id,
+                # Column(UUID) leaves SQLAlchemy's _UUID_RETURN unbound.
+                source_job_id=cast(Any, source_job_id),
                 source_evidence_hash=source_evidence_hash,
                 model_provenance=dict(model_provenance),
                 completed_at=now,
@@ -85,8 +86,8 @@ class RelatedJobsService:
                 raise ValueError("Related Jobs snapshot reason is required")
             self.db.add(
                 JobRelatedJobsSnapshotItem(
-                    source_job_id=source_job_id,
-                    target_job_id=target_job_id,
+                    source_job_id=cast(Any, source_job_id),
+                    target_job_id=cast(Any, target_job_id),
                     position=position,
                     reason=reason,
                 )

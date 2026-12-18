@@ -58,7 +58,10 @@ def dispatch_committed_enrichment(
     """Send an API request synchronously so the caller receives its real outcome."""
     if not release_implicit_read(db):
         return None
-    return _dispatch(db.get_bind(), model, run_id, trigger)
+    bind = db.get_bind()
+    if not isinstance(bind, Engine):
+        return None
+    return _dispatch(bind, model, run_id, trigger)
 
 
 def request_job_enrichment(db: Session, run_id: str, trigger: Trigger) -> bool:

@@ -146,6 +146,7 @@ class JobsDBDetailRepairService:
         job.raw_data = existing_raw
         job.updated_at = utc_now_naive()
 
+        assert isinstance(job.id, UUID)
         SourceJobAttributes(self.db).project(job.id, evidence, load_view=False)
         JobDescriptionProjection(self.db).sync(
             job, previous_hash=previous_document.document_hash,

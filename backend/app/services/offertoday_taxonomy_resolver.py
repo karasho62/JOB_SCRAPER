@@ -62,15 +62,16 @@ class OfferTodayTaxonomyResolver:
                 catalog = self.adapter.discover_live()
                 validate_executable_catalog(catalog, self.adapter)
                 now = utc_now()
-                snapshot = self._persist_snapshot(
+                persisted_snapshot = self._persist_snapshot(
                     catalog=catalog,
                     provenance=dict(catalog.provenance),
                     verified_at=now,
                 )
+                assert persisted_snapshot.verified_at is not None
                 return ResolvedOfferTodayTaxonomy(
                     catalog=catalog,
                     fingerprint=catalog.fingerprint,
-                    verified_at=self._aware_utc(snapshot.verified_at),
+                    verified_at=self._aware_utc(persisted_snapshot.verified_at),
                     freshness="fresh",
                 )
             except Exception as exc:
@@ -99,6 +100,8 @@ class OfferTodayTaxonomyResolver:
             source_payload=dict(payload["source"]),
             provenance=dict(snapshot.provenance or {}),
         )
+        assert snapshot.verified_at is not None
+        assert snapshot.fingerprint is not None
         verified_at = self._aware_utc(snapshot.verified_at)
         if not refresh:
             return ResolvedOfferTodayTaxonomy(
@@ -136,7 +139,7 @@ class OfferTodayTaxonomyResolver:
                 complete=True,
                 compiler=self.adapter,
             )
-            snapshot = self.db.scalar(
+            snapshot: OfferTodayTaxonomySnapshot | None = self.db.scalar(
                 select(OfferTodayTaxonomySnapshot).where(
                     OfferTodayTaxonomySnapshot.fingerprint == catalog.fingerprint
                 )
@@ -183,6 +186,8 @@ class OfferTodayTaxonomyResolver:
             provenance=provenance,
             verified_at=now,
         )
+        assert snapshot.verified_at is not None
+        assert snapshot.fingerprint is not None
         verified_at = self._aware_utc(snapshot.verified_at)
         logger.warning(
             "Seeded OfferToday taxonomy snapshot from bundled registry fallback (fingerprint=%s, refresh_error=%s)",

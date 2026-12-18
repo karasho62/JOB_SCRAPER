@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import fields
+from typing import Any
 
 from pydantic_core import from_json
 from sqlalchemy import Text, cast, func, select
@@ -56,14 +57,15 @@ def _restore_batch(payload, history: ListingHistory) -> ListingBatchPersistResul
         seen.add(identity.job_id)
     if seen != set(_ids(payload["source_job_ids"])) or len(seen) != payload["job_ids_seen"]:
         raise ValueError("Inconsistent OfferToday staging event")
-    return ListingBatchPersistResult(**{
+    batch_kwargs: dict[str, Any] = {
         field.name: (
             _ids(payload[field.name]) if field.name.endswith("_source_job_ids")
             else _counter(payload[field.name])
         )
         for field in fields(ListingBatchPersistResult)
         if field.name in payload
-    })
+    }
+    return ListingBatchPersistResult(**batch_kwargs)
 
 
 def _restore_attempt(payload, history: ListingHistory) -> None:

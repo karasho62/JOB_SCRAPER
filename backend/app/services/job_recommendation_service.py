@@ -85,7 +85,8 @@ def _meaningful_title_tokens(title: str | None) -> list[str]:
 def _loaded_description(job_obj: object) -> str | None:
     """Return Job.description only if already loaded in memory (never trigger TOAST lazy load)."""
     if hasattr(job_obj, "_sa_instance_state"):
-        if "description" in sa_inspect(job_obj).unloaded:
+        state = sa_inspect(job_obj, raiseerr=False)
+        if state is not None and "description" in state.unloaded:
             return None
     return getattr(job_obj, "description", None)
 
@@ -349,6 +350,7 @@ class JobRecommendationService:
                 if not raw_hits:
                     break
 
+                assert isinstance(source_job.id, UUID)
                 hydrated = self._hydrate_similar_hits(
                     source_job.id,
                     raw_hits,
@@ -378,9 +380,14 @@ class JobRecommendationService:
             candidate_rows,
             limit=limit,
         )
-        skill_job_ids = [
+        assert isinstance(source_job.id, UUID)
+        skill_job_ids: list[UUID] = [
             source_job.id,
-            *(job.id for job, _company, _score in narrowed_candidates),
+            *(
+                job.id
+                for job, _company, _score in narrowed_candidates
+                if isinstance(job.id, UUID)
+            ),
         ]
         product_reads = JobIntelligenceProductReadModel(self.db)
         skill_states = product_reads.get_governed_skill_name_states(skill_job_ids)
@@ -388,6 +395,7 @@ class JobRecommendationService:
 
         ranked: list[tuple[float, float, float, Job, Company | None]] = []
         for job, company, semantic_score in narrowed_candidates:
+            assert isinstance(job.id, UUID)
             safe_semantic = _safe_finite_score(semantic_score)
             candidate_skills = _normalized_governed_skill_names(skill_states[job.id])
             skill_overlap_score = _skill_overlap_score(source_skills, candidate_skills)
@@ -422,11 +430,12 @@ class JobRecommendationService:
 
         top_entries = deduped[:limit]
         employment_states = product_reads.get_employment_type_states(
-            [job.id for _c, _s, _f, job, _co in top_entries]
+            [job.id for _c, _s, _f, job, _co in top_entries if isinstance(job.id, UUID)]
         )
 
         recommendations = []
         for combined_score, semantic_score, freshness_score, job, company in top_entries:
+            assert isinstance(job.id, UUID)
             candidate_skills = _normalized_governed_skill_names(skill_states[job.id])
             employment_state = employment_states[job.id]
             skill_state = skill_states[job.id]
@@ -491,7 +500,7 @@ class JobRecommendationService:
         offset: int = 0,
     ) -> list[MeilisearchSimilarHit]:
         return meilisearch_service.get_similar_jobs(
-            source_job.job_id,
+            str(source_job.job_id or ""),
             limit=limit,
             offset=offset,
         )
@@ -555,7 +564,7 @@ class JobRecommendationService:
             if pair is None:
                 continue
             job, company = pair
-            if job.id in seen_ids:
+            if not isinstance(job.id, UUID) or job.id in seen_ids:
                 continue
             seen_ids.add(job.id)
             hydrated.append((job, company, hit.cosine_score))
@@ -596,6 +605,7 @@ class JobRecommendationService:
                     for item in (response.get("hits") or [])
                 ]
                 if raw_hits:
+                    assert isinstance(source_job.id, UUID)
                     hydrated = self._hydrate_similar_hits(
                         source_job.id,
                         raw_hits,

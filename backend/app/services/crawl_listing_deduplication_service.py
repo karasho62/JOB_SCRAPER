@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import delete, exists, select, update
+from sqlalchemy import ColumnElement, delete, exists, select, update
 from sqlalchemy.orm import Session, noload
 
 from app.models.crawl_job import CrawlJob
@@ -97,7 +97,7 @@ def _replacement_metrics(rows: list[CrawlJobListing]) -> dict[str, int]:
     }
 
 
-def _published_job_exists() -> object:
+def _published_job_exists() -> ColumnElement[bool]:
     return exists(
         select(Job.id).where(
             Job.source_site == CrawlJobListing.source_site,
@@ -127,7 +127,9 @@ class CrawlListingDeduplicationService:
             .with_for_update()
             .all()
         )
-        plans_by_id = {plan.id: plan for plan in plans}
+        plans_by_id: dict[UUID, CrawlDispatchPlan] = {
+            plan.id: plan for plan in plans if isinstance(plan.id, UUID)
+        }
         if plans_by_id and set(plans_by_id) != approved_plan_ids:
             raise RuntimeError(
                 "Only part of the approved JobsDB Dispatch Plan set exists"
@@ -261,7 +263,9 @@ class CrawlListingDeduplicationService:
             for _state, crawl_job_id in APPROVED_JOBSDB_DISPATCH_PLANS.values()
             if crawl_job_id is not None
         }
-        linked_ids = {crawl_job.id for crawl_job in linked_crawl_jobs}
+        linked_ids: set[UUID] = {
+            crawl_job.id for crawl_job in linked_crawl_jobs if isinstance(crawl_job.id, UUID)
+        }
         if linked_ids != expected_linked_ids or any(
             str(crawl_job.status or "").strip().lower() != "cancelled"
             for crawl_job in linked_crawl_jobs
@@ -371,7 +375,11 @@ class CrawlListingDeduplicationService:
             .with_for_update()
             .all()
         )
-        crawl_jobs_by_id = {crawl_job.id: crawl_job for crawl_job in crawl_jobs}
+        crawl_jobs_by_id: dict[UUID, CrawlJob] = {
+            crawl_job.id: crawl_job
+            for crawl_job in crawl_jobs
+            if isinstance(crawl_job.id, UUID)
+        }
         if set(crawl_jobs_by_id) != set(APPROVED_CRAWL_JOB_SOURCES):
             raise RuntimeError("One or more approved crawl jobs do not exist")
 
@@ -404,7 +412,7 @@ class CrawlListingDeduplicationService:
                     f"Crawl job {crawl_job_id} contains an unexpected listing source"
                 )
 
-            matching_ids = {
+            matching_ids: set[UUID] = {
                 listing_id
                 for (listing_id,) in (
                     self.db.query(CrawlJobListing.id)
@@ -414,11 +422,16 @@ class CrawlListingDeduplicationService:
                     )
                     .all()
                 )
+                if isinstance(listing_id, UUID)
             }
             retained_rows = [row for row in rows if row.id not in matching_ids]
-            listing_ids_before[crawl_job_id] = {row.id for row in rows}
+            listing_ids_before[crawl_job_id] = {
+                row.id for row in rows if isinstance(row.id, UUID)
+            }
             matching_ids_before[crawl_job_id] = matching_ids
-            retained_ids_before[crawl_job_id] = {row.id for row in retained_rows}
+            retained_ids_before[crawl_job_id] = {
+                row.id for row in retained_rows if isinstance(row.id, UUID)
+            }
             preview = CrawlListingDeduplicationPreview(
                 crawl_job_id=crawl_job_id,
                 source_site=expected_source,

@@ -58,7 +58,8 @@ class CrawlCancellationGuard:
             if crawl_job is None:
                 raise ValueError(f"Crawl job not found: {crawl_job_id}")
             if not runtime_transition_allowed(
-                current_status=getattr(crawl_job, "status", None), next_status="failed",
+                current_status=str(getattr(crawl_job, "status", None) or ""),
+                next_status="failed",
             ):
                 return
             timestamp = utc_now()
