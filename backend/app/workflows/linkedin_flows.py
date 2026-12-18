@@ -197,7 +197,11 @@ def _is_cancelled(cancel_check: Callable[[], bool] | None) -> bool:
         return False
     try:
         return bool(cancel_check())
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "LinkedIn cancellation check callback raised %s; continuing crawl loop",
+            type(exc).__name__,
+        )
         return False
 
 
@@ -213,8 +217,12 @@ def _resolve_linkedin_pacing(
     try:
         if "scraper_pacing_settings" in runtime_table_names(db):
             return ScraperPacingSettingsService(db).resolve("linkedin", phase=phase)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to resolve LinkedIn %s pacing settings (%s); using source defaults",
+            phase,
+            type(exc).__name__,
+        )
     finally:
         db.close()
     default_cfg = (

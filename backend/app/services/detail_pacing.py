@@ -12,6 +12,8 @@ from app.services.scraper_pacing_settings_service import (
     ResolvedDetailPacing, ScraperPacingSettingsService, clamp_worker_concurrency,
 )
 
+logger = logging.getLogger(__name__)
+
 
 class DetailPacingController:
     """Admit serial outbound detail attempts using a cumulative task position."""
@@ -154,7 +156,12 @@ def build_listing_pacing_controller(
                 source_site,
                 phase="listing",
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to resolve listing pacing config for %s (%s); disabling controller",
+                source_site,
+                type(exc).__name__,
+            )
             config = None
         finally:
             db.close()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from types import SimpleNamespace
 from typing import Any, List, Optional, TypeVar, cast
@@ -23,6 +24,7 @@ from app.services.company_queries import ranked_employers
 from app.workflows.prefect_runtime import PrefectOrchestrator
 
 _RowT = TypeVar("_RowT")
+logger = logging.getLogger(__name__)
 
 ACTIVE_RUN_STATUSES = ("pending", "running")
 TERMINAL_RUN_STATUSES = ("completed", "completed_with_failures", "failed")
@@ -642,7 +644,12 @@ class CompanyEnrichmentRunService:
             if getattr(service, "llm", None) is None:
                 try:
                     cached_llm_client = await run_sync_step(get_llm_client, "companies")
-                except Exception:
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to pre-resolve companies LLM client for run %s (%s)",
+                        run_id,
+                        type(exc).__name__,
+                    )
                     cached_llm_client = None
             supports_buffer_on_id = False
             supports_employer_id = False

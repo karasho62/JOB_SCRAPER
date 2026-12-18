@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextvars
+import logging
 import re
 from datetime import date
 from typing import Any, List, Literal, Optional, Sequence
@@ -109,6 +110,7 @@ from app.utils.salary_currency import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 SOURCE_SITE_LABELS = JOB_ORIGIN_LABELS
 _CURRENT_FOLD_DUPLICATES: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_current_fold_duplicates",
@@ -966,7 +968,13 @@ def _apply_duplicate_folding(
 
     try:
         folded_output = folder(candidates)
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Search result folder %s failed (%s); returning unfolded results",
+            getattr(folder, "__name__", type(folder).__name__),
+            type(exc).__name__,
+            exc_info=True,
+        )
         return results, {}
 
     if not isinstance(folded_output, list):

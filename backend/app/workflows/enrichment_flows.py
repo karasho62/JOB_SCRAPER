@@ -82,8 +82,12 @@ def _resolve_batch_llm_status(db: Any, adapter: Any, *, scope: str = "jobs") -> 
                 model = model or effective.gemini_model
             elif provider in {"anthropic", "claude"}:
                 model = model or effective.anthropic_model
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to resolve batch LLM runtime status for scope=%s (%s)",
+                scope,
+                type(exc).__name__,
+            )
     return {
         "active_provider": provider or "batch",
         "active_model": model,

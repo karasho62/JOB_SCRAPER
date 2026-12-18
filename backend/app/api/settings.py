@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass
 
@@ -43,6 +44,7 @@ from app.utils.async_work import run_sync_step as _run_probe_db_step
 from app.utils.db_transactions import release_implicit_read
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+logger = logging.getLogger(__name__)
 MAX_AI_TEST_ERROR_MESSAGE_LENGTH = 512
 DB_SESSION = Depends(get_db)
 
@@ -69,7 +71,12 @@ def _mirror_browser_budget_to_prefect_best_effort(budget: int) -> None:
         from app.workflows.prefect_runtime import get_prefect_orchestrator
 
         get_prefect_orchestrator().sync_browser_worker_concurrency_limit(budget)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to mirror browser worker budget (%s) to Prefect (%s)",
+            budget,
+            type(exc).__name__,
+        )
         return
 
 
@@ -784,7 +791,11 @@ def _build_proxy_policy_summary() -> dict:
                     and isinstance(raw_summary["sources"], dict)
                     else raw_summary
                 )
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to build dynamic proxy policy summary (%s); using static defaults",
+            type(exc).__name__,
+        )
         sources = None
 
     if sources is None:
