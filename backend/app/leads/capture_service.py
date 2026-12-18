@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from itertools import batched
 import logging
+import math
 from typing import Any, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -52,9 +53,49 @@ def _int_attr(value: int | None, default: int) -> int:
     return int(value) if value is not None else default
 
 
+def _parse_bounded_int(raw: Any, *, field_name: str, low: int, high: int) -> int:
+    if isinstance(raw, bool) or (
+        isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer())
+    ):
+        raise SocialCaptureError(
+            "INVALID_PACING_LIMIT",
+            f"{field_name} must be an integer between {low} and {high}",
+            status_code=422,
+        )
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise SocialCaptureError(
+            "INVALID_PACING_LIMIT",
+            f"{field_name} must be an integer between {low} and {high}",
+            status_code=422,
+        ) from exc
+    if not (low <= val <= high):
+        raise SocialCaptureError(
+            "INVALID_PACING_LIMIT",
+            f"{field_name} must be between {low} and {high}",
+            status_code=422,
+        )
+    return val
+
+
+def _parse_finite_float(raw: Any, *, code: str, message: str) -> float:
+    if isinstance(raw, bool):
+        raise SocialCaptureError(code, message, status_code=422)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise SocialCaptureError(code, message, status_code=422) from exc
+    if not math.isfinite(val):
+        raise SocialCaptureError(code, message, status_code=422)
+    return val
+
+
 def _float_attr(value: object, default: float) -> float:
-    if isinstance(value, (int, float, Decimal, str)):
-        return float(value)
+    if isinstance(value, (int, float, Decimal, str)) and not isinstance(value, bool):
+        parsed = float(value)
+        if math.isfinite(parsed):
+            return parsed
     return default
 
 
@@ -285,22 +326,26 @@ class SocialCaptureService:
         }
         for field_name, (low, high) in int_bounds.items():
             if field_name in patch and patch[field_name] is not None:
-                val = int(patch[field_name])
-                if not (low <= val <= high):
-                    raise SocialCaptureError(
-                        "INVALID_PACING_LIMIT",
-                        f"{field_name} must be between {low} and {high}",
-                        status_code=422,
-                    )
+                val = _parse_bounded_int(
+                    patch[field_name], field_name=field_name, low=low, high=high,
+                )
                 setattr(config, field_name, val)
 
         next_scroll_min = (
-            float(patch["scroll_delay_min_s"])
+            _parse_finite_float(
+                patch["scroll_delay_min_s"],
+                code="INVALID_SCROLL_DELAY",
+                message="scroll_delay_min_s must be in [1.5, 15.0] and scroll_delay_max_s in [scroll_delay_min_s, 20.0]",
+            )
             if "scroll_delay_min_s" in patch and patch["scroll_delay_min_s"] is not None
             else _float_attr(config.scroll_delay_min_s, 2.5)
         )
         next_scroll_max = (
-            float(patch["scroll_delay_max_s"])
+            _parse_finite_float(
+                patch["scroll_delay_max_s"],
+                code="INVALID_SCROLL_DELAY",
+                message="scroll_delay_min_s must be in [1.5, 15.0] and scroll_delay_max_s in [scroll_delay_min_s, 20.0]",
+            )
             if "scroll_delay_max_s" in patch and patch["scroll_delay_max_s"] is not None
             else _float_attr(config.scroll_delay_max_s, 6.0)
         )
@@ -316,12 +361,20 @@ class SocialCaptureService:
         config.scroll_delay_max_s = cast(Any, next_scroll_max)
 
         next_query_min = (
-            float(patch["query_delay_min_s"])
+            _parse_finite_float(
+                patch["query_delay_min_s"],
+                code="INVALID_QUERY_DELAY",
+                message="query_delay_min_s must be in [3.0, 30.0] and query_delay_max_s in [query_delay_min_s, 60.0]",
+            )
             if "query_delay_min_s" in patch and patch["query_delay_min_s"] is not None
             else _float_attr(config.query_delay_min_s, 6.0)
         )
         next_query_max = (
-            float(patch["query_delay_max_s"])
+            _parse_finite_float(
+                patch["query_delay_max_s"],
+                code="INVALID_QUERY_DELAY",
+                message="query_delay_min_s must be in [3.0, 30.0] and query_delay_max_s in [query_delay_min_s, 60.0]",
+            )
             if "query_delay_max_s" in patch and patch["query_delay_max_s"] is not None
             else _float_attr(config.query_delay_max_s, 12.0)
         )
@@ -712,7 +765,7 @@ class SocialCaptureService:
                     ),
                     max_queries_per_run=int(snapshot.get("max_queries_per_run") or 5),
                     max_posts_per_query=limit_per_query,
-                    max_home_feed_posts=int(snapshot.get("max_home_feed_posts") or 30),
+                    max_home_feed_posts=_int_attr(snapshot.get("max_home_feed_posts"), 30),
                     max_new_posts_per_run=int(snapshot.get("max_new_posts_per_run") or 60),
                     scroll_delay_min_s=float(snapshot.get("scroll_delay_min_s") or 2.5),
                     scroll_delay_max_s=float(snapshot.get("scroll_delay_max_s") or 6.0),

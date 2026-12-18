@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -166,6 +167,14 @@ def _normalize_override_value(field_name: str, value: Any) -> Any:
         "experience_min_years",
         "experience_max_years",
     }:
+        if isinstance(value, bool) or (
+            isinstance(value, float) and (not math.isfinite(value) or not value.is_integer())
+        ):
+            raise LeadPromotionError(
+                "INVALID_INTEGER",
+                f"{field_name} must be an integer",
+                status_code=422,
+            )
         try:
             parsed = int(value)
         except (TypeError, ValueError) as exc:

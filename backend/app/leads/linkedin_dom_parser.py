@@ -409,6 +409,13 @@ def filter_post_content_image_urls(raw_urls: Sequence[str] | None) -> list[str]:
 
 def _deduplicate_accessible_name(value: str | None) -> str | None:
     """Clean LinkedIn duplicated visually-hidden/aria-hidden name strings & degree badges."""
+    parts = [
+        _DEGREE_SUFFIX_RE.sub("", " ".join(part.split())).strip()
+        for part in re.split(r"\s{2,}|\n", str(value or ""))
+    ]
+    parts = [part for part in parts if part]
+    if len(parts) >= 2 and parts[0] == parts[1]:
+        return parts[0]
     raw = " ".join(str(value or "").split()).strip()
     if not raw:
         return None
@@ -419,9 +426,13 @@ def _deduplicate_accessible_name(value: str | None) -> str | None:
         half = len(raw) // 2
         if raw[:half].strip() == raw[half:].strip():
             return raw[:half].strip()
-    parts = [p.strip() for p in re.split(r"\s{2,}|\n", str(value or "")) if p.strip()]
-    if len(parts) >= 2 and parts[0] == parts[1]:
-        return _DEGREE_SUFFIX_RE.sub("", parts[0]).strip() or parts[0]
+    if len(raw) >= 9 and len(raw) % 2 == 1:
+        mid = len(raw) // 2
+        candidate = raw[:mid]
+        if raw[mid] == " " and candidate == raw[mid + 1 :] and (
+            " " in candidate or len(candidate) >= 6
+        ):
+            return candidate
     return raw
 
 
