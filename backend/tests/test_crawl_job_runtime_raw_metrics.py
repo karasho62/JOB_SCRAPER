@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 from app.services.crawl_job_runtime import CrawlJobRuntime
 
@@ -18,7 +19,7 @@ class _FakeDb:
 
 class _FakeCrawlJobRepository:
     def __init__(self) -> None:
-        self.metrics_patch = None
+        self.metrics_patch: dict[str, Any] | None = None
 
     def get_active_listing_trigger(self, db, crawl_job_id, *, source_site):
         return self.get_crawl_job_by_id(db, crawl_job_id).trigger_type
@@ -59,9 +60,9 @@ def test_stage_listing_batch_tracks_raw_and_distinct_job_ids_separately() -> Non
     crawl_job_repository = _FakeCrawlJobRepository()
     runtime = CrawlJobRuntime(
         db_session_factory=_FakeDb,
-        crawl_job_repository=crawl_job_repository,
-        crawl_job_listing_repository=_FakeListingRepository(),
-        job_repository=_FakeJobRepository(),
+        crawl_job_repository=cast(Any, crawl_job_repository),
+        crawl_job_listing_repository=cast(Any, _FakeListingRepository()),
+        job_repository=cast(Any, _FakeJobRepository()),
     )
 
     result = runtime.stage_listing_batch(
@@ -78,4 +79,5 @@ def test_stage_listing_batch_tracks_raw_and_distinct_job_ids_separately() -> Non
 
     assert result.raw_job_ids_seen == 2
     assert result.job_ids_seen == 1
+    assert crawl_job_repository.metrics_patch is not None
     assert crawl_job_repository.metrics_patch["raw_job_ids_collected"] == 2

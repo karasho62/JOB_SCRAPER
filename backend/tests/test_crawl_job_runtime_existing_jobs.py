@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -257,8 +258,8 @@ def _runtime(
     crawl_job_repository = _CrawlJobRepository(trigger_type=trigger_type)
     runtime = CrawlJobRuntime(
         lambda: session,
-        crawl_job_repository=crawl_job_repository,
-        crawl_job_listing_repository=listing_repository,
+        crawl_job_repository=cast(Any, crawl_job_repository),
+        crawl_job_listing_repository=cast(Any, listing_repository),
         job_repository=job_repository,
     )
     return runtime, session, listing_repository, crawl_job_repository
@@ -581,9 +582,9 @@ def test_detail_loader_reconciles_published_jobs_even_for_legacy_false_payload(
     job_repository = _JobRepository({"existing": existing})
     runtime = CrawlJobRuntime(
         lambda: session,
-        crawl_job_repository=crawl_job_repository,
-        crawl_job_listing_repository=listing_repository,
-        job_repository=job_repository,
+        crawl_job_repository=cast(Any, crawl_job_repository),
+        crawl_job_listing_repository=cast(Any, listing_repository),
+        job_repository=cast(Any, job_repository),
     )
 
     result = runtime.load_detail_targets(

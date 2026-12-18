@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
 from uuid import uuid4
 
 from sqlalchemy import create_engine
@@ -91,7 +92,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
 
         # 1. Explicit years in description -> should resolve to (9, None)
         explicit_desc_job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobsdb:explicit-desc",
             source_site="jobsdb",
             source_job_id="explicit-desc",
@@ -106,7 +107,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
         )
         # 2. Level-only without explicit years -> seniority default (7, None)
         level_only_job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="offertoday:level-only",
             source_site="offertoday",
             source_job_id="level-only",
@@ -121,7 +122,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
         )
         # 3. Historical short alias -> canonicalized senior_level + (5, None)
         short_alias_job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="ctgoodjobs:short-alias",
             source_site="ctgoodjobs",
             source_job_id="short-alias",
@@ -136,7 +137,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
         )
         # 4. Genuinely unspecified -> must stay untouched
         unspecified_job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobsdb:unspecified",
             source_site="jobsdb",
             source_job_id="unspecified",
@@ -151,7 +152,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
         )
         # 5. Soft-deleted Job -> must stay untouched
         deleted_job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobsdb:deleted",
             source_site="jobsdb",
             source_job_id="deleted",
@@ -167,7 +168,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
         )
         # 6. Manual Job with operator-authored experience bounds -> must stay untouched
         manual_operator_job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="manual:op-1",
             source_site="manual",
             source_job_id="manual:op-1",
@@ -239,7 +240,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
             apply=True,
             batch_size=2,
             reindex_meilisearch=True,
-            service=_FakeMeili(),
+            service=cast(Any, _FakeMeili()),
         )
         assert apply_summary["dry_run"] is False
         assert apply_summary["updated"] == 3
@@ -297,7 +298,7 @@ def test_backfill_dry_run_default_apply_idempotency_and_operator_facts() -> None
             apply=True,
             batch_size=2,
             reindex_meilisearch=True,
-            service=_FakeMeili(),
+            service=cast(Any, _FakeMeili()),
         )
         assert second_summary["updated"] == 0
         assert second_summary["meilisearch_indexed"] == 0
@@ -340,7 +341,7 @@ def test_backfill_cli_flags_minimal_schema_and_social_operator_facts(monkeypatch
             db.add(co)
             db.flush()
             post = SocialHiringPost(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 provider="linkedin",
                 activity_urn="urn:li:activity:61",
                 post_url="https://www.linkedin.com/posts/61",
@@ -350,7 +351,7 @@ def test_backfill_cli_flags_minimal_schema_and_social_operator_facts(monkeypatch
             db.add(post)
             db.flush()
             lead = SocialHiringLead(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 post_id=post.id,
                 title="Social Lead",
             )
@@ -360,7 +361,7 @@ def test_backfill_cli_flags_minimal_schema_and_social_operator_facts(monkeypatch
             job_ids = []
             for idx, lvl in enumerate(("entry_level", "junior_level", "mid_level", "senior_level", "lead_level")):
                 job = Job(
-                    id=uuid4(),
+                    id=cast(Any, uuid4()),
                     job_id=f"jobsdb:min-{idx}",
                     source_site="jobsdb",
                     source_job_id=f"min-{idx}",
@@ -377,7 +378,7 @@ def test_backfill_cli_flags_minimal_schema_and_social_operator_facts(monkeypatch
                 job_ids.append(job.id)
 
             social_op_job = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="social_post:op-1",
                 source_site="social_post",
                 source_job_id="op-1",
@@ -410,16 +411,19 @@ def test_backfill_cli_flags_minimal_schema_and_social_operator_facts(monkeypatch
         monkeypatch.setattr(backfill_experience_years, "SessionLocal", factory)
         assert backfill_experience_years.main(["--dry-run", "--batch-size", "2"]) == 0
         with factory() as db:
-            assert all(db.get(Job, jid).experience_min_years is None for jid in job_ids)
+            saved_jobs = [db.get(Job, jid) for jid in job_ids]
+            assert all(saved is not None and saved.experience_min_years is None for saved in saved_jobs)
 
         assert backfill_experience_years.main(["--apply", "--batch-size", "2"]) == 0
         with factory() as db:
-            bounds = [
-                (db.get(Job, jid).experience_min_years, db.get(Job, jid).experience_max_years)
-                for jid in job_ids
-            ]
+            bounds = []
+            for jid in job_ids:
+                saved = db.get(Job, jid)
+                assert saved is not None
+                bounds.append((saved.experience_min_years, saved.experience_max_years))
             assert bounds == [(0, 2), (1, 3), (3, 5), (5, None), (7, None)]
             social_saved = db.get(Job, social_op_job.id)
+            assert social_saved is not None
             assert (social_saved.experience_min_years, social_saved.experience_max_years) == (None, None)
     finally:
         engine.dispose()

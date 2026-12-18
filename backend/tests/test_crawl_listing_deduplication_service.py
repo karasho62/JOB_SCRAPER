@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -71,7 +72,7 @@ def cleanup_db():
 
 def _crawl_job(crawl_job_id: UUID, source_site: str) -> CrawlJob:
     return CrawlJob(
-        id=crawl_job_id,
+        id=cast(Any, crawl_job_id),
         source_site=source_site,
         trigger_type="manual",
         status="completed",
@@ -82,7 +83,7 @@ def _crawl_job(crawl_job_id: UUID, source_site: str) -> CrawlJob:
 
 def _listing(crawl_job_id: UUID, source_site: str, source_job_id: str, status: str):
     return CrawlJobListing(
-        crawl_job_id=crawl_job_id,
+        crawl_job_id=cast(Any, crawl_job_id),
         source_site=source_site,
         source_job_id=source_job_id,
         source_url=f"https://example.test/{source_site}/{source_job_id}",
@@ -111,7 +112,7 @@ def _dispatch_plan(
 ) -> CrawlDispatchPlan:
     now = datetime(2026, 8, 4, 12, 0, tzinfo=UTC)
     return CrawlDispatchPlan(
-        id=plan_id,
+        id=cast(Any, plan_id),
         state=state,
         source_site="jobsdb",
         crawl_phase="detail",
@@ -129,7 +130,7 @@ def _dispatch_plan(
         prepared_at=now,
         expires_at=now + timedelta(hours=1),
         consumed_at=now + timedelta(minutes=1) if state == "consumed" else None,
-        crawl_job_id=crawl_job_id,
+        crawl_job_id=cast(Any, crawl_job_id),
         targets=[
             CrawlDispatchPlanTarget(
                 source_site="jobsdb",
@@ -381,7 +382,7 @@ def test_cleanup_rejects_unexpected_schedule_execution_reference(cleanup_db) -> 
     cleanup_db.add(
         ScheduleExecution(
             status="completed",
-            dispatch_plan_id=prepared_plan_id,
+            dispatch_plan_id=cast(Any, prepared_plan_id),
             dispatch_plan_fingerprint=prepared_plan.plan_fingerprint,
         )
     )

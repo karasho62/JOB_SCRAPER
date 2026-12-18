@@ -16,7 +16,7 @@ from app.database import Base, get_db
 from app.models import Company, CompanyEnrichmentRun, CompanyEnrichmentRunItem
 from app.services.company_enrichment_run_service import CompanyEnrichmentRunService
 from tests.db_test_helpers import bootstrap_database
-from test_salary_search_ranges import snapshot
+from tests.test_salary_search_ranges import snapshot
 
 TIME = datetime(2026, 10, 10, 10)
 ALPHA, BETA = UUID(int=1), UUID(int=2)

@@ -21,7 +21,7 @@ from app.models.current_taxonomy import (
     CurrentTaxonomyNodeRecord,
 )
 from tests.db_test_helpers import bootstrap_database
-from test_ai_run_item_pagination import seed_history
+from tests.test_ai_run_item_pagination import seed_history
 
 pytestmark = pytest.mark.integration
 
@@ -193,7 +193,7 @@ def test_monitor_valid_counts_stay_ignored_but_invalid_count_is_query_error(clie
 
 
 def test_count_errors_and_successes_do_not_mutate_persisted_state(client, database):
-    from e2e.job_detail_evidence_smoke_api import evidence_snapshot
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
 
     extra = (
         "company_enrichment_runs",
@@ -249,7 +249,7 @@ def test_governed_skill_search_is_readable_on_postgresql(database):
     "path", ["/api/skills/search?q=Limit", "/api/skills/categories"]
 )
 async def test_real_skill_sql_does_not_block_unrelated_health(client, database, path):
-    from e2e.job_detail_evidence_smoke_api import evidence_snapshot
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
 
     extra = (
         "company_enrichment_runs",

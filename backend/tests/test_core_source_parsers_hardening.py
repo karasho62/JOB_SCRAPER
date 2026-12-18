@@ -90,7 +90,7 @@ def test_offertoday_detail_preserves_hk_salary_prefix_and_handles_null_listing_d
 
     assert parse_offertoday_listing_response({"data": None}) == []
     assert parse_offertoday_listing_response({"data": {"resultList": None}}) == []
-    assert parse_offertoday_listing_response({"data": "unexpected"}) == []  # type: ignore[dict-item]
+    assert parse_offertoday_listing_response({"data": "unexpected"}) == []
 
 
 def test_ctgoodjobs_category_page_rejects_boolean_number_of_items() -> None:
