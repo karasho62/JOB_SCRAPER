@@ -2,7 +2,7 @@ from datetime import date
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from typing import Literal, Optional, List
+from typing import Literal, Optional, List, cast
 
 from app.api.query_limits import page_offset
 from app.job_intelligence.source_attributes import EMPLOYMENT_TYPE_SEEDS
@@ -70,8 +70,9 @@ ALWAYS_VISIBLE_FACET_SOURCES = frozenset(
     {"jobsdb", "ctgoodjobs", "offertoday", "manual"}
 )
 _SUPPORTED_CLASSIFICATION_PREFIXES = frozenset(spec.key for spec in ALL_SOURCE_SPECS)
-_EMPLOYMENT_TYPE_CODE_BY_LABEL = {
-    label.casefold(): code for code, label, _sort_order in EMPLOYMENT_TYPE_SEEDS
+_EMPLOYMENT_TYPE_CODE_BY_LABEL: dict[str, EmploymentTypeCode] = {
+    label.casefold(): cast(EmploymentTypeCode, code)
+    for code, label, _sort_order in EMPLOYMENT_TYPE_SEEDS
 }
 
 

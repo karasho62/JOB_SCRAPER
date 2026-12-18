@@ -34,7 +34,8 @@ def release_implicit_read(db: Session) -> bool:
         if connection.scalar(text("SELECT txid_current_if_assigned()")) is not None:
             return False
     elif connection.dialect.name == "sqlite":
-        if connection.connection.driver_connection.in_transaction:
+        driver_connection = connection.connection.driver_connection
+        if driver_connection is None or driver_connection.in_transaction:
             return False
     else:
         return False

@@ -323,7 +323,7 @@ class ExponentialBackoff:
         # Add jitter to prevent thundering herd
         jitter_range = delay * self.jitter
         delay += random.uniform(-jitter_range, jitter_range)
-        return max(0, delay)
+        return float(max(0.0, delay))
 
     async def wait(self, attempt: int) -> None:
         """Wait with exponential backoff."""
