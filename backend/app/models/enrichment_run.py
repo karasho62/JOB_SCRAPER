@@ -100,6 +100,23 @@ class EnrichmentRunItem(Base):
             "position",
             "id",
         ),
+        Index(
+            "ix_enrichment_run_items_active_job",
+            "job_id",
+            "run_id",
+            postgresql_where=text("status IN ('pending', 'running')"),
+        ),
+        Index(
+            "ix_enrichment_run_items_failed_job",
+            "job_id",
+            postgresql_where=text("status = 'failed'"),
+        ),
+        Index(
+            "ix_enrichment_run_items_job_latest",
+            "job_id",
+            text("created_at DESC"),
+            text("id DESC"),
+        ),
     )
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
