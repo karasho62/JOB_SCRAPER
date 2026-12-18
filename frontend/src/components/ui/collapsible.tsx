@@ -33,7 +33,7 @@ export function TechnicalDetails({
     >
       <CollapsibleTrigger
         type="button"
-        className="flex min-h-8 w-full items-center gap-1.5 border-0 bg-transparent px-3 py-2 text-left text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-2/60 hover:text-ink-primary cursor-pointer"
+        className="flex min-h-8 w-full items-center gap-1.5 border-0 bg-transparent px-3 py-2 text-left text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-2/60 hover:text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand cursor-pointer"
       >
         <ChevronRight
           className={cn(

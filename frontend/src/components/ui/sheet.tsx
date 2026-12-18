@@ -25,7 +25,7 @@ export const SheetOverlay = React.forwardRef<
 SheetOverlay.displayName = SheetPrimitive.Overlay.displayName;
 
 const sheetVariants = cva(
-  'fixed z-50 flex flex-col gap-4 bg-surface-1 p-6 text-ink-primary shadow-2xl focus-visible:outline-none',
+  'fixed z-50 flex flex-col gap-4 bg-surface-1 p-6 text-ink-primary shadow-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand',
   {
     variants: {
       side: {

@@ -333,7 +333,7 @@ export function JobsVirtualList({
                     aria-selected={isSelected}
                     onClick={() => onSelectJob(job)}
                     className={cn(
-                      'flex w-full flex-col gap-1.5 rounded-md border p-3 text-left transition-colors',
+                      'flex w-full flex-col gap-1.5 rounded-md border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand',
                       isSelected
                         ? 'border-brand/60 bg-brand/10'
                         : 'border-border-subtle bg-surface-0/80 hover:border-border-strong hover:bg-surface-2/70',

@@ -77,7 +77,7 @@ describe('AppSidebar', () => {
     expect(onNavigate).toHaveBeenCalledTimes(1);
   });
 
-  it('toggles mobile navigation drawer and closes on Escape or link click', async () => {
+  it('toggles mobile navigation drawer with dialog semantics, focus transfer, and Escape/Close focus restoration', async () => {
     const user = userEvent.setup();
     const onNavigate = vi.fn();
     render(<AppSidebar activePath="/jobs" onNavigate={onNavigate} />);
@@ -87,16 +87,33 @@ describe('AppSidebar', () => {
     });
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
     expect(toggleBtn).toHaveTextContent('Jobs');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
     await user.click(toggleBtn);
+    const dialog = screen.getByRole('dialog', { name: 'Navigation menu' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const closeDrawerBtn = within(dialog).getByRole('button', {
+      name: 'Close navigation drawer',
+    });
+    expect(closeDrawerBtn).toHaveFocus();
     expect(
       screen.getByRole('button', { name: 'Close navigation menu' }),
     ).toHaveAttribute('aria-expanded', 'true');
 
     await user.keyboard('{Escape}');
+    const reopenedToggleBtn = screen.getByRole('button', {
+      name: 'Open navigation menu',
+    });
+    expect(reopenedToggleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(reopenedToggleBtn).toHaveFocus();
+
+    await user.click(reopenedToggleBtn);
+    await user.click(
+      screen.getByRole('button', { name: 'Close navigation drawer' }),
+    );
     expect(
       screen.getByRole('button', { name: 'Open navigation menu' }),
-    ).toHaveAttribute('aria-expanded', 'false');
+    ).toHaveFocus();
 
     await user.click(
       screen.getByRole('button', { name: 'Open navigation menu' }),

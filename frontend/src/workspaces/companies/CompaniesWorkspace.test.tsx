@@ -383,6 +383,7 @@ describe('CompaniesWorkspace', () => {
     const companies = makeGroupedSampleCompanies();
     const patchCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
     let industriesFetchCount = 0;
+    let industriesHasRequestId = false;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = new URL(
@@ -393,6 +394,8 @@ describe('CompaniesWorkspace', () => {
 
       if (url.pathname === '/api/companies/industries') {
         industriesFetchCount += 1;
+        const headers = new Headers(init?.headers);
+        industriesHasRequestId = Boolean(headers.get('X-Request-ID'));
         return jsonResponse({
           industries: [
             {
@@ -485,6 +488,7 @@ describe('CompaniesWorkspace', () => {
     await waitFor(() => {
       expect(industriesFetchCount).toBeGreaterThanOrEqual(1);
     });
+    expect(industriesHasRequestId).toBe(true);
 
     const acmeCard = acmeButton.closest('article')!;
     await user.click(

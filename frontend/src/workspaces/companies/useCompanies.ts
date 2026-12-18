@@ -226,15 +226,13 @@ async function fetchCompanyIndustries(
   signal?: AbortSignal,
 ): Promise<CompanyIndustryGroup[]> {
   try {
-    const response = await fetch(apiPath('/companies/industries'), {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal,
-    });
-    if (!response.ok) {
-      return [...DEFAULT_INDUSTRY_CATALOG];
-    }
-    const payload: unknown = await response.json().catch(() => null);
+    const payload: unknown = await apiFetchJson(
+      apiPath('/companies/industries'),
+      {
+        signal,
+        headers: { Accept: 'application/json' },
+      },
+    );
     return normalizeIndustryCatalog(payload);
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {
