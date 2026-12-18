@@ -7,6 +7,10 @@ import {
 } from '@tanstack/react-query';
 import { apiPath } from '@/api/base';
 import {
+  parseContentDispositionFilename,
+  triggerBlobDownload,
+} from '@/lib/download';
+import {
   ApiRequestError,
   CSV_EXPORT_TIMEOUT_MS,
   apiFetchBlobResponse,
@@ -507,21 +511,6 @@ export function useSaveManualJobMutation() {
   });
 }
 
-function parseCsvFilename(headers: Headers): string {
-  const disposition = headers.get('content-disposition') ?? '';
-  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-  if (utf8Match?.[1]) {
-    try {
-      return decodeURIComponent(utf8Match[1]);
-    } catch {
-      return utf8Match[1];
-    }
-  }
-  const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
-  if (plainMatch?.[1]) return plainMatch[1];
-  return 'jobs-export.csv';
-}
-
 export async function exportJobsCsv(filters: JobsFilterState): Promise<string> {
   const payload = buildJobSearchRequest(filters, 1, 25);
   const { blob, headers } = await apiFetchBlobResponse(
@@ -534,16 +523,7 @@ export async function exportJobsCsv(filters: JobsFilterState): Promise<string> {
     },
   );
 
-  const filename = parseCsvFilename(headers);
-  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = objectUrl;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(objectUrl);
-  }
+  const filename = parseContentDispositionFilename(headers, 'jobs-export.csv');
+  triggerBlobDownload(blob, filename);
   return filename;
 }
