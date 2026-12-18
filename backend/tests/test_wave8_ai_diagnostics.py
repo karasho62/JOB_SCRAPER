@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import Any, cast
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
@@ -127,7 +128,7 @@ def test_retry_failed_skips_already_enriched_deleted_and_reserved_jobs() -> None
                 db.add(
                     EnrichmentRunItem(
                         run_id=failed_run.id,
-                        job_id=jid,
+                        job_id=cast(Any, jid),
                         position=pos,
                         status="failed",
                         error_message="Provider timeout",
@@ -147,7 +148,7 @@ def test_retry_failed_skips_already_enriched_deleted_and_reserved_jobs() -> None
             db.add(
                 EnrichmentRunItem(
                     run_id=waiting_run.id,
-                    job_id=job_reserved.id,
+                    job_id=cast(Any, job_reserved.id),
                     position=0,
                     status="pending",
                 )
@@ -168,7 +169,7 @@ def test_retry_failed_skips_already_enriched_deleted_and_reserved_jobs() -> None
                 db.add(
                     EnrichmentRunItem(
                         run_id=resolved_only_run.id,
-                        job_id=jid,
+                        job_id=cast(Any, jid),
                         position=pos,
                         status="failed",
                         error_message="Transient error",
@@ -176,6 +177,8 @@ def test_retry_failed_skips_already_enriched_deleted_and_reserved_jobs() -> None
                 )
             db.commit()
 
+            assert failed_run.id is not None
+            assert resolved_only_run.id is not None
             service = EnrichmentRunService(db)
             retry_run = service.create_retry_run_from_failed_items(failed_run.id)
             assert retry_run is not None
