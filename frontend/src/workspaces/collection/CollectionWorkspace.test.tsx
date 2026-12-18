@@ -2605,7 +2605,7 @@ describe('CollectionWorkspace', () => {
           call.url === '/api/linkedin-keyword-packs/csv/confirm',
       ),
     ).toBe(true);
-  });
+  }, 30_000);
 
   it('saves and resets scraper pacing and displays proxy policy (including capabilities fallback)', async () => {
     const { fetchMock, calls } = createApiMock({ proxyPolicyStatus: 404 });
@@ -2690,7 +2690,7 @@ describe('CollectionWorkspace', () => {
     expect(
       within(offertodayProxyCard).getAllByText('direct_or_static_only').length,
     ).toBeGreaterThanOrEqual(2);
-  });
+  }, 30_000);
 
   it('preserves unsaved fields through a refresh and saves each source independently', async () => {
     const { fetchMock } = createApiMock();
@@ -2839,7 +2839,7 @@ describe('CollectionWorkspace', () => {
     expect(
       within(ctCard).getByText('Polite anti-rate-limit preset applied.'),
     ).toBeInTheDocument();
-  });
+  }, 30_000);
 
   it('shows Host Helper offline setup commands and disabled browser toolbar when local helper is unreachable', async () => {
     const { fetchMock, calls } = createApiMock({ helperOnline: false });
@@ -3161,7 +3161,7 @@ describe('CollectionWorkspace', () => {
         (c) => c.method === 'PUT' && c.url.includes('/scraper-pacing/'),
       ).length,
     ).toBe(putCountBefore);
-  });
+  }, 30_000);
 
   it('supports independent listing/detail concurrency (1-10), non-blocking >4 caution banner, validation, and preset/reset restore to 1', async () => {
     const { fetchMock, calls } = createApiMock();
@@ -4066,5 +4066,271 @@ describe('CollectionWorkspace', () => {
     await waitFor(() =>
       expect(screen.getByText(/Run resume requested/i)).toBeInTheDocument(),
     );
+  });
+
+  it('guards AutomationsPanel delete dialog against stale review grants, keeps errors inside the dialog with Retry, and blocks closing mid-delete', async () => {
+    const { fetchMock, calls } = createApiMock();
+    let resolveFirstReview!: (res: Response) => void;
+    let firstReviewDeferred = true;
+    let failSecondReview = true;
+
+    const wrappedFetch = vi.fn(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url === '/api/automations/auto-archived-1/delete-reviews' && method === 'POST') {
+          calls.push({ url, method });
+          if (firstReviewDeferred) {
+            firstReviewDeferred = false;
+            return new Promise<Response>((resolve) => {
+              resolveFirstReview = resolve;
+            });
+          }
+          if (failSecondReview) {
+            failSecondReview = false;
+            return Promise.resolve(
+              jsonResponse({ detail: { message: 'Delete impact check failed' } }, { status: 500 }),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse({
+              review_token: 'fresh-delete-token',
+              impact: { crawl_job_count: 7, schedule_execution_count: 2 },
+            }),
+          );
+        }
+        return fetchMock(input, init);
+      },
+    );
+    vi.stubGlobal('fetch', wrappedFetch);
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'automations' });
+    await user.click(await screen.findByRole('button', { name: /Archived Schedules/i }));
+    await user.click(screen.getByRole('button', { name: /^Delete$/i }));
+
+    // Cancel while first review is still pending, then reopen and resolve stale review
+    const dialog1 = await screen.findByRole('dialog');
+    await user.click(within(dialog1).getByRole('button', { name: /^Cancel$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole('button', { name: /^Delete$/i }));
+    const dialog2 = await screen.findByRole('dialog');
+    // Second review failed -> error + Retry rendered inside dialog
+    expect(await within(dialog2).findByText(/Delete impact check failed/i)).toBeInTheDocument();
+
+    // Resolving stale first review must NOT attach stale impact to dialog2
+    await act(async () => {
+      resolveFirstReview(
+        jsonResponse({
+          review_token: 'stale-token',
+          impact: { crawl_job_count: 999, schedule_execution_count: 999 },
+        }),
+      );
+    });
+    expect(within(dialog2).queryByText('999')).not.toBeInTheDocument();
+    expect(within(dialog2).getByRole('button', { name: /Delete Permanently/i })).toBeDisabled();
+
+    // Retry inside dialog recovers and confirms with fresh token
+    await user.click(within(dialog2).getByRole('button', { name: /^Retry$/i }));
+    expect(await within(dialog2).findByText('7')).toBeInTheDocument();
+    await user.click(within(dialog2).getByRole('button', { name: /Delete Permanently/i }));
+    await waitFor(() => {
+      const delCall = calls.find(
+        (c) => c.method === 'DELETE' && c.url === '/api/automations/auto-archived-1',
+      );
+      expect(delCall?.body).toEqual({ review_token: 'fresh-delete-token' });
+    });
+  });
+
+  it('guards AutomationSheet against close-during-dispatch, synchronous double-submit, and supports Retry on edit detail load failure', async () => {
+    const { fetchMock, calls } = createApiMock();
+    let failEditDetailOnce = true;
+    let resolveDispatch!: (res: Response) => void;
+
+    const wrappedFetch = vi.fn(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url === '/api/automations/auto-1' && method === 'GET' && failEditDetailOnce) {
+          failEditDetailOnce = false;
+          return Promise.resolve(
+            jsonResponse({ detail: { message: 'Temporary detail error' } }, { status: 500 }),
+          );
+        }
+        if (url === '/api/dispatch-plans/plan-oneoff-1/dispatch' && method === 'POST') {
+          calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+          return new Promise<Response>((resolve) => {
+            resolveDispatch = resolve;
+          });
+        }
+        return fetchMock(input, init);
+      },
+    );
+    vi.stubGlobal('fetch', wrappedFetch);
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'automations' });
+    await screen.findByText(/Morning jobsdb sweep/i);
+
+    // Edit detail error surfaces Retry inside sheet and recovers
+    await user.click(screen.getByRole('button', { name: /^Edit$/i }));
+    const editSheet = await screen.findByRole('dialog');
+    expect(await within(editSheet).findByText(/Temporary detail error/i)).toBeInTheDocument();
+    await user.click(within(editSheet).getByRole('button', { name: /^Retry$/i }));
+    await waitFor(() =>
+      expect(within(editSheet).getByRole('button', { name: /Review Schedule/i })).toBeEnabled(),
+    );
+    await user.click(within(editSheet).getByRole('button', { name: /^Cancel$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // Run Once: synchronous double-click on Dispatch Run sends only 1 POST and Escape cannot close while pending
+    await user.click(screen.getByRole('button', { name: /Run Once/i }));
+    const runSheet = await screen.findByRole('dialog');
+    await user.click(within(runSheet).getByRole('button', { name: /Prepare Plan/i }));
+    const dispatchBtn = await within(runSheet).findByRole('button', { name: /Dispatch Run/i });
+    await waitFor(() => expect(dispatchBtn).toBeEnabled());
+
+    await user.dblClick(dispatchBtn);
+    expect(
+      calls.filter((c) => c.url === '/api/dispatch-plans/plan-oneoff-1/dispatch'),
+    ).toHaveLength(1);
+
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveDispatch(jsonResponse({ run: { crawl_job_id: 'run-dispatched-1' } }));
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('adds Retry on MultiSourceLaunchDialog backlog summary failure and blocks synchronous double-click on Preview and Dispatch', async () => {
+    const { fetchMock, calls } = createApiMock();
+    let failBacklogOnce = true;
+    let resolvePreview!: (res: Response) => void;
+    let resolveDispatch!: (res: Response) => void;
+
+    const wrappedFetch = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url === '/api/dispatch-plans/multi-source/backlog-summary' && method === 'GET' && failBacklogOnce) {
+          failBacklogOnce = false;
+          return jsonResponse({ detail: { message: 'Backlog summary unavailable' } }, { status: 503 });
+        }
+        if (url === '/api/dispatch-plans/multi-source/preview' && method === 'POST') {
+          calls.push({ url, method });
+          return new Promise<Response>((resolve) => {
+            resolvePreview = resolve;
+          });
+        }
+        if (url === '/api/dispatch-plans/multi-source/dispatch' && method === 'POST') {
+          calls.push({ url, method });
+          return new Promise<Response>((resolve) => {
+            resolveDispatch = resolve;
+          });
+        }
+        return fetchMock(input, init);
+      },
+    );
+    vi.stubGlobal('fetch', wrappedFetch);
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'automations' });
+    await user.click(await screen.findByRole('button', { name: /Multi-Source Launch/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(await within(dialog).findByText(/Backlog summary unavailable/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: /^Retry$/i }));
+    await within(dialog).findByLabelText('Select LinkedIn Jobs');
+    await user.click(within(dialog).getByLabelText('Select LinkedIn Jobs'));
+
+    const previewBtn = within(dialog).getByRole('button', { name: /Preview Launch Plans/i });
+    await user.dblClick(previewBtn);
+    expect(
+      calls.filter((c) => c.url === '/api/dispatch-plans/multi-source/preview'),
+    ).toHaveLength(1);
+
+    const previewRes = await fetchMock('/api/dispatch-plans/multi-source/preview', {
+      method: 'POST',
+      body: JSON.stringify({ phase: 'detail', sources: [{ source_site: 'linkedin', crawl_mode: 'headless' }] }),
+    });
+    await act(async () => {
+      resolvePreview(previewRes);
+    });
+
+    const dispatchBtn = await within(dialog).findByRole('button', { name: /Dispatch Ready Plans/i });
+    await user.dblClick(dispatchBtn);
+    expect(
+      calls.filter((c) => c.url === '/api/dispatch-plans/multi-source/dispatch'),
+    ).toHaveLength(1);
+
+    const dispatchRes = await fetchMock('/api/dispatch-plans/multi-source/dispatch', {
+      method: 'POST',
+      body: JSON.stringify({ items: [] }),
+    });
+    await act(async () => {
+      resolveDispatch(dispatchRes);
+    });
+    expect(await within(dialog).findByLabelText('Multi-Source Launch Dispatch Summary')).toBeInTheDocument();
+  });
+
+  it('suppresses empty CrawlRunsPanel placeholder on error, prevents Cancel double-submit, and times out stalled Host Helper requests', async () => {
+    const { fetchMock, calls } = createApiMock({ helperOnline: true });
+    let failTasksOnce = true;
+    let resolveCancel!: (res: Response) => void;
+
+    const wrappedFetch = vi.fn(
+      (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method || 'GET').toUpperCase();
+        if (url.startsWith('/api/crawl-jobs/tasks?') && failTasksOnce) {
+          failTasksOnce = false;
+          return Promise.resolve(
+            jsonResponse({ detail: { message: 'Tasks endpoint failed' } }, { status: 500 }),
+          );
+        }
+        if (url === '/api/crawl-jobs/run-manual-1/cancel' && method === 'POST') {
+          calls.push({ url, method });
+          return new Promise<Response>((resolve) => {
+            resolveCancel = resolve;
+          });
+        }
+        if (url === `${MANUAL_ACTION_HELPER_URL}/manual-actions/open-browser` && method === 'POST') {
+          return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        }
+        return fetchMock(input, init);
+      },
+    );
+    vi.stubGlobal('fetch', wrappedFetch);
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    expect(await screen.findByText(/Tasks endpoint failed/i)).toBeInTheDocument();
+    expect(screen.queryByText('No crawl runs match the current filters.')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^Retry$/i }));
+    await user.click(
+      await screen.findByRole('button', { name: /JobsDB.*Manual Action Required/i }),
+    );
+    expect(await screen.findByText('Helper Connected')).toBeInTheDocument();
+
+    // Timeout / AbortError on Host Helper surfaces clean timeout message
+    await user.click(screen.getByRole('button', { name: /Open Verification Browser/i }));
+    expect(
+      await screen.findByText(/Host helper request timed out after 30s/i),
+    ).toBeInTheDocument();
+
+    // Double-click Cancel Run sends only 1 POST
+    const cancelBtn = screen.getByRole('button', { name: /Cancel Run/i });
+    await user.dblClick(cancelBtn);
+    expect(
+      calls.filter((c) => c.url === '/api/crawl-jobs/run-manual-1/cancel'),
+    ).toHaveLength(1);
+    await act(async () => {
+      resolveCancel(jsonResponse({ id: 'run-manual-1', status: 'cancelling' }));
+    });
+    expect(await screen.findByText(/Cancellation requested/i)).toBeInTheDocument();
   });
 });

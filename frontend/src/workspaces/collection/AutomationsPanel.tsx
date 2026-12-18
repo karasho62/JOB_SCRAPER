@@ -88,9 +88,16 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
     React.useState<AutomationRow | null>(null);
   const [deleteGrant, setDeleteGrant] =
     React.useState<AutomationDeleteReviewGrant | null>(null);
+  const [deleteDialogError, setDeleteDialogError] = React.useState<ReturnType<
+    typeof extractErrorInfo
+  > | null>(null);
   const [actionError, setActionError] = React.useState<ReturnType<
     typeof extractErrorInfo
   > | null>(null);
+  const deleteSeqRef = React.useRef(0);
+  const activeDeleteIdRef = React.useRef<string | null>(null);
+  const confirmDeleteInFlightRef = React.useRef(false);
+  const actionInFlightRef = React.useRef(false);
 
   const boardQuery = useTaskControlBoardQuery(selectedSource);
   const lifecycleMutation = useAutomationLifecycleMutation();
@@ -135,38 +142,77 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
     automationId: string,
     action: 'pause' | 'resume' | 'archive' | 'restore',
   ) => {
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setActionError(null);
     try {
       await lifecycleMutation.mutateAsync({ automationId, action });
     } catch (error) {
       setActionError(extractErrorInfo(error));
+    } finally {
+      actionInFlightRef.current = false;
     }
   };
 
   const handleOpenDeleteDialog = async (row: AutomationRow) => {
+    const seq = ++deleteSeqRef.current;
+    activeDeleteIdRef.current = row.automation_id;
     setActionError(null);
+    setDeleteDialogError(null);
     setDeleteDialogRow(row);
     setDeleteGrant(null);
     try {
       const grant = await reviewDeleteMutation.mutateAsync(row.automation_id);
-      setDeleteGrant(grant);
+      if (
+        deleteSeqRef.current === seq &&
+        activeDeleteIdRef.current === row.automation_id
+      ) {
+        setDeleteGrant(grant);
+      }
     } catch (error) {
-      setActionError(extractErrorInfo(error));
+      if (
+        deleteSeqRef.current === seq &&
+        activeDeleteIdRef.current === row.automation_id
+      ) {
+        setDeleteDialogError(extractErrorInfo(error));
+      }
     }
   };
 
+  const closeDeleteDialog = () => {
+    if (deleteAutomationMutation.isPending || confirmDeleteInFlightRef.current) {
+      return;
+    }
+    deleteSeqRef.current += 1;
+    activeDeleteIdRef.current = null;
+    setDeleteDialogRow(null);
+    setDeleteGrant(null);
+    setDeleteDialogError(null);
+  };
+
   const handleConfirmDelete = async () => {
-    if (!deleteDialogRow || !deleteGrant) return;
-    setActionError(null);
+    if (
+      !deleteDialogRow ||
+      !deleteGrant ||
+      confirmDeleteInFlightRef.current
+    ) {
+      return;
+    }
+    confirmDeleteInFlightRef.current = true;
+    setDeleteDialogError(null);
     try {
       await deleteAutomationMutation.mutateAsync({
         automationId: deleteDialogRow.automation_id,
         reviewToken: deleteGrant.review_token,
       });
+      deleteSeqRef.current += 1;
+      activeDeleteIdRef.current = null;
       setDeleteDialogRow(null);
       setDeleteGrant(null);
     } catch (error) {
-      setActionError(extractErrorInfo(error));
+      setDeleteDialogError(extractErrorInfo(error));
+    } finally {
+      confirmDeleteInFlightRef.current = false;
     }
   };
 
@@ -174,14 +220,39 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
     item: BoardAttentionItem,
     action: BoardAction,
   ) => {
+    if (
+      action.action === 'view_task' ||
+      action.action === 'view_logs' ||
+      action.action === 'edit'
+    ) {
+      if (
+        (action.action === 'view_task' || action.action === 'view_logs') &&
+        item.entity_kind === 'run'
+      ) {
+        onInspectRun?.(item.entity_id);
+      } else if (
+        action.action === 'edit' &&
+        item.entity_kind === 'automation'
+      ) {
+        const matched = board?.upcoming.find(
+          (row) => row.automation_id === item.entity_id,
+        );
+        if (matched) {
+          setSheetTarget({
+            kind: 'edit',
+            sourceSite: matched.source_site,
+            automationId: matched.automation_id,
+            initialRow: matched,
+          });
+        }
+      }
+      return;
+    }
+
+    if (actionInFlightRef.current) return;
+    actionInFlightRef.current = true;
     setActionError(null);
     try {
-      if (action.action === 'view_task' || action.action === 'view_logs') {
-        if (item.entity_kind === 'run') {
-          onInspectRun?.(item.entity_id);
-        }
-        return;
-      }
       if (action.action === 'cancel' && item.entity_kind === 'run') {
         await cancelRunMutation.mutateAsync(item.entity_id);
         return;
@@ -214,21 +285,10 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
         });
         return;
       }
-      if (action.action === 'edit' && item.entity_kind === 'automation') {
-        const matched = board?.upcoming.find(
-          (row) => row.automation_id === item.entity_id,
-        );
-        if (matched) {
-          setSheetTarget({
-            kind: 'edit',
-            sourceSite: matched.source_site,
-            automationId: matched.automation_id,
-            initialRow: matched,
-          });
-        }
-      }
     } catch (error) {
       setActionError(extractErrorInfo(error));
+    } finally {
+      actionInFlightRef.current = false;
     }
   };
 
@@ -612,6 +672,8 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
                             variant="danger"
                             disabled={cancelRunMutation.isPending}
                             onClick={() => {
+                              if (actionInFlightRef.current) return;
+                              actionInFlightRef.current = true;
                               void (async () => {
                                 setActionError(null);
                                 try {
@@ -620,6 +682,8 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
                                   );
                                 } catch (error) {
                                   setActionError(extractErrorInfo(error));
+                                } finally {
+                                  actionInFlightRef.current = false;
                                 }
                               })();
                             }}
@@ -927,8 +991,7 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
         open={deleteDialogRow !== null}
         onOpenChange={(open) => {
           if (!open) {
-            setDeleteDialogRow(null);
-            setDeleteGrant(null);
+            closeDeleteDialog();
           }
         }}
       >
@@ -943,6 +1006,29 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
               . Historical crawl runs are preserved.
             </DialogDescription>
           </DialogHeader>
+          {deleteDialogError && (
+            <div
+              role="alert"
+              className="flex flex-col gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-xs text-status-danger"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>{deleteDialogError.message}</span>
+                </div>
+                {!deleteGrant && deleteDialogRow && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={reviewDeleteMutation.isPending}
+                    onClick={() => void handleOpenDeleteDialog(deleteDialogRow)}
+                  >
+                    Retry
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
           {reviewDeleteMutation.isPending ? (
             <div className="flex items-center gap-2 py-2 text-sm text-ink-secondary">
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -967,16 +1053,18 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
           <DialogFooter>
             <Button
               variant="secondary"
-              onClick={() => {
-                setDeleteDialogRow(null);
-                setDeleteGrant(null);
-              }}
+              disabled={deleteAutomationMutation.isPending}
+              onClick={closeDeleteDialog}
             >
               Cancel
             </Button>
             <Button
               variant="danger"
-              disabled={!deleteGrant || deleteAutomationMutation.isPending}
+              disabled={
+                !deleteGrant ||
+                reviewDeleteMutation.isPending ||
+                deleteAutomationMutation.isPending
+              }
               onClick={() => void handleConfirmDelete()}
             >
               {deleteAutomationMutation.isPending

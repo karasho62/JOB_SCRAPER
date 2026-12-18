@@ -130,6 +130,13 @@ export function AutomationSheet({
   );
   const userEditedRef = React.useRef(false);
   const lastSyncedCatalogKeyRef = React.useRef<string | null>(null);
+  const sessionTokenRef = React.useRef(0);
+  const reviewSeqRef = React.useRef(0);
+  const reviewLockRef = React.useRef(false);
+  const saveLockRef = React.useRef(false);
+  const prepareSeqRef = React.useRef(0);
+  const prepareLockRef = React.useRef(false);
+  const dispatchLockRef = React.useRef(false);
 
   const activeClassifications = React.useMemo(
     () =>
@@ -145,6 +152,13 @@ export function AutomationSheet({
 
   // A refreshed projection of the same automation is still the same editing session.
   React.useEffect(() => {
+    sessionTokenRef.current += 1;
+    reviewSeqRef.current += 1;
+    reviewLockRef.current = false;
+    saveLockRef.current = false;
+    prepareSeqRef.current += 1;
+    prepareLockRef.current = false;
+    dispatchLockRef.current = false;
     reviewMutation.reset();
     createMutation.reset();
     updateMutation.reset();
@@ -310,6 +324,10 @@ export function AutomationSheet({
 
   const invalidatePreview = () => {
     userEditedRef.current = true;
+    reviewSeqRef.current += 1;
+    reviewLockRef.current = false;
+    prepareSeqRef.current += 1;
+    prepareLockRef.current = false;
     setValidationError(null);
     if (!reviewMutation.isIdle) reviewMutation.reset();
     if (!preparePlanMutation.isIdle) preparePlanMutation.reset();
@@ -449,44 +467,102 @@ export function AutomationSheet({
   };
 
   const handleReviewSchedule = () => {
+    if (reviewLockRef.current || reviewMutation.isPending) return;
     setValidationError(null);
     const configuration = buildAutomationConfig();
     if (!configuration) return;
     userEditedRef.current = true;
-    reviewMutation.mutate({
-      configuration,
-      ...(target?.kind === 'edit'
-        ? { automation_id: target.automationId }
-        : {}),
-    });
+    const seq = ++reviewSeqRef.current;
+    reviewLockRef.current = true;
+    reviewMutation.mutate(
+      {
+        configuration,
+        ...(target?.kind === 'edit'
+          ? { automation_id: target.automationId }
+          : {}),
+      },
+      {
+        onSettled: () => {
+          if (reviewSeqRef.current === seq) {
+            reviewLockRef.current = false;
+          }
+        },
+      },
+    );
   };
 
   const handleSaveSchedule = () => {
-    if (!target || !reviewResult) return;
+    if (
+      !target ||
+      !reviewResult ||
+      saveLockRef.current ||
+      createMutation.isPending ||
+      updateMutation.isPending
+    ) {
+      return;
+    }
     const configuration = buildAutomationConfig();
     if (!configuration) return;
     const reviewed = { configuration, review_fingerprint: reviewResult.input_fingerprint };
+    const sessionToken = sessionTokenRef.current;
+    saveLockRef.current = true;
     if (target.kind === 'create') {
       createMutation.mutate(
         { ...reviewed, initial_state: initialState },
-        { onSuccess: () => onClose() },
+        {
+          onSuccess: () => {
+            if (sessionTokenRef.current === sessionToken) {
+              onClose();
+            }
+          },
+          onSettled: () => {
+            if (sessionTokenRef.current === sessionToken) {
+              saveLockRef.current = false;
+            }
+          },
+        },
       );
     } else if (target.kind === 'edit') {
       updateMutation.mutate(
         { automationId: target.automationId, payload: reviewed },
-        { onSuccess: () => onClose() },
+        {
+          onSuccess: () => {
+            if (sessionTokenRef.current === sessionToken) {
+              onClose();
+            }
+          },
+          onSettled: () => {
+            if (sessionTokenRef.current === sessionToken) {
+              saveLockRef.current = false;
+            }
+          },
+        },
       );
+    } else {
+      saveLockRef.current = false;
     }
   };
 
   const handlePrepareOneOff = () => {
+    if (prepareLockRef.current || preparePlanMutation.isPending) return;
     setValidationError(null);
     dispatchPlanMutation.reset();
     if (target?.kind === 'run_saved') {
-      preparePlanMutation.mutate({
-        kind: 'saved_automation',
-        automation_id: target.automation.automation_id,
-      });
+      const seq = ++prepareSeqRef.current;
+      prepareLockRef.current = true;
+      preparePlanMutation.mutate(
+        {
+          kind: 'saved_automation',
+          automation_id: target.automation.automation_id,
+        },
+        {
+          onSettled: () => {
+            if (prepareSeqRef.current === seq) {
+              prepareLockRef.current = false;
+            }
+          },
+        },
+      );
       return;
     }
 
@@ -496,21 +572,49 @@ export function AutomationSheet({
     if (!exec) return;
     userEditedRef.current = true;
     const payload: OneOffRunRequest = { kind: 'one_off', scope, ...exec };
-    preparePlanMutation.mutate(payload);
+    const seq = ++prepareSeqRef.current;
+    prepareLockRef.current = true;
+    preparePlanMutation.mutate(payload, {
+      onSettled: () => {
+        if (prepareSeqRef.current === seq) {
+          prepareLockRef.current = false;
+        }
+      },
+    });
   };
 
   const handleDispatchPrepared = () => {
-    if (!preparedPlan || !dispatchPlanMutation.isIdle || hasExpired()) return;
-    dispatchPlanMutation.mutate({
-      planId: preparedPlan.plan.plan_id,
-      expectedPlanFingerprint: preparedPlan.plan.plan_fingerprint,
-      confirmationToken: preparedPlan.confirmation_token ?? null,
-    }, {
-      onSuccess: (dispatched) => {
-        onClose();
-        onDispatched?.(dispatched.run.crawl_job_id);
+    if (
+      !preparedPlan ||
+      !dispatchPlanMutation.isIdle ||
+      dispatchLockRef.current ||
+      dispatchPlanMutation.isPending ||
+      hasExpired()
+    ) {
+      return;
+    }
+    const sessionToken = sessionTokenRef.current;
+    dispatchLockRef.current = true;
+    dispatchPlanMutation.mutate(
+      {
+        planId: preparedPlan.plan.plan_id,
+        expectedPlanFingerprint: preparedPlan.plan.plan_fingerprint,
+        confirmationToken: preparedPlan.confirmation_token ?? null,
       },
-    });
+      {
+        onSuccess: (dispatched) => {
+          if (sessionTokenRef.current === sessionToken) {
+            onClose();
+            onDispatched?.(dispatched.run.crawl_job_id);
+          }
+        },
+        onSettled: () => {
+          if (sessionTokenRef.current === sessionToken) {
+            dispatchLockRef.current = false;
+          }
+        },
+      },
+    );
   };
 
   const isEditDetailLoading =
@@ -529,12 +633,14 @@ export function AutomationSheet({
   const activeErrorInfo = activeError ? extractErrorInfo(activeError) : null;
 
   const isScheduleFlow = target?.kind === 'create' || target?.kind === 'edit';
-  const isSubmitting =
-    reviewMutation.isPending ||
+  const isCommitting =
     createMutation.isPending ||
     updateMutation.isPending ||
-    preparePlanMutation.isPending ||
     dispatchPlanMutation.isPending;
+  const isSubmitting =
+    reviewMutation.isPending ||
+    preparePlanMutation.isPending ||
+    isCommitting;
 
   const sheetTitle =
     target?.kind === 'create'
@@ -555,7 +661,14 @@ export function AutomationSheet({
           : 'Prepare a one-off dispatch plan and launch a crawl run.';
 
   return (
-    <Sheet open={open} onOpenChange={(nextOpen) => !nextOpen && onClose()}>
+    <Sheet
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !isCommitting) {
+          onClose();
+        }
+      }}
+    >
       <SheetContent
         side="right"
         className="w-full max-w-xl overflow-y-auto"
@@ -595,12 +708,24 @@ export function AutomationSheet({
               role="alert"
               className="flex flex-col gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-xs text-status-danger"
             >
-              <div className="flex items-start gap-2">
-                <AlertCircle
-                  className="mt-0.5 h-4 w-4 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>{activeErrorInfo.message}</span>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle
+                    className="mt-0.5 h-4 w-4 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span>{activeErrorInfo.message}</span>
+                </div>
+                {editDetailError && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={automationDetailQuery.isFetching}
+                    onClick={() => void automationDetailQuery.refetch()}
+                  >
+                    Retry
+                  </Button>
+                )}
               </div>
               {activeErrorInfo.requestId && (
                 <TechnicalDetails label="Technical Details">
@@ -635,7 +760,7 @@ export function AutomationSheet({
           ) : (
             <fieldset
               className="flex min-w-0 flex-col gap-4"
-              disabled={createMutation.isPending || updateMutation.isPending || dispatchPlanMutation.isPending}
+              disabled={isCommitting}
             >
               {isScheduleFlow && (
                 <div className="grid gap-3">

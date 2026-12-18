@@ -174,6 +174,9 @@ export function MultiSourceLaunchDialog({
   const previewRef = React.useRef<HTMLDivElement>(null);
   const outcomeRef = React.useRef<HTMLDivElement>(null);
   const errorRef = React.useRef<HTMLDivElement>(null);
+  const previewSeqRef = React.useRef(0);
+  const previewLockRef = React.useRef(false);
+  const dispatchLockRef = React.useRef(false);
 
   const [phase, setPhase] = React.useState<LaunchPhase>('detail');
   const [drafts, setDrafts] = React.useState<Record<string, SourceLaunchDraft>>(
@@ -211,6 +214,9 @@ export function MultiSourceLaunchDialog({
     const closing = wasOpen.current && !open;
     wasOpen.current = open;
     if (closing && !dispatchMutation.isPending) {
+      previewSeqRef.current += 1;
+      previewLockRef.current = false;
+      dispatchLockRef.current = false;
       setPhase('detail');
       setDrafts({});
       setValidationError(null);
@@ -265,6 +271,8 @@ export function MultiSourceLaunchDialog({
   const invalidatePreview = () => {
     // Detach from pending previews as well as completed ones. A late reply
     // must not enable dispatch after the selected sources or caps change.
+    previewSeqRef.current += 1;
+    previewLockRef.current = false;
     resetPreviewMutation();
     resetDispatchMutation();
     setValidationError(null);
@@ -393,7 +401,13 @@ export function MultiSourceLaunchDialog({
   );
 
   const handlePreview = () => {
-    if (dispatchPending) return;
+    if (
+      dispatchPending ||
+      previewMutation.isPending ||
+      previewLockRef.current
+    ) {
+      return;
+    }
     invalidatePreview();
 
     if (selectedRows.length === 0) {
@@ -449,7 +463,18 @@ export function MultiSourceLaunchDialog({
       specs.push(spec);
     }
 
-    previewMutation.mutate({ phase, sources: specs });
+    const seq = ++previewSeqRef.current;
+    previewLockRef.current = true;
+    previewMutation.mutate(
+      { phase, sources: specs },
+      {
+        onSettled: () => {
+          if (previewSeqRef.current === seq) {
+            previewLockRef.current = false;
+          }
+        },
+      },
+    );
   };
 
   const handleDispatch = () => {
@@ -457,12 +482,21 @@ export function MultiSourceLaunchDialog({
       !previewResult ||
       !dispatchMutation.isIdle ||
       dispatchPending ||
+      dispatchLockRef.current ||
       hasExpired() ||
       readyDispatchItems.length === 0 ||
       readyDispatchItems.length !== previewResult.ready_count
     )
       return;
-    dispatchMutation.mutate({ items: readyDispatchItems });
+    dispatchLockRef.current = true;
+    dispatchMutation.mutate(
+      { items: readyDispatchItems },
+      {
+        onSettled: () => {
+          dispatchLockRef.current = false;
+        },
+      },
+    );
   };
 
   const summaryError = backlogSummaryQuery.error
@@ -533,14 +567,26 @@ export function MultiSourceLaunchDialog({
             ref={errorRef}
             tabIndex={-1}
             role="alert"
-            className="flex items-center gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-xs text-status-danger"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-xs text-status-danger"
           >
-            <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>
-              {validationError ?? requestError ?? summaryError}
-              {dispatchMutation.isError &&
-                ' Check Crawl Runs before preparing another batch.'}
-            </span>
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>
+                {validationError ?? requestError ?? summaryError}
+                {dispatchMutation.isError &&
+                  ' Check Crawl Runs before preparing another batch.'}
+              </span>
+            </div>
+            {summaryError && !validationError && !requestError && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={backlogSummaryQuery.isFetching}
+                onClick={() => void backlogSummaryQuery.refetch()}
+              >
+                Retry
+              </Button>
+            )}
           </div>
         )}
 
