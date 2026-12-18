@@ -115,7 +115,37 @@ class JobDetailScraper:
         try:
             headers = proxy_runtime.merge_request_headers(self._get_headers(referer))
             response = await client.get(url, headers=headers, follow_redirects=True)
-            access_evidence = classify_public_access_evidence(
+            is_non_error_status = 200 <= response.status_code < 300
+            header_or_url_evidence = (
+                classify_public_access_evidence(
+                    status_code=response.status_code,
+                    final_url=str(response.url),
+                    text="",
+                    headers=response.headers,
+                )
+                if is_non_error_status
+                else None
+            )
+            detail: dict[str, Any] | None = None
+            if header_or_url_evidence is None and is_non_error_status:
+                detail = parse_seek_detail_page(
+                    response.text, job_id=job_id, site_config=self.site_config
+                )
+
+            if detail is not None:
+                if proxy_runtime.enabled:
+                    await proxy_runtime.report_success(stage="detail_page", lease=lease)
+                logger.debug(
+                    build_scrape_log_event(
+                        "SCRAPE_DETAIL_OK",
+                        source=self.source_site,
+                        source_job_id=job_id,
+                        url=url,
+                    )
+                )
+                return detail
+
+            access_evidence = header_or_url_evidence or classify_public_access_evidence(
                 status_code=response.status_code,
                 final_url=str(response.url),
                 text=(
@@ -171,8 +201,6 @@ class JobDetailScraper:
             if proxy_runtime.enabled:
                 await proxy_runtime.report_success(stage="detail_page", lease=lease)
 
-            html = response.text
-            detail = parse_seek_detail_page(html, job_id=job_id, site_config=self.site_config)
             logger.debug(
                 build_scrape_log_event(
                     "SCRAPE_DETAIL_OK",
@@ -181,7 +209,7 @@ class JobDetailScraper:
                     url=url,
                 )
             )
-            return detail
+            return None
 
         except ManualActionRequiredError:
             raise

@@ -40,10 +40,12 @@ from app.scraper.manual_action import (
 )
 from app.scraper.proxy_rotation import (
     ProxyLease,
+    ProxyLeaseUnavailableError,
     SourceProxyRuntime,
     build_source_proxy_runtime,
     get_active_source_proxy_runtime,
 )
+from app.sources.connectors.browser_runner import is_target_closed_error
 from app.sources.seek.config import SeekSiteConfig, get_seek_site_config
 from app.sources.seek.parsers import parse_seek_detail_page
 from app.services.crawl_cancellation_token import (
@@ -56,6 +58,12 @@ PageContentFetcher = Callable[[str], Awaitable[str]]
 SyncPageContentFetcher = Callable[[str], str]
 
 logger = logging.getLogger(__name__)
+
+_HEADED_DISPLAY_UNAVAILABLE_MARKERS = (
+    "without having a XServer running",
+    "Missing X server or $DISPLAY",
+    "use 'xvfb-run",
+)
 
 
 class SeekDetailTerminalUnavailableError(RuntimeError):
@@ -173,6 +181,8 @@ class JobsDBBrowserDetailScraper:
                 except Exception:
                     logger.warning("Failed to clean up browser startup", exc_info=True)
                 if isinstance(exc, Exception) and self.resume_strategy == RESUME_STRATEGY_FRESH_PROFILE:
+                    if self.crawl_mode == "headed":
+                        self._raise_if_headed_display_unavailable(exc)
                     self._raise_if_profile_in_use(exc)
                 raise
         return self
@@ -224,8 +234,8 @@ class JobsDBBrowserDetailScraper:
             html = await self._fetch_page_content(url)
         except (ManualActionRequiredError, CrawlCancellationRequested):
             raise
-        except Exception:
-            if self._proxy_runtime.enabled:
+        except Exception as exc:
+            if self._proxy_runtime.enabled and not is_target_closed_error(exc):
                 await self._proxy_runtime.report_network_failure(
                     stage="detail_page",
                     lease=self._proxy_lease,
@@ -237,7 +247,45 @@ class JobsDBBrowserDetailScraper:
             "/cdn-cgi/challenge-platform/scripts/precursor/",
             "/cdn-cgi/passive-telemetry/",
         )
-        access_evidence = classify_public_access_evidence(
+        is_non_error_status = (
+            self._last_response_status is None
+            or 200 <= self._last_response_status < 300
+        )
+        header_or_url_evidence = (
+            classify_public_access_evidence(
+                status_code=self._last_response_status,
+                final_url=self._last_page_url or url,
+                title=self._last_page_title,
+                text="",
+                headers=self._last_response_headers,
+            )
+            if is_non_error_status
+            else None
+        )
+        detail: dict[str, Any] | None = None
+        if header_or_url_evidence is None and is_non_error_status:
+            detail = parse_seek_detail_page(
+                html, job_id=job_id, site_config=self.site_config
+            )
+
+        if detail is not None:
+            if self._proxy_runtime.enabled:
+                await self._proxy_runtime.report_success(
+                    stage="detail_page",
+                    lease=self._proxy_lease,
+                )
+            logger.debug(
+                build_scrape_log_event(
+                    "SCRAPE_DETAIL_OK",
+                    source=self.source_site,
+                    crawl_job_id=self.request_payload.get("crawl_job_id"),
+                    source_job_id=job_id,
+                    url=url,
+                )
+            )
+            return detail
+
+        access_evidence = header_or_url_evidence or classify_public_access_evidence(
             status_code=self._last_response_status,
             final_url=self._last_page_url or url,
             title=self._last_page_title,
@@ -305,8 +353,7 @@ class JobsDBBrowserDetailScraper:
                 status_code=self._last_response_status,
                 reason=f"http_{self._last_response_status}",
             )
-        detail = parse_seek_detail_page(html, job_id=job_id, site_config=self.site_config)
-        if detail is None and self._looks_like_unavailable_page(html):
+        if self._looks_like_unavailable_page(html):
             raise SeekDetailTerminalUnavailableError(
                 source_site=self.source_site,
                 source_job_id=job_id,
@@ -322,7 +369,7 @@ class JobsDBBrowserDetailScraper:
                 url=url,
             )
         )
-        return detail
+        return None
 
     async def _fetch_page_content(self, url: str) -> str:
         await run_worker_io(self.cancellation_token.raise_if_cancelled)
@@ -371,7 +418,11 @@ class JobsDBBrowserDetailScraper:
         else:
             launch_kwargs["channel"] = self.browser_channel
         if self._proxy_runtime.enabled:
-            self._proxy_lease = asyncio.run(self._proxy_runtime.acquire_lease())
+            try:
+                self._proxy_lease = asyncio.run(self._proxy_runtime.acquire_lease())
+            except ProxyLeaseUnavailableError as exc:
+                self._raise_if_proxy_unavailable(exc)
+                raise
             proxy_config = self._proxy_runtime.build_playwright_proxy_config(
                 self._proxy_lease
             )
@@ -655,6 +706,49 @@ class JobsDBBrowserDetailScraper:
             marker in lowered_title or marker in lowered_html
             for marker in unavailable_markers
         )
+
+    def _raise_if_headed_display_unavailable(self, exc: Exception) -> None:
+        message = str(exc or "")
+        if not any(marker in message for marker in _HEADED_DISPLAY_UNAVAILABLE_MARKERS):
+            return
+
+        logger.warning(
+            "jobsdb_headed_display_unavailable source=%s crawl_job_id=%s user_data_dir=%s error=%s",
+            self.source_site,
+            self.request_payload.get("crawl_job_id"),
+            self._resolve_user_data_dir(),
+            message.splitlines()[0] if message else type(exc).__name__,
+        )
+        raise ManualActionRequiredError(
+            source_site=self.source_site,
+            stage="headed_display_unavailable",
+            blocked_url=self.base_url,
+            message=(
+                f"{self.source_site} headed browser could not start because this runtime has no X server/$DISPLAY. "
+                "Start the host-side headed worker or run the crawl from a desktop session, then resume."
+            ),
+            action_type="environment_setup",
+            instructions=[
+                "Start the host-side headed worker or run the backend in a desktop session with display support.",
+                "Retry the crawl after headed browser launch is available in this runtime.",
+            ],
+        ) from exc
+
+    def _raise_if_proxy_unavailable(self, exc: Exception) -> None:
+        raise ManualActionRequiredError(
+            source_site=self.source_site,
+            stage="proxy_unavailable",
+            blocked_url=self.base_url,
+            message=(
+                f"No usable {self.source_site} proxy lease is available. "
+                "Check the proxy configuration or try again later."
+            ),
+            instructions=[
+                f"Verify the {self.source_site} proxy settings and provider availability.",
+                "Wait for quarantined leases to recover or adjust proxy settings, then click Resume.",
+            ],
+            resume_context=self._browser_resume_context(),
+        ) from exc
 
     def _raise_if_profile_in_use(self, exc: Exception) -> None:
         if not self._is_profile_lock_error(exc):
