@@ -69,7 +69,10 @@ def _is_civil_service(vacancy: Mapping[str, Any]) -> bool:
 
 
 def _format_currency_prefix(raw_ccy: Any) -> str:
-    cleaned = clean_text(raw_ccy) or "HK$"
+    cleaned = clean_text(raw_ccy)
+    if not cleaned:
+        # Preserve missing currency metadata as bare "$" per CONTEXT.md.
+        return "$"
     upper = cleaned.upper()
     if upper in {"HKD$", "HKD", "HK$"}:
         return "HK$"
@@ -224,10 +227,12 @@ def extract_csb_vacancies(
     if isinstance(raw_payload, Mapping):
         common = raw_payload.get("common")
         if isinstance(common, list):
+            found_vacancies_list = False
             for entry in common:
                 if not isinstance(entry, Mapping):
                     continue
                 if isinstance(entry.get("vacancies"), list):
+                    found_vacancies_list = True
                     vacancies.extend(
                         dict(v) for v in entry["vacancies"] if isinstance(v, Mapping)
                     )
@@ -235,17 +240,24 @@ def extract_csb_vacancies(
                     for key, val in entry.items():
                         if key != "vacancies":
                             meta[str(key)] = val
+            if not found_vacancies_list:
+                raise ValueError("gov_csb returned a feed without a vacancies array")
         elif isinstance(common, Mapping):
-            if isinstance(common.get("vacancies"), list):
-                vacancies.extend(
-                    dict(v) for v in common["vacancies"] if isinstance(v, Mapping)
-                )
+            if not isinstance(common.get("vacancies"), list):
+                raise ValueError("gov_csb returned a feed without a vacancies array")
+            vacancies.extend(
+                dict(v) for v in common["vacancies"] if isinstance(v, Mapping)
+            )
         elif isinstance(raw_payload.get("vacancies"), list):
             vacancies.extend(
                 dict(v) for v in raw_payload["vacancies"] if isinstance(v, Mapping)
             )
+        else:
+            raise ValueError("gov_csb returned an invalid vacancy feed")
     elif isinstance(raw_payload, list):
         vacancies.extend(dict(v) for v in raw_payload if isinstance(v, Mapping))
+    else:
+        raise ValueError("gov_csb returned an invalid vacancy feed")
 
     return vacancies, meta
 

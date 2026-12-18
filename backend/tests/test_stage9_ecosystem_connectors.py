@@ -765,7 +765,7 @@ def test_jobs_gov_hk_parsers_table_quickview_and_detail() -> None:
     assert first.source_job_id == "12-26-0019305"
     assert first.title == "Cloud Support Engineer(EA)"
     assert first.posted_date == "2026-12-04"
-    assert first.salary_range == "HK$18,000 - HK$22,000 per month"
+    assert first.salary_range == "$18,000 - $22,000 per month"
     assert first.location == "Kwun Tong"
     assert first.raw_data["relevant_experience"] == "2 Year(s)"
     assert first.raw_data["education_level"] == "Higher Diploma"
@@ -773,7 +773,7 @@ def test_jobs_gov_hk_parsers_table_quickview_and_detail() -> None:
 
     second = listing.cards[1]
     assert second.employment_type == "Part-time"
-    assert second.salary_range == "HK$65 per hour"
+    assert second.salary_range == "$65 per hour"
 
     # Quickview fallback format
     qv = parse_jobs_gov_hk_listing(JOBS_GOV_HK_QUICKVIEW_HTML, page=1)
@@ -792,7 +792,7 @@ def test_jobs_gov_hk_parsers_table_quickview_and_detail() -> None:
     assert detail.location == "Kwun Tong"
     assert detail.source_industry_label == "Information Technology"
     assert detail.employment_type == "Full-time"
-    assert detail.salary_range == "HK$18,000 - HK$22,000 per month"
+    assert detail.salary_range == "$18,000 - $22,000 per month"
     assert detail.description is not None
     assert "Kubernetes infrastructure support" in detail.description
     assert "hr@abccloud.hk" in detail.description
@@ -1075,3 +1075,235 @@ async def test_cyberport_browser_runner_and_cloudflare_block_handling() -> None:
                 browser_runner=challenged_runner,
             )
         assert exc_info2.value.classification == "waf_challenge"
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #379 Regressions: Bare-$ Currency, Pagination & Error Pages
+# ---------------------------------------------------------------------------
+
+
+def test_jobs_gov_hk_bare_dollar_preserves_unknown_source_currency_and_infers_effective() -> None:
+    from app.utils.data_mapper import parse_salary_range
+    from app.utils.salary_currency import resolve_effective_salary_and_monthly
+
+    listing = parse_jobs_gov_hk_listing(JOBS_GOV_HK_LISTING_HTML, page=1)
+    detail = parse_jobs_gov_hk_detail(
+        JOBS_GOV_HK_DETAIL_HTML,
+        source_url=listing.cards[0].source_url,
+        card=listing.cards[0].to_listing_payload(),
+    )
+    assert detail.salary_range == "$18,000 - $22,000 per month"
+
+    salary_min, salary_max, salary_currency = parse_salary_range(detail.salary_range)
+    assert (salary_min, salary_max, salary_currency) == (18000, 22000, None)
+
+    projection = resolve_effective_salary_and_monthly(
+        salary_label=detail.salary_range,
+        salary_min=salary_min,
+        salary_max=salary_max,
+        salary_currency=salary_currency,
+        source_site="jobs_gov_hk",
+    )
+    assert projection.salary_currency is None
+    assert projection.effective_salary_currency == "HKD"
+    assert projection.currency_inferred is True
+    assert projection.salary_period == "monthly"
+    assert projection.normalized_monthly_salary_min == 18000
+    assert projection.normalized_monthly_salary_max == 22000
+
+
+def test_jobs_gov_hk_pagination_guards_and_detail_error_rejection() -> None:
+    clamped_html = """<!doctype html><html><body>
+      <select id="GoToPage">
+        <option value="1" selected="selected">1</option>
+        <option value="2">2</option>
+      </select>
+      <div class="row item" data-jobcard="/0/en/jobseeker/jobCard/?order=ENC_1">
+        <div class="d-flex justify-content-between"><div>Engineer</div></div>
+      </div>
+    </body></html>"""
+    with pytest.raises(ValueError, match="returned page 1 when page 2 was requested"):
+        parse_jobs_gov_hk_listing(clamped_html, page=2)
+
+    empty_with_total = """<!doctype html><html><body>
+      <div>Results 1 to 20 of 50</div>
+      <a href="/0/en/jobseeker/joblist/?per_page=20">Next</a>
+    </body></html>"""
+    empty_res = parse_jobs_gov_hk_listing(empty_with_total, page=1)
+    assert empty_res.cards == []
+    assert empty_res.has_more is False
+
+    # page=1 must not treat ?per_page=20 or ?page=20 as ?page=2
+    substring_html = """<!doctype html><html><body>
+      <div class="row item" data-jobcard="/0/en/jobseeker/jobCard/?order=ENC_1">
+        <div class="d-flex justify-content-between"><div>Engineer</div></div>
+      </div>
+      <a href="/0/en/jobseeker/joblist/?page=20">20</a>
+    </body></html>"""
+    sub_res = parse_jobs_gov_hk_listing(substring_html, page=1)
+    assert sub_res.has_more is False
+
+    with pytest.raises(ValueError, match="missing job order content"):
+        parse_jobs_gov_hk_detail(
+            "<html><body><h1>Session Expired</h1></body></html>",
+            source_url="https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order=ENC_1",
+            card={"source_job_id": "12-26-0019305", "title": "Engineer"},
+        )
+
+    wrong_order_html = (
+        '<div id="jobOrderTableContainer"><span id="ordNo">99-99-9999999</span>'
+        '<span id="jobTitle">Wrong Job</span></div>'
+    )
+    with pytest.raises(ValueError, match="returned order 99-99-9999999"):
+        parse_jobs_gov_hk_detail(
+            wrong_order_html,
+            source_url="https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order=ENC_1",
+            card={"source_job_id": "12-26-0019305", "title": "Engineer"},
+        )
+
+
+def test_gov_csb_missing_currency_uses_bare_dollar_and_rejects_malformed_feeds() -> None:
+    from app.utils.data_mapper import parse_salary_range
+    from app.utils.salary_currency import resolve_effective_salary_and_monthly
+
+    no_ccy_payload = {
+        "common": [
+            {
+                "vacancies": [
+                    {
+                        "jobid": 55501,
+                        "jobname": "Research Assistant",
+                        "deptnamejve": "Innovation Commission",
+                        "iscs": "N",
+                        "pubdate": "2026-12-01",
+                        "minpayh": 120,
+                        "ccyh": None,
+                    }
+                ]
+            }
+        ]
+    }
+    res = parse_csb_feed(no_ccy_payload, category_native_id="all")
+    assert res.cards[0].salary_range == "$120 per hour"
+    s_min, s_max, s_ccy = parse_salary_range(res.cards[0].salary_range)
+    assert (s_min, s_max, s_ccy) == (120, 120, None)
+    proj = resolve_effective_salary_and_monthly(
+        salary_label=res.cards[0].salary_range,
+        salary_min=s_min,
+        salary_max=s_max,
+        salary_currency=s_ccy,
+        source_site="gov_csb",
+    )
+    assert proj.effective_salary_currency == "HKD"
+    assert proj.currency_inferred is True
+
+    # Valid empty feeds remain empty
+    assert parse_csb_feed({"common": [{"vacancies": []}]}).cards == []
+    assert parse_csb_feed({"vacancies": []}).cards == []
+    assert parse_csb_feed([]).cards == []
+
+    # Malformed / error feeds raise ValueError instead of silent empty page
+    for bad in ({}, {"error": "maintenance"}, {"common": [{"timestamp": "2026-12-01"}]}, "bad"):
+        with pytest.raises(ValueError, match="gov_csb"):
+            parse_csb_feed(bad)
+
+
+async def test_hkstp_headers_and_malformed_payload_rejection() -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        return httpx.Response(200, json=[])
+
+    connector = HKSTPOpenDataConnector()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await connector.fetch_listing_page(client, {"native_id": "all"}, page=1)
+    assert res.cards == []
+    assert "user-agent" in seen_headers[0]
+    assert "Mozilla/5.0" in seen_headers[0]["user-agent"]
+
+    assert parse_hkstp_feed("[]").cards == []
+    assert parse_hkstp_feed({"data": []}).cards == []
+
+    for bad in ({}, {"error": "service unavailable"}, {"success": False, "data": []}, "123"):
+        with pytest.raises(ValueError, match="hkstp"):
+            parse_hkstp_feed(bad)
+
+
+def test_hkstp_careers_empty_cards_and_detail_error_rejection() -> None:
+    empty_with_bounds = """<!doctype html><html><body>
+      <span class="paginationLabel">Results 1 – 25 of 42</span>
+      <table><tbody></tbody></table>
+    </body></html>"""
+    res = parse_hkstp_careers_listing(empty_with_bounds, page=1)
+    assert res.cards == []
+    assert res.has_more is False
+
+    with pytest.raises(ValueError, match="missing job content"):
+        parse_hkstp_careers_detail(
+            "<html><body><h1>404 Not Found</h1><p>This vacancy is no longer available.</p></body></html>",
+            source_url="https://careers.hkstp.org/job/dev/1371295766/",
+            card={"source_job_id": "1371295766", "title": "Engineer"},
+        )
+
+
+async def test_cyberport_pagination_url_stability_and_detail_error_rejection() -> None:
+    # Substring page=20 / disabled next link / empty cards must not signal has_more=True
+    tricky_html = """<!doctype html><html><body>
+      <main>
+        <div class="career-item" data-job-id="CP-1">
+          <h3 class="career-title">Ref: CP-1 - AI Lead</h3>
+        </div>
+      </main>
+      <nav class="pagination">
+        <li class="disabled"><a class="next" href="#">Next</a></li>
+        <a href="/en/news/career_opportunities/?per_page=20">20</a>
+      </nav>
+    </body></html>"""
+    parsed = parse_cyberport_listing(
+        tricky_html,
+        page=1,
+        base_url="https://www.cyberport.hk/en/news/career_opportunities/?page=2",
+    )
+    assert parsed.has_more is False
+    assert parsed.cards[0].source_url == "https://www.cyberport.hk/en/news/career_opportunities/#CP-1"
+
+    empty_with_next = """<!doctype html><html><body>
+      <nav class="pagination"><a rel="next" href="?page=2">Next</a></nav>
+    </body></html>"""
+    empty_res = parse_cyberport_listing(empty_with_next, page=1)
+    assert empty_res.cards == []
+    assert empty_res.has_more is False
+
+    clamped_html = """<!doctype html><html><body>
+      <div class="career-item" data-job-id="CP-1"><h3 class="career-title">Role</h3></div>
+      <ul class="pagination"><li class="active"><span>1</span></li></ul>
+    </body></html>"""
+    with pytest.raises(ValueError, match="returned page 1 when page 2 was requested"):
+        parse_cyberport_listing(clamped_html, page=2)
+
+    # Browser redirect from ?page=2 back to page 1 URL returns empty & stops pagination
+    redirected_runner = _StubBrowserRunner(
+        {
+            "https://www.cyberport.hk/en/news/career_opportunities/?page=2": BrowserFetchResult(
+                html=CYBERPORT_HTML_CARDS,
+                final_url="https://www.cyberport.hk/en/news/career_opportunities/",
+                status_code=200,
+            )
+        }
+    )
+    connector = CyberportConnector()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500))) as client:
+        p2 = await connector.fetch_listing_page(
+            client, {"native_id": "all"}, page=2, browser_runner=redirected_runner
+        )
+    assert p2.cards == []
+    assert p2.has_more is False
+
+    # Detail page without h1/description (only <title> error) must raise instead of adopting <title>
+    with pytest.raises(ValueError, match="missing job content"):
+        parse_cyberport_detail(
+            "<html><head><title>404 Not Found | Cyberport</title></head><body><p>Missing</p></body></html>",
+            source_url="https://www.cyberport.hk/en/about_cyberport/careers/cp-1",
+            card={"source_job_id": "cp-1", "title": "AI Lead"},
+        )

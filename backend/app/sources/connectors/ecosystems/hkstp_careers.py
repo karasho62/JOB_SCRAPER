@@ -89,6 +89,12 @@ _RESULTS_RANGE_RE = re.compile(
     r"Results\s+([\d,]+)\s*[\u2013\u2014-]\s*([\d,]+)\s+of\s+([\d,]+)",
     re.IGNORECASE,
 )
+_ERROR_HEADING_RE = re.compile(
+    r"\b(?:404|not\s+found|page\s+not\s+found|scheduled\s+maintenance|under\s+maintenance|"
+    r"service\s+unavailable|temporarily\s+unavailable|access\s+denied|system\s+error|"
+    r"no\s+longer\s+available)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_sf_date_to_iso(raw_value: str | None) -> str | None:
@@ -248,7 +254,9 @@ def parse_hkstp_careers_listing(
         )
 
     next_startrow = page * page_size
-    if end_idx is not None and total_count is not None:
+    if not cards:
+        has_more = False
+    elif end_idx is not None and total_count is not None:
         has_more = end_idx < total_count
     else:
         has_more = _has_next_startrow_link(soup, next_startrow)
@@ -325,16 +333,19 @@ def parse_hkstp_careers_detail(
 
     soup = BeautifulSoup(raw_html, "html.parser")
 
-    title_el = (
+    scoped_title_el = (
         soup.select_one("[data-careersite-propertyid='title']")
         or soup.select_one("[itemprop='title']")
-        or soup.find("h1")
     )
+    h1_el = soup.find("h1")
+    h1_text = clean_text(h1_el.get_text(" ", strip=True)) if h1_el is not None else None
+    has_error_h1 = bool(h1_text and _ERROR_HEADING_RE.search(h1_text))
+
     title = (
-        clean_text(title_el.get_text(" ", strip=True))
-        if title_el is not None
-        else None
-    ) or resolved_fallback_title
+        clean_text(scoped_title_el.get_text(" ", strip=True))
+        if scoped_title_el is not None
+        else (None if has_error_h1 else h1_text)
+    )
 
     desc_el = (
         soup.select_one("[data-careersite-propertyid='description']")
@@ -346,6 +357,9 @@ def parse_hkstp_careers_detail(
         if desc_el is not None
         else extract_main_description(soup, (".jobDisplay", ".job"))
     )
+    if scoped_title_el is None and desc_el is None and not description:
+        raise ValueError("hkstp_careers detail page is missing job content")
+    title = title or resolved_fallback_title
 
     org_meta = soup.find("meta", attrs={"itemprop": "hiringOrganization"})
     company_name = (

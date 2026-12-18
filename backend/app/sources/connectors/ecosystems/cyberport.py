@@ -69,6 +69,13 @@ _NAV_PATH_EXCLUSIONS = frozenset(
 )
 
 
+_ERROR_TITLE_RE = re.compile(
+    r"\b(?:404|not\s+found|page\s+not\s+found|scheduled\s+maintenance|under\s+maintenance|"
+    r"service\s+unavailable|temporarily\s+unavailable|access\s+denied)\b",
+    re.IGNORECASE,
+)
+
+
 def _append_page_query(url: str, page: int) -> str:
     if page <= 1:
         return url
@@ -77,6 +84,14 @@ def _append_page_query(url: str, page: int) -> str:
     qs["page"] = [str(page)]
     new_query = urlencode(qs, doseq=True)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
+def _strip_page_query(url: str) -> str:
+    parts = urlsplit(url)
+    qs = parse_qs(parts.query, keep_blank_values=True)
+    qs.pop("page", None)
+    new_query = urlencode(qs, doseq=True)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, ""))
 
 
 def _extract_id_from_node_or_url(
@@ -113,13 +128,45 @@ def _extract_id_from_node_or_url(
     return stable_slug_id("cyberport", url, title)
 
 
-def _detect_has_next_page(soup: BeautifulSoup, page: int) -> bool:
-    if soup.select_one("a[rel='next'], .pagination a.next, li.next > a"):
+def _is_disabled_anchor(anchor: Tag) -> bool:
+    if anchor.has_attr("disabled") or str(anchor.get("aria-disabled") or "").lower() == "true":
         return True
-    next_token = f"page={page + 1}"
+    classes = [str(c).lower() for c in (anchor.get("class") or [])]
+    if "disabled" in classes:
+        return True
+    parent = anchor.parent
+    if isinstance(parent, Tag) and "disabled" in [str(c).lower() for c in (parent.get("class") or [])]:
+        return True
+    href = str(anchor.get("href") or "").strip().lower()
+    return href in {"", "#"} or href.startswith("javascript:")
+
+
+def _active_cyberport_page(soup: BeautifulSoup) -> int | None:
+    for selector in (
+        ".pagination li.active a",
+        ".pagination li.active span",
+        ".pagination .active",
+        "li.active a",
+        "[aria-current='page']",
+    ):
+        node = soup.select_one(selector)
+        if node is None:
+            continue
+        text = clean_text(node.get_text(" ", strip=True))
+        if text and text.isdigit():
+            return int(text)
+    return None
+
+
+def _detect_has_next_page(soup: BeautifulSoup, page: int) -> bool:
+    for anchor in soup.select("a[rel='next'], .pagination a.next, li.next > a"):
+        if not _is_disabled_anchor(anchor):
+            return True
+    next_page_re = re.compile(rf"(?:[?&]|^)page={page + 1}(?:&|$)")
     for anchor in soup.find_all("a", href=True):
-        href = str(anchor["href"])
-        if next_token in href:
+        if _is_disabled_anchor(anchor):
+            continue
+        if next_page_re.search(str(anchor["href"])):
             return True
     return False
 
@@ -208,21 +255,27 @@ def parse_cyberport_listing(
         return ListingPageResult(cards=[], has_more=False, next_page=None, total_count=0)
 
     soup = BeautifulSoup(raw_html, "html.parser")
-    has_more = _detect_has_next_page(soup, page)
+    observed_page = _active_cyberport_page(soup)
+    raw_has_next = _detect_has_next_page(soup, page)
+    stable_base = _strip_page_query(base_url)
 
     ld_cards = _parse_cards_from_json_ld(
         soup,
-        base_url=base_url,
+        base_url=stable_base,
         classification_id=classification_id,
         classification_name=classification_name,
     )
     if ld_cards:
-        return ListingPageResult(
+        has_more = bool(ld_cards) and raw_has_next
+        result = ListingPageResult(
             cards=ld_cards,
             has_more=has_more,
             next_page=(page + 1) if has_more else None,
             total_count=len(ld_cards),
+            observed_page=observed_page,
         )
+        result.require_page("cyberport", page)
+        return result
 
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
@@ -254,9 +307,9 @@ def parse_cyberport_listing(
 
         raw_href = str(link["href"]) if link and link.get("href") else ""
         if raw_href and not raw_href.startswith(("#", "javascript:", "mailto:")):
-            source_url = normalize_url(raw_href, base_url)
+            source_url = normalize_url(raw_href, stable_base)
         else:
-            source_url = base_url
+            source_url = stable_base
 
         node_text = node.get_text(" ", strip=True)
         source_job_id = _extract_id_from_node_or_url(
@@ -269,8 +322,8 @@ def parse_cyberport_listing(
             continue
         seen_ids.add(source_job_id)
 
-        if source_url == base_url:
-            source_url = f"{base_url}#{source_job_id}"
+        if source_url == stable_base:
+            source_url = f"{stable_base}#{source_job_id}"
 
         company_el = node.select_one(".company, .company-name, .employer, .department")
         loc_el = node.select_one(".location, .job-location")
@@ -366,12 +419,16 @@ def parse_cyberport_listing(
                 )
             )
 
-    return ListingPageResult(
+    has_more = bool(cards) and raw_has_next
+    result = ListingPageResult(
         cards=cards,
         has_more=has_more,
         next_page=(page + 1) if has_more else None,
         total_count=len(cards),
+        observed_page=observed_page,
     )
+    result.require_page("cyberport", page)
+    return result
 
 
 def parse_cyberport_detail(
@@ -433,15 +490,12 @@ def parse_cyberport_detail(
         )
 
     soup = BeautifulSoup(raw_html, "html.parser")
-    title_el = (
-        soup.select_one("h1.job-title, h1.career-title, .vacancy-title, h1")
-        or soup.find("title")
-    )
-    title = (
-        clean_text(title_el.get_text(" ", strip=True)) if title_el else None
-    ) or resolved_fallback_title
+    title_el = soup.select_one("h1.job-title, h1.career-title, .vacancy-title, h1")
+    raw_heading = clean_text(title_el.get_text(" ", strip=True)) if title_el else None
+    if raw_heading and _ERROR_TITLE_RE.search(raw_heading):
+        raw_heading = None
 
-    description = extract_main_description(
+    extracted_desc = extract_main_description(
         soup,
         (
             ".job-description",
@@ -450,7 +504,12 @@ def parse_cyberport_detail(
             ".entry-content",
             ".page-content",
         ),
-    ) or clean_text(card_map.get("description"))
+    )
+    if raw_heading is None and extracted_desc is None:
+        raise ValueError("cyberport detail page is missing job content")
+
+    title = raw_heading or resolved_fallback_title
+    description = extracted_desc or clean_text(card_map.get("description"))
 
     company_el = soup.select_one(".company-name, .employer, .hiring-organization")
     loc_el = soup.select_one(".job-location, .location")
@@ -551,6 +610,12 @@ class CyberportConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector=".career-item, .job-item, .job-card, main",
         )
+        if page_num > 1 and final_url:
+            req_split = urlsplit(target_url)
+            fin_split = urlsplit(final_url)
+            fin_pages = parse_qs(fin_split.query).get("page") or []
+            if req_split.path.rstrip("/") != fin_split.path.rstrip("/") or str(page_num) not in fin_pages:
+                return ListingPageResult(cards=[], has_more=False, next_page=None)
         return await run_worker_io(
             parse_cyberport_listing,
             html,
