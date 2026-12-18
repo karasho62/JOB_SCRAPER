@@ -25,6 +25,11 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._detail_guards import (
+    has_soft_404_body,
+    is_error_or_expired_heading,
+    raise_if_blocked_html,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 WELLFOUND_BASE_URL = "https://wellfound.com"
@@ -118,6 +123,11 @@ def parse_wellfound_listing_html(
     final_url: str | None = None,
 ) -> ListingPageResult:
     """Parse Wellfound HK listing HTML (__NEXT_DATA__ Apollo state + HTML fallback)."""
+    raise_if_blocked_html(
+        raw_html,
+        source_site="wellfound",
+        source_url=final_url or requested_url or base_url,
+    )
     if requested_url and final_url:
         req_split = urlsplit(requested_url)
         fin_split = urlsplit(final_url)
@@ -313,6 +323,19 @@ def parse_wellfound_detail_html(
 ) -> JobDetailData:
     """Parse Wellfound job detail HTML (JSON-LD JobPosting primary + HTML fallback)."""
     card = fallback_card or {}
+    raise_if_blocked_html(
+        raw_html,
+        source_site="wellfound",
+        source_url=source_url,
+    )
+    requested_url = str(card.get("source_url") or card.get("canonical_job_url") or "").strip()
+    if (
+        requested_url
+        and _WELLFOUND_JOB_HREF_RE.search(urlsplit(requested_url).path)
+        and not _WELLFOUND_JOB_HREF_RE.search(urlsplit(source_url or "").path)
+    ):
+        raise ValueError("Detail redirected away from Wellfound job page")
+
     match = _WELLFOUND_JOB_HREF_RE.search(source_url or "")
     fallback_id = (
         str(card.get("source_job_id") or "").strip()
@@ -331,11 +354,15 @@ def parse_wellfound_detail_html(
             fallback_url=source_url,
             fallback_title=fallback_title,
         )
+        card_desc = str(card.get("description") or "").strip() or None
+        resolved_desc = detail.description or card_desc
+        if not resolved_desc:
+            raise ValueError("wellfound detail page has an empty description")
         return JobDetailData(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
             title=detail.title or fallback_title,
-            description=detail.description,
+            description=resolved_desc,
             company_name=detail.company_name or clean_text(card.get("company_name")),
             location=detail.location or clean_text(card.get("location")) or "Hong Kong",
             salary_range=detail.salary_range or clean_text(card.get("salary_range")),
@@ -352,20 +379,31 @@ def parse_wellfound_detail_html(
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
     h1 = soup.find("h1")
-    title = clean_text(h1.get_text(" ", strip=True)) if h1 else fallback_title
+    h1_title = clean_text(h1.get_text(" ", strip=True)) if h1 else None
+    if is_error_or_expired_heading(h1_title):
+        h1_title = None
+    body_text = clean_text(soup.get_text(" ", strip=True))
+    if h1_title is None and has_soft_404_body(body_text):
+        raise ValueError("wellfound detail page is unavailable or expired")
     description = extract_main_description(
         soup,
         selectors=(
             "[data-test='JobDescription']",
             ".job-description",
-            "main",
         ),
     )
+    if description is None and h1_title is not None and not has_soft_404_body(body_text):
+        description = extract_main_description(soup, selectors=("main",))
+    card_desc = str(card.get("description") or "").strip() or None
+    resolved_desc = description or card_desc
+    if not resolved_desc:
+        raise ValueError("wellfound detail page has an empty description")
+    title = h1_title or fallback_title
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
         title=title or fallback_title,
-        description=description,
+        description=resolved_desc,
         company_name=clean_text(card.get("company_name")),
         location=clean_text(card.get("location")) or "Hong Kong",
         salary_range=clean_text(card.get("salary_range")),

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import re
 from typing import Any
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 from bs4 import BeautifulSoup
@@ -22,9 +23,15 @@ from app.sources.connectors.base import (
     clean_text,
     detect_waf_or_block,
     extract_main_description,
+    html_to_text,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
+)
+from app.sources.connectors.boards._detail_guards import (
+    has_soft_404_body,
+    is_error_or_expired_heading,
+    raise_if_blocked_html,
 )
 from app.sources.connectors.detail_identity import select_detail_posting
 
@@ -300,6 +307,19 @@ def parse_recruit_hk_detail_html(
 ) -> JobDetailData:
     """Parse Recruit.com.hk detail HTML (lenient JSON-LD primary + HTML fallback)."""
     card = fallback_card or {}
+    raise_if_blocked_html(
+        raw_html,
+        source_site="recruit_hk",
+        source_url=source_url,
+    )
+    requested_url = str(card.get("source_url") or card.get("canonical_job_url") or "").strip()
+    if (
+        requested_url
+        and _JOB_ID_RE.search(urlsplit(requested_url).path)
+        and not _JOB_ID_RE.search(urlsplit(source_url or "").path)
+    ):
+        raise ValueError("Detail redirected away from RecruitHK job page")
+
     fallback_id = str(card.get("source_job_id") or "").strip() or extract_recruit_job_id(
         source_url
     )
@@ -317,6 +337,10 @@ def parse_recruit_hk_detail_html(
             fallback_url=source_url,
             fallback_title=fallback_title,
         )
+        card_desc = str(card.get("description") or "").strip() or None
+        resolved_desc = detail.description or card_desc
+        if not resolved_desc:
+            raise ValueError("recruit_hk detail page has an empty description")
         location = detail.location
         # Prefer streetAddress (e.g. "Central") if present in JSON-LD PostalAddress.
         raw_loc = posting.get("jobLocation")
@@ -335,7 +359,7 @@ def parse_recruit_hk_detail_html(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
             title=detail.title or fallback_title,
-            description=detail.description,
+            description=resolved_desc,
             company_name=detail.company_name or clean_text(card.get("company_name")),
             location=location or clean_text(card.get("location")) or "Hong Kong",
             salary_range=(
@@ -359,21 +383,38 @@ def parse_recruit_hk_detail_html(
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
     h1 = soup.find(["h1", "h2"])
-    title = clean_text(h1.get_text(" ", strip=True)) if h1 else fallback_title
-    description = extract_main_description(
-        soup,
-        selectors=(
-            ".jobad_job_description",
-            ".job-description",
-            "#jobDetailContent",
-            ".jobad_company_description",
-        ),
-    )
+    heading_title = clean_text(h1.get_text(" ", strip=True)) if h1 else None
+    if is_error_or_expired_heading(heading_title):
+        heading_title = None
+    body_text = clean_text(soup.get_text(" ", strip=True))
+    if heading_title is None and has_soft_404_body(body_text):
+        raise ValueError("recruit_hk detail page is unavailable or expired")
+
+    description = None
+    for selector in (
+        ".jobad_job_description",
+        ".job-description",
+        "#jobDetailContent",
+        ".jobad_company_description",
+    ):
+        node = soup.select_one(selector)
+        if node is not None:
+            text = html_to_text(str(node))
+            if text and len(text) >= 40:
+                description = text
+                break
+    if description is None and heading_title is not None and not has_soft_404_body(body_text):
+        description = extract_main_description(soup, selectors=())
+    card_desc = str(card.get("description") or "").strip() or None
+    resolved_desc = description or card_desc
+    if not resolved_desc:
+        raise ValueError("recruit_hk detail page has an empty description")
+    title = heading_title or fallback_title
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
         title=title or fallback_title,
-        description=description,
+        description=resolved_desc,
         company_name=clean_text(card.get("company_name")),
         location=clean_text(card.get("location")) or "Hong Kong",
         salary_range=_clean_recruit_salary(card.get("salary_range")),

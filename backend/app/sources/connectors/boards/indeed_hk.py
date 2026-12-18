@@ -6,14 +6,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.sources.connectors.base import ListingCard
-from app.sources.connectors.jobspy_base import JobSpySourceConnector
+from app.sources.connectors.boards._jobspy_hk import HKJobSpyConnector
 
 
-class IndeedHKConnector(JobSpySourceConnector):
+class IndeedHKConnector(HKJobSpyConnector):
     """HTTP-only Indeed Hong Kong connector via python-jobspy."""
 
     source_site = "indeed_hk"
     jobspy_site = "indeed"
+    default_job_url_prefix = "https://hk.indeed.com/viewjob?jk="
     location_query = "Hong Kong"
     country_indeed = "Hong Kong"
     results_per_page = 25
