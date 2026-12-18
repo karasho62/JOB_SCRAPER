@@ -1749,6 +1749,13 @@ export async function installMockApi(page, options = {}) {
       }
 
       // Scraper Pacing & Worker Budget
+      if (pathname === '/api/dispatch-plans/multi-source/backlog-summary' && method === 'GET') {
+        return fulfillJson({
+          ...state.getBrowserBudget(),
+          sources: [],
+        });
+      }
+
       if (pathname === '/api/settings/scraper-pacing' && method === 'GET') {
         return fulfillJson({
           active_detail_task_count: 0,
@@ -2090,7 +2097,7 @@ export async function installMockApi(page, options = {}) {
         return fulfillJson(state.makeAiSettings());
       }
 
-      return fulfillJson({});
+      return route.fallback();
     },
   );
 

@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runtimeGuards';
 
 async function installSettingsAndJobsMockApi(page) {
   let autoPromote = false;
@@ -345,7 +345,7 @@ async function installSettingsAndJobsMockApi(page) {
         return found ? fulfillJson(found) : fulfillJson({ detail: 'Not found' }, 404);
       }
 
-      return fulfillJson({});
+      return route.fallback();
     },
   );
 

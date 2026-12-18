@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runtimeGuards';
 
 async function installAiLeadsAndCompaniesMockApi(page) {
   const industries = [

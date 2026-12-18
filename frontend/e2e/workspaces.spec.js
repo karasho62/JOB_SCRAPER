@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runtimeGuards';
 import { expectWorkspaceToFit, installMockApi } from './mockApi.js';
 
 test.describe('Job Intelligence 5-Workspace E2E Workflows', () => {
@@ -400,6 +400,8 @@ test('Run inspector counts retries separately and keeps its selection on refresh
   });
   await page.route('**/api/crawl-jobs/tasks/run-offertoday', (route) =>
     route.fulfill({ json: { run: failed, persisted_status: 'failed', queued_at: failed.queued_at, updated_at: failed.updated_at, actions: [] } }));
+  await page.route('**/api/crawl-jobs/run-offertoday', (route) =>
+    route.fulfill({ json: { ...failed, events: [] } }));
   await page.route('**/api/crawl-jobs/run-offertoday/events?*', (route) => {
     const summary = new URL(route.request().url()).searchParams.get('view') === 'summary';
     return route.fulfill({

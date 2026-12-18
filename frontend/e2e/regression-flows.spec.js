@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runtimeGuards';
 import { installMockApi } from './mockApi.js';
 
 test.describe('Critical Operator Regression Flows (#386)', () => {
