@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlencode
 from weakref import WeakKeyDictionary
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 import httpx
 
 from app.scraper.isolated_worker_pool import run_worker_io
@@ -56,7 +56,24 @@ _JUMP_DETAIL_HREF_RE = re.compile(
 )
 _JUMP_JOB_LINK_RE = re.compile(r"/job/detail/", re.IGNORECASE)
 _JUMP_DATE_RE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4}")
-_JUMP_SALARY_RE = re.compile(r"(?:HK\$|\$|HKD)\s*[\d,]+", re.IGNORECASE)
+_JUMP_SALARY_RE = re.compile(
+    r"(?:HK\$|\$|HKD)\s*[\d,]+(?:\.\d+)?(?:\s*[Kk])?"
+    r"(?:\s*(?:[-–—]|to|至)\s*(?:(?:HK\$|\$|HKD)\s*)?[\d,]+(?:\.\d+)?(?:\s*[Kk])?)?"
+    r"(?:\s*(?:per\s+(?:month|annum|year|day|hour)|p\.?\s*[ma]\.?|/\s*(?:mo|mth|month|yr|year|hr|hour|day)))?",
+    re.IGNORECASE,
+)
+
+
+def _is_disabled_next(node: Tag) -> bool:
+    if node.has_attr("disabled") or str(node.get("aria-disabled") or "").lower() == "true":
+        return True
+    classes = [str(c).lower() for c in (node.get("class") or [])]
+    if "disabled" in classes:
+        return True
+    parent = node.parent
+    return isinstance(parent, Tag) and "disabled" in [
+        str(c).lower() for c in (parent.get("class") or [])
+    ]
 
 
 def extract_jump_job_id(href: str) -> str:
@@ -238,16 +255,24 @@ def parse_jump_mingpao_listing_html(
     has_next = (
         not stalled_on_earlier_page
         and (
-            soup.find("a", attrs={"rel": lambda v: v and "next" in v}) is not None
-            or soup.find(
-                "a",
-                href=re.compile(
-                    rf"(?:/job/search/Jobs/{next_page_num}(?:[/?#]|$)|[?&](?:p|page)={next_page_num}(?:&|$))",
-                    re.I,
-                ),
+            any(
+                not _is_disabled_next(a)
+                for a in soup.find_all("a", attrs={"rel": lambda v: v and "next" in v})
             )
-            is not None
-            or soup.select_one("a.next, li.next a, a[aria-label*='Next']") is not None
+            or any(
+                not _is_disabled_next(a)
+                for a in soup.find_all(
+                    "a",
+                    href=re.compile(
+                        rf"(?:/job/search/Jobs/{next_page_num}(?:[/?#]|$)|[?&](?:p|page)={next_page_num}(?:&|$))",
+                        re.I,
+                    ),
+                )
+            )
+            or any(
+                not _is_disabled_next(a)
+                for a in soup.select("a.next, li.next a, a[aria-label*='Next']")
+            )
         )
     )
     has_more = bool(cards) and has_next

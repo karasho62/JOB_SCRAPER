@@ -182,6 +182,7 @@ def test_detail_url_identity_beats_recommended_job_with_matching_title_and_inter
         ("/job/detail/Jobs/2/IT26001/dev", "/job/detail/Jobs/2/IT26002/dev", "jump_mingpao"),
         ("/jobs/12345-developer", "/jobs/54321-developer", "wellfound"),
         ("/dev.id123", "/dev.id456", "efinancialcareers"),
+        ("/projects/1115482", "/projects/9999999", "wantedly"),
     ],
 )
 def test_detail_redirects_to_a_different_job_fail_before_dom_fallback(requested, final, parser):

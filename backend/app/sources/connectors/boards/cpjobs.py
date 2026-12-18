@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 import httpx
 
 from app.scraper.isolated_worker_pool import run_worker_io
@@ -88,7 +89,15 @@ CPJOBS_HK_INDUSTRIES: tuple[tuple[str, str, str], ...] = (
     ("all_hk", "All Hong Kong Jobs", "/hk/en/jobs"),
 )
 
-_CPJOBS_JOB_HREF_RE = re.compile(r"^/hk/(?:en|zh)/job/([^/?#]+)")
+_CPJOBS_JOB_HREF_RE = re.compile(
+    r"^(?:https?://[^/]+)?(?://[^/]+)?/hk/(?:en|zh)/job/([^/?#]+)",
+    re.IGNORECASE,
+)
+_ERROR_HEADING_RE = re.compile(
+    r"\b(?:404|not\s+found|page\s+not\s+found|scheduled\s+maintenance|under\s+maintenance|"
+    r"service\s+unavailable|temporarily\s+unavailable|access\s+denied)\b",
+    re.IGNORECASE,
+)
 _CPJOBS_ID_SUFFIX_RE = re.compile(r"-(\d+)$")
 _CPJOBS_EMPLOYMENT_TOKENS = {
     "full time",
@@ -105,8 +114,38 @@ _CPJOBS_DATE_RE = re.compile(
 )
 
 
+def _is_disabled_anchor(anchor: Tag) -> bool:
+    if anchor.has_attr("disabled") or str(anchor.get("aria-disabled") or "").lower() == "true":
+        return True
+    classes = [str(c).lower() for c in (anchor.get("class") or [])]
+    if "disabled" in classes:
+        return True
+    parent = anchor.parent
+    if isinstance(parent, Tag) and "disabled" in [str(c).lower() for c in (parent.get("class") or [])]:
+        return True
+    href = str(anchor.get("href") or "").strip().lower()
+    return href in {"", "#"} or href.startswith("javascript:")
+
+
+def _active_cpjobs_page(soup: BeautifulSoup) -> int | None:
+    for selector in (
+        ".pagination li.active a",
+        ".pagination li.active span",
+        ".pagination .active",
+        "li.active a",
+        "[aria-current='page']",
+    ):
+        node = soup.select_one(selector)
+        if node is None:
+            continue
+        text = clean_text(node.get_text(" ", strip=True))
+        if text and text.isdigit():
+            return int(text)
+    return None
+
+
 def extract_cpjobs_job_id(href: str) -> str:
-    path = str(href or "").split("?", 1)[0].rstrip("/")
+    path = urlsplit(str(href or "")).path.rstrip("/")
     match = _CPJOBS_ID_SUFFIX_RE.search(path)
     if match:
         return match.group(1)
@@ -200,17 +239,26 @@ def parse_cpjobs_listing_html(
         )
 
     next_page_num = page + 1
-    has_next_rel = soup.find("a", attrs={"rel": lambda v: v and "next" in v}) is not None
-    has_next_href = (
-        soup.find("a", href=re.compile(rf"[?&]page={next_page_num}(?:&|$)")) is not None
+    active_page = _active_cpjobs_page(soup)
+    has_next_rel = any(
+        not _is_disabled_anchor(a)
+        for a in soup.find_all("a", attrs={"rel": lambda v: v and "next" in v})
+    )
+    next_href_re = re.compile(rf"(?:[?&]|^)page={next_page_num}(?:&|$)")
+    has_next_href = any(
+        not _is_disabled_anchor(a) and next_href_re.search(str(a.get("href") or "")) is not None
+        for a in soup.find_all("a", href=True)
     )
     has_more = bool(cards) and (has_next_rel or has_next_href)
 
-    return ListingPageResult(
+    result = ListingPageResult(
         cards=cards,
         has_more=has_more,
         next_page=next_page_num if has_more else None,
+        observed_page=active_page,
     )
+    result.require_page("cpjobs", page)
+    return result
 
 
 def parse_cpjobs_detail_html(
@@ -258,7 +306,9 @@ def parse_cpjobs_detail_html(
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
     h1 = soup.find("h1")
-    title = clean_text(h1.get_text(" ", strip=True)) if h1 else fallback_title
+    h1_title = clean_text(h1.get_text(" ", strip=True)) if isinstance(h1, Tag) else None
+    if h1_title and _ERROR_HEADING_RE.search(h1_title):
+        h1_title = None
     description = extract_main_description(
         soup,
         selectors=(
@@ -267,6 +317,9 @@ def parse_cpjobs_detail_html(
             ".prose",
         ),
     )
+    if h1_title is None and description is None:
+        raise ValueError("cpjobs detail page is missing job content")
+    title = h1_title or fallback_title
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
@@ -332,7 +385,13 @@ class CPJobsConnector(BaseSourceConnector):
         url = self._resolve_listing_url(target)
         page_num = max(1, int(page))
         params = {"page": page_num} if page_num > 1 else None
-        raw_html, _final_url = await self.get_html(client, url, params=params)
+        raw_html, final_url = await self.get_html(client, url, params=params)
+        if page_num > 1 and final_url:
+            req_split = urlsplit(url)
+            fin_split = urlsplit(final_url)
+            fin_pages = parse_qs(fin_split.query).get("page") or []
+            if req_split.path.rstrip("/") != fin_split.path.rstrip("/") or str(page_num) not in fin_pages:
+                return ListingPageResult(cards=[], has_more=False, next_page=None)
         return await run_worker_io(
             parse_cpjobs_listing_html,
             raw_html,

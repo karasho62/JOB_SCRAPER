@@ -114,6 +114,22 @@ def _format_efc_salary(item: Mapping[str, Any]) -> str | None:
         return direct
     min_sal = item.get("minSalary")
     max_sal = item.get("maxSalary")
+    try:
+        min_num = float(min_sal) if min_sal not in (None, "") else None
+    except (TypeError, ValueError):
+        min_num = None
+    try:
+        max_num = float(max_sal) if max_sal not in (None, "") else None
+    except (TypeError, ValueError):
+        max_num = None
+    if min_num is not None and min_num <= 0:
+        min_sal = None
+        min_num = None
+    if max_num is not None and max_num <= 0:
+        max_sal = None
+        max_num = None
+    if min_num is not None and max_num is not None and min_num > max_num:
+        return None
     currency = clean_text(item.get("salaryCurrency")) or ""
     payment_type = clean_text(item.get("jobPaymentType")) or ""
     period_map = {

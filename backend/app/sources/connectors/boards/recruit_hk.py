@@ -95,7 +95,12 @@ def _clean_recruit_salary(value: str | None) -> str | None:
     if not cleaned:
         return None
     lower = cleaned.lower()
-    if lower in _MISSING_SALARY_TOKENS or "n/a" in lower:
+    if (
+        lower in _MISSING_SALARY_TOKENS
+        or "n/a" in lower
+        or "negotiable" in lower
+        or "unspecified" in lower
+    ):
         return None
     return cleaned
 

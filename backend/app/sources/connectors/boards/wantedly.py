@@ -6,8 +6,9 @@ from collections.abc import Mapping
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 import httpx
 
 from app.scraper.isolated_worker_pool import run_worker_io
@@ -25,6 +26,7 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.detail_identity import select_detail_posting
 
 WANTEDLY_BASE_URL = "https://www.wantedly.com"
 WANTEDLY_PROJECTS_URL = f"{WANTEDLY_BASE_URL}/projects"
@@ -50,6 +52,12 @@ WANTEDLY_HK_CATEGORIES: tuple[tuple[str, str, str, str | None], ...] = (
 )
 
 _PROJECT_HREF_RE = re.compile(r"/projects/(\d+)")
+_SEARCHED_PAGE_RE = re.compile(r'"pageNumber"\s*:\s*(\d+)')
+_ERROR_HEADING_RE = re.compile(
+    r"\b(?:404|not\s+found|page\s+not\s+found|scheduled\s+maintenance|under\s+maintenance|"
+    r"service\s+unavailable|temporarily\s+unavailable|access\s+denied)\b",
+    re.IGNORECASE,
+)
 
 _HIRING_TYPE_LABELS: dict[str, str] = {
     "mid_career": "Full-time (Mid-career)",
@@ -117,6 +125,8 @@ def parse_wantedly_listing_html(
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
     total_count: int | None = None
+    observed_page: int | None = None
+    found_search_node = False
 
     next_data = extract_next_data(raw_html)
     if next_data is not None:
@@ -137,6 +147,10 @@ def parse_wantedly_listing_html(
             ordered_posts: list[Mapping[str, Any]] = []
             for key, val in index_node.items():
                 if "searchedJobPosts" in str(key) and isinstance(val, Mapping):
+                    found_search_node = True
+                    page_match = _SEARCHED_PAGE_RE.search(str(key))
+                    if page_match:
+                        observed_page = int(page_match.group(1))
                     raw_total = val.get("totalCount")
                     if isinstance(raw_total, (int, float)):
                         total_count = int(raw_total)
@@ -148,8 +162,8 @@ def parse_wantedly_listing_html(
                             ordered_posts.append(resolved)
                     break
 
-            # Fallback to scanning JobPost:* keys directly if root query key is absent.
-            if not ordered_posts:
+            # Fallback to scanning JobPost:* keys directly only if the search root key is absent.
+            if not ordered_posts and not found_search_node:
                 for key, val in gql.items():
                     if str(key).startswith("JobPost:") and isinstance(val, Mapping):
                         ordered_posts.append(val)
@@ -194,8 +208,8 @@ def parse_wantedly_listing_html(
                     )
                 )
 
-    # HTML fallback if __NEXT_DATA__ wasn't present or yielded zero cards.
-    if not cards:
+    # HTML fallback if __NEXT_DATA__ wasn't present (never override an authoritative empty search).
+    if not cards and not found_search_node:
         soup = BeautifulSoup(raw_html or "", "html.parser")
         for anchor in soup.find_all("a", href=_PROJECT_HREF_RE):
             href = str(anchor.get("href") or "").strip()
@@ -226,12 +240,15 @@ def parse_wantedly_listing_html(
     else:
         has_more = len(cards) >= WANTEDLY_PAGE_SIZE
 
-    return ListingPageResult(
+    result = ListingPageResult(
         cards=cards,
         has_more=has_more,
         next_page=(page + 1) if has_more else None,
         total_count=total_count,
+        observed_page=observed_page,
     )
+    result.require_page("wantedly", page)
+    return result
 
 
 def _extract_wantedly_json_ld(raw_html: str) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]]]:
@@ -287,6 +304,14 @@ def parse_wantedly_detail_html(
     )
     fallback_title = clean_text(card.get("title")) or ""
 
+    # Verify detail URL / JSON-LD identity before accepting Apollo or HTML fields.
+    posting = select_detail_posting(
+        raw_html,
+        card=card,
+        source_url=source_url,
+        url_pattern=_PROJECT_HREF_RE,
+    )
+
     # Also inspect __NEXT_DATA__ on detail page for rich title/company/description.
     apollo_title: str | None = None
     apollo_company: str | None = None
@@ -300,18 +325,24 @@ def parse_wantedly_detail_html(
             .get("graphqlGatewayInitialState")
         )
         if isinstance(gql, Mapping):
-            for key, val in gql.items():
-                if str(key).startswith("JobPost:") and isinstance(val, Mapping):
-                    apollo_title = apollo_title or clean_text(val.get("title"))
-                    comp = _resolve_apollo_ref(val.get("company"), gql)
-                    if comp is not None:
-                        apollo_company = apollo_company or clean_text(comp.get("name"))
-                    desc_obj = val.get("detailDescription")
-                    if isinstance(desc_obj, Mapping) and desc_obj.get("plainBody"):
-                        apollo_desc = str(desc_obj["plainBody"]).strip()
-                    break
+            job_posts = [
+                val for key, val in gql.items()
+                if str(key).startswith("JobPost:") and isinstance(val, Mapping)
+            ]
+            matched_post = next(
+                (val for val in job_posts if clean_text(val.get("id")) == fallback_id),
+                job_posts[0] if len(job_posts) == 1 else None,
+            )
+            if matched_post is not None:
+                apollo_title = clean_text(matched_post.get("title"))
+                comp = _resolve_apollo_ref(matched_post.get("company"), gql)
+                if comp is not None:
+                    apollo_company = clean_text(comp.get("name"))
+                desc_obj = matched_post.get("detailDescription")
+                if isinstance(desc_obj, Mapping) and desc_obj.get("plainBody"):
+                    apollo_desc = str(desc_obj["plainBody"]).strip()
 
-    posting, graph_by_id = _extract_wantedly_json_ld(raw_html)
+    _, graph_by_id = _extract_wantedly_json_ld(raw_html)
     if posting is not None:
         # Resolve @id reference in hiringOrganization (common on Wantedly @graph).
         resolved_posting = dict(posting)
@@ -361,16 +392,16 @@ def parse_wantedly_detail_html(
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
     h1 = soup.find("h1")
-    title = (
-        apollo_title
-        or (clean_text(h1.get_text(" ", strip=True)) if h1 else None)
-        or fallback_title
+    h1_title = clean_text(h1.get_text(" ", strip=True)) if isinstance(h1, Tag) else None
+    if h1_title and _ERROR_HEADING_RE.search(h1_title):
+        h1_title = None
+    extracted_desc = apollo_desc or extract_main_description(
+        soup, selectors=(".project-description", "section")
     )
-    description = (
-        apollo_desc
-        or extract_main_description(soup, selectors=(".project-description", "section"))
-        or (str(card.get("description") or "").strip() or None)
-    )
+    if apollo_title is None and h1_title is None and extracted_desc is None:
+        raise ValueError("wantedly detail page is missing job content")
+    title = apollo_title or h1_title or fallback_title
+    description = extracted_desc or (str(card.get("description") or "").strip() or None)
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
@@ -442,11 +473,16 @@ class WantedlyHKConnector(BaseSourceConnector):
         if occupation_type:
             params["occupationTypes"] = occupation_type
 
-        raw_html, _final_url = await self.get_html(
+        raw_html, final_url = await self.get_html(
             client,
             WANTEDLY_PROJECTS_URL,
             params=params,
         )
+        if page_num > 1 and final_url:
+            fin_split = urlsplit(final_url)
+            fin_pages = parse_qs(fin_split.query).get("page") or []
+            if fin_split.path.rstrip("/") != "/projects" or str(page_num) not in fin_pages:
+                return ListingPageResult(cards=[], has_more=False, next_page=None)
         return await run_worker_io(
             parse_wantedly_listing_html,
             raw_html,
