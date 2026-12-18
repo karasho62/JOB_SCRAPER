@@ -118,6 +118,18 @@ def _extract_wantedly_work_arrangement(job_post: Mapping[str, Any]) -> str | Non
     return None
 
 
+def _extract_wantedly_apollo_state(
+    next_data: Mapping[str, Any] | None,
+) -> Mapping[str, Any] | None:
+    """Safely traverse __NEXT_DATA__ props.pageProps.__apollo.graphqlGatewayInitialState."""
+    current: Any = next_data
+    for key in ("props", "pageProps", "__apollo", "graphqlGatewayInitialState"):
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(key)
+    return current if isinstance(current, Mapping) else None
+
+
 def parse_wantedly_listing_html(
     raw_html: str,
     *,
@@ -135,13 +147,8 @@ def parse_wantedly_listing_html(
 
     next_data = extract_next_data(raw_html)
     if next_data is not None:
-        gql = (
-            next_data.get("props", {})
-            .get("pageProps", {})
-            .get("__apollo", {})
-            .get("graphqlGatewayInitialState")
-        )
-        if isinstance(gql, Mapping):
+        gql = _extract_wantedly_apollo_state(next_data)
+        if gql is not None:
             raw_root_query = gql.get("ROOT_QUERY")
             root_query: Mapping[str, Any] = (
                 raw_root_query if isinstance(raw_root_query, Mapping) else {}
@@ -342,13 +349,8 @@ def parse_wantedly_detail_html(
     apollo_work_arrangement: str | None = None
     next_data = extract_next_data(raw_html)
     if next_data is not None:
-        gql = (
-            next_data.get("props", {})
-            .get("pageProps", {})
-            .get("__apollo", {})
-            .get("graphqlGatewayInitialState")
-        )
-        if isinstance(gql, Mapping):
+        gql = _extract_wantedly_apollo_state(next_data)
+        if gql is not None:
             job_posts = [
                 val for key, val in gql.items()
                 if str(key).startswith("JobPost:") and isinstance(val, Mapping)

@@ -13,7 +13,7 @@ and cookies (acw_tc for WAF). Job IDs are base64-encrypted strings.
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from app.job_intelligence.foundation import Provenance
 from app.job_intelligence.source_attributes import OfferTodaySourceEvidenceAdapter
@@ -104,11 +104,15 @@ def parse_offertoday_listing_response(
 
 
 def parse_offertoday_listing_rows(
-    rows: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    rows: Sequence[Any],
 ) -> list[dict[str, Any]]:
     """Parse an already validated result or supplemental row cohort."""
 
-    return [_parse_listing_job(raw_job) for raw_job in rows]
+    return [
+        _parse_listing_job(dict(raw_job))
+        for raw_job in rows
+        if isinstance(raw_job, Mapping)
+    ]
 
 
 def _parse_listing_job(raw: dict[str, Any]) -> dict[str, Any]:
