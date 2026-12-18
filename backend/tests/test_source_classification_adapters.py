@@ -12,7 +12,12 @@ from app.scraper import category_scraper as category_scraper_module
 from app.scraper.category_scraper import CategoryListScraper
 from app.scraper.ctgoodjobs.category_registry import get_static_ctgoodjobs_categories
 from app.source_classifications.adapters.ctgoodjobs import CTgoodjobsSourceClassificationAdapter
-from app.source_classifications.adapters.jobsdb import JobsDBSourceClassificationAdapter
+from app.source_classifications.adapters.generic import GenericSourceClassificationAdapter
+from app.source_classifications.adapters.jobsdb import (
+    JobsDBSourceClassificationAdapter,
+    JobStreetSGSourceClassificationAdapter,
+)
+from app.source_classifications.adapters.linkedin import LinkedInSourceClassificationAdapter
 from app.source_classifications.adapters.offertoday import OfferTodaySourceClassificationAdapter
 from app.source_classifications.domain import (
     CatalogValidationError,
@@ -481,3 +486,50 @@ def test_every_queryable_node_compiles_with_matching_deterministic_semantics():
         ("ctgoodjobs", 12),
         ("offertoday", 462),
     ]
+
+
+@pytest.mark.asyncio
+async def test_classification_adapters_default_clients_disable_trust_env_under_socks_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+    adapters = [
+        JobsDBSourceClassificationAdapter(),
+        JobStreetSGSourceClassificationAdapter(),
+        GenericSourceClassificationAdapter("cyberport"),
+        LinkedInSourceClassificationAdapter(),
+    ]
+    for adapter in adapters:
+        async with adapter._client_factory() as client:
+            assert client.trust_env is False
+
+    async def fake_get(self, url, **kwargs):
+        assert self.trust_env is False
+        request = httpx.Request("GET", url, params=kwargs.get("params"))
+        if "linkedin.com" in str(url):
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"content-type": "text/html"},
+                text='<ul><li><div class="base-search-card">ok</div></li></ul>',
+            )
+        return httpx.Response(
+            200,
+            request=request,
+            headers={"content-type": "application/json"},
+            json={"totalCount": 0, "data": []},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    jobsdb = JobsDBSourceClassificationAdapter()
+    target = jobsdb.compile(jobsdb.discover().nodes[0])[0]
+    smoke_result = await jobsdb.smoke(target)
+    assert smoke_result["status"] == "passed"
+
+    linkedin = LinkedInSourceClassificationAdapter()
+    li_target = linkedin.compile(linkedin.discover().nodes[0])[0]
+    li_result = await linkedin.smoke(li_target)
+    assert li_result["status"] == "passed"

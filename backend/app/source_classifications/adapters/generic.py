@@ -41,7 +41,9 @@ class GenericSourceClassificationAdapter:
             lambda: get_connector(self.source_site)
         )
         self._client_factory = client_factory or (
-            lambda: httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+            lambda: httpx.AsyncClient(
+                timeout=30.0, follow_redirects=True, trust_env=False
+            )
         )
 
     def _get_categories(self) -> tuple[ConnectorCategory, ...]:
