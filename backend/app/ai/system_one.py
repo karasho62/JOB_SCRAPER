@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 
 DEFAULT_SYSTEM_ONE_RETRY_DELAYS_SECONDS: tuple[float, ...] = (0.25,)
 _SYSTEM_ONE_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
@@ -90,6 +90,13 @@ class SystemOneUsage(BaseModel):
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
     cost: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @field_validator("input_tokens", "output_tokens", "cost", mode="before")
+    @classmethod
+    def _reject_boolean_usage(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("usage metrics must not be boolean")
+        return value
 
 
 class _SystemOneResponse(BaseModel):

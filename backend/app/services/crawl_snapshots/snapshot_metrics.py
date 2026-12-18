@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import math
 from typing import Any
 
 TERMINAL_CRAWL_JOB_STATUSES = {"completed", "failed", "cancelled"}
@@ -176,9 +177,13 @@ def _calculate_active_elapsed_seconds(crawl_job, *, events: list[Any], now) -> i
 
 
 def _to_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
     try:
-        return int(value or 0)
-    except (TypeError, ValueError):
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 

@@ -40,12 +40,21 @@ ANTHROPIC_PROMPT_CACHING_BETA = "prompt-caching-2024-07-31"
 _RETRYABLE_BATCH_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
 
-def _safe_non_negative_int(value: Any) -> int:
+def _safe_optional_non_negative_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
-        return 0
+    except (TypeError, ValueError, OverflowError):
+        return None
     return max(0, parsed)
+
+
+def _safe_non_negative_int(value: Any) -> int:
+    resolved = _safe_optional_non_negative_int(value)
+    return resolved if resolved is not None else 0
 
 
 def _extract_response_retry_after(resp: httpx.Response) -> float | None:
@@ -807,8 +816,12 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                         custom_id=custom_id,
                         ok=False,
                         error_message="Anthropic batch item returned empty content",
-                        cache_read_input_tokens=usage.get("cache_read_input_tokens"),
-                        cache_creation_input_tokens=usage.get("cache_creation_input_tokens"),
+                        cache_read_input_tokens=_safe_optional_non_negative_int(
+                            usage.get("cache_read_input_tokens")
+                        ),
+                        cache_creation_input_tokens=_safe_optional_non_negative_int(
+                            usage.get("cache_creation_input_tokens")
+                        ),
                     )
                 )
                 continue
@@ -817,8 +830,12 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                     custom_id,
                     text,
                     output_type=output_type,
-                    cache_read_input_tokens=usage.get("cache_read_input_tokens"),
-                    cache_creation_input_tokens=usage.get("cache_creation_input_tokens"),
+                    cache_read_input_tokens=_safe_optional_non_negative_int(
+                        usage.get("cache_read_input_tokens")
+                    ),
+                    cache_creation_input_tokens=_safe_optional_non_negative_int(
+                        usage.get("cache_creation_input_tokens")
+                    ),
                 )
             )
         return results
