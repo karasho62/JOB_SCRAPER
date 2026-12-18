@@ -500,8 +500,11 @@ class SocialHiringTriageService:
             await run_sync_step(self._save_outcome, post)
             raise
 
-        return await run_sync_step(
-            self._persist_vacancies, post_id, extraction, intent, outbound_urls,
+        return cast(
+            dict[str, Any],
+            await run_sync_step(
+                self._persist_vacancies, post_id, extraction, intent, outbound_urls,
+            ),
         )
 
     def _persist_vacancies(
@@ -679,12 +682,12 @@ async def discover_linkedin_hiring_posts_task(
         queries,
         limit_per_query=limit_per_query,
     )
-    def persist():
+    def persist() -> list[str]:
         with (session_factory or SessionLocal)() as db:
             posts = SocialHiringTriageService(db).ingest_discovered_posts(discovered)
             return [str(post.id) for post in posts]
 
-    return await run_sync_step(persist)
+    return cast(list[str], await run_sync_step(persist))
 
 
 @task(name="triage-social-hiring-post-task", retries=1, retry_delay_seconds=15)

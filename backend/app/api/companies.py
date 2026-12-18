@@ -946,7 +946,7 @@ def _prepare_batch_companies(db, requested_ids):
     if len(ordered_companies) != len(requested_ids):
         raise HTTPException(status_code=404, detail="One or more companies were not found")
 
-    pending = {}
+    pending: dict[UUID, Company] = {}
     for company in ordered_companies:
         if not has_company_description(effective_company_description(company)):
             pending.setdefault(company.canonical_employer_id or company.id, company)

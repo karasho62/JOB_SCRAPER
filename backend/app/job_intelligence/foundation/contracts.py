@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from app.job_intelligence.foundation.hashing import json_payload
 
@@ -27,16 +27,19 @@ class Provenance:
             raise ValueError("Provenance capture time must include a timezone")
 
     def to_payload(self) -> dict[str, Any]:
-        return json_payload(
-            {
-                "method": self.method,
-                "source_site": self.source_site,
-                "mapping_id": self.mapping_id,
-                "evidence_refs": self.evidence_refs,
-                "model_provider": self.model_provider,
-                "model_name": self.model_name,
-                "captured_at": self.captured_at,
-            }
+        return cast(
+            dict[str, Any],
+            json_payload(
+                {
+                    "method": self.method,
+                    "source_site": self.source_site,
+                    "mapping_id": self.mapping_id,
+                    "evidence_refs": self.evidence_refs,
+                    "model_provider": self.model_provider,
+                    "model_name": self.model_name,
+                    "captured_at": self.captured_at,
+                }
+            ),
         )
 
 

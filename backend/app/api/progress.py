@@ -381,7 +381,7 @@ def _is_snapshot_backlog_visible(snapshot: dict[str, Any], *, crawl_job, now) ->
     if updated_at is None:
         return False
 
-    return now - updated_at <= BACKLOG_VISIBLE_WINDOW
+    return bool(now - updated_at <= BACKLOG_VISIBLE_WINDOW)
 
 
 def _collect_progress_payload() -> dict[str, Any]:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -475,7 +476,12 @@ def _order_rows_for_import(
     return rows
 
 
-def _parent_first(rows, *, identity, parent):
+def _parent_first(
+    rows: Sequence[dict[str, Any]],
+    *,
+    identity: Callable[[dict[str, Any]], Any],
+    parent: Callable[[dict[str, Any]], Any],
+) -> list[dict[str, Any]]:
     pending = list(rows)
     known = {identity(row) for row in pending}
     inserted: set[Any] = set()
