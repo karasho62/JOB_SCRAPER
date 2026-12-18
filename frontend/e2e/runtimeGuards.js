@@ -12,13 +12,15 @@ const LOCAL_HOST_HELPER_ORIGIN = 'http://127.0.0.1:47652';
  *    and inner `Unhandled mocked API route:` 404 catch-alls).
  */
 export const test = base.extend({
-  page: async ({ page }, use) => {
+  allowWorkspaceRenderErrors: [false, { option: true }],
+  page: async ({ page, allowWorkspaceRenderErrors }, use) => {
     const pageErrors = [];
     const rawConsoleErrors = [];
     const unmockedApiFallthroughs = [];
     const expectedHttpErrorStatuses = new Set();
     const expectedFailedUrls = new Set();
     const pendingChecks = [];
+    let expectedWorkspaceFailureSeen = false;
 
     await page.route(
       (url) => url.pathname === '/api' || url.pathname.startsWith('/api/'),
@@ -46,6 +48,9 @@ export const test = base.extend({
       const requestUrl = request.url();
       if (requestUrl.startsWith(LOCAL_HOST_HELPER_ORIGIN)) {
         expectedFailedUrls.add(requestUrl);
+      } else if (allowWorkspaceRenderErrors && requestUrl.includes('/workspaces/')) {
+        expectedWorkspaceFailureSeen = true;
+        expectedFailedUrls.add(requestUrl);
       }
     });
 
@@ -55,6 +60,17 @@ export const test = base.extend({
       const isApiPath =
         parsed.pathname === '/api' || parsed.pathname.startsWith('/api/');
       const isLocalHelper = responseUrl.startsWith(LOCAL_HOST_HELPER_ORIGIN);
+
+      if (
+        allowWorkspaceRenderErrors &&
+        response.status() >= 500 &&
+        (parsed.pathname.includes('/workspaces/') ||
+          parsed.pathname.includes('/assets/'))
+      ) {
+        expectedWorkspaceFailureSeen = true;
+        expectedHttpErrorStatuses.add(response.status());
+        return;
+      }
 
       if (!isApiPath && !isLocalHelper) {
         return;
@@ -149,6 +165,19 @@ export const test = base.extend({
         if (
           text.includes('Failed to load resource: net::ERR_CONNECTION_REFUSED') &&
           expectedFailedUrls.size > 0
+        ) {
+          return false;
+        }
+
+        if (
+          allowWorkspaceRenderErrors &&
+          expectedWorkspaceFailureSeen &&
+          (text.startsWith('APP_MONITOR workspace.render_error') ||
+            text.includes('The above error occurred') ||
+            text.includes('Consider adding an error boundary') ||
+            text.includes('React will try to recreate') ||
+            text.includes('Failed to fetch dynamically imported module') ||
+            text.includes('net::ERR_FAILED'))
         ) {
           return false;
         }
