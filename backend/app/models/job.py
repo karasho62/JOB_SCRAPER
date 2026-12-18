@@ -51,6 +51,11 @@ class Job(Base):
             "posted_date",
             postgresql_where=text("is_deleted IS FALSE"),
         ),
+        Index(
+            "ix_jobs_ai_enriched_at_active",
+            "ai_enriched_at",
+            postgresql_where=text("is_deleted IS FALSE"),
+        ),
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
@@ -86,6 +91,7 @@ class Job(Base):
     source_subclassification_name = Column(String(255), nullable=True, index=True)
     ai_summary = Column(Text, nullable=True)
     ai_enriched_at = Column(DateTime, nullable=True)
+    source_enrichment_input_hash = deferred(Column(String(64), nullable=True))
     experience_min_years = Column(Integer, nullable=True, index=True)
     experience_max_years = Column(Integer, nullable=True, index=True)
     experience_level = Column(String(50), nullable=True, index=True)

@@ -350,6 +350,10 @@ class EnrichmentRunService:
             if is_postgresql
             else JobSourceAttributeProjection.evidence_hash
         )
+        effective_source_hash_expr = func.coalesce(
+            Job.source_enrichment_input_hash,
+            source_hash_expr,
+        )
         clauses = [
             Job.ai_enriched_at.is_(None),
             and_(
@@ -359,7 +363,8 @@ class EnrichmentRunService:
                     (Job.ai_enriched_at.is_(None), True),
                     (JobRelatedJobsSnapshot.source_evidence_hash.is_(None), True),
                     else_=(
-                        JobRelatedJobsSnapshot.source_evidence_hash != source_hash_expr
+                        JobRelatedJobsSnapshot.source_evidence_hash
+                        != effective_source_hash_expr
                     ),
                 ),
             ),

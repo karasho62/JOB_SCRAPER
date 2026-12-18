@@ -36,19 +36,23 @@ from scripts.migrate_db import (
 )
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 
-HEAD_REVISION = "0015_listing_page_progress"
+HEAD_REVISION = "0016_ai_pending_perf_indexes"
 assert len(HEAD_REVISION) <= 32  # alembic_version.version_num is VARCHAR(32) on PostgreSQL
 
 RETIRED_UPGRADE_INDEX_NAMES = (
     "ix_enrichment_runs_terminal_completed",
     "ix_enrichment_run_items_excluded_run_position",
     "ix_enrichment_run_items_run_status_position",
+    "ix_enrichment_run_items_active_job",
+    "ix_enrichment_run_items_failed_job",
+    "ix_enrichment_run_items_job_latest",
     "ix_company_enrichment_run_items_run_position",
     "ix_company_enrichment_run_items_running_identity",
     "ix_companies_pending_created",
     "ix_companies_ready_created",
     "ix_jobs_description_trgm",
     "ix_jobs_posted_date_active",
+    "ix_jobs_ai_enriched_at_active",
 )
 
 
