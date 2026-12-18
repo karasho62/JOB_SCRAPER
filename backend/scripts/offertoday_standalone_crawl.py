@@ -17,7 +17,7 @@ import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Sequence, cast
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s"
@@ -924,7 +924,7 @@ _build_listing_staging_payload = build_offertoday_listing_staging_payload
 
 
 def _production_listing_observation_payload(observation) -> dict[str, Any]:
-    return listing_observation_to_payload(observation, runtime=True)
+    return cast(dict[str, Any], listing_observation_to_payload(observation, runtime=True))
 
 
 class CrawlJobListingObservationSink:

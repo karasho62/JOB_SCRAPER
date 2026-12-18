@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from app.scraper.offertoday_browser_detail_scraper import OfferTodayBrowserDetailScraper
 from app.scraper.offertoday_browser_runtime import OfferTodayBrowserRuntime
@@ -793,29 +793,32 @@ class OfferTodayResearchLiveService:
                         sleep=self._sleep,
                         clock=self._clock,
                     )
-                    return await runner.run(
-                        conditions=(condition,),
-                        stop_policy=ListingStopPolicy(
-                            max_pages_per_condition=(
-                                BAKEOFF_MAX_LOGICAL_PAGES_PER_CONDITION
+                    return cast(
+                        ListingRunResult,
+                        await runner.run(
+                            conditions=(condition,),
+                            stop_policy=ListingStopPolicy(
+                                max_pages_per_condition=(
+                                    BAKEOFF_MAX_LOGICAL_PAGES_PER_CONDITION
+                                ),
+                                unique_job_cap=None,
+                                require_empty_confirmation=(
+                                    BAKEOFF_REQUIRE_EMPTY_CONFIRMATION
+                                ),
                             ),
-                            unique_job_cap=None,
-                            require_empty_confirmation=(
-                                BAKEOFF_REQUIRE_EMPTY_CONFIRMATION
+                            retry_policy=ListingRetryPolicy(
+                                max_attempts_per_page=BAKEOFF_MAX_ATTEMPTS_PER_PAGE,
+                                retry_delays_seconds=BAKEOFF_RETRY_DELAYS_SECONDS,
+                                page_delay_seconds=0.0,
+                                page_delay_range_seconds=(
+                                    BAKEOFF_PAGE_DELAY_RANGE_SECONDS
+                                ),
                             ),
+                            observation_sink=observation_service,
+                            staging_sink=active_staging_sink,
+                            session_mode=BAKEOFF_SESSION_MODE,
+                            request_policy=policy,
                         ),
-                        retry_policy=ListingRetryPolicy(
-                            max_attempts_per_page=BAKEOFF_MAX_ATTEMPTS_PER_PAGE,
-                            retry_delays_seconds=BAKEOFF_RETRY_DELAYS_SECONDS,
-                            page_delay_seconds=0.0,
-                            page_delay_range_seconds=(
-                                BAKEOFF_PAGE_DELAY_RANGE_SECONDS
-                            ),
-                        ),
-                        observation_sink=observation_service,
-                        staging_sink=active_staging_sink,
-                        session_mode=BAKEOFF_SESSION_MODE,
-                        request_policy=policy,
                     )
 
                 try:
@@ -986,22 +989,25 @@ class OfferTodayResearchLiveService:
         conditions: Sequence[OfferTodayListingCondition],
     ) -> ListingRunResult:
         runner = self._runner_factory(runtime)
-        return await runner.run(
-            conditions=conditions,
-            stop_policy=ListingStopPolicy(
-                max_pages_per_condition=candidate.max_pages_per_condition,
-                unique_job_cap=None,
-                require_empty_confirmation=candidate.require_empty_confirmation,
+        return cast(
+            ListingRunResult,
+            await runner.run(
+                conditions=conditions,
+                stop_policy=ListingStopPolicy(
+                    max_pages_per_condition=candidate.max_pages_per_condition,
+                    unique_job_cap=None,
+                    require_empty_confirmation=candidate.require_empty_confirmation,
+                ),
+                retry_policy=ListingRetryPolicy(
+                    max_attempts_per_page=candidate.max_attempts_per_page,
+                    retry_delays_seconds=candidate.retry_delays_seconds,
+                    page_delay_seconds=0.0,
+                    page_delay_range_seconds=candidate.page_delay_range_seconds,
+                ),
+                observation_sink=observation_service,
+                staging_sink=staging_sink,
+                session_mode=candidate.session_mode,
             ),
-            retry_policy=ListingRetryPolicy(
-                max_attempts_per_page=candidate.max_attempts_per_page,
-                retry_delays_seconds=candidate.retry_delays_seconds,
-                page_delay_seconds=0.0,
-                page_delay_range_seconds=candidate.page_delay_range_seconds,
-            ),
-            observation_sink=observation_service,
-            staging_sink=staging_sink,
-            session_mode=candidate.session_mode,
         )
 
     async def run_smoke(
