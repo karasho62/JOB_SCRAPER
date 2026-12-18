@@ -4,13 +4,13 @@ AI Enrichment API Endpoints
 
 import asyncio
 import logging
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.api.query_limits import POSTGRESQL_MAX_LIMIT, query_page_offset
 from app.database import SessionLocal, get_db
 from app.models.enrichment_run import EnrichmentRun, EnrichmentRunItem
@@ -101,6 +101,224 @@ class CreateRunRequest(BaseModel):
             all_pending_acknowledged=self.all_pending_acknowledged,
         )
         return self
+
+
+class AIExcludedDetailCompactResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_classification_id: str | None = None
+    source_classification_name: str | None = None
+    count: int
+    reason: str
+
+
+class AIExcludedDetailWithJobsResponse(AIExcludedDetailCompactResponse):
+    job_ids: list[str]
+
+
+class AIPendingGateProgressResponse(BaseModel):
+    emitted_items: int
+    settled_items: int
+
+
+class AIEnrichmentRunCompactResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    source_type: str
+    trigger_crawl_job_id: str | None = None
+    status: str
+    total_items: int
+    pending_items: int
+    completed_items: int
+    failed_items: int
+    cancelled_items: int = 0
+    excluded_items: int = 0
+    excluded_details: list[
+        AIExcludedDetailWithJobsResponse | AIExcludedDetailCompactResponse
+    ] = Field(default_factory=list)
+    started_at: str | None = None
+    completed_at: str | None = None
+    created_at: str | None = None
+    stop_requested_at: str | None = None
+    current_job_title: str | None = None
+    latest_started_job_title: str | None = None
+    in_progress_items: int = 0
+    last_failed_job_title: str | None = None
+    pending_gate_reason: str | None = None
+    pending_gate_progress: AIPendingGateProgressResponse | None = None
+    pending_gate_crawl_job_status: str | None = None
+    execution_mode: str = "interactive"
+    provider_batch_id: str | None = None
+    prefect_flow_run_id: str | None = None
+    prefect_ui_url: str | None = None
+    error_message: str | None = None
+
+
+class AIEnrichmentRunWithJobIdsResponse(AIEnrichmentRunCompactResponse):
+    job_ids: list[str]
+
+
+AIEnrichmentRunPayload = AIEnrichmentRunWithJobIdsResponse | AIEnrichmentRunCompactResponse
+
+
+class AIEnrichNoJobsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: None = None
+    run_id: None = None
+    status: Literal["no_jobs"] = "no_jobs"
+
+
+class AIEnrichQueuedResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    task_id: str
+    run_id: str
+    status: str
+    run_status: str
+    execution_mode: str
+    prefect_flow_run_id: str | None = None
+    prefect_ui_url: str | None = None
+    total_items: int
+    excluded_items: int
+
+
+class AISingleJobEnrichNoJobsResponse(AIEnrichNoJobsResponse):
+    job_id: str
+
+
+class AISingleJobEnrichQueuedResponse(AIEnrichQueuedResponse):
+    job_id: str
+
+
+class AIEnrichmentRunStatusCompactResponse(AIEnrichmentRunCompactResponse):
+    progress: int
+    total: int
+
+
+class AIEnrichmentRunStatusWithJobIdsResponse(AIEnrichmentRunWithJobIdsResponse):
+    progress: int
+    total: int
+
+
+class AIOverviewResponse(BaseModel):
+    total_jobs: int
+    enriched_jobs: int
+    eligible_enriched_jobs: int
+    ai_eligible_jobs: int
+    ineligible_jobs: int
+    pending_jobs: int
+    manual_pending_jobs: int
+    needs_job_description: int
+    running_runs: int
+    active_runs: int
+    failed_jobs: int
+    failed_items: int
+    last_completed_run: AIEnrichmentRunPayload | None = None
+
+
+class AIPendingNodeResponse(BaseModel):
+    id: str
+    name: str
+    source_position: int
+
+
+class AIPendingClassificationPathResponse(BaseModel):
+    nodes: list[AIPendingNodeResponse]
+
+
+class AIPendingSubclassificationOptionResponse(BaseModel):
+    id: str
+    source_site: str
+    name: str
+    breadcrumb: str
+
+
+class AIPendingClassificationResponse(BaseModel):
+    id: str
+    source_site: str
+    name: str
+    subclassifications: list[str]
+    subclassification_options: list[AIPendingSubclassificationOptionResponse]
+
+
+class AIPendingSourceOptionResponse(BaseModel):
+    source_site: str
+    classification_paths: list[AIPendingClassificationPathResponse]
+    classifications: list[AIPendingClassificationResponse]
+
+
+class AIPendingFilterOptionsResponse(BaseModel):
+    sources: list[AIPendingSourceOptionResponse]
+
+
+class AIPendingPreviewResponse(BaseModel):
+    matching_pending_count: int
+    selected_item_count: int
+    effective_item_count: int
+    excluded_item_count: int
+    excluded_items: list[dict[str, Any]]
+    filters: dict[str, Any]
+    all_pending_acknowledgement_required: bool
+
+
+class AICreateRunEmptyResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["empty"] = "empty"
+    run: None = None
+
+
+class AICreateRunCreatedCompactResponse(AIEnrichmentRunCompactResponse):
+    execution_dispatched: bool
+    execution_result: str
+
+
+class AICreateRunCreatedWithJobIdsResponse(AIEnrichmentRunWithJobIdsResponse):
+    execution_dispatched: bool
+    execution_result: str
+
+
+class AIEnrichmentRunsListResponse(BaseModel):
+    runs: list[AIEnrichmentRunPayload]
+
+
+class AIEnrichmentRunItemResponse(BaseModel):
+    id: str
+    run_id: str
+    job_id: str
+    position: int
+    status: str
+    started_at: str | None = None
+    completed_at: str | None = None
+    created_at: str | None = None
+    error_message: str | None = None
+    error_code: str | None = None
+    attempt_count: int = 0
+
+
+class AIEnrichmentRunItemsListResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AIEnrichmentRunItemResponse]
+
+
+class AIEnrichmentRunItemsPageResponse(AIEnrichmentRunItemsListResponse):
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class AIStatsResponse(BaseModel):
+    total_jobs: int
+    enriched_jobs: int
+    eligible_enriched_jobs: int
+    ai_eligible_jobs: int
+    ineligible_jobs: int
+    pending_jobs: int
+    enrichment_rate: float
 
 
 def _derive_last_failed_job_titles(
@@ -496,7 +714,7 @@ def _validate_batch_execution_mode(
         )
 
 
-@router.post("/enrich")
+@router.post("/enrich", response_model=AIEnrichQueuedResponse | AIEnrichNoJobsResponse)
 def start_enrichment(
     request: EnrichRequest,
     db: Session = Depends(get_db),
@@ -541,7 +759,10 @@ def start_enrichment(
     }
 
 
-@router.post("/jobs/{job_id}/enrich")
+@router.post(
+    "/jobs/{job_id}/enrich",
+    response_model=AISingleJobEnrichQueuedResponse | AISingleJobEnrichNoJobsResponse,
+)
 def start_single_job_enrichment(
     job_id: UUID,
     request: SingleJobEnrichRequest | None = Body(default=None),
@@ -598,7 +819,10 @@ def start_single_job_enrichment(
     }
 
 
-@router.get("/status/{task_id}")
+@router.get(
+    "/status/{task_id}",
+    response_model=AIEnrichmentRunStatusWithJobIdsResponse | AIEnrichmentRunStatusCompactResponse,
+)
 def get_enrichment_status(task_id: str, db: Session = Depends(get_db)):
     """Get status of an enrichment task."""
     run = EnrichmentRunService(db).get_run(task_id)
@@ -615,7 +839,7 @@ def get_enrichment_status(task_id: str, db: Session = Depends(get_db)):
     return payload
 
 
-@router.get("/overview")
+@router.get("/overview", response_model=AIOverviewResponse)
 def get_ai_overview(
     include_excluded_job_ids: bool = Query(True),
     db: Session = Depends(get_db),
@@ -648,7 +872,7 @@ def get_ai_overview(
     }
 
 
-@router.get("/pending/filter-options")
+@router.get("/pending/filter-options", response_model=AIPendingFilterOptionsResponse)
 def get_pending_filter_options(db: Session = Depends(get_db)):
     """Return the current pending candidate hierarchy for local cascading filters."""
     rows = EnrichmentRunService(db).get_pending_filter_options()
@@ -751,7 +975,7 @@ def get_pending_filter_options(db: Session = Depends(get_db)):
     }
 
 
-@router.post("/pending/preview")
+@router.post("/pending/preview", response_model=AIPendingPreviewResponse)
 def preview_pending_enrichment(
     request: PendingSelectionRequest,
     db: Session = Depends(get_db),
@@ -769,7 +993,14 @@ def preview_pending_enrichment(
     }
 
 
-@router.post("/runs")
+@router.post(
+    "/runs",
+    response_model=(
+        AICreateRunCreatedWithJobIdsResponse
+        | AICreateRunCreatedCompactResponse
+        | AICreateRunEmptyResponse
+    ),
+)
 def create_enrichment_run(
     request: CreateRunRequest,
     db: Session = Depends(get_db),
@@ -805,7 +1036,7 @@ def create_enrichment_run(
     return payload
 
 
-@router.get("/runs")
+@router.get("/runs", response_model=AIEnrichmentRunsListResponse)
 def list_enrichment_runs(
     status: Optional[str] = None,
     source_type: Optional[str] = None,
@@ -836,7 +1067,7 @@ def list_enrichment_runs(
     }
 
 
-@router.get("/runs/{run_id}")
+@router.get("/runs/{run_id}", response_model=AIEnrichmentRunPayload)
 def get_enrichment_run(
     run_id: str,
     include_job_ids: bool = Query(True),
@@ -855,7 +1086,10 @@ def get_enrichment_run(
     )
 
 
-@router.get("/runs/{run_id}/items")
+@router.get(
+    "/runs/{run_id}/items",
+    response_model=AIEnrichmentRunItemsPageResponse | AIEnrichmentRunItemsListResponse,
+)
 def get_enrichment_run_items(
     run_id: str,
     status: Optional[str] = None,
@@ -880,7 +1114,7 @@ def get_enrichment_run_items(
     return {"items": [_serialize_item(item) for item in items]}
 
 
-@router.post("/runs/{run_id}/retry-failed")
+@router.post("/runs/{run_id}/retry-failed", response_model=AIEnrichmentRunPayload)
 def retry_failed_enrichment_run(
     run_id: str,
     db: Session = Depends(get_db),
@@ -913,7 +1147,7 @@ def retry_failed_enrichment_run(
     return _serialize_single_run(run, db)
 
 
-@router.post("/runs/{run_id}/stop")
+@router.post("/runs/{run_id}/stop", response_model=AIEnrichmentRunPayload)
 def stop_enrichment_run(run_id: str, db: Session = Depends(get_db)):
     """Request cooperative stop and return the updated run projection."""
     service = EnrichmentRunService(db)
@@ -925,7 +1159,7 @@ def stop_enrichment_run(run_id: str, db: Session = Depends(get_db)):
     return _serialize_single_run(run, db)
 
 
-@router.get("/stats")
+@router.get("/stats", response_model=AIStatsResponse)
 def get_ai_stats(db: Session = Depends(get_db)):
     """Get AI enrichment statistics in the legacy shape."""
     queue_counts = EnrichmentRunService(db).get_job_queue_counts()
