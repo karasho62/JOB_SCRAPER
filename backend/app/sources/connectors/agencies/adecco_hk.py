@@ -8,6 +8,10 @@ from typing import Any
 
 import httpx
 
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
@@ -191,6 +195,8 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             sub_cat_title = clean_text(
                 item.get("jobSubCategoryTitle") or item.get("jobCategoryTitle")
             )
+            cat_id = clean_text(item.get("jobCategoryId") or item.get("jobCategoryID"))
+            cat_title = clean_text(item.get("jobCategoryTitle"))
             cls_native_id = (
                 sub_cat_id
                 if sub_cat_id and sub_cat_id.upper() != "NA"
@@ -199,6 +205,32 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             cls_label = sub_cat_title or (
                 target_label if target_native_id != "all" else None
             )
+            employment_type = _format_adecco_employment_type(item)
+            emp_tokens = extract_raw_employment_tokens(employment_type)
+            cls_paths = merge_classification_paths(
+                self.source_site,
+                (
+                    None,
+                    sub_cat_id if sub_cat_id and sub_cat_id.upper() != "NA" else None,
+                    clean_text(item.get("jobSubCategoryTitle")),
+                ),
+                (None, cat_id if cat_id and cat_id.upper() != "NA" else None, cat_title),
+                (
+                    None,
+                    target_native_id if target_native_id != "all" else None,
+                    target_label if target_native_id != "all" else None,
+                ),
+            )
+            card_extra_raw: dict[str, Any] = {
+                "cis_job_id": clean_text(item.get("cisJobId")),
+                "apply_uri": clean_text(item.get("applyUri")),
+                "experience_duration": clean_text(item.get("expDurationTitle")),
+                "education_level": clean_text(item.get("educationLevelTitle")),
+            }
+            if cls_paths:
+                card_extra_raw["source_classifications"] = cls_paths
+            if emp_tokens:
+                card_extra_raw["employment_types"] = emp_tokens
 
             work_arrangement = (
                 "Remote"
@@ -216,7 +248,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
                     title=title,
                     location=_format_adecco_location(item),
                     salary_range=_format_adecco_salary(item),
-                    employment_type=_format_adecco_employment_type(item),
+                    employment_type=employment_type,
                     posted_date=clean_text(
                         item.get("postedDate") or item.get("jobCreationDate")
                     ),
@@ -227,12 +259,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
                     job_ref=clean_text(item.get("externalReference")) or source_job_id,
                     consultant_name=clean_text(item.get("recruiterName")),
                     consultant_email=clean_text(item.get("recruiterEmail")),
-                    extra_raw={
-                        "cis_job_id": clean_text(item.get("cisJobId")),
-                        "apply_uri": clean_text(item.get("applyUri")),
-                        "experience_duration": clean_text(item.get("expDurationTitle")),
-                        "education_level": clean_text(item.get("educationLevelTitle")),
-                    },
+                    extra_raw=card_extra_raw,
                     has_full_detail=False,
                 )
             )
@@ -353,13 +380,15 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         sub_cat_id = clean_text(
             data.get("jobSubCategoryID") or data.get("jobSubCategoryId")
         )
+        cat_id = clean_text(data.get("jobCategoryID") or data.get("jobCategoryId"))
+        cat_title = clean_text(data.get("jobCategoryTitle"))
         cls_id = (
             sub_cat_id
             if sub_cat_id and sub_cat_id.upper() != "NA"
             else clean_text(card.get("source_classification_id"))
         )
         cls_label = (
-            clean_text(data.get("jobSubCategoryTitle") or data.get("jobCategoryTitle"))
+            clean_text(data.get("jobSubCategoryTitle") or cat_title)
             or clean_text(card.get("source_classification_name"))
             or clean_text(card.get("agency_sector"))
         )
@@ -369,6 +398,40 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             else clean_text(data.get("workLocationTitle"))
             or clean_text(card.get("work_arrangement"))
         )
+        detail_emp_type = _format_adecco_employment_type(data) or clean_text(
+            card.get("employment_type")
+        )
+        emp_tokens = extract_raw_employment_tokens(
+            _format_adecco_employment_type(data),
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (
+                None,
+                sub_cat_id if sub_cat_id and sub_cat_id.upper() != "NA" else None,
+                clean_text(data.get("jobSubCategoryTitle")),
+            ),
+            (None, cat_id if cat_id and cat_id.upper() != "NA" else None, cat_title),
+            (
+                clean_text(card.get("source_classification_id")),
+                None,
+                clean_text(card.get("source_classification_name"))
+                or clean_text(card.get("agency_sector")),
+            ),
+        )
+        detail_extra_raw: dict[str, Any] = {
+            "cis_job_id": clean_text(data.get("cisJobId")) or card.get("cis_job_id"),
+            "apply_uri": clean_text(data.get("applyUri")) or card.get("apply_uri"),
+            "experience_duration": clean_text(data.get("expDurationTitle")),
+            "education_level": clean_text(data.get("educationLevelTitle")),
+            "posting_end_date": clean_text(data.get("postingEndDate")),
+        }
+        if cls_paths:
+            detail_extra_raw["source_classifications"] = cls_paths
+        if emp_tokens:
+            detail_extra_raw["employment_types"] = emp_tokens
 
         return self.build_agency_detail(
             source_job_id=source_job_id,
@@ -379,8 +442,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             if (data.get("location") or data.get("jobLocation") or data.get("cityName"))
             else clean_text(card.get("location")),
             salary_range=_format_adecco_salary(data) or clean_text(card.get("salary_range")),
-            employment_type=_format_adecco_employment_type(data)
-            or clean_text(card.get("employment_type")),
+            employment_type=detail_emp_type,
             posted_date=clean_text(
                 data.get("postedDate")
                 or data.get("jobCreatedDate")
@@ -396,13 +458,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             or clean_text(card.get("consultant_name")),
             consultant_email=clean_text(data.get("recruiterEmail"))
             or clean_text(card.get("consultant_email")),
-            extra_raw={
-                "cis_job_id": clean_text(data.get("cisJobId")) or card.get("cis_job_id"),
-                "apply_uri": clean_text(data.get("applyUri")) or card.get("apply_uri"),
-                "experience_duration": clean_text(data.get("expDurationTitle")),
-                "education_level": clean_text(data.get("educationLevelTitle")),
-                "posting_end_date": clean_text(data.get("postingEndDate")),
-            },
+            extra_raw=detail_extra_raw,
         )
 
     async def fetch_job_detail(
