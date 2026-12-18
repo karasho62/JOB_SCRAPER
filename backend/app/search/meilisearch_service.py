@@ -49,6 +49,7 @@ from app.search.classification_catalog import (
     get_cached_source_classification_catalog_rows,
     resolve_engine_cache_key,
 )
+from app.search.experience_bounds import experience_levels_matching_window
 from app.search.source_classification_labels import (
     resolve_source_classification_label,
 )
@@ -1284,29 +1285,32 @@ def _experience_filter_expression(
     experience_years_to: int | None,
 ) -> str:
     """Translate `_experience_windows_overlap_clause` semantics to Meilisearch filter syntax."""
-    has_explicit_bounds = (
+    explicit_clauses = [
         "(experience_min_years IS NOT NULL OR experience_max_years IS NOT NULL)"
-    )
-    unspecified_entry = (
-        '(experience_level = "not_specified" AND '
-        "experience_min_years IS NULL AND experience_max_years IS NULL)"
-    )
-    clauses = [f"({has_explicit_bounds} OR {unspecified_entry})"]
+    ]
     if experience_years_from is not None:
-        min_exp = int(experience_years_from)
-        clauses.append(
-            f"(({has_explicit_bounds} AND "
-            f"(experience_max_years IS NULL OR experience_max_years >= {min_exp}))"
-            + (f" OR {unspecified_entry}" if experience_years_from <= 1 else "")
-            + ")"
+        explicit_clauses.append(
+            f"(experience_max_years IS NULL OR experience_max_years >= {int(experience_years_from)})"
         )
     if experience_years_to is not None:
-        clauses.append(
-            f"(({has_explicit_bounds} AND "
-            f"(experience_min_years IS NULL OR experience_min_years <= {int(experience_years_to)}))"
-            f" OR {unspecified_entry})"
+        explicit_clauses.append(
+            f"(experience_min_years IS NULL OR experience_min_years <= {int(experience_years_to)})"
         )
-    return " AND ".join(clauses)
+    explicit_branch = f"({' AND '.join(explicit_clauses)})"
+
+    matching_levels = experience_levels_matching_window(
+        experience_years_from,
+        experience_years_to,
+    )
+    if not matching_levels:
+        return explicit_branch
+
+    level_filter = _build_in_filter("experience_level", matching_levels)
+    level_branch = (
+        "(experience_min_years IS NULL AND experience_max_years IS NULL "
+        f"AND {level_filter})"
+    )
+    return f"({explicit_branch} OR {level_branch})"
 
 
 def _normalize_code_list(values: Sequence[str] | None) -> tuple[str, ...]:
