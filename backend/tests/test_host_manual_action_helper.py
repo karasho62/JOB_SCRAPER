@@ -241,3 +241,210 @@ def test_helper_does_not_open_site_during_server_wait(monkeypatch, endpoint):
     )
     assert response.status_code == 409
     assert "Retry after 2999-07-02" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "--gpu-launcher=id",
+        "https://hk.jobsdb.com/job/1 --headless",
+        "ftp://hk.jobsdb.com/file",
+        "",
+    ],
+)
+def test_helper_rejects_disallowed_blocked_urls_before_launch_or_cdp(
+    monkeypatch, bad_url: str
+) -> None:
+    monkeypatch.setattr(
+        helper_module,
+        "_resolve_browser_executable",
+        lambda *_args, **_kwargs: "/usr/bin/chromium",
+    )
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        "/tmp/jobsdb-profile",
+    )
+
+    def forbid_launch(*_args, **_kwargs):
+        pytest.fail("Process launcher must never be invoked for disallowed blocked_url")
+
+    with pytest.raises(HTTPException) as exc:
+        launch_browser_process(
+            browser_channel="chromium",
+            browser_profile_path="/tmp/jobsdb-profile",
+            blocked_url=bad_url,
+            live_browser_registry=LiveBrowserRegistry(),
+            port_reserver=lambda: 47802,
+            process_launcher=forbid_launch,
+        )
+    assert exc.value.status_code == 409
+
+    assert (
+        helper_module._open_url_in_live_browser_session(
+            SimpleNamespace(debug_port=47802), bad_url
+        )
+        is False
+    )
+
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": bad_url,
+            "browser_channel": "chromium",
+            "source_site": "jobsdb",
+            "browser_profile_path": "/tmp/jobsdb-profile",
+        },
+    )
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=lambda: SimpleNamespace(close=lambda: None),
+        browser_launcher=forbid_launch,
+        screenshot_capturer=forbid_launch,
+    )
+    resp = TestClient(app).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(UUID(int=44))},
+    )
+    assert resp.status_code == 409
+
+
+def test_unready_launch_is_marked_stale_in_registry(monkeypatch) -> None:
+    registry = LiveBrowserRegistry()
+    monkeypatch.setattr(
+        helper_module,
+        "_wait_for_live_browser_session_ready",
+        lambda **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/",
+            "browser_channel": "chromium",
+            "source_site": "jobsdb",
+            "browser_profile_path": "/tmp/jobsdb-profile",
+        },
+    )
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        "/tmp/jobsdb-profile",
+    )
+
+    def fake_launcher(**kwargs):
+        session = registry.register(
+            browser_channel=kwargs["browser_channel"],
+            browser_profile_path=kwargs["browser_profile_path"],
+            blocked_url=kwargs["blocked_url"],
+            debug_port=47899,
+            status="live",
+        )
+        return session.to_dict()
+
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=lambda: SimpleNamespace(close=lambda: None),
+        browser_launcher=fake_launcher,
+        live_browser_registry=registry,
+        session_reachability_probe=lambda _s: False,
+    )
+    resp = TestClient(app).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(UUID(int=55))},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "stale"
+    assert body["ready_workers"] == 0
+    persisted = registry.get("/tmp/jobsdb-profile")
+    assert persisted is not None
+    assert persisted.status == "stale"
+
+
+def test_capture_screenshot_skips_closed_pages_and_closes_temp_page_and_cdp_browser(
+    monkeypatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    closed_page = MagicMock()
+    closed_page.is_closed.return_value = True
+    temp_page = MagicMock()
+    temp_page.is_closed.return_value = False
+    temp_page.screenshot.return_value = b"png-bytes"
+
+    context = SimpleNamespace(pages=[closed_page], new_page=MagicMock(return_value=temp_page))
+    cdp_browser = SimpleNamespace(contexts=[context], close=MagicMock())
+
+    fake_playwright = MagicMock()
+    fake_playwright.chromium.connect_over_cdp.return_value = cdp_browser
+    fake_sync_pw = MagicMock()
+    fake_sync_pw.return_value.start.return_value = fake_playwright
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", fake_sync_pw)
+
+    registry = LiveBrowserRegistry()
+    registry.register(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/jobsdb-profile",
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=47888,
+        status="live",
+    )
+
+    payload = helper_module.capture_manual_action_screenshot(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/jobsdb-profile",
+        blocked_url="https://hk.jobsdb.com/job/123",
+        resume_strategy=helper_module.RESUME_STRATEGY_REUSE_OPEN_BROWSER,
+        live_browser_registry=registry,
+        session_reachability_probe=lambda _s: True,
+    )
+    assert payload["content_type"] == "image/png"
+    closed_page.goto.assert_not_called()
+    temp_page.goto.assert_called_once_with(
+        "https://hk.jobsdb.com/job/123", wait_until="domcontentloaded", timeout=30_000
+    )
+    temp_page.close.assert_called_once()
+    cdp_browser.close.assert_called_once()
+    fake_playwright.stop.assert_called_once()
+
+
+def test_list_browser_processes_falls_back_to_ps_when_psutil_incomplete(monkeypatch) -> None:
+    import types
+
+    fake_psutil = types.SimpleNamespace(
+        AccessDenied=RuntimeError,
+        NoSuchProcess=LookupError,
+        process_iter=lambda _attrs: [
+            SimpleNamespace(
+                info={
+                    "pid": 100,
+                    "name": "Google Chrome",
+                    "cmdline": ["Google Chrome", "--user-data-dir=/tmp/personal"],
+                }
+            ),
+            SimpleNamespace(
+                info={
+                    "pid": 200,
+                    "name": "Chromium",
+                    "cmdline": [],  # triggers psutil_incomplete=True
+                }
+            ),
+        ],
+    )
+    monkeypatch.setitem(__import__("sys").modules, "psutil", fake_psutil)
+    monkeypatch.setattr(helper_module.os, "name", "posix")
+
+    ps_stdout = (
+        "100 Google Chrome S Google Chrome --user-data-dir=/tmp/personal\n"
+        "200 Chromium S /usr/bin/chromium --user-data-dir=/tmp/jobsdb-profile\n"
+    )
+    procs = helper_module._list_browser_processes(
+        process_runner=lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0, stdout=ps_stdout
+        )
+    )
+    pids_by_pid = {proc["pid"]: proc for proc in procs}
+    assert set(pids_by_pid) == {100, 200}
+    assert "--user-data-dir=/tmp/jobsdb-profile" in pids_by_pid[200]["command_line"]
