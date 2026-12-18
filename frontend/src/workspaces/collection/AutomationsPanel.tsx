@@ -744,11 +744,11 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
                 <table className="w-full border-collapse text-left text-sm">
                   <thead>
                     <tr className="border-b border-border-subtle text-xs font-medium text-ink-muted">
-                      <th className="px-4 py-2.5">Schedule</th>
-                      <th className="px-4 py-2.5">Cadence &amp; Next Run</th>
-                      <th className="px-4 py-2.5">Scope</th>
-                      <th className="px-4 py-2.5">Status</th>
-                      <th className="px-4 py-2.5 text-right">Actions</th>
+                      <th scope="col" className="px-4 py-2.5">Schedule</th>
+                      <th scope="col" className="px-4 py-2.5">Cadence &amp; Next Run</th>
+                      <th scope="col" className="px-4 py-2.5">Scope</th>
+                      <th scope="col" className="px-4 py-2.5">Status</th>
+                      <th scope="col" className="px-4 py-2.5 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border-subtle">

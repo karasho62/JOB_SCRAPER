@@ -229,11 +229,11 @@ export function ProxyPolicySection() {
             <table className="w-full border-collapse text-left text-sm">
               <thead className="border-b border-border-subtle text-xs text-ink-muted">
                 <tr>
-                  <th className="py-2.5 pr-4 font-medium">Source</th>
-                  <th className="py-2.5 pr-4 font-medium">Routing Mode</th>
-                  <th className="py-2.5 pr-4 font-medium">Status</th>
-                  <th className="py-2.5 pr-4 font-medium">Active Leases</th>
-                  <th className="py-2.5 font-medium">Quarantined</th>
+                  <th scope="col" className="py-2.5 pr-4 font-medium">Source</th>
+                  <th scope="col" className="py-2.5 pr-4 font-medium">Routing Mode</th>
+                  <th scope="col" className="py-2.5 pr-4 font-medium">Status</th>
+                  <th scope="col" className="py-2.5 pr-4 font-medium">Active Leases</th>
+                  <th scope="col" className="py-2.5 font-medium">Quarantined</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border-subtle text-xs">

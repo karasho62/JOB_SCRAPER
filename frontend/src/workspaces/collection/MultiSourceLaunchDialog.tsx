@@ -654,10 +654,10 @@ export function MultiSourceLaunchDialog({
               <table className="w-full border-collapse text-left text-xs max-lg:block">
                 <thead className="max-lg:sr-only">
                   <tr className="border-b border-border-subtle text-ink-muted">
-                    <th className="px-3 py-2 font-medium">Source</th>
-                    <th className="px-3 py-2 font-medium">Outcome</th>
-                    <th className="px-3 py-2 font-medium">Details</th>
-                    <th className="px-3 py-2 text-right font-medium">Action</th>
+                    <th scope="col" className="px-3 py-2 font-medium">Source</th>
+                    <th scope="col" className="px-3 py-2 font-medium">Outcome</th>
+                    <th scope="col" className="px-3 py-2 font-medium">Details</th>
+                    <th scope="col" className="px-3 py-2 text-right font-medium">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border-subtle max-lg:block">
@@ -816,18 +816,18 @@ export function MultiSourceLaunchDialog({
                   <table className="w-full border-collapse text-left text-xs max-lg:block">
                     <thead className="top-0 z-10 bg-surface-1 max-lg:sr-only lg:sticky">
                       <tr className="border-b border-border-subtle text-ink-muted">
-                        <th className="px-3 py-2 font-medium">Source</th>
-                        <th className="px-3 py-2 font-medium">
+                        <th scope="col" className="px-3 py-2 font-medium">Source</th>
+                        <th scope="col" className="px-3 py-2 font-medium">
                           Backlog &amp; State
                         </th>
-                        <th className="px-3 py-2 font-medium">Crawl Mode</th>
+                        <th scope="col" className="px-3 py-2 font-medium">Crawl Mode</th>
                         {showDetailControls && (
-                          <th className="px-3 py-2 font-medium">Detail Cap</th>
+                          <th scope="col" className="px-3 py-2 font-medium">Detail Cap</th>
                         )}
                         {showListingControls && (
-                          <th className="px-3 py-2 font-medium">Max Pages</th>
+                          <th scope="col" className="px-3 py-2 font-medium">Max Pages</th>
                         )}
-                        <th className="px-3 py-2 font-medium">Browser Slots</th>
+                        <th scope="col" className="px-3 py-2 font-medium">Browser Slots</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border-subtle max-lg:block">
@@ -1117,15 +1117,15 @@ export function MultiSourceLaunchDialog({
                   <table className="w-full border-collapse text-left text-xs max-lg:block">
                     <thead className="max-lg:sr-only">
                       <tr className="border-b border-border-subtle text-ink-muted">
-                        <th className="px-3 py-2 font-medium">
+                        <th scope="col" className="px-3 py-2 font-medium">
                           Source &amp; Phase
                         </th>
-                        <th className="px-3 py-2 font-medium">Status</th>
-                        <th className="px-3 py-2 font-medium">
+                        <th scope="col" className="px-3 py-2 font-medium">Status</th>
+                        <th scope="col" className="px-3 py-2 font-medium">
                           Targets / Backlog
                         </th>
-                        <th className="px-3 py-2 font-medium">Browser Slots</th>
-                        <th className="px-3 py-2 font-medium">Reason</th>
+                        <th scope="col" className="px-3 py-2 font-medium">Browser Slots</th>
+                        <th scope="col" className="px-3 py-2 font-medium">Reason</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border-subtle max-lg:block">

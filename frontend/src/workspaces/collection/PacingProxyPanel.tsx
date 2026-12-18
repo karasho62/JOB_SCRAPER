@@ -812,6 +812,7 @@ export function PacingProxyPanel() {
           {budgetFeedback && (
             <div
               role={budgetFeedback.kind === 'error' ? 'alert' : 'status'}
+              aria-live={budgetFeedback.kind === 'error' ? undefined : 'polite'}
               className={`flex items-center gap-1.5 text-xs ${
                 budgetFeedback.kind === 'error'
                   ? 'text-status-danger'
@@ -819,9 +820,9 @@ export function PacingProxyPanel() {
               }`}
             >
               {budgetFeedback.kind === 'error' ? (
-                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               ) : (
-                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               )}
               <span>{budgetFeedback.text}</span>
             </div>
@@ -831,6 +832,7 @@ export function PacingProxyPanel() {
         {sectionFeedback && (
           <div
             role={sectionFeedback.kind === 'error' ? 'alert' : 'status'}
+            aria-live={sectionFeedback.kind === 'error' ? undefined : 'polite'}
             className={`flex items-center gap-2 rounded-md border px-3 py-2 text-xs ${
               sectionFeedback.kind === 'error'
                 ? 'border-status-danger/40 bg-status-danger/10 text-status-danger'
@@ -1275,6 +1277,7 @@ export function PacingProxyPanel() {
                   {feedback && (
                     <div
                       role={feedback.kind === 'error' ? 'alert' : 'status'}
+                      aria-live={feedback.kind === 'error' ? undefined : 'polite'}
                       className={`flex items-center gap-1.5 text-xs ${
                         feedback.kind === 'error'
                           ? 'text-status-danger'
@@ -1282,9 +1285,9 @@ export function PacingProxyPanel() {
                       }`}
                     >
                       {feedback.kind === 'error' ? (
-                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       ) : (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       )}
                       <span>{feedback.text}</span>
                     </div>
