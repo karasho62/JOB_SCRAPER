@@ -295,7 +295,7 @@ class RetrievalService:
                 )
             except CurrentTaxonomyReadError as exc:
                 raise HTTPException(status_code=422, detail=exc.context) from exc
-            except MeilisearchError as exc:
+            except (MeilisearchError, RuntimeError, OSError) as exc:
                 if self._explicit_meilisearch_service is not None and not isinstance(
                     exc, SearchFilterTooBroad
                 ):
@@ -399,7 +399,7 @@ class RetrievalService:
                 )
             except CurrentTaxonomyReadError as exc:
                 raise HTTPException(status_code=422, detail=exc.context) from exc
-            except MeilisearchError as exc:
+            except (MeilisearchError, RuntimeError, OSError) as exc:
                 if self._explicit_meilisearch_service is not None and not isinstance(
                     exc, SearchFilterTooBroad
                 ):
