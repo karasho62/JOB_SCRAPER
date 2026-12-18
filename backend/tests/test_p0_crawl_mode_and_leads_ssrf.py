@@ -1140,3 +1140,50 @@ def test_ingest_posts_accepts_valid_author_profile_and_image_urls():
         assert resp.json()["ingested_count"] == 1
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_serp_and_apify_discovery_canonicalize_non_linkedin_post_urls():
+    from app.leads.discovery import ApifyCookielessPostsProvider
+
+    def _serp_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "organic": [
+                    {
+                        "link": "https://evil-linkedin.com/posts/hiring-urn:li:activity:744444444444",
+                        "snippet": "We are hiring urn:li:activity:744444444444",
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_serp_handler)) as serp_client:
+        serper = SerperBraveSerpProvider(
+            provider="serper",
+            serper_api_key="test-key",
+            serp_client=serp_client,
+            hydrate_public_posts=False,
+        )
+        serp_posts = await serper.discover(["Python HK"])
+    assert len(serp_posts) == 1
+    assert serp_posts[0].post_url == "https://www.linkedin.com/feed/update/urn:li:activity:744444444444/"
+
+    def _apify_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "activity_urn": "urn:li:activity:755555555555",
+                    "url": "javascript:alert(1)",
+                    "text": "Hiring backend engineer in HK",
+                }
+            ],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_apify_handler)) as apify_client:
+        apify = ApifyCookielessPostsProvider(api_token="tok", http_client=apify_client)
+        apify_posts = await apify.discover(["Python HK"])
+    assert len(apify_posts) == 1
+    assert apify_posts[0].post_url == "https://www.linkedin.com/feed/update/urn:li:activity:755555555555/"
