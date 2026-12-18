@@ -306,7 +306,11 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
                 )
 
         raw_total = data.get("total")
-        total_count = int(raw_total) if isinstance(raw_total, (int, float)) else None
+        total_count = (
+            int(raw_total)
+            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+            else None
+        )
         raw_more = data.get("more")
         if not cards:
             has_more = False
@@ -386,16 +390,18 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         raw_html: str,
         *,
         card: Mapping[str, Any],
+        source_url: str | None = None,
     ) -> JobDetailData:
         soup = BeautifulSoup(raw_html, "html.parser")
         fallback_id = str(card.get("source_job_id") or "").strip()
         fallback_url = str(
             card.get("source_url") or card.get("canonical_job_url") or ""
         ).strip()
+        resolved_url = str(source_url or fallback_url).strip()
         fallback_title = clean_text(card.get("title")) or ""
 
         posting = select_detail_posting(
-            soup, card=card, source_url=fallback_url,
+            soup, card=card, source_url=resolved_url, url_pattern=_JOB_URL_ID_RE,
         )
         ld = posting or {}
 
@@ -516,8 +522,8 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         )
 
         return self.build_agency_detail(
-            source_job_id=fallback_id or job_ref or stable_slug_id(self.source_site, fallback_url, title),
-            source_url=clean_text(ld.get("url")) or fallback_url,
+            source_job_id=fallback_id or job_ref or stable_slug_id(self.source_site, resolved_url, title),
+            source_url=clean_text(ld.get("url")) or resolved_url,
             title=title,
             description=description,
             location=location,
@@ -551,5 +557,6 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
             url,
             browser_runner=browser_runner,
         )
-        enriched_card = {**dict(card), "source_url": final_url or url}
-        return await run_worker_io(self.parse_detail_html, raw_html, card=enriched_card)
+        return await run_worker_io(
+            self.parse_detail_html, raw_html, card=card, source_url=final_url or url
+        )

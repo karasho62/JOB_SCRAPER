@@ -248,6 +248,32 @@ def raise_for_browser_status(source_site: str, url: str, status_code: int) -> No
         )
 
 
+_ACTIVE_PAGE_RE = re.compile(r"^(?:(?:current\s+)?page\s*)?(\d+)$", re.IGNORECASE)
+
+
+def extract_active_pagination_page(
+    soup: BeautifulSoup,
+    selectors: tuple[str, ...] = (
+        ".pagination .active",
+        ".pagination li.active",
+        "nav.pagination .active",
+        ".pager__item--current",
+        ".pager__item.is-active",
+        "[aria-current='page']",
+    ),
+) -> int | None:
+    """Return the active 1-based pagination number when explicitly marked in HTML."""
+    for selector in selectors:
+        node = soup.select_one(selector)
+        if node is None:
+            continue
+        text = clean_text(node.get_text(" ", strip=True)) or ""
+        match = _ACTIVE_PAGE_RE.match(text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def detect_waf_or_block(
     *,
     source_site: str,

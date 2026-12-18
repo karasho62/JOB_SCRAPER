@@ -44,6 +44,7 @@ JOBS_API_URL = (
 
 _JOB_REF_FROM_URL_RE = re.compile(r"_(\d{5,})(?:[/?#]|$)")
 _JOB_ID_FROM_URL_RE = re.compile(r"(JOB_\d+)", re.IGNORECASE)
+_DETAIL_URL_ID_RE = re.compile(r"(?:(JOB_\d+)|_(\d{5,}))$", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@hays[A-Za-z0-9.-]*", re.IGNORECASE)
 _FOOTER_SIGNATURE_RE = re.compile(r"#(\d{5,})\s*-\s*([A-Za-z][A-Za-z .'-]{1,60})\s*$")
 
@@ -581,7 +582,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         jld_raw: dict[str, Any] = {}
         jld_detail: JobDetailData | None = None
         posting = select_detail_posting(
-            soup, card=card, source_url=source_url,
+            soup, card=card, source_url=source_url, url_pattern=_DETAIL_URL_ID_RE,
         )
         if posting:
             jld_raw = dict(posting)

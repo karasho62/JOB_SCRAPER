@@ -325,6 +325,8 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
         aem_job = _extract_aem_job_details(raw_html)
         if aem_job is not None:
             unique_num = clean_text(aem_job.get("unique_job_number"))
+            if fallback_id and unique_num and unique_num.casefold() != fallback_id.casefold():
+                raise ValueError("Robert Half detail redirected to a different job ID")
             source_job_id = (
                 fallback_id
                 or unique_num
@@ -409,7 +411,7 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
         soup = BeautifulSoup(raw_html, "html.parser")
         jld_detail: JobDetailData | None = None
         posting = select_detail_posting(
-            soup, card=card, source_url=source_url,
+            soup, card=card, source_url=source_url, url_pattern=_JOB_ID_FROM_URL_RE,
         )
         if posting:
             jld_detail = parse_json_ld_to_detail(

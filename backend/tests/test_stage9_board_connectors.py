@@ -1521,3 +1521,34 @@ def test_board_salary_formatters_drop_zero_inverted_and_negotiable_sentinels() -
         fallback_card={"source_job_id": "L123", "title": "Analyst"},
     )
     assert recruit_neg.salary_range is None
+
+
+@pytest.mark.asyncio
+async def test_jobspy_normalizes_requests_transport_errors_and_redacts_proxy_credentials():
+    import requests
+    from app.sources.connectors.boards.indeed_hk import IndeedHKConnector
+
+    for raw_exc, expected_cls in (
+        (
+            requests.exceptions.ReadTimeout("timed out via http://user:secret@10.0.0.1:8080"),
+            httpx.ReadTimeout,
+        ),
+        (
+            requests.exceptions.ProxyError("proxy http://user:secret@10.0.0.1:8080 refused"),
+            httpx.ProxyError,
+        ),
+        (
+            requests.exceptions.ConnectionError("reset by http://user:secret@10.0.0.1:8080"),
+            httpx.ConnectError,
+        ),
+    ):
+
+        def failing_scrape(**_kwargs: Any) -> list[dict[str, Any]]:
+            raise raw_exc
+
+        connector = IndeedHKConnector(scrape_fn=failing_scrape)
+        async with httpx.AsyncClient() as client:
+            with pytest.raises(expected_cls) as exc_info:
+                await connector.fetch_listing_page(client, {"native_id": "it_tech"}, page=1)
+        assert "secret" not in str(exc_info.value)
+        assert "10.0.0.1" not in str(exc_info.value)

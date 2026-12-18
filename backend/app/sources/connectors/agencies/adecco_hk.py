@@ -238,7 +238,11 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
 
         pagination = data.get("pagination") if isinstance(data.get("pagination"), Mapping) else {}
         raw_total = pagination.get("total")
-        total_count = int(raw_total) if isinstance(raw_total, (int, float)) else None
+        total_count = (
+            int(raw_total)
+            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+            else None
+        )
         raw_next_range = pagination.get("nextRange")
         offset = max(0, (max(1, int(page)) - 1) * ADECCO_PAGE_SIZE)
 
@@ -248,7 +252,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             has_more = False
         elif total_count is not None:
             has_more = (offset + len(jobs)) < total_count
-        elif isinstance(raw_next_range, (int, float)):
+        elif isinstance(raw_next_range, (int, float)) and not isinstance(raw_next_range, bool):
             has_more = int(raw_next_range) > offset and len(jobs) >= ADECCO_PAGE_SIZE
         else:
             has_more = len(jobs) >= ADECCO_PAGE_SIZE
