@@ -128,6 +128,18 @@ function EmployerDetailForm({
   const [kindDraft, setKindDraft] = React.useState<EmployerKind | null>(null);
   const [industryDraft, setIndustryDraft] = React.useState<{ l1: string; l2: string } | null>(null);
   const [savedConfirmed, setSavedConfirmed] = React.useState(false);
+  const [saveErrorDismissed, setSaveErrorDismissed] = React.useState(false);
+  const [prevHasSaveError, setPrevHasSaveError] = React.useState(Boolean(saveError));
+  const saveLockRef = React.useRef(false);
+  const enrichLockRef = React.useRef(false);
+  const hasSaveError = Boolean(saveError);
+  if (hasSaveError !== prevHasSaveError) {
+    setPrevHasSaveError(hasSaveError);
+    if (hasSaveError) {
+      setSaveErrorDismissed(false);
+    }
+  }
+  const visibleSaveError = saveError && !saveErrorDismissed ? saveError : null;
   const employerKind = kindDraft ?? employer?.employerKind ?? 'direct';
   const industryL1 = industryDraft?.l1 ?? employer?.industryL1Code ?? '';
   const industryL2 = industryDraft?.l2 ?? employer?.industryL2Code ?? '';
@@ -139,6 +151,7 @@ function EmployerDetailForm({
 
   const handleL1Change = (nextL1: string) => {
     setSavedConfirmed(false);
+    setSaveErrorDismissed(true);
     const nextGroup = industryCatalog.find((group) => group.code === nextL1);
     setIndustryDraft({
       l1: nextL1,
@@ -149,11 +162,13 @@ function EmployerDetailForm({
   const handleL2Change = (nextL2: string) => {
     setIndustryDraft({ l1: industryL1, l2: nextL2 });
     setSavedConfirmed(false);
+    setSaveErrorDismissed(true);
   };
 
   const handleKindChange = (nextKind: EmployerKind) => {
     setKindDraft(nextKind);
     setSavedConfirmed(false);
+    setSaveErrorDismissed(true);
   };
 
   const initialEmployerKind = employer?.employerKind ?? 'direct';
@@ -173,8 +188,9 @@ function EmployerDetailForm({
 
   const submitClassification = async (event?: React.FormEvent) => {
     event?.preventDefault();
-    if (!employer) return;
+    if (!employer || isSavingClassification || saveLockRef.current) return;
     setSavedConfirmed(false);
+    setSaveErrorDismissed(false);
     const payload: CompanyClassificationPayload = {};
     if (employerKind !== initialEmployerKind) {
       payload.employer_kind = employerKind;
@@ -185,6 +201,7 @@ function EmployerDetailForm({
     if (Object.keys(payload).length === 0) {
       return;
     }
+    saveLockRef.current = true;
     try {
       await onSaveClassification(employer, payload);
       setKindDraft((current) => current === kindDraft ? null : current);
@@ -192,6 +209,23 @@ function EmployerDetailForm({
       setSavedConfirmed(true);
     } catch {
       // Error surfaced via saveError inline alert
+    } finally {
+      saveLockRef.current = false;
+    }
+  };
+
+  const triggerEnrichDescription = async () => {
+    if (!employer || isEnrichingDescription || enrichLockRef.current) return;
+    enrichLockRef.current = true;
+    try {
+      await onEnrichDescription(
+        employer.primaryCompanyId,
+        Boolean(employer.aiDescription),
+      );
+    } catch {
+      // Error surfaced via enrichError inline alert
+    } finally {
+      enrichLockRef.current = false;
     }
   };
 
@@ -315,12 +349,7 @@ function EmployerDetailForm({
                   size="sm"
                   className="shrink-0"
                   disabled={isEnrichingDescription}
-                  onClick={() =>
-                    void onEnrichDescription(
-                      employer.primaryCompanyId,
-                      Boolean(employer.aiDescription),
-                    )
-                  }
+                  onClick={() => void triggerEnrichDescription()}
                 >
                   {isEnrichingDescription ? (
                     <Loader2
@@ -352,12 +381,7 @@ function EmployerDetailForm({
                   className="mt-1"
                   error={enrichError}
                   isRetrying={isEnrichingDescription}
-                  onRetry={() =>
-                    void onEnrichDescription(
-                      employer.primaryCompanyId,
-                      Boolean(employer.aiDescription),
-                    )
-                  }
+                  onRetry={() => void triggerEnrichDescription()}
                 />
               )}
             </section>
@@ -492,9 +516,9 @@ function EmployerDetailForm({
                   </Button>
                 </div>
 
-                {saveError && (
+                {visibleSaveError && (
                   <InlineErrorAlert
-                    error={saveError}
+                    error={visibleSaveError}
                     isRetrying={isSavingClassification}
                     onRetry={() => void submitClassification()}
                   />
