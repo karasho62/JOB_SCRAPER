@@ -29,6 +29,7 @@ class CrawlHttpClients:
                 if self._verify is None:
                     self._verify = httpx.create_ssl_context()
                 options["verify"] = self._verify
+        options.setdefault("trust_env", False)
         return httpx.AsyncClient(**options)
 
     async def create(self, **options: Any) -> httpx.AsyncClient:
