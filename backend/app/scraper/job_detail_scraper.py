@@ -259,7 +259,10 @@ class JobDetailScraper:
                     lease_id = lease.lease_id if lease is not None else None
                     if active_client is None or active_lease_id != lease_id:
                         if active_client is not None:
-                            await active_client.aclose()
+                            old_client = active_client
+                            active_client = None
+                            active_lease_id = None
+                            await old_client.aclose()
                         active_client = httpx.AsyncClient(
                             timeout=proxy_runtime.request_timeout_s,
                             trust_env=False,

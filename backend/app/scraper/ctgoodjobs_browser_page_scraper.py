@@ -449,80 +449,87 @@ class CTGoodJobsBrowserPageScraper:
         sync_playwright = _load_sync_playwright()
 
         self._sync_playwright = sync_playwright().start()
-        if self.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
-            self._attach_to_live_browser()
-            self._runtime_started = True
-            return
-        logger.info(
-            "manual_action_fresh_resume_selected",
-            extra={
-                "crawl_job_id": self.request_payload.get("crawl_job_id"),
-                "strategy": self.resume_strategy,
-                "source_site": "ctgoodjobs",
-                "crawl_mode": self.crawl_mode,
-            },
-        )
-
-        launch_kwargs: dict[str, Any] = {"headless": self.crawl_mode == "headless"}
-        if self.executable_path:
-            launch_kwargs["executable_path"] = self.executable_path
-        else:
-            launch_kwargs["channel"] = self.browser_channel
-        if self._proxy_runtime.enabled:
-            try:
-                self._proxy_lease = asyncio.run(self._proxy_runtime.acquire_lease())
-            except Exception as exc:
-                self._raise_if_proxy_unavailable(exc)
-                raise
-            proxy_config = self._proxy_runtime.build_playwright_proxy_config(self._proxy_lease)
-            if proxy_config:
-                launch_kwargs["proxy"] = proxy_config
-
-        playwright = self._sync_playwright
-        assert playwright is not None
-        profile_path = self._resolve_user_data_dir()
         try:
-            launch_result = launch_persistent_context_with_fallback(
-                playwright.chromium,
-                user_data_dir=str(profile_path),
-                browser_channel=self.browser_channel,
-                executable_path=self.executable_path,
-                headless=self.crawl_mode == "headless",
-                extra_launch_kwargs={
-                    key: value for key, value in launch_kwargs.items() if key != "headless"
+            if self.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
+                self._attach_to_live_browser()
+                self._runtime_started = True
+                return
+            logger.info(
+                "manual_action_fresh_resume_selected",
+                extra={
+                    "crawl_job_id": self.request_payload.get("crawl_job_id"),
+                    "strategy": self.resume_strategy,
+                    "source_site": "ctgoodjobs",
+                    "crawl_mode": self.crawl_mode,
                 },
             )
-        except Exception as exc:
-            if not self._retry_stale_profile_once(exc, profile_path):
-                raise
-            launch_result = launch_persistent_context_with_fallback(
-                playwright.chromium,
-                user_data_dir=str(profile_path),
-                browser_channel=self.browser_channel,
-                executable_path=self.executable_path,
-                headless=self.crawl_mode == "headless",
-                extra_launch_kwargs={
-                    key: value for key, value in launch_kwargs.items() if key != "headless"
-                },
-            )
-        if launch_result.attempted_fallback:
-            logger.warning(
-                "ctgoodjobs_browser_channel_fallback requested=%s resolved=%s crawl_job_id=%s",
-                launch_result.requested_channel,
-                launch_result.resolved_channel,
-                self.request_payload.get("crawl_job_id"),
-            )
-        context = launch_result.context
-        self._sync_context = context
-        context.set_default_navigation_timeout(self.navigation_timeout_ms)
-        if should_enable_lightweight_page_mode(
-            lightweight_page_mode=self.lightweight_page_mode,
-            crawl_mode=self.crawl_mode,
-            resume_strategy=self.resume_strategy,
-        ):
-            install_sync_lightweight_routes(context)
-        self._sync_page = context.pages[0] if context.pages else context.new_page()
-        self._runtime_started = True
+
+            launch_kwargs: dict[str, Any] = {"headless": self.crawl_mode == "headless"}
+            if self.executable_path:
+                launch_kwargs["executable_path"] = self.executable_path
+            else:
+                launch_kwargs["channel"] = self.browser_channel
+            if self._proxy_runtime.enabled:
+                try:
+                    self._proxy_lease = asyncio.run(self._proxy_runtime.acquire_lease())
+                except Exception as exc:
+                    self._raise_if_proxy_unavailable(exc)
+                    raise
+                proxy_config = self._proxy_runtime.build_playwright_proxy_config(self._proxy_lease)
+                if proxy_config:
+                    launch_kwargs["proxy"] = proxy_config
+
+            playwright = self._sync_playwright
+            assert playwright is not None
+            profile_path = self._resolve_user_data_dir()
+            try:
+                launch_result = launch_persistent_context_with_fallback(
+                    playwright.chromium,
+                    user_data_dir=str(profile_path),
+                    browser_channel=self.browser_channel,
+                    executable_path=self.executable_path,
+                    headless=self.crawl_mode == "headless",
+                    extra_launch_kwargs={
+                        key: value for key, value in launch_kwargs.items() if key != "headless"
+                    },
+                )
+            except Exception as exc:
+                if not self._retry_stale_profile_once(exc, profile_path):
+                    raise
+                launch_result = launch_persistent_context_with_fallback(
+                    playwright.chromium,
+                    user_data_dir=str(profile_path),
+                    browser_channel=self.browser_channel,
+                    executable_path=self.executable_path,
+                    headless=self.crawl_mode == "headless",
+                    extra_launch_kwargs={
+                        key: value for key, value in launch_kwargs.items() if key != "headless"
+                    },
+                )
+            if launch_result.attempted_fallback:
+                logger.warning(
+                    "ctgoodjobs_browser_channel_fallback requested=%s resolved=%s crawl_job_id=%s",
+                    launch_result.requested_channel,
+                    launch_result.resolved_channel,
+                    self.request_payload.get("crawl_job_id"),
+                )
+            context = launch_result.context
+            self._sync_context = context
+            context.set_default_navigation_timeout(self.navigation_timeout_ms)
+            if should_enable_lightweight_page_mode(
+                lightweight_page_mode=self.lightweight_page_mode,
+                crawl_mode=self.crawl_mode,
+                resume_strategy=self.resume_strategy,
+            ):
+                install_sync_lightweight_routes(context)
+            self._sync_page = context.pages[0] if context.pages else context.new_page()
+            self._runtime_started = True
+        except BaseException:
+            try:
+                self._stop_sync_runtime()
+            except Exception:
+                logger.warning("Failed to clean up CTGoodJobs sync runtime startup", exc_info=True)
+            raise
 
     def _attach_to_live_browser(self) -> None:
         session = get_live_browser_registry().get(str(self._resolve_user_data_dir()))
