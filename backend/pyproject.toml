@@ -80,6 +80,7 @@ select = ["E4", "E7", "E9", "F"]
 
 [tool.mypy]
 python_version = "3.12"
+mypy_path = [".."]
 plugins = ["sqlalchemy.ext.mypy.plugin", "pydantic.mypy"]
 exclude = ["alembic/versions"]
 follow_imports = "silent"

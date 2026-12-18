@@ -831,7 +831,7 @@ class _BrowserTransport:
         self.session_count = session_count
         self.timeout_ms = int(timeout_seconds * 1000)
         self.browser_channel = browser_channel
-        self._playwright = None
+        self._playwright: Any = None
         self._contexts: list[Any] = []
         self._temporary_profiles: list[tempfile.TemporaryDirectory[str]] = []
 

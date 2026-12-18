@@ -132,7 +132,7 @@ def run_repair_and_reindex(
 ) -> dict[str, Any]:
     """Run idempotent eFinancialCareers title repair and full Meilisearch reindex."""
     owns_session = db is None
-    session = SessionLocal() if owns_session else db
+    session = SessionLocal() if db is None else db
     try:
         repair_summary = (
             {"scanned": 0, "repaired": 0, "unrecoverable": 0}

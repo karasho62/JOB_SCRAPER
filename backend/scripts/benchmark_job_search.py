@@ -81,7 +81,7 @@ def _budget_misses(
     jobs_budget_ms: float | None,
     facets_budget_ms: float | None,
 ) -> list[str]:
-    misses = []
+    misses: list[str] = []
     if jobs_budget_ms is not None and jobs_median_ms > jobs_budget_ms:
         misses.append(
             f"jobs median {jobs_median_ms:.3f}ms exceeds {jobs_budget_ms:.3f}ms"
@@ -120,7 +120,7 @@ def main() -> int:
                 f"{base_url}/jobs/search",
                 corpus_payload,
             )
-            scenarios = {}
+            scenarios: dict[str, dict[str, Any]] = {}
             for retrieval_mode in args.retrieval_modes:
                 jobs_data, jobs_cold_ms, jobs_samples = _sample_endpoint(
                     client,
@@ -154,7 +154,7 @@ def main() -> int:
         print(f"benchmark failed: {exc}", file=sys.stderr)
         return 2
 
-    misses = []
+    misses: list[str] = []
     scenario_report = {}
     mode_budgets = {
         "lexical": args.jobs_budget_ms,

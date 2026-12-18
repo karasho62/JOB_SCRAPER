@@ -22,7 +22,7 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -127,11 +127,11 @@ def backfill_experience_years(
                 break
 
             counts["batches"] += 1
-            last_id = batch[-1].id
+            last_id = cast(UUID, batch[-1].id)
             counts["scanned"] += len(batch)
 
             operator_fields_by_job = _load_operator_authored_fields(
-                db, [job.id for job in batch]
+                db, [cast(UUID, job.id) for job in batch]
             )
             batch_dirty = False
 
@@ -141,7 +141,7 @@ def backfill_experience_years(
                     counts["skipped_not_specified"] += 1
                     continue
 
-                operator_fields = operator_fields_by_job.get(job.id, set())
+                operator_fields = operator_fields_by_job.get(cast(UUID, job.id), set())
                 lock_min = "experience_min_years" in operator_fields
                 lock_max = "experience_max_years" in operator_fields
                 if lock_min and lock_max:
@@ -194,7 +194,7 @@ def backfill_experience_years(
                     counts["updated_from_text"] += 1
                 elif source == "seniority_default":
                     counts["updated_from_seniority_default"] += 1
-                updated_job_ids.append(job.id)
+                updated_job_ids.append(cast(UUID, job.id))
 
             if apply and batch_dirty:
                 db.commit()
@@ -215,7 +215,7 @@ def run_backfill(
 ) -> dict[str, Any]:
     """Run idempotent experience-year backfill and optional Meilisearch sync."""
     owns_session = db is None
-    session = SessionLocal() if owns_session else db
+    session = SessionLocal() if db is None else db
     try:
         counts, updated_job_ids = backfill_experience_years(
             session,

@@ -12,6 +12,7 @@ import re
 import sys
 import time
 from pathlib import Path
+from typing import Any, cast
 
 from alembic.config import Config
 from sqlalchemy import Connection, Engine, MetaData, create_engine, inspect, text
@@ -118,7 +119,7 @@ def build_alembic_config(
     output_buffer: io.TextIOBase | None = None,
 ) -> Config:
     """Build an Alembic Config anchored to backend/alembic.ini."""
-    cfg = Config(str(ALEMBIC_INI_PATH), stdout=output_buffer)
+    cfg = Config(str(ALEMBIC_INI_PATH), stdout=cast(Any, output_buffer))
     cfg.set_main_option("script_location", str(BACKEND_ROOT / "alembic"))
     cfg.attributes["configure_logger"] = configure_logger
     if output_buffer is not None:

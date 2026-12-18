@@ -17,7 +17,7 @@ import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s"
@@ -397,8 +397,9 @@ def _apply_listing_runtime_plan(
     args.listing_runtime_plan = runtime_plan
     if runtime_plan is None:
         return
-    if getattr(runtime_plan, "listing_pacing", None) is not None:
-        args.listing_pacing = dict(runtime_plan.listing_pacing)
+    listing_pacing = getattr(runtime_plan, "listing_pacing", None)
+    if listing_pacing is not None:
+        args.listing_pacing = dict(listing_pacing)
         args.listing_concurrency = runtime_plan.listing_concurrency or 1
     args.category_ids = ",".join(
         target.classification_id for target in runtime_plan.targets
@@ -901,7 +902,11 @@ def _build_request_listing_conditions(
             ),
             category_id=int(entry.target.payload["category_code"]),
             keyword=str(entry.target.payload["keyword"]),
-            endpoint=str(entry.target.payload["endpoint"]),
+            endpoint=(
+                "browse"
+                if str(entry.target.payload["endpoint"]) == "browse"
+                else "search"
+            ),
             rcd_type=entry.target.payload["rcd_type"],
         )
         for entry in plan.entries
@@ -1488,7 +1493,7 @@ async def _run_listing_phase(
     )
     if hasattr(runner, "_sleep"):
         runner._sleep = cancellation_token.sleep
-    runtime_uses_search_cursor = bool(runtime_plan) and all(
+    runtime_uses_search_cursor = runtime_plan is not None and all(
         target.query_target.parameters.endpoint == "search"
         for target in runtime_plan.targets
     )
@@ -1520,7 +1525,10 @@ async def _run_listing_phase(
         if runtime_plan is None or runtime_uses_search_cursor
         else None
     )
-    terminal_policy = (
+    terminal_policy: Literal[
+        "cursor-terminal-empty-confirmation-v1",
+        "result-transition-confirmation-v1",
+    ] = (
         "result-transition-confirmation-v1"
         if runtime_plan is None or runtime_uses_search_cursor
         else "cursor-terminal-empty-confirmation-v1"
@@ -2572,6 +2580,7 @@ async def _run_detail_phase(
             from app.repositories.company_repository import CompanyRepository
             from app.repositories.job_repository import JobRepository
 
+            worker_slots: list[tuple[int, str | None]]
             if args.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
                 base_profile = str(
                     getattr(args, "manual_action_browser_profile_path", "")

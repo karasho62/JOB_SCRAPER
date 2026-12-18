@@ -10,8 +10,8 @@ import logging
 from pathlib import Path
 import sys
 import time
-from typing import Any, Sequence
-from uuid import uuid4
+from typing import Any, Sequence, cast
+from uuid import UUID, uuid4
 
 from sqlalchemy import inspect as inspect_database
 
@@ -188,8 +188,9 @@ def _apply_listing_runtime_plan(
     args.listing_runtime_plan = runtime_plan
     if runtime_plan is None:
         return
-    if getattr(runtime_plan, "listing_pacing", None) is not None:
-        args.listing_pacing = dict(runtime_plan.listing_pacing)
+    listing_pacing = getattr(runtime_plan, "listing_pacing", None)
+    if listing_pacing is not None:
+        args.listing_pacing = dict(listing_pacing)
         args.listing_concurrency = runtime_plan.listing_concurrency or 1
     args.category_ids = [target.classification_id for target in runtime_plan.targets]
     args.max_pages = runtime_plan.page_depth
@@ -548,10 +549,15 @@ def _persist_ctgoodjobs_job_sync(
                     auto_commit=False,
                 )
                 ingest_service.project_source_attributes(db, saved_job, canonical_job)
-                saved_id = saved_job.id
+                saved_id = cast(UUID, saved_job.id)
                 if publication is not None:
                     publication.complete(
-                        db, saved_id, published_identity=(saved_job.source_site, saved_job.source_job_id),
+                        db,
+                        saved_id,
+                        published_identity=(
+                            str(saved_job.source_site or ""),
+                            str(saved_job.source_job_id or ""),
+                        ),
                     )
                 db.commit()
             if sync_meilisearch:
@@ -812,12 +818,13 @@ async def _run_listing_phase_impl(
             )
     else:
         if args.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
-            base_profile = (
+            base_profile = str(
                 getattr(args, "manual_action_browser_profile_path", "")
                 or derive_source_browser_profile_path(
                     CTGOODJOBS_SOURCE_SITE,
                     settings.jobsdb_headed_browser_user_data_dir,
                 )
+                or ""
             )
             live_profiles = await run_worker_io(
                 discover_reusable_worker_profiles,
@@ -1566,12 +1573,13 @@ async def _run_detail_phase(
                     )
         else:
             if args.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
-                base_profile = (
+                base_profile = str(
                     getattr(args, "manual_action_browser_profile_path", "")
                     or derive_source_browser_profile_path(
                         CTGOODJOBS_SOURCE_SITE,
                         settings.jobsdb_headed_browser_user_data_dir,
                     )
+                    or ""
                 )
                 live_profiles = await run_worker_io(
                     discover_reusable_worker_profiles,

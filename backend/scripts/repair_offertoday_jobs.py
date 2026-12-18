@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import sys
 from tempfile import SpooledTemporaryFile
-from typing import BinaryIO
+from typing import Any, BinaryIO, cast
 from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -54,12 +54,22 @@ def _prepare(limit: int | None, live: bool):
                     canonical, _ = service.cached_snapshot(job)
                     if canonical.source_attribute_evidence is not None and str(canonical.description or "").strip():
                         continue
-                    listing = service.get_latest_listing(job.source_job_id)
+                    source_job_id = str(job.source_job_id or "")
+                    listing = service.get_latest_listing(source_job_id)
                     identity = service.resolve_detail_identity(job, listing)
                 except OfferTodayIdentityError:
                     # Recheck and count conflicts in the final transaction.
                     continue
-                requests.append(_Request(job.id, identity, listing.id, listing.updated_at))
+                if job.id is None or listing is None or listing.id is None or listing.updated_at is None:
+                    continue
+                requests.append(
+                    _Request(
+                        cast(UUID, job.id),
+                        identity,
+                        cast(UUID, listing.id),
+                        listing.updated_at,
+                    )
+                )
         pacing = ScraperPacingSettingsService(db).resolve("offertoday") if requests else None
         return targets, requests, pacing
 
@@ -104,15 +114,18 @@ def _apply(
     with SessionLocal() as db:
         service = OfferTodayJobRepairService(db)
         for job in service.current_jobs(targets, lock=True):
-            staged = fetched.get(job.id)
+            staged = fetched.get(cast(UUID, job.id)) if job.id is not None else None
+            staged_listing: Any = None
             try:
                 if staged is not None:
                     request, offset = staged
-                    listing = service.get_latest_listing(job.source_job_id)
+                    source_job_id = str(job.source_job_id or "")
+                    listing = service.get_latest_listing(source_job_id)
                     if (listing is None or listing.id != request.listing_id
                             or listing.updated_at != request.listing_updated_at
                             or service.resolve_detail_identity(job, listing) != request.identity):
                         continue
+                    staged_listing = listing
                 cached = service.repair_job(job)
             except OfferTodayIdentityError:
                 counts["identity_conflicts"] += 1
@@ -121,12 +134,12 @@ def _apply(
                 continue
             counts["skipped_changed_jobs"] -= 1
             _count(counts, "cached", cached)
-            if staged is not None and service.is_degraded_job(job):
+            if staged is not None and staged_listing is not None and service.is_degraded_job(job):
                 detail = _load(stream, offset)
                 if isinstance(detail, str):
-                    listing.detail_status = "failed"
-                    listing.detail_error_message = detail
-                    listing.detail_completed_at = datetime.now(UTC)
+                    staged_listing.detail_status = "failed"
+                    staged_listing.detail_error_message = detail
+                    staged_listing.detail_completed_at = datetime.now(UTC)
                     counts["live_fetch_failed"] += 1
                 else:
                     result = service.repair_job_with_detail_result(job, detail)

@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, is_dataclass
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -53,8 +54,8 @@ def _cutover() -> SandboxCutover:
 
 
 def _emit(payload: object) -> None:
-    if hasattr(payload, "__dataclass_fields__"):
-        payload = asdict(payload)  # type: ignore[arg-type]
+    if is_dataclass(payload) and not isinstance(payload, type):
+        payload = asdict(payload)
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str))
 
 
@@ -68,6 +69,7 @@ def _require_services_stopped(confirmed: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cutover = _cutover()
+    result: Any
     if args.command == "export":
         result = cutover.export_retained(args.output)
     elif args.command == "clear-database":

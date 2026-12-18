@@ -10,8 +10,8 @@ import logging
 from pathlib import Path
 import sys
 import time
-from typing import Any, AsyncIterator, Callable, Sequence
-from uuid import uuid4
+from typing import Any, AsyncIterator, Callable, Sequence, cast
+from uuid import UUID, uuid4
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("jobsdb-crawl")
@@ -223,8 +223,9 @@ def _apply_listing_runtime_plan(
     args.listing_runtime_plan = runtime_plan
     if runtime_plan is None:
         return
-    if getattr(runtime_plan, "listing_pacing", None) is not None:
-        args.listing_pacing = dict(runtime_plan.listing_pacing)
+    listing_pacing = getattr(runtime_plan, "listing_pacing", None)
+    if listing_pacing is not None:
+        args.listing_pacing = dict(listing_pacing)
         args.listing_concurrency = runtime_plan.listing_concurrency or 1
     args.source_site = runtime_plan.source_site
     args.category_ids = [target.classification_id for target in runtime_plan.targets]
@@ -707,9 +708,10 @@ async def run_listing_phase(args, crawl_runtime: CrawlJobRuntime) -> ListingBatc
             if type(limit) is not int or not 0 < limit < depth:
                 return
             depth = limit
-            start_page = progress.pending_start(category_id, depth)
-            if start_page is None:
+            next_start_page = progress.pending_start(category_id, depth)
+            if next_start_page is None:
                 return
+            start_page = next_start_page
 
     effective_listing_concurrency = (
         min(requested_listing_concurrency, len(pending_categories))
@@ -751,12 +753,13 @@ async def run_listing_phase(args, crawl_runtime: CrawlJobRuntime) -> ListingBatc
                     )
                     await scrape_pending(scraper, category_id, start_page)
         else:
-            base_profile = (
+            base_profile = str(
                 getattr(args, "manual_action_browser_profile_path", "")
                 or derive_source_browser_profile_path(
                     source_site,
                     settings.jobsdb_headed_browser_user_data_dir,
                 )
+                or ""
             )
             if (
                 getattr(args, "resume_strategy", None)
@@ -786,7 +789,7 @@ async def run_listing_phase(args, crawl_runtime: CrawlJobRuntime) -> ListingBatc
             for item in pending_categories:
                 category_queue.put_nowait(item)
 
-            async def _listing_worker(worker_idx: int, slot_profile: str) -> None:
+            async def _listing_worker(worker_idx: int, slot_profile: str | None) -> None:
                 if not await coordinator.wait_stagger(
                     worker_idx,
                     cancellation_token=cancellation_token,
@@ -1054,10 +1057,15 @@ def _persist_seek_detail_job(
                     saved_job,
                     canonical,
                 )
-                saved_id = saved_job.id
+                saved_id = cast(UUID, saved_job.id)
                 if publication is not None:
                     publication.complete(
-                        db, saved_id, published_identity=(saved_job.source_site, saved_job.source_job_id),
+                        db,
+                        saved_id,
+                        published_identity=(
+                            str(saved_job.source_site or ""),
+                            str(saved_job.source_job_id or ""),
+                        ),
                     )
                 db.commit()
             if sync_meilisearch:
@@ -1571,12 +1579,13 @@ async def run_detail_phase(args, crawl_runtime: CrawlJobRuntime) -> dict[str, in
                     )
         else:
             if args.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
-                base_profile = (
+                base_profile = str(
                     getattr(args, "manual_action_browser_profile_path", "")
                     or derive_source_browser_profile_path(
                         source_site,
                         settings.jobsdb_headed_browser_user_data_dir,
                     )
+                    or ""
                 )
                 live_profiles = await run_worker_io(
                     discover_reusable_worker_profiles,

@@ -51,7 +51,6 @@ from app.sources.offertoday.listing_contract import (  # noqa: E402
     production_offertoday_listing_request_policy,
 )
 from app.sources.offertoday.listing_runner import (  # noqa: E402
-    RESULT_TERMINAL_POLICY_ID,
     ListingConditionOutcome,
     ListingPageObservation,
     ListingRetryPolicy,
@@ -990,7 +989,7 @@ def build_vocabulary_inventory(
 
     current = {normalize_offertoday_keyword(value) for value in current_keywords}
     all_terms = set().union(*(set(counts) for counts in detail_counts.values()))
-    rows = []
+    rows: list[dict[str, Any]] = []
     for term in all_terms:
         per_source = {
             source_site: {
@@ -1564,10 +1563,10 @@ async def _run_probe_group(
         staging_sink=staging_sink,
         session_mode="keyword-review-headless",
         request_policy=production_offertoday_listing_request_policy(page_size=10),
-        terminal_policy=RESULT_TERMINAL_POLICY_ID,
+        terminal_policy="result-transition-confirmation-v1",
     )
 
-    observations_by_condition: dict[str, list[ListingPageObservation]] = defaultdict(list)
+    observations_by_condition: dict[str, list[Any]] = defaultdict(list)
     for observation in result.observations:
         observations_by_condition[observation.condition_id].append(observation)
     outcomes_by_condition = {
