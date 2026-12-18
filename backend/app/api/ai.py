@@ -397,6 +397,8 @@ def _derive_excluded_details(
         )
         .all()
     )
+    if not rows:
+        return {}
     root_rows = (
         db.query(
             JobSourceClassificationPath.job_id,
@@ -552,6 +554,8 @@ def _serialize_runs(
     include_job_ids: bool = True,
     include_excluded_job_ids: bool = True,
 ) -> list[dict]:
+    if not runs:
+        return []
     failed_title_map: Optional[dict[str, Optional[str]]] = None
     excluded_details_map: dict[str, list[ExcludedDetail]] = {}
     pending_gate_map: dict[str, dict[str, object] | None] = {}
@@ -577,13 +581,7 @@ def _serialize_runs(
                 excluded_run_ids,
                 include_excluded_job_ids=include_excluded_job_ids,
             )
-        service = EnrichmentRunService(db)
-        pending_gate_map = {
-            str(run.id): service.describe_pending_gate(run)
-            for run in runs
-            if run.id is not None
-            and str(getattr(run, "status", "") or "").lower() in {"waiting", "pending"}
-        }
+        pending_gate_map = EnrichmentRunService(db).describe_pending_gates(runs)
     return [
         _serialize_run(
             run,
@@ -1081,6 +1079,8 @@ def list_enrichment_runs(
     db: Session = Depends(get_db),
 ):
     """List persisted enrichment runs."""
+    if not monitor and limit == 0:
+        return {"runs": []}
     service = EnrichmentRunService(db)
     if monitor:
         runs = service.list_runs_for_monitor(include_job_ids=False)
