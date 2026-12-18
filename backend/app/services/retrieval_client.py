@@ -51,6 +51,7 @@ class RetrievalClient:
                 base_url=self.base_url,
                 timeout=self.timeout_s,
                 transport=self.transport,
+                trust_env=False,
             ) as client:
                 response = await client.post("/api/internal/jobs/search", json=payload)
         except httpx.RequestError as exc:
@@ -86,6 +87,7 @@ class RetrievalClient:
                 base_url=self.base_url,
                 timeout=self.timeout_s,
                 transport=self.transport,
+                trust_env=False,
             ) as client:
                 response = await client.post("/api/internal/jobs/search/export", json=payload)
         except httpx.RequestError as exc:

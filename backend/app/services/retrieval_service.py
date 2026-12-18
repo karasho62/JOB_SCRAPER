@@ -26,6 +26,7 @@ from app.search.meilisearch_service import (
     SearchFilterTooBroad,
     _is_sqlite_session,
     get_meilisearch_service,
+    sanitize_finite_vector,
 )
 from app.search.semantic_query import (
     build_semantic_candidate_scope,
@@ -105,14 +106,17 @@ class RetrievalService:
         if not query_text or self.query_embedding_model is None:
             return None
         model = self.query_embedding_model
+        raw_vector = None
         if hasattr(model, "embed_query"):
-            return [float(v) for v in model.embed_query(query_text)]
-        if hasattr(model, "encode"):
-            return [
-                float(v)
-                for v in model.encode(query_text, normalize_embeddings=True)
-            ]
-        return None
+            raw_vector = model.embed_query(query_text)
+        elif hasattr(model, "encode"):
+            raw_vector = model.encode(query_text, normalize_embeddings=True)
+        else:
+            return None
+        sanitized = sanitize_finite_vector(raw_vector)
+        if sanitized is None:
+            logger.warning("Query embedding model returned an empty or non-finite vector")
+        return sanitized
 
     def _hydrate_jobs_in_order(
         self,
