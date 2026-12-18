@@ -5,7 +5,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import exists, or_, select
-from sqlalchemy.orm import Session, undefer
+from sqlalchemy.orm import Query, Session, undefer
 
 from app.database import runtime_table_names
 from app.job_intelligence.source_attributes import (
@@ -34,7 +34,7 @@ class JobsDBDetailRepairService:
     def __init__(self, db: Session):
         self.db = db
 
-    def _jobs(self):
+    def _jobs(self) -> Query[Job]:
         return (
             self.db.query(Job)
             .options(undefer(Job.source_site), undefer(Job.source_job_id))
@@ -58,7 +58,7 @@ class JobsDBDetailRepairService:
                    stripped_length(node.label) > 0)
         )
 
-    def _repair_query(self):
+    def _repair_query(self) -> Query[Job]:
         has_subcategory = or_(
             stripped_length(Job.source_subclassification_name) > 0,
             self._subcategory_present(Job.id),

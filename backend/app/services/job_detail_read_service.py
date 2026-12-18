@@ -4,7 +4,7 @@ import threading
 from datetime import datetime
 from uuid import UUID
 import weakref
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import JSON, and_, func, inspect as sa_inspect, literal, or_, select
 from sqlalchemy.orm import Session, aliased, contains_eager, undefer
@@ -159,7 +159,7 @@ def _find_alternate_sources_for_job(
         if row["posted_date"]:
             row["posted_date"] = datetime.fromisoformat(row["posted_date"]).isoformat()
     primary_match = fold_suspected_cross_source_duplicates([primary, *rows])[0]
-    return primary_match["alternate_sources"]
+    return cast(list[dict[Any, Any]], primary_match["alternate_sources"])
 
 
 def _build_detail_statement(
