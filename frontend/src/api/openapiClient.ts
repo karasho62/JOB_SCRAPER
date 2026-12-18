@@ -3,7 +3,11 @@ import createClient from 'openapi-react-query';
 import { QueryClient } from '@tanstack/react-query';
 import type { components, paths } from './generated/schema';
 import { API_BASE_URL, API_PREFIX, apiPath } from './base';
-import { apiFetchJson, type ApiFetchOptions } from './client';
+import {
+  apiFetchJson,
+  apiFetchJsonResponse,
+  type ApiFetchOptions,
+} from './client';
 
 export type { components, paths };
 
@@ -99,18 +103,10 @@ function resolveOpenApiUrl(
   return serialized ? `${basePath}?${serialized}` : basePath;
 }
 
-/**
- * Typed wrapper around `apiFetchJson` bound to generated `paths` schemas.
- * Preserves `X-Request-ID`, `DEFAULT_API_TIMEOUT_MS`, transient retries,
- * and `ApiRequestError` normalization while eliminating handwritten `as` casts.
- */
-export function apiFetchTyped<
-  P extends OpenApiPath,
-  M extends OpenApiMethod = 'get',
->(
+function prepareTypedRequest<P extends OpenApiPath, M extends OpenApiMethod>(
   path: P,
   options?: ApiTypedOptions<P, M>,
-): Promise<OpenApiResponse<P, M>> {
+): { url: string; init: ApiFetchOptions } {
   const {
     method,
     pathParams,
@@ -128,12 +124,46 @@ export function apiFetchTyped<
   if (body !== undefined && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return apiFetchJson<OpenApiResponse<P, M>>(resolvedUrl, {
-    ...fetchOptions,
-    method: ((method as string | undefined) ?? 'get').toUpperCase(),
-    headers,
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  });
+  return {
+    url: resolvedUrl,
+    init: {
+      ...fetchOptions,
+      method: ((method as string | undefined) ?? 'get').toUpperCase(),
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    },
+  };
+}
+
+/**
+ * Typed wrapper around `apiFetchJson` bound to generated `paths` schemas.
+ * Preserves `X-Request-ID`, `DEFAULT_API_TIMEOUT_MS`, transient retries,
+ * and `ApiRequestError` normalization while eliminating handwritten `as` casts.
+ */
+export function apiFetchTyped<
+  P extends OpenApiPath,
+  M extends OpenApiMethod = 'get',
+>(
+  path: P,
+  options?: ApiTypedOptions<P, M>,
+): Promise<OpenApiResponse<P, M>> {
+  const { url, init } = prepareTypedRequest(path, options);
+  return apiFetchJson<OpenApiResponse<P, M>>(url, init);
+}
+
+/**
+ * Typed wrapper around `apiFetchJsonResponse` preserving `X-Request-ID` alongside
+ * OpenAPI-typed response data.
+ */
+export function apiFetchTypedResponse<
+  P extends OpenApiPath,
+  M extends OpenApiMethod = 'get',
+>(
+  path: P,
+  options?: ApiTypedOptions<P, M>,
+): Promise<{ data: OpenApiResponse<P, M>; requestId: string }> {
+  const { url, init } = prepareTypedRequest(path, options);
+  return apiFetchJsonResponse<OpenApiResponse<P, M>>(url, init);
 }
 
 export const openApiFetchClient = createFetchClient<paths>({

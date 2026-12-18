@@ -5,6 +5,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { ApiRequestError } from './client';
 import {
   apiFetchTyped,
+  apiFetchTypedResponse,
   type components,
   type OpenApiResponse,
 } from './openapiClient';
@@ -238,5 +239,25 @@ describe('apiFetchTyped & OpenAPI workspace type contracts', () => {
       error_message: null,
       created_at: null,
     });
+  });
+
+  it('returns OpenAPI-typed payload alongside server X-Request-ID via apiFetchTypedResponse', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ industries: [] }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Request-ID': 'req-typed-resp-1',
+        },
+      }),
+    );
+
+    const result = await apiFetchTypedResponse('/api/companies/industries');
+    expect(result.requestId).toBe('req-typed-resp-1');
+    expect(result.data).toEqual({ industries: [] });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/companies/industries',
+      expect.objectContaining({ method: 'GET' }),
+    );
   });
 });
