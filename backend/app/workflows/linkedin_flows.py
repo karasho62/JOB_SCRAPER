@@ -9,7 +9,7 @@ import random
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import httpx
@@ -788,7 +788,7 @@ def _ingest_and_queue_search(
     )
     if sync_buffer is not None:
         sync_buffer.add(outcome["job_id"])
-    return outcome
+    return cast(dict[str, Any], outcome)
 
 
 def _linkedin_detail_item(row: CrawlJobListing, ids: tuple[UUID, ...]) -> dict[str, Any]:
