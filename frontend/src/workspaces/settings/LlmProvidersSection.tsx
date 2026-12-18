@@ -690,6 +690,7 @@ function ScopeConfigCard({
       {saveFeedback && (
         <div
           role={saveFeedback.tone === 'danger' ? 'alert' : 'status'}
+          aria-live={saveFeedback.tone === 'danger' ? undefined : 'polite'}
           className={
             saveFeedback.tone === 'success'
               ? 'flex items-center gap-2 rounded-md border border-status-success/40 bg-status-success/10 px-3 py-2 text-xs text-status-success'
@@ -711,6 +712,7 @@ function ScopeConfigCard({
       {testFeedback && (
         <div
           role={testFeedback.tone === 'danger' ? 'alert' : 'status'}
+          aria-live={testFeedback.tone === 'danger' ? undefined : 'polite'}
           className={
             testFeedback.tone === 'success'
               ? 'flex items-center gap-2 rounded-md border border-status-success/40 bg-status-success/10 px-3 py-2 text-xs text-status-success'

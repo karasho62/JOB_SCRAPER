@@ -38,6 +38,7 @@ export interface EmployerDetailSheetProps {
   employer: CanonicalEmployerView | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
   industryCatalog: readonly CompanyIndustryGroup[];
   onViewJobs: (employer: CanonicalEmployerView) => void;
   buildJobsHref: (employer: CanonicalEmployerView) => string;
@@ -113,6 +114,7 @@ function EmployerDetailForm({
   employer,
   open,
   onOpenChange,
+  onCloseAutoFocus,
   industryCatalog,
   onViewJobs,
   buildJobsHref,
@@ -222,6 +224,7 @@ function EmployerDetailForm({
         side="right"
         className="w-full max-w-xl overflow-y-auto"
         aria-label={employer ? `${employer.name} details` : 'Employer details'}
+        onCloseAutoFocus={onCloseAutoFocus}
       >
         {employer ? (
           <div className="flex flex-col gap-5">
@@ -465,6 +468,7 @@ function EmployerDetailForm({
                     {savedConfirmed && (
                       <span
                         role="status"
+                        aria-live="polite"
                         className="inline-flex items-center gap-1 text-xs font-medium text-status-success"
                       >
                         <Check className="h-3.5 w-3.5" aria-hidden="true" />

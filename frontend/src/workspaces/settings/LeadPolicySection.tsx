@@ -147,6 +147,7 @@ export function LeadPolicySection() {
       {savedNotice && (
         <div
           role="status"
+          aria-live="polite"
           className="flex items-center gap-2 rounded-md border border-status-success/40 bg-status-success/10 px-3 py-2 text-xs text-status-success"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />

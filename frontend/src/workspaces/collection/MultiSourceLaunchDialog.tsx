@@ -1204,7 +1204,11 @@ export function MultiSourceLaunchDialog({
             )}
 
             {dispatchPending && (
-              <p role="status" className="text-xs text-ink-secondary">
+              <p
+                role="status"
+                aria-live="polite"
+                className="text-xs text-ink-secondary"
+              >
                 Dispatch in progress. You can hide this dialog and check Crawl
                 Runs.
               </p>
