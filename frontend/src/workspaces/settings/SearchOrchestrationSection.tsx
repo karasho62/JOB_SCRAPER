@@ -47,10 +47,11 @@ export function SearchOrchestrationSection() {
         <Button
           size="sm"
           variant="secondary"
+          disabled={capabilitiesQuery.isFetching}
           onClick={() => void capabilitiesQuery.refetch()}
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          Retry
+          {capabilitiesQuery.isFetching ? 'Retrying...' : 'Retry'}
         </Button>
       </div>
     );

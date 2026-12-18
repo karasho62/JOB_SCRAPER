@@ -1654,4 +1654,125 @@ describe('CompaniesWorkspace', () => {
       );
     }
   });
+
+  it('retries the exact failing enrichment mutation even after a prior failed run and shows Retrying state', async () => {
+    const user = userEvent.setup();
+    let startCalls = 0;
+    let retryFailedCalls = 0;
+    let resolveRetryStart!: (response: Response) => void;
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost',
+      );
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.pathname === '/api/companies/industries') {
+        return jsonResponse({ industries: [] });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse({
+          run: {
+            id: 'run-failed-prev',
+            status: 'failed',
+            total_items: 5,
+            completed_items: 2,
+            failed_items: 3,
+            skipped_items: 0,
+            error_message: 'Previous run failed',
+          },
+        });
+      }
+      if (url.pathname === '/api/companies') {
+        return jsonResponse({
+          items: [
+            {
+              id: 'comp-retry-1',
+              name: 'Retry Test Corp',
+              employer_kind: 'direct',
+              grouped_sources: ['jobsdb'],
+              countries: ['HK'],
+              job_count: 1,
+            },
+          ],
+          total: 1,
+          page: 1,
+          page_size: 25,
+          total_pages: 1,
+        });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs' && method === 'POST') {
+        startCalls += 1;
+        if (startCalls === 1) {
+          return jsonResponse(
+            { detail: { message: 'Upstream queue unavailable' } },
+            { status: 503, headers: { 'X-Request-ID': 'req-start-503' } },
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRetryStart = resolve;
+        });
+      }
+      if (
+        url.pathname === '/api/companies/enrichment-runs/run-failed-prev/retry-failed' &&
+        method === 'POST'
+      ) {
+        retryFailedCalls += 1;
+        return jsonResponse({
+          id: 'run-retried-prev',
+          status: 'running',
+          total_companies: 3,
+          completed_companies: 0,
+          failed_companies: 0,
+          skipped_companies: 0,
+        });
+      }
+      return jsonResponse({}, { status: 404 });
+    });
+
+    renderCompaniesWorkspace();
+
+    const startBtn = await screen.findByRole('button', {
+      name: /Enrich Missing Companies/i,
+    });
+    await user.click(startBtn);
+
+    const startErrorAlert = (await screen.findAllByRole('alert')).find((el) =>
+      el.textContent?.includes('Upstream queue unavailable'),
+    );
+    expect(startErrorAlert).toBeDefined();
+
+    const retryBtn = within(startErrorAlert!).getByRole('button', {
+      name: 'Retry',
+    });
+    await user.click(retryBtn);
+
+    await waitFor(() => expect(startCalls).toBe(2));
+    expect(retryFailedCalls).toBe(0);
+    expect(startBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveRetryStart(
+        jsonResponse({
+          id: null,
+          status: 'empty',
+          total_items: 0,
+          completed_items: 0,
+          failed_items: 0,
+          skipped_items: 0,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.queryByText('Upstream queue unavailable'),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText('All companies already have descriptions.'),
+    ).toBeInTheDocument();
+    expect(startBtn).toBeEnabled();
+  });
 });

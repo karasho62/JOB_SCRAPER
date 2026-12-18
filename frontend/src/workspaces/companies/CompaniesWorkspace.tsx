@@ -472,6 +472,7 @@ export function CompaniesWorkspace({
   const handleStartEnrichmentRun = async () => {
     if (runActionLockRef.current || startEnrichmentMutation.isPending) return;
     runActionLockRef.current = true;
+    retryEnrichmentMutation.reset();
     setEmptyRunNotice(false);
     setEnrichBatchSize(String(resolvedBatchLimit));
     try {
@@ -496,6 +497,7 @@ export function CompaniesWorkspace({
       return;
     }
     runActionLockRef.current = true;
+    startEnrichmentMutation.reset();
     setEmptyRunNotice(false);
     try {
       await retryEnrichmentMutation.mutateAsync(currentRun.id);
@@ -695,13 +697,20 @@ export function CompaniesWorkspace({
               variant="danger"
               size="sm"
               className="shrink-0"
+              disabled={
+                startEnrichmentMutation.isPending ||
+                retryEnrichmentMutation.isPending
+              }
               onClick={() =>
-                void (runHasFailed
-                  ? handleRetryFailedRun()
-                  : handleStartEnrichmentRun())
+                void (startEnrichmentMutation.isError
+                  ? handleStartEnrichmentRun()
+                  : handleRetryFailedRun())
               }
             >
-              Retry
+              {startEnrichmentMutation.isPending ||
+              retryEnrichmentMutation.isPending
+                ? 'Retrying...'
+                : 'Retry'}
             </Button>
           </div>
           {(runActionError.requestId || runActionError.status) && (
@@ -997,10 +1006,11 @@ export function CompaniesWorkspace({
             <Button
               variant="danger"
               size="sm"
+              disabled={companiesQuery.isFetching}
               onClick={() => void companiesQuery.refetch()}
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              Retry
+              {companiesQuery.isFetching ? 'Retrying...' : 'Retry'}
             </Button>
           </div>
 
@@ -1066,10 +1076,11 @@ export function CompaniesWorkspace({
                 <Button
                   variant="danger"
                   size="sm"
+                  disabled={companiesQuery.isFetching}
                   onClick={() => void companiesQuery.refetch()}
                 >
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Retry
+                  {companiesQuery.isFetching ? 'Retrying...' : 'Retry'}
                 </Button>
               </div>
               <TechnicalDetails label="Technical Details">

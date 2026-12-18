@@ -761,10 +761,11 @@ export function LlmProvidersSection() {
         <Button
           size="sm"
           variant="secondary"
+          disabled={settingsQuery.isFetching}
           onClick={() => void settingsQuery.refetch()}
         >
           <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-          Retry
+          {settingsQuery.isFetching ? 'Retrying...' : 'Retry'}
         </Button>
       </div>
     );
