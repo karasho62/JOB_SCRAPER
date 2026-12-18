@@ -95,7 +95,13 @@ function resolveOpenApiUrl(
   if (!query) return basePath;
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(query)) {
-    if (value !== undefined && value !== null) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== undefined && item !== null) {
+          search.append(key, String(item));
+        }
+      }
+    } else if (value !== undefined && value !== null) {
       search.set(key, String(value));
     }
   }
