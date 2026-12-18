@@ -9,12 +9,14 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from playwright.async_api import (
         Browser as AsyncBrowser,
         BrowserContext as AsyncBrowserContext,
+        Page as AsyncPage,
         Playwright as AsyncPlaywright,
     )
 
@@ -23,10 +25,12 @@ from urllib.parse import urlencode
 import httpx
 
 from app.config import settings
+from app.manual_actions.browser_tabs import has_other_open_tab, page_is_closed
 from app.manual_actions.live_browser_registry import get_live_browser_registry
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.categories import JOBSDB_CATEGORIES, get_category_by_id, get_category_name
 from app.scraper.isolated_worker_pool import run_worker_io
+from app.utils.async_work import await_owned
 from app.scraper.log_events import build_scrape_log_event
 from app.scraper.manual_action import (
     ManualActionRequiredError,
@@ -120,6 +124,7 @@ class _VerifiedBrowserCDPListingClient:
         self._playwright: AsyncPlaywright | None = None
         self._browser: AsyncBrowser | None = None
         self._context: AsyncBrowserContext | None = None
+        self._owned_page: AsyncPage | None = None
 
     def _build_unavailable_error(self, message: str) -> ManualActionRequiredError:
         return ManualActionRequiredError(
@@ -172,20 +177,43 @@ class _VerifiedBrowserCDPListingClient:
                 "Unable to attach to the operator's verified browser session over CDP. "
                 "Reopen the verification browser or choose Fresh Profile."
             ) from exc
+        except BaseException:
+            await self.aclose()
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:
-        if self._playwright is not None:
-            try:
-                await self._playwright.stop()
-            except Exception:
-                pass
+        await await_owned(asyncio.create_task(self._close_owned_resources()))
+
+    async def _close_owned_resources(self) -> None:
+        context = self._context
+        owned_page = self._owned_page
+        playwright = self._playwright
+        self._owned_page = None
         self._context = None
         self._browser = None
         self._playwright = None
+
+        async with AsyncExitStack() as cleanup:
+            if playwright is not None:
+                cleanup.push_async_callback(self._close_resource, playwright.stop)
+            if (
+                context is not None
+                and owned_page is not None
+                and not page_is_closed(owned_page)
+                and has_other_open_tab(context, owned_page)
+            ):
+                cleanup.push_async_callback(self._close_resource, owned_page.close)
+
+    @staticmethod
+    async def _close_resource(callback: Callable[[], Awaitable[Any]]) -> None:
+        try:
+            await callback()
+        except Exception:
+            pass
 
     async def _pick_reusable_page(self):
         if self._context is None:
@@ -213,7 +241,11 @@ class _VerifiedBrowserCDPListingClient:
         )
         if web_page is not None:
             return web_page
-        return await self._context.new_page()
+        if self._owned_page is not None and not page_is_closed(self._owned_page):
+            return self._owned_page
+        page = await self._context.new_page()
+        self._owned_page = page
+        return page
 
     async def fetch_category_page(
         self,
@@ -560,17 +592,21 @@ class _ProxiedHttpxListingClient:
         await self.aclose()
 
     async def aclose(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        client = self._client
+        self._client = None
         self._client_lease_id = None
+        if client is not None:
+            await client.aclose()
 
     async def _ensure_client_for_lease(self, lease: ProxyLease | None) -> httpx.AsyncClient:
         lease_id = lease.lease_id if lease is not None else None
         if self._client is not None and self._client_lease_id == lease_id:
             return self._client
         if self._client is not None:
-            await self._client.aclose()
+            old_client = self._client
+            self._client = None
+            self._client_lease_id = None
+            await old_client.aclose()
         self._client = httpx.AsyncClient(
             timeout=self._timeout_s,
             trust_env=False,
