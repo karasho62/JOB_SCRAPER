@@ -23,7 +23,7 @@ from app.models.crawl_job_listing import CrawlJobListing
 from app.repositories.company_repository import CompanyRepository
 from app.scraper.browser_worker_budget import BrowserWorkerLeaseLost
 from app.scraper.retry_after import RetryAfterTooLong, RetryWindow
-from app.scraper.http_clients import CrawlHttpClients, OwnedHttpClient
+from app.scraper.http_clients import CrawlHttpClients
 from app.scraper.isolated_worker_pool import (
     IsolatedWorkerPoolCoordinator,
     WorkerPoolStopped,
@@ -650,6 +650,69 @@ async def _report_proxy_network_failure(
     await proxy_runtime.report_network_failure(stage=stage, lease=lease)
 
 
+class _WorkerTransport:
+    """Manage a worker's HTTP client, optional browser runner, and proxy lease."""
+
+    def __init__(
+        self,
+        *,
+        worker_idx: int,
+        pacer: _GenericPolitePacer,
+        is_browser: bool,
+        should_use_proxy: bool,
+        proxy_runtime: SourceProxyRuntime,
+        make_client_and_proxy: Callable[..., Any],
+        make_browser_runner: Callable[..., GenericBrowserSourceRunner],
+    ) -> None:
+        self.worker_idx = worker_idx
+        self.pacer = pacer
+        self.is_browser = is_browser
+        self.should_use_proxy = should_use_proxy
+        self.proxy_runtime = proxy_runtime
+        self._make_client_and_proxy = make_client_and_proxy
+        self._make_browser_runner = make_browser_runner
+        self.client: httpx.AsyncClient | None = None
+        self.browser_cm: GenericBrowserSourceRunner | None = None
+        self.proxy_lease: ProxyLease | None = None
+
+    @property
+    def proxy_url(self) -> str | None:
+        return self.proxy_lease.proxy_url if self.proxy_lease is not None else None
+
+    def needs_open(self) -> bool:
+        return self.client is None or (
+            self.should_use_proxy
+            and (
+                self.proxy_lease is None
+                or not _is_proxy_lease_usable(self.proxy_runtime, self.proxy_lease)
+            )
+        )
+
+    async def close(self) -> None:
+        try:
+            if self.browser_cm is not None:
+                await self.browser_cm.close()
+        finally:
+            self.browser_cm = None
+            self.proxy_lease = None
+            if self.client is not None:
+                await self.client.aclose()
+                self.client = None
+
+    async def open(self) -> None:
+        if self.client is not None or self.browser_cm is not None:
+            await await_owned(asyncio.create_task(self.close()))
+        client, lease = await self._make_client_and_proxy(
+            self.pacer, acquire_proxy=self.should_use_proxy
+        )
+        self.client = client
+        await client.__aenter__()
+        if self.is_browser:
+            self.browser_cm = self._make_browser_runner(self.worker_idx, lease, self.pacer)
+            await self.browser_cm.__aenter__()
+        self.proxy_lease = lease
+
+
 @flow(name="generic-source-crawl-flow")
 async def generic_source_crawl_flow(
     *,
@@ -836,165 +899,170 @@ async def generic_source_crawl_flow(
                 pause_for_retry(exc)
                 return
             reusing_cdp_browser = is_browser and reuse_open_browser
-            client, proxy_lease = await _make_client_and_proxy(
-                pacer, acquire_proxy=not reusing_cdp_browser
+            transport = _WorkerTransport(
+                worker_idx=worker_idx,
+                pacer=pacer,
+                is_browser=is_browser,
+                should_use_proxy=resolved_proxy.enabled and not reusing_cdp_browser,
+                proxy_runtime=resolved_proxy,
+                make_client_and_proxy=_make_client_and_proxy,
+                make_browser_runner=_make_browser_runner,
             )
-            async with OwnedHttpClient(client):
-                proxy_url = proxy_lease.proxy_url if proxy_lease is not None else None
-                browser_cm = _make_browser_runner(worker_idx, proxy_lease, pacer) if is_browser else None
+            try:
                 try:
-                    if browser_cm is not None:
-                        try:
-                            await browser_cm.__aenter__()
-                        except SourceBlockedError as exc:
-                            resume_ctx: dict[str, Any] = {
-                                "target_index": resume_target_index,
-                                "page": resume_start_page,
-                            }
-                            if 0 <= resume_target_index < len(targets):
-                                resume_ctx["classification_id"] = targets[
-                                    resume_target_index
-                                ].get("classification_id")
-                            coordinator.signal_manual_action(
-                                _build_manual_action_from_block(
-                                    source_site=resolved_source,
-                                    stage="listing",
-                                    exc=exc,
-                                    resume_context=resume_ctx,
+                    await transport.open()
+                except SourceBlockedError as exc:
+                    resume_ctx: dict[str, Any] = {
+                        "target_index": resume_target_index,
+                        "page": resume_start_page,
+                    }
+                    if 0 <= resume_target_index < len(targets):
+                        resume_ctx["classification_id"] = targets[
+                            resume_target_index
+                        ].get("classification_id")
+                    coordinator.signal_manual_action(
+                        _build_manual_action_from_block(
+                            source_site=resolved_source,
+                            stage="listing",
+                            exc=exc,
+                            resume_context=resume_ctx,
+                        )
+                    )
+                    return
+                while not coordinator.should_stop() and page_requests < effective_page_cap:
+                    target_idx = next(remaining, None)
+                    if target_idx is None:
+                        break
+                    target = targets[target_idx]
+                    start_page = checkpoint.claim(target_idx)
+                    try:
+                        targets_run += 1
+                        for page_num in range(start_page, depth + 1):
+                            if coordinator.should_stop() or page_requests >= effective_page_cap:
+                                break
+                            can_proceed = await pacer.before_request()
+                            if not can_proceed:
+                                break
+                            # Reserve synchronously before yielding to the transport.
+                            if coordinator.should_stop() or page_requests >= effective_page_cap:
+                                break
+                            page_requests += 1
+
+                            try:
+                                if transport.needs_open():
+                                    await transport.open()
+                                assert transport.client is not None
+                                target_with_proxy = (
+                                    {**target, "proxy_url": transport.proxy_url}
+                                    if transport.proxy_url
+                                    else target
                                 )
-                            )
-                            return
-                    while not coordinator.should_stop() and page_requests < effective_page_cap:
-                        target_idx = next(remaining, None)
-                        if target_idx is None:
-                            break
-                        target = targets[target_idx]
-                        start_page = checkpoint.claim(target_idx)
-                        try:
-                            targets_run += 1
-                            target_with_proxy = (
-                                {**target, "proxy_url": proxy_url}
-                                if proxy_url
-                                else target
-                            )
-                            for page_num in range(start_page, depth + 1):
-                                if coordinator.should_stop() or page_requests >= effective_page_cap:
-                                    break
-                                can_proceed = await pacer.before_request()
-                                if not can_proceed:
-                                    break
-                                # Reserve synchronously before yielding to the transport.
-                                if coordinator.should_stop() or page_requests >= effective_page_cap:
-                                    break
-                                page_requests += 1
-
-                                try:
-                                    page_result = await resolved_connector.fetch_listing_page(
-                                        client,
-                                        target_with_proxy,
-                                        page=page_num,
-                                        browser_runner=browser_cm,
-                                    )
-                                except SourceBlockedError as exc:
-                                    await _report_proxy_block(
-                                        resolved_proxy,
-                                        stage="listing_page",
-                                        lease=proxy_lease,
-                                        exc=exc,
-                                    )
-                                    coordinator.signal_manual_action(
-                                        _build_manual_action_from_block(
-                                            source_site=resolved_source,
-                                            stage="listing",
-                                            exc=exc,
-                                            resume_context={
-                                                "target_index": target_idx,
-                                                "page": page_num,
-                                                "classification_id": target.get("classification_id"),
-                                            },
-                                        )
-                                    )
-                                    return
-                                except httpx.HTTPStatusError as exc:
-                                    status_code = (
-                                        exc.response.status_code
-                                        if exc.response is not None
-                                        else None
-                                    )
-                                    if status_code in {404, 410}:
-                                        logger.warning(
-                                            "Skipping dead listing target source=%s classification_id=%s page=%s status=%s",
-                                            resolved_source,
-                                            target.get("classification_id"),
-                                            page_num,
-                                            status_code,
-                                        )
-                                        checkpoint.skip_target(target_idx)
-                                        break
-                                    await _report_proxy_http_failure(
-                                        resolved_proxy,
-                                        stage="listing_page",
-                                        lease=proxy_lease,
-                                        status_code=status_code,
-                                    )
-                                    raise
-                                except httpx.HTTPError:
-                                    await _report_proxy_network_failure(
-                                        resolved_proxy,
-                                        stage="listing_page",
-                                        lease=proxy_lease,
-                                    )
-                                    raise
-
-                                await _report_proxy_success(
+                                page_result = await resolved_connector.fetch_listing_page(
+                                    transport.client,
+                                    target_with_proxy,
+                                    page=page_num,
+                                    browser_runner=transport.browser_cm,
+                                )
+                            except SourceBlockedError as exc:
+                                await _report_proxy_block(
                                     resolved_proxy,
                                     stage="listing_page",
-                                    lease=proxy_lease,
+                                    lease=transport.proxy_lease,
+                                    exc=exc,
                                 )
-
-                                page_ids = {card.source_job_id for card in page_result.cards}
-                                # Keep card ranks, the progress snapshot and the commit
-                                # in the same order across concurrent targets.
-                                async with progress_lock:
-                                    staged = await run_worker_io(
-                                        _stage_listing_page,
-                                        resolved_factory,
-                                        crawl_job_uuid=crawl_job_uuid,
+                                coordinator.signal_manual_action(
+                                    _build_manual_action_from_block(
                                         source_site=resolved_source,
-                                        cards=page_result.cards,
-                                        target=target,
-                                        listing_page=page_num,
-                                        first_rank=last_rank + 1,
-                                        staged_ids=staged_job_ids,
-                                        pages_processed=pages_fetched + 1,
-                                        cards_seen=cards_seen + len(page_result.cards),
+                                        stage="listing",
+                                        exc=exc,
+                                        resume_context={
+                                            "target_index": target_idx,
+                                            "page": page_num,
+                                            "classification_id": target.get("classification_id"),
+                                        },
                                     )
-                                    last_rank += len(page_result.cards)
-                                    stalled = progress.settle(target_idx, page_ids, has_more=page_result.has_more)
-                                    finished = (not page_result.has_more or not page_result.cards
-                                                or stalled or page_num == depth)
-                                    checkpoint.complete_page(
-                                        target_idx, page_num, len(page_result.cards), finished=finished
+                                )
+                                return
+                            except httpx.HTTPStatusError as exc:
+                                status_code = (
+                                    exc.response.status_code
+                                    if exc.response is not None
+                                    else None
+                                )
+                                if status_code in {404, 410}:
+                                    logger.warning(
+                                        "Skipping dead listing target source=%s classification_id=%s page=%s status=%s",
+                                        resolved_source,
+                                        target.get("classification_id"),
+                                        page_num,
+                                        status_code,
                                     )
-                                    pages_fetched = checkpoint.pages_completed
-                                    cards_seen = checkpoint.cards_seen
-                                    staged_job_ids.update(staged)
-                                    listings_staged = len(staged_job_ids)
-
-                                if finished:
+                                    checkpoint.skip_target(target_idx)
                                     break
-                        finally:
-                            if target_idx not in checkpoint.active:
-                                progress.close(target_idx)
-                except RetryAfterTooLong as exc:
-                    pause_for_retry(exc)
-                except (WorkerPoolStopped, CrawlCancellationRequested):
-                    if not coordinator.should_stop():
-                        coordinator.signal_cancel()
-                    return
-                finally:
-                    if browser_cm is not None:
-                        await browser_cm.close()
+                                await _report_proxy_http_failure(
+                                    resolved_proxy,
+                                    stage="listing_page",
+                                    lease=transport.proxy_lease,
+                                    status_code=status_code,
+                                )
+                                raise
+                            except httpx.HTTPError:
+                                await _report_proxy_network_failure(
+                                    resolved_proxy,
+                                    stage="listing_page",
+                                    lease=transport.proxy_lease,
+                                )
+                                raise
+
+                            await _report_proxy_success(
+                                resolved_proxy,
+                                stage="listing_page",
+                                lease=transport.proxy_lease,
+                            )
+
+                            page_ids = {card.source_job_id for card in page_result.cards}
+                            # Keep card ranks, the progress snapshot and the commit
+                            # in the same order across concurrent targets.
+                            async with progress_lock:
+                                staged = await run_worker_io(
+                                    _stage_listing_page,
+                                    resolved_factory,
+                                    crawl_job_uuid=crawl_job_uuid,
+                                    source_site=resolved_source,
+                                    cards=page_result.cards,
+                                    target=target,
+                                    listing_page=page_num,
+                                    first_rank=last_rank + 1,
+                                    staged_ids=staged_job_ids,
+                                    pages_processed=pages_fetched + 1,
+                                    cards_seen=cards_seen + len(page_result.cards),
+                                )
+                                last_rank += len(page_result.cards)
+                                stalled = progress.settle(target_idx, page_ids, has_more=page_result.has_more)
+                                finished = (not page_result.has_more or not page_result.cards
+                                            or stalled or page_num == depth)
+                                checkpoint.complete_page(
+                                    target_idx, page_num, len(page_result.cards), finished=finished
+                                )
+                                pages_fetched = checkpoint.pages_completed
+                                cards_seen = checkpoint.cards_seen
+                                staged_job_ids.update(staged)
+                                listings_staged = len(staged_job_ids)
+
+                            if finished:
+                                break
+                    finally:
+                        if target_idx not in checkpoint.active:
+                            progress.close(target_idx)
+            except RetryAfterTooLong as exc:
+                pause_for_retry(exc)
+            except (WorkerPoolStopped, CrawlCancellationRequested):
+                if not coordinator.should_stop():
+                    coordinator.signal_cancel()
+                return
+            finally:
+                if transport.client is not None or transport.browser_cm is not None:
+                    await await_owned(asyncio.create_task(transport.close()))
 
         worker_count = min(len(browser_slots), remaining_count, max(0, effective_page_cap - page_requests))
         await coordinator.run_workers(_listing_worker, worker_count, cancel_check=cancel_check)
@@ -1069,33 +1137,15 @@ async def generic_source_crawl_flow(
             enabled=enable_pacing,
             stop_event=coordinator.stop_event,
         )
-        should_use_proxy = resolved_proxy.enabled and not (is_browser and reuse_open_browser)
-        client: httpx.AsyncClient | None = None
-        browser_cm: GenericBrowserSourceRunner | None = None
-        proxy_lease: ProxyLease | None = None
-
-        async def close_transport() -> None:
-            nonlocal client, browser_cm, proxy_lease
-            try:
-                if browser_cm is not None:
-                    await browser_cm.close()
-            finally:
-                browser_cm = None
-                proxy_lease = None
-                if client is not None:
-                    await client.aclose()
-                    client = None
-
-        async def open_transport() -> None:
-            nonlocal client, browser_cm, proxy_lease
-            if client is not None:
-                await await_owned(asyncio.create_task(close_transport()))
-            client, lease = await _make_client_and_proxy(pacer, acquire_proxy=should_use_proxy)
-            await client.__aenter__()
-            if is_browser:
-                browser_cm = _make_browser_runner(worker_idx, lease, pacer)
-                await browser_cm.__aenter__()
-            proxy_lease = lease
+        transport = _WorkerTransport(
+            worker_idx=worker_idx,
+            pacer=pacer,
+            is_browser=is_browser,
+            should_use_proxy=resolved_proxy.enabled and not (is_browser and reuse_open_browser),
+            proxy_runtime=resolved_proxy,
+            make_client_and_proxy=_make_client_and_proxy,
+            make_browser_runner=_make_browser_runner,
+        )
 
         try:
             while not coordinator.should_stop():
@@ -1130,27 +1180,26 @@ async def generic_source_crawl_flow(
                             break
                         try:
                             await retry_window.wait()
-                            if client is None or (should_use_proxy and (
-                                proxy_lease is None or not _is_proxy_lease_usable(resolved_proxy, proxy_lease)
-                            )):
+                            if transport.needs_open():
                                 # Full listing payloads need no client, proxy or browser slot.
                                 opening = True
-                                await open_transport()
+                                await transport.open()
                                 opening = False
                                 if coordinator.should_stop():
                                     break
+                            assert transport.client is not None
                             started = utc_now()
                             detail_obj = await resolved_connector.fetch_job_detail(
-                                client,
+                                transport.client,
                                 card_payload,
-                                browser_runner=browser_cm,
+                                browser_runner=transport.browser_cm,
                             )
                             fetched_count += 1
                         except SourceBlockedError as exc:
                             await _report_proxy_block(
                                 resolved_proxy,
                                 stage="detail_page",
-                                lease=proxy_lease,
+                                lease=transport.proxy_lease,
                                 exc=exc,
                             )
                             # A failed browser attach is a run-level pause. No detail
@@ -1187,7 +1236,7 @@ async def generic_source_crawl_flow(
                             await _report_proxy_http_failure(
                                 resolved_proxy,
                                 stage="detail_page",
-                                lease=proxy_lease,
+                                lease=transport.proxy_lease,
                                 status_code=status_code,
                             )
                             raise
@@ -1195,14 +1244,14 @@ async def generic_source_crawl_flow(
                             await _report_proxy_network_failure(
                                 resolved_proxy,
                                 stage="detail_page",
-                                lease=proxy_lease,
+                                lease=transport.proxy_lease,
                             )
                             raise
 
                         await _report_proxy_success(
                             resolved_proxy,
                             stage="detail_page",
-                            lease=proxy_lease,
+                            lease=transport.proxy_lease,
                         )
 
                     if str(detail_obj.source_job_id).strip() != expected:
@@ -1307,8 +1356,8 @@ async def generic_source_crawl_flow(
                         error_message=crawl_error_message(exc),
                     )
         finally:
-            if client is not None or browser_cm is not None:
-                await await_owned(asyncio.create_task(close_transport()))
+            if transport.client is not None or transport.browser_cm is not None:
+                await await_owned(asyncio.create_task(transport.close()))
 
     try:
         if backlog_items.target_count:
