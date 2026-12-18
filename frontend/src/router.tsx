@@ -309,19 +309,37 @@ export interface HashHistoryWindow {
   ) => void;
 }
 
-function getBrowserWindow(): HashHistoryWindow | undefined {
-  const candidate = globalThis as unknown as Partial<HashHistoryWindow>;
+function hasRecordProperty<K extends string>(
+  obj: object,
+  key: K,
+): obj is Record<K, unknown> {
+  return key in obj;
+}
+
+function isHashHistoryWindow(value: unknown): value is HashHistoryWindow {
+  if (typeof value !== 'object' || value === null) return false;
   if (
-    candidate &&
-    typeof candidate.addEventListener === 'function' &&
-    typeof candidate.removeEventListener === 'function' &&
-    candidate.location &&
-    candidate.history &&
-    typeof candidate.history.replaceState === 'function'
+    !hasRecordProperty(value, 'addEventListener') ||
+    typeof value.addEventListener !== 'function' ||
+    !hasRecordProperty(value, 'removeEventListener') ||
+    typeof value.removeEventListener !== 'function' ||
+    !hasRecordProperty(value, 'location') ||
+    typeof value.location !== 'object' ||
+    value.location === null ||
+    !hasRecordProperty(value, 'history') ||
+    typeof value.history !== 'object' ||
+    value.history === null
   ) {
-    return candidate as HashHistoryWindow;
+    return false;
   }
-  return undefined;
+  return (
+    hasRecordProperty(value.history, 'replaceState') &&
+    typeof value.history.replaceState === 'function'
+  );
+}
+
+function getBrowserWindow(): HashHistoryWindow | undefined {
+  return isHashHistoryWindow(globalThis) ? globalThis : undefined;
 }
 
 export function createNormalizedHashHistory(
@@ -350,11 +368,7 @@ export function createNormalizedHashHistory(
   }
 
   const history = createHashHistory({
-    window: win as unknown as Parameters<typeof createHashHistory>[0] extends
-      | { window?: infer W }
-      | undefined
-      ? W
-      : never,
+    window: win,
   });
   if (!win || !nativeReplaceState) {
     return history;
@@ -521,35 +535,35 @@ function OverviewRouteView(): React.ReactElement {
         case '/jobs':
           void navigate({
             to: '/jobs',
-            search: (search ?? {}) as JobsRouteSearch,
+            search: validateJobsSearch(search ?? {}),
             resetScroll: false,
           });
           return;
         case '/companies':
           void navigate({
             to: '/companies',
-            search: (search ?? {}) as CompaniesRouteSearch,
+            search: validateCompaniesSearch(search ?? {}),
             resetScroll: false,
           });
           return;
         case '/collection':
           void navigate({
             to: '/collection',
-            search: (search ?? {}) as CollectionRouteSearch,
+            search: validateCollectionSearch(search ?? {}),
             resetScroll: false,
           });
           return;
         case '/ai-leads':
           void navigate({
             to: '/ai-leads',
-            search: (search ?? {}) as AiLeadsRouteSearch,
+            search: validateAiLeadsSearch(search ?? {}),
             resetScroll: false,
           });
           return;
         case '/settings':
           void navigate({
             to: '/settings',
-            search: (search ?? {}) as SettingsRouteSearch,
+            search: validateSettingsSearch(search ?? {}),
             resetScroll: false,
           });
           return;
@@ -565,7 +579,7 @@ function OverviewRouteView(): React.ReactElement {
 }
 
 function CollectionRouteView(): React.ReactElement {
-  const search = useSearch({ strict: false }) as CollectionRouteSearch;
+  const search = useSearch({ from: '/collection' });
   const navigate = useNavigate();
   const activeTab = normalizeCollectionTab(search.tab);
 
@@ -591,7 +605,7 @@ function CollectionRouteView(): React.ReactElement {
 }
 
 function AiLeadsRouteView(): React.ReactElement {
-  const search = useSearch({ strict: false }) as AiLeadsRouteSearch;
+  const search = useSearch({ from: '/ai-leads' });
   const navigate = useNavigate();
   const activeTab = normalizeAiLeadsTab(search.tab);
 
@@ -621,7 +635,7 @@ function AiLeadsRouteView(): React.ReactElement {
 }
 
 function SettingsRouteView(): React.ReactElement {
-  const search = useSearch({ strict: false }) as SettingsRouteSearch;
+  const search = useSearch({ from: '/settings' });
   const navigate = useNavigate();
   const activeSection = normalizeSettingsSection(search.section);
 
@@ -780,70 +794,86 @@ const jobsRoute = createRoute({
   component: JobsWorkspace,
 });
 
+function validateCompaniesSearch(
+  raw: Record<string, unknown>,
+): CompaniesRouteSearch {
+  const search: CompaniesRouteSearch = {};
+  const q = readStringParam(raw.q);
+  if (q) search.q = q;
+  const companyId = readStringParam(raw.company_id);
+  if (companyId) search.company_id = companyId;
+  const country = readStringParam(raw.country);
+  if (country) search.country = country;
+  const employerKind = readStringParam(raw.employer_kind);
+  if (employerKind) search.employer_kind = employerKind;
+  const industry = readStringParam(raw.industry);
+  if (industry) search.industry = industry;
+  return search;
+}
+
+function validateCollectionSearch(
+  raw: Record<string, unknown>,
+): CollectionRouteSearch {
+  const search: CollectionRouteSearch = {};
+  if (
+    raw.tab === 'automations' ||
+    raw.tab === 'runs' ||
+    raw.tab === 'keywords' ||
+    raw.tab === 'pacing'
+  ) {
+    search.tab = raw.tab;
+  }
+  return search;
+}
+
+function validateAiLeadsSearch(
+  raw: Record<string, unknown>,
+): AiLeadsRouteSearch {
+  const search: AiLeadsRouteSearch = {};
+  if (raw.tab === 'jobs' || raw.tab === 'employers' || raw.tab === 'leads') {
+    search.tab = raw.tab;
+  }
+  const run = readStringParam(raw.run);
+  if (run) {
+    search.run = run;
+  }
+  return search;
+}
+
+function validateSettingsSearch(
+  raw: Record<string, unknown>,
+): SettingsRouteSearch {
+  const search: SettingsRouteSearch = {};
+  const section = readStringParam(raw.section);
+  if (section) search.section = section;
+  return search;
+}
+
 const companiesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/companies',
-  validateSearch: (raw: Record<string, unknown>): CompaniesRouteSearch => {
-    const search: CompaniesRouteSearch = {};
-    const q = readStringParam(raw.q);
-    if (q) search.q = q;
-    const companyId = readStringParam(raw.company_id);
-    if (companyId) search.company_id = companyId;
-    const country = readStringParam(raw.country);
-    if (country) search.country = country;
-    const employerKind = readStringParam(raw.employer_kind);
-    if (employerKind) search.employer_kind = employerKind;
-    const industry = readStringParam(raw.industry);
-    if (industry) search.industry = industry;
-    return search;
-  },
+  validateSearch: validateCompaniesSearch,
   component: CompaniesWorkspace,
 });
 
 const collectionRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/collection',
-  validateSearch: (raw: Record<string, unknown>): CollectionRouteSearch => {
-    const search: CollectionRouteSearch = {};
-    if (
-      raw.tab === 'automations' ||
-      raw.tab === 'runs' ||
-      raw.tab === 'keywords' ||
-      raw.tab === 'pacing'
-    ) {
-      search.tab = raw.tab;
-    }
-    return search;
-  },
+  validateSearch: validateCollectionSearch,
   component: CollectionRouteView,
 });
 
 const aiLeadsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/ai-leads',
-  validateSearch: (raw: Record<string, unknown>): AiLeadsRouteSearch => {
-    const search: AiLeadsRouteSearch = {};
-    if (raw.tab === 'jobs' || raw.tab === 'employers' || raw.tab === 'leads') {
-      search.tab = raw.tab;
-    }
-    const run = readStringParam(raw.run);
-    if (run) {
-      search.run = run;
-    }
-    return search;
-  },
+  validateSearch: validateAiLeadsSearch,
   component: AiLeadsRouteView,
 });
 
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings',
-  validateSearch: (raw: Record<string, unknown>): SettingsRouteSearch => {
-    const search: SettingsRouteSearch = {};
-    const section = readStringParam(raw.section);
-    if (section) search.section = section;
-    return search;
-  },
+  validateSearch: validateSettingsSearch,
   beforeLoad: ({ search }) => {
     if (search.section === 'scraper-pacing') {
       throw redirect({
