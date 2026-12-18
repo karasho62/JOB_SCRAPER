@@ -540,8 +540,9 @@ class PrefectOrchestrator:
         if not normalized_id or not self.enabled or not self.api_url:
             return False
 
+        clamped_timeout = min(max(int(timeout_seconds), 60), 30 * 86_400)
         pause_timeout = (
-            datetime.now(UTC) + timedelta(seconds=max(int(timeout_seconds), 60))
+            datetime.now(UTC) + timedelta(seconds=clamped_timeout)
         ).isoformat()
         client = self._client()
         try:

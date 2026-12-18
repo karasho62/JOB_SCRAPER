@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable
+from http.client import HTTPException as HTTPClientException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -133,7 +134,7 @@ def _is_default_browser_profile_path(browser_profile_path: str) -> bool:
 
 def probe_live_browser_session(session: Any) -> bool:
     debug_port = getattr(session, "debug_port", None)
-    if not debug_port:
+    if not debug_port or isinstance(debug_port, bool):
         return False
 
     try:
@@ -142,10 +143,12 @@ def probe_live_browser_session(session: Any) -> bool:
             timeout=1.0,
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (OSError, URLError, ValueError, TimeoutError):
+    except (OSError, URLError, HTTPClientException, ValueError, TimeoutError):
         return False
 
-    return bool(payload.get("webSocketDebuggerUrl") or payload.get("Browser"))
+    return isinstance(payload, dict) and bool(
+        payload.get("webSocketDebuggerUrl") or payload.get("Browser")
+    )
 
 
 def _ensure_non_default_browser_profile(browser_profile_path: str) -> None:
