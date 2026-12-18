@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -141,7 +142,7 @@ def _node(
 def _assign_skill(db, job: Job, code: str) -> None:
     db.add(
         CurrentJobSkillAssignment(
-            job_id=job.id,
+            job_id=cast(Any, job.id),
             taxonomy="skill",
             skill_code=code,
             source="ai_enrichment",

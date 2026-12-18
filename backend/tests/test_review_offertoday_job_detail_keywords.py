@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -382,7 +383,7 @@ def test_markdown_report_is_deterministic_and_accounts_for_current_terms() -> No
             ),
         ),
         staging_summary={"rows": 3},
-        extracted_at=SimpleNamespace(isoformat=lambda: "2026-08-04T00:00:00+00:00"),
+        extracted_at=cast(Any, SimpleNamespace(isoformat=lambda: "2026-08-04T00:00:00+00:00")),
     )
     review = build_review_payload(corpus, None)
     first = render_markdown_review(review)
@@ -443,7 +444,7 @@ def test_cross_source_snapshot_counts_each_source_and_requires_title_support() -
         baseline_corpus=baseline,
         discovery_limit=20,
         example_limit=2,
-        extracted_at=SimpleNamespace(isoformat=lambda: "2026-08-04T00:00:00+00:00"),
+        extracted_at=cast(Any, SimpleNamespace(isoformat=lambda: "2026-08-04T00:00:00+00:00")),
     )
 
     row = snapshot["candidates"][0]

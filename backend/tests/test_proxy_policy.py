@@ -402,7 +402,7 @@ async def test_ctgoodjobs_html_fetcher_handles_source_blocked_and_access_denied_
         html_fetcher,
         "classify_public_access_evidence",
         lambda **_kwargs: PublicAccessEvidence(
-            classification="source_blocked",  # type: ignore[arg-type]
+            classification="source_blocked",
             status_code=403,
             final_url="https://jobs.ctgoodjobs.hk/jobs",
             reason="cloudflare_hard_block",
@@ -480,7 +480,7 @@ async def test_ctgoodjobs_html_fetcher_handles_source_blocked_and_access_denied_
         "classify_public_access_evidence",
         lambda *, status_code=None, final_url=None, **_kwargs: (
             PublicAccessEvidence(
-                classification="access_denied",  # type: ignore[arg-type]
+                classification="access_denied",
                 status_code=403,
                 final_url=final_url,
                 reason="http_status_403",
@@ -510,7 +510,7 @@ async def test_ctgoodjobs_browser_scraper_handles_source_blocked_and_access_deni
         browser_scraper_module,
         "classify_public_access_evidence",
         lambda **_kwargs: PublicAccessEvidence(
-            classification="source_blocked",  # type: ignore[arg-type]
+            classification="source_blocked",
             status_code=403,
             final_url="https://jobs.ctgoodjobs.hk/jobs",
             reason="cloudflare_hard_block",
@@ -528,7 +528,7 @@ async def test_ctgoodjobs_browser_scraper_handles_source_blocked_and_access_deni
         browser_scraper_module,
         "classify_public_access_evidence",
         lambda **_kwargs: PublicAccessEvidence(
-            classification="access_denied",  # type: ignore[arg-type]
+            classification="access_denied",
             status_code=403,
             final_url="https://jobs.ctgoodjobs.hk/jobs",
             reason="http_status_403",

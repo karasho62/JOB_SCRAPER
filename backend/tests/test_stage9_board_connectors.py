@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any
+from typing import Any, Mapping, cast
 
 import httpx
 import pytest
@@ -170,7 +170,7 @@ async def test_indeed_hk_connector_listing_hydration_and_canonical() -> None:
     assert connector.jobspy_site == "indeed"
 
     # Pure helper check
-    parsed_cards = parse_indeed_hk_rows(fake_scrape_jobs())
+    parsed_cards = parse_indeed_hk_rows(cast(list[Mapping[str, Any]], fake_scrape_jobs()))
     assert len(parsed_cards) == 2
     assert parsed_cards[0].source_job_id == "abc12345"
     assert parsed_cards[1].source_job_id == "xyz999"
@@ -224,7 +224,9 @@ async def test_glassdoor_hk_connector_and_block_handling() -> None:
     assert connector.source_site == "glassdoor_hk"
     assert connector.jobspy_site == "glassdoor"
 
-    cards = parse_glassdoor_hk_rows(fake_scrape_jobs(site_name=["glassdoor"], offset=25))
+    cards = parse_glassdoor_hk_rows(
+        cast(list[Mapping[str, Any]], fake_scrape_jobs(site_name=["glassdoor"], offset=25))
+    )
     assert cards[0].source_job_id == "100998877"
 
     async with _mock_client(lambda req: httpx.Response(200)) as client:
@@ -1597,7 +1599,7 @@ async def test_recruit_hk_and_wellfound_detail_404_410_terminal_classification(
         crawl_id = uuid4()
         db.add(
             CrawlJob(
-                id=crawl_id,
+                id=cast(Any, crawl_id),
                 source_site="recruit_hk",
                 request_payload={"crawl_phase": "detail"},
                 status="running",
@@ -1606,7 +1608,7 @@ async def test_recruit_hk_and_wellfound_detail_404_410_terminal_classification(
         )
         db.add(
             CrawlJobListing(
-                crawl_job_id=crawl_id,
+                crawl_job_id=cast(Any, crawl_id),
                 source_site="recruit_hk",
                 source_job_id="L0605401170",
                 source_url="https://www.recruit.com.hk/job-detail/co/role/L0605401170",
@@ -1731,7 +1733,7 @@ async def test_indeed_and_glassdoor_empty_description_blocked_rows_pagination_an
     glassdoor = GlassdoorHKConnector()
 
     # Empty description sets has_full_detail=False and refuses feed hydration; missing job_url uses base_job_url
-    empty_desc_rows = [
+    empty_desc_rows: list[Mapping[str, Any]] = [
         {"id": "in-no-desc-1", "title": "Backend Engineer", "company": "Co A", "description": math.nan},
     ]
     indeed_cards = indeed.parse_jobspy_rows(empty_desc_rows)
