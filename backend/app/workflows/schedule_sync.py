@@ -8,11 +8,11 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import httpx
 from croniter import CroniterBadCronError, CroniterBadDateError, croniter
 
 from app.models.schedule import ScrapeSchedule
 from app.workflows.prefect_runtime import (
+    _PREFECT_CLIENT_ERRORS,
     LINKEDIN_SOCIAL_CAPTURE_DEPLOYMENT_NAME,
     SCHEDULED_AUTOMATION_DEPLOYMENT_NAME,
     PrefectOrchestrator,
@@ -21,7 +21,10 @@ from app.workflows.prefect_runtime import (
 logger = logging.getLogger(__name__)
 
 
-def validate_cron_expression(cron_expression: str, timezone: str = "UTC") -> ZoneInfo:
+def validate_cron_expression(
+    cron_expression: str,
+    timezone: str | None = "UTC",
+) -> ZoneInfo:
     """Validate a 5-field standard cron expression and IANA timezone name."""
     expr = str(cron_expression or "").strip()
     fields = expr.split()
@@ -29,8 +32,11 @@ def validate_cron_expression(cron_expression: str, timezone: str = "UTC") -> Zon
         raise ValueError(
             f"Wrong number of fields in cron expression '{cron_expression}'; expected 5"
         )
+    tz_name = ("UTC" if timezone is None else str(timezone)).strip()
+    if not tz_name:
+        raise ValueError(f"Invalid timezone '{timezone}'")
     try:
-        tz = ZoneInfo(str(timezone or "UTC"))
+        tz = ZoneInfo(tz_name)
     except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
         raise ValueError(f"Invalid timezone '{timezone}'") from exc
 
@@ -86,8 +92,8 @@ def sync_schedule_deployment(
         and bool(getattr(automation, "is_active", False))
     )
     schedule_payload = {
-        "cron": automation.cron_expression,
-        "timezone": automation.timezone or "UTC",
+        "cron": str(automation.cron_expression or "").strip(),
+        "timezone": str(automation.timezone or "UTC").strip() or "UTC",
         "day_or": True,
     }
     summary: dict[str, Any] = {
@@ -120,7 +126,7 @@ def sync_schedule_deployment(
                 return summary
         lookup.raise_for_status()
         deployment = lookup.json()
-        deployment_id = deployment.get("id")
+        deployment_id = deployment.get("id") if isinstance(deployment, dict) else None
         if not deployment_id:
             summary["reason"] = "deployment_id_missing"
             return summary
@@ -180,7 +186,7 @@ def sync_schedule_deployment(
         create_resp.raise_for_status()
         summary["synced"] = True
         return summary
-    except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+    except _PREFECT_CLIENT_ERRORS as exc:
         logger.warning(
             "One-way Prefect schedule sync failed for automation=%s: %s",
             automation.id,
@@ -210,13 +216,14 @@ def remove_schedule_deployment(
         if lookup.status_code == 404:
             return True
         lookup.raise_for_status()
-        deployment_id = lookup.json().get("id")
+        payload = lookup.json()
+        deployment_id = payload.get("id") if isinstance(payload, dict) else None
         if not deployment_id:
             return False
         delete_resp = client.delete(f"{runtime.api_url}/deployments/{deployment_id}")
         delete_resp.raise_for_status()
         return True
-    except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+    except _PREFECT_CLIENT_ERRORS as exc:
         logger.warning(
             "One-way Prefect schedule removal failed for automation=%s: %s",
             automation_id,
@@ -238,7 +245,10 @@ def sync_social_capture_schedule(
         str(getattr(config, "cron_expression", "") or "").strip()
     )
     cron_expression = str(getattr(config, "cron_expression", "") or "").strip() or None
-    timezone = str(getattr(config, "timezone", "Asia/Hong_Kong") or "Asia/Hong_Kong")
+    timezone = (
+        str(getattr(config, "timezone", None) or "Asia/Hong_Kong").strip()
+        or "Asia/Hong_Kong"
+    )
     schedules_payload: list[dict[str, Any]] = []
     if cron_expression:
         schedules_payload.append(
@@ -276,7 +286,8 @@ def sync_social_capture_schedule(
             summary["reason"] = "deployment_not_found"
             return summary
         lookup.raise_for_status()
-        deployment_id = lookup.json().get("id")
+        payload = lookup.json()
+        deployment_id = payload.get("id") if isinstance(payload, dict) else None
         if not deployment_id:
             summary["reason"] = "deployment_id_missing"
             return summary
@@ -292,7 +303,7 @@ def sync_social_capture_schedule(
         patch_resp.raise_for_status()
         summary["synced"] = True
         return summary
-    except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+    except _PREFECT_CLIENT_ERRORS as exc:
         logger.warning("One-way Prefect social capture schedule sync failed: %s", exc)
         summary["reason"] = f"prefect_sync_failed:{type(exc).__name__}"
         return summary
