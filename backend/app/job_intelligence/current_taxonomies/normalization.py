@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 
@@ -8,7 +9,13 @@ _DASHES = ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212")
 
 
 def normalize_skill_text(value: object) -> str:
-    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if (
+        value is None
+        or isinstance(value, bool)
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        return ""
+    text = unicodedata.normalize("NFKC", str(value)).strip()
     for dash in _DASHES:
         text = text.replace(dash, "-")
     return re.sub(r"\s+", " ", text)

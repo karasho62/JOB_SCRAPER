@@ -5,7 +5,6 @@ from dataclasses import dataclass
 import re
 from threading import RLock
 import time
-import unicodedata
 from typing import Any, Mapping, Sequence, cast
 from uuid import UUID
 import weakref
@@ -19,6 +18,10 @@ import uuid
 from app.job_intelligence.current_taxonomies.contracts import (
     CurrentJobSkillInput,
     ReplaceCurrentJobSkillsCommand,
+)
+from app.job_intelligence.current_taxonomies.normalization import (
+    normalize_exact_skill_key,
+    normalize_skill_text,
 )
 from app.job_intelligence.current_taxonomies.store import CurrentTaxonomyStore
 from app.job_intelligence.current_taxonomies.skill_curation import (
@@ -40,7 +43,6 @@ from app.services.job_role_mode import (
 from app.utils.time import utc_now
 
 
-_DASHES = ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2212")
 _SKILL_TAXONOMY_CACHE_TTL_SECONDS = 60.0
 _SKILL_TAXONOMY_CACHE_LOCK = RLock()
 _SKILL_TAXONOMY_CACHE: weakref.WeakKeyDictionary[
@@ -163,21 +165,6 @@ def _normalize_job_scan_text(job_text: str) -> str:
 def _compile_short_key_pattern(key: str) -> re.Pattern[str]:
     left = r"(?<![a-z0-9.])" if key[0].isalnum() else r"(?<![a-z0-9])"
     return re.compile(rf"{left}{re.escape(key)}(?![a-z0-9+#])")
-
-
-def normalize_skill_text(value: object) -> str:
-    text = unicodedata.normalize("NFKC", str(value or "")).strip()
-    for dash in _DASHES:
-        text = text.replace(dash, "-")
-    return re.sub(r"\s+", " ", text)
-
-
-def normalize_exact_skill_key(value: object) -> str:
-    text = normalize_skill_text(value).casefold()
-    text = re.sub(r"[^a-z0-9+#./\-\s]+", " ", text)
-    text = re.sub(r"\s*([+#./-])\s*", r"\1", text)
-    normalized = re.sub(r"\s+", " ", text).strip()
-    return normalized or normalize_skill_text(value).casefold()
 
 
 def _display_label(labels: Mapping[str, object]) -> str:

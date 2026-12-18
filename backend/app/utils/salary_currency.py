@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import re
 
 from app.sources.registry import ALL_SOURCE_SPECS
@@ -171,6 +172,8 @@ def salary_currency_evidence(label: str) -> frozenset[str | None]:
     Bare '$' returns an empty frozenset. Unrecognized alphabetic '$' prefixes
     (such as 'C$' or 'NZD $') yield None so callers distinguish them from bare '$'.
     """
+    if not isinstance(label, str) or not label:
+        return frozenset()
     return frozenset(
         _CURRENCY_ALIASES.get(value, value)
         if value in _CURRENCY_ALIASES or value in SUPPORTED_SALARY_CURRENCIES
@@ -226,6 +229,18 @@ def _is_bare_dollar_outlier(
     return peak >= thresholds[period_key]
 
 
+def _sanitize_salary_bound(value: int | float | None) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        numeric = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if numeric >= 0 else None
+
+
 def resolve_effective_salary_and_monthly(
     *,
     salary_label: str | None = None,
@@ -241,6 +256,9 @@ def resolve_effective_salary_and_monthly(
     Raw salary_currency (Source Salary Currency) is preserved untouched.
     Never performs cross-currency FX conversion.
     """
+    clean_min = _sanitize_salary_bound(salary_min)
+    clean_max = _sanitize_salary_bound(salary_max)
+
     explicit_currency: str | None = None
     if isinstance(salary_currency, str) and salary_currency.strip():
         explicit_currency = salary_currency.strip().upper()
@@ -257,7 +275,7 @@ def resolve_effective_salary_and_monthly(
     )
     local_currency = COUNTRY_DEFAULT_CURRENCY.get(resolved_country or "")
 
-    has_numeric_bounds = salary_min is not None or salary_max is not None
+    has_numeric_bounds = clean_min is not None or clean_max is not None
     has_bare_dollar = (
         explicit_currency is None
         and isinstance(salary_label, str)
@@ -276,8 +294,8 @@ def resolve_effective_salary_and_monthly(
     ):
         if _is_bare_dollar_outlier(
             salary_label=salary_label,
-            salary_min=salary_min,
-            salary_max=salary_max,
+            salary_min=clean_min,
+            salary_max=clean_max,
             salary_period=resolved_period,
             country_code=resolved_country,
         ):
@@ -294,20 +312,20 @@ def resolve_effective_salary_and_monthly(
     normalized_max: int | None = None
     if has_numeric_bounds:
         if resolved_period == "monthly":
-            normalized_min = salary_min
-            normalized_max = salary_max
+            normalized_min = clean_min
+            normalized_max = clean_max
         elif resolved_period == "annual":
             normalized_min = (
-                round(salary_min / 12) if salary_min is not None else None
+                round(clean_min / 12) if clean_min is not None else None
             )
             normalized_max = (
-                round(salary_max / 12) if salary_max is not None else None
+                round(clean_max / 12) if clean_max is not None else None
             )
         elif resolved_period is None and effective_currency in _IMPLICIT_MONTHLY_UPPER_BOUNDS:
-            peak = max(v for v in (salary_min, salary_max) if v is not None)
+            peak = max(v for v in (clean_min, clean_max) if v is not None)
             if peak < _IMPLICIT_MONTHLY_UPPER_BOUNDS[effective_currency]:
-                normalized_min = salary_min
-                normalized_max = salary_max
+                normalized_min = clean_min
+                normalized_max = clean_max
 
     return SalaryProjection(
         salary_currency=explicit_currency,
