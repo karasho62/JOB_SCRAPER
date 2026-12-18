@@ -92,8 +92,14 @@ def parse_offertoday_listing_response(
     response_data: dict[str, Any]
 ) -> list[dict[str, Any]]:
     """Parse the listing/search API response into a list of raw job dicts."""
-    data = response_data.get("data") or {}
-    result_list = data.get("resultList") or []
+    if not isinstance(response_data, Mapping):
+        return []
+    data = response_data.get("data")
+    if not isinstance(data, Mapping):
+        return []
+    result_list = data.get("resultList")
+    if not isinstance(result_list, list):
+        return []
     return parse_offertoday_listing_rows(result_list)
 
 
@@ -192,7 +198,7 @@ def parse_offertoday_detail_response(response_data: dict[str, Any]) -> dict[str,
         "company_size": str(data.get("sizeDesc") or "").strip(),
         "company_type": str(data.get("typeDesc") or "").strip(),
         "location": str(data.get("locationDesc") or "").strip(),
-        "salary_range": str(data.get("salaryDesc") or "").strip().removeprefix("HK "),
+        "salary_range": str(data.get("salaryDesc") or "").strip(),
         "employment_type": str(data.get("jobTypeDesc") or "").strip(),
         "experience": str(data.get("workExperienceDesc") or "").strip(),
         "education": str(data.get("educationDesc") or "").strip(),
