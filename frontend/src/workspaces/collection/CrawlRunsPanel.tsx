@@ -33,7 +33,11 @@ import {
   TechnicalDetails,
 } from '@/components/ui';
 import { useMediaQuery } from '@/lib/useMediaQuery';
-import { groupSources, useSourceCatalog } from '@/lib/sourceCatalog';
+import {
+  groupSources,
+  useRuntimeCapabilitiesQuery,
+  useSourceCatalog,
+} from '@/lib/sourceCatalog';
 import {
   MANUAL_ACTION_HELPER_COMMANDS,
   extractErrorInfo,
@@ -157,6 +161,13 @@ export function CrawlRunsPanel({
   onClearFocusedRun,
 }: CrawlRunsPanelProps) {
   const sourceCatalog = useSourceCatalog();
+  const capabilitiesQuery = useRuntimeCapabilitiesQuery();
+  const orchestrationUiUrl =
+    (capabilitiesQuery.data?.orchestration as { ui_url?: string | null } | undefined)
+      ?.ui_url ??
+    (capabilitiesQuery.data?.scheduler as { ui_url?: string | null } | undefined)
+      ?.ui_url ??
+    null;
   const groupedSources = React.useMemo(
     () => groupSources(sourceCatalog.sources, sourceCatalog),
     [sourceCatalog],
@@ -253,6 +264,7 @@ export function CrawlRunsPanel({
     selectedTaskFromList,
     detail,
     null,
+    orchestrationUiUrl,
   );
 
   // Older task projections omit this field. A present null means no receipt yet.
@@ -277,6 +289,7 @@ export function CrawlRunsPanel({
     selectedTaskFromList,
     detail,
     needsJobMetaFallback ? jobMetaQuery.data : null,
+    orchestrationUiUrl,
   );
 
   const effectiveStatus = (

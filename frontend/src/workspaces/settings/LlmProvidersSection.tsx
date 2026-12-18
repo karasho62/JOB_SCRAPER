@@ -221,6 +221,9 @@ function ScopeConfigCard({
 
   const [edited, setEdited] = React.useState<ScopeDraftState | null>(null);
   const revision = React.useRef(0);
+  const saveLockRef = React.useRef(false);
+  const testSeqRef = React.useRef(0);
+  const testLockRef = React.useRef(false);
   // Pin the provider and its endpoint together while a key is being edited.
   const draft = edited ?? buildScopeDraft(settings, scope);
   const [showKey, setShowKey] = React.useState(false);
@@ -233,6 +236,8 @@ function ScopeConfigCard({
 
   const setDraft = (next: ScopeDraftState) => {
     revision.current += 1;
+    testSeqRef.current += 1;
+    testLockRef.current = false;
     setEdited(next);
     setSaveFeedback(null);
     setTestFeedback(null);
@@ -270,9 +275,31 @@ function ScopeConfigCard({
 
   const handleSave = (event: React.FormEvent) => {
     event.preventDefault();
+    if (
+      saveLockRef.current ||
+      updateMutation.isPending ||
+      testMutation.isPending
+    ) {
+      return;
+    }
     setSaveFeedback(null);
+    const trimmedConcurrency = draft.concurrency.trim();
+    const parsedConcurrency = Number(trimmedConcurrency);
+    if (
+      !trimmedConcurrency ||
+      !Number.isSafeInteger(parsedConcurrency) ||
+      parsedConcurrency < 1 ||
+      parsedConcurrency > 32
+    ) {
+      setSaveFeedback({
+        tone: 'danger',
+        message: 'Concurrency must be a whole number between 1 and 32.',
+      });
+      return;
+    }
     const submittedRevision = revision.current;
     const payload = buildUpdatePayloadForScope(scope, draft);
+    saveLockRef.current = true;
     updateMutation.mutate(payload, {
       onSuccess: (updated) => {
         const unchanged = submittedRevision === revision.current;
@@ -293,7 +320,10 @@ function ScopeConfigCard({
             : 'Earlier settings saved. Newer edits are still unsaved.',
         });
       },
-      onSettled: () => updateMutation.reset(),
+      onSettled: () => {
+        saveLockRef.current = false;
+        updateMutation.reset();
+      },
       onError: (err) => {
         if (submittedRevision !== revision.current) return;
         setSaveFeedback({
@@ -305,11 +335,26 @@ function ScopeConfigCard({
   };
 
   const handleTestConnection = () => {
+    if (
+      testLockRef.current ||
+      testMutation.isPending ||
+      updateMutation.isPending
+    ) {
+      return;
+    }
     setTestFeedback(null);
+    const seq = ++testSeqRef.current;
+    testLockRef.current = true;
     const payload = buildTestPayloadForScope(scope, draft);
     testMutation.mutate(payload, {
-      onSettled: () => testMutation.reset(),
+      onSettled: () => {
+        if (testSeqRef.current === seq) {
+          testLockRef.current = false;
+        }
+        testMutation.reset();
+      },
       onSuccess: (result: AiSettingsTestResponse) => {
+        if (testSeqRef.current !== seq) return;
         const latency =
           result.latency_ms != null ? `${result.latency_ms} ms` : 'OK';
         const webSearchSummary =
@@ -326,6 +371,7 @@ function ScopeConfigCard({
         });
       },
       onError: (err) => {
+        if (testSeqRef.current !== seq) return;
         setTestFeedback({
           tone: 'danger',
           message: extractSettingsError(err),
@@ -336,6 +382,7 @@ function ScopeConfigCard({
 
   return (
     <form
+      noValidate
       onSubmit={handleSave}
       aria-label={`${title} Configuration`}
       className="flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-1 p-5"
@@ -559,7 +606,7 @@ function ScopeConfigCard({
         <Button
           type="submit"
           variant="primary"
-          disabled={updateMutation.isPending}
+          disabled={updateMutation.isPending || testMutation.isPending}
         >
           {updateMutation.isPending ? (
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -572,7 +619,7 @@ function ScopeConfigCard({
         <Button
           type="button"
           variant="secondary"
-          disabled={testMutation.isPending}
+          disabled={testMutation.isPending || updateMutation.isPending}
           onClick={handleTestConnection}
         >
           {testMutation.isPending ? (

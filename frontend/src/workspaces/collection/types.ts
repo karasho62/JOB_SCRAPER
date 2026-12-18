@@ -454,12 +454,25 @@ export function hasActiveOrCancellingRuns(
 export function resolvePrefectUrl(
   prefectUiUrl: string | null | undefined,
   prefectFlowRunId: string | null | undefined,
+  configuredBaseUiUrl?: string | null,
 ): string | null {
   const trimmedUrl = getSafeHttpUrl(prefectUiUrl);
   if (trimmedUrl) return trimmedUrl;
   const trimmedId = prefectFlowRunId?.trim();
-  if (trimmedId) {
-    return `http://127.0.0.1:4200/runs/flow-run/${encodeURIComponent(trimmedId)}`;
+  if (!trimmedId) return null;
+
+  const configuredBase =
+    getSafeHttpUrl(configuredBaseUiUrl) ??
+    getSafeHttpUrl(import.meta.env?.VITE_PREFECT_UI_URL);
+  if (configuredBase) {
+    return `${configuredBase.replace(/\/+$/, '')}/runs/flow-run/${encodeURIComponent(trimmedId)}`;
+  }
+
+  if (typeof window !== 'undefined' && window.location?.hostname) {
+    const { protocol, hostname } = window.location;
+    const safeProtocol = protocol === 'https:' ? 'https:' : 'http:';
+    const host = hostname === 'localhost' ? '127.0.0.1' : hostname;
+    return `${safeProtocol}//${host}:4200/runs/flow-run/${encodeURIComponent(trimmedId)}`;
   }
   return null;
 }
@@ -474,6 +487,7 @@ export function extractPrefectLinkInfo(
   task: CrawlTaskListItem | null | undefined,
   detail: CrawlTaskDetailProjection | null | undefined,
   jobRecord: CrawlJobRecord | null | undefined,
+  configuredBaseUiUrl?: string | null,
 ): {
   prefectFlowRunId: string | null;
   prefectUiUrl: string | null;
@@ -497,7 +511,11 @@ export function extractPrefectLinkInfo(
   return {
     prefectFlowRunId,
     prefectUiUrl,
-    resolvedUrl: resolvePrefectUrl(prefectUiUrl, prefectFlowRunId),
+    resolvedUrl: resolvePrefectUrl(
+      prefectUiUrl,
+      prefectFlowRunId,
+      configuredBaseUiUrl,
+    ),
   };
 }
 
