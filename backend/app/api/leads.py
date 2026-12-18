@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -286,7 +286,7 @@ def _serialize_capture_config(
     runs_today: int,
     sync_summary: dict[str, Any] | None = None,
 ) -> SocialCaptureConfigSchema:
-    remaining = max(0, int(config.max_runs_per_day) - int(runs_today))
+    remaining = max(0, int(config.max_runs_per_day or 0) - int(runs_today))
     return SocialCaptureConfigSchema(
         provider=config.provider,
         queries=list(config.queries or []),
@@ -294,15 +294,15 @@ def _serialize_capture_config(
         sort_by=config.sort_by,
         include_home_feed=bool(config.include_home_feed),
         home_feed_prefilter_mode=config.home_feed_prefilter_mode,
-        max_queries_per_run=int(config.max_queries_per_run),
-        max_posts_per_query=int(config.max_posts_per_query),
-        max_home_feed_posts=int(config.max_home_feed_posts),
-        max_new_posts_per_run=int(config.max_new_posts_per_run),
-        max_runs_per_day=int(config.max_runs_per_day),
-        scroll_delay_min_s=float(config.scroll_delay_min_s),
-        scroll_delay_max_s=float(config.scroll_delay_max_s),
-        query_delay_min_s=float(config.query_delay_min_s),
-        query_delay_max_s=float(config.query_delay_max_s),
+        max_queries_per_run=int(config.max_queries_per_run or 0),
+        max_posts_per_query=int(config.max_posts_per_query or 0),
+        max_home_feed_posts=int(config.max_home_feed_posts or 0),
+        max_new_posts_per_run=int(config.max_new_posts_per_run or 0),
+        max_runs_per_day=int(config.max_runs_per_day or 0),
+        scroll_delay_min_s=float(config.scroll_delay_min_s or 0.0),
+        scroll_delay_max_s=float(config.scroll_delay_max_s or 0.0),
+        query_delay_min_s=float(config.query_delay_min_s or 0.0),
+        query_delay_max_s=float(config.query_delay_max_s or 0.0),
         schedule_enabled=bool(config.schedule_enabled),
         cron_expression=config.cron_expression,
         timezone=config.timezone,
@@ -449,7 +449,7 @@ def get_social_capture_config(db: Session = DB_SESSION) -> SocialCaptureConfigSc
     """Fetch persisted watchlist, pacing guardrails, and optional schedule settings."""
     service = SocialCaptureService(db)
     config = service.get_or_create_config()
-    runs_today = service.count_runs_today(timezone_name=config.timezone)
+    runs_today = service.count_runs_today(timezone_name=config.timezone or "Asia/Hong_Kong")
     return _serialize_capture_config(config, runs_today=runs_today)
 
 
@@ -466,7 +466,7 @@ def update_social_capture_config(
     except SocialCaptureError as exc:
         db.rollback()
         raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
-    runs_today = service.count_runs_today(timezone_name=config.timezone)
+    runs_today = service.count_runs_today(timezone_name=config.timezone or "Asia/Hong_Kong")
     return _serialize_capture_config(
         config,
         runs_today=runs_today,
@@ -483,7 +483,7 @@ def list_social_capture_runs(
     service = SocialCaptureService(db)
     config = service.get_or_create_config()
     runs = service.list_recent_runs(limit=limit)
-    runs_today = service.count_runs_today(timezone_name=config.timezone)
+    runs_today = service.count_runs_today(timezone_name=config.timezone or "Asia/Hong_Kong")
     post_status_counts = {
         str(status): int(count)
         for status, count in (
@@ -496,8 +496,8 @@ def list_social_capture_runs(
     return SocialCaptureRunListResponseSchema(
         items=[_serialize_capture_run(run) for run in runs],
         runs_today=runs_today,
-        max_runs_per_day=int(config.max_runs_per_day),
-        remaining_runs_today=max(0, int(config.max_runs_per_day) - runs_today),
+        max_runs_per_day=int(config.max_runs_per_day or 0),
+        remaining_runs_today=max(0, int(config.max_runs_per_day or 0) - runs_today),
         pending_posts_count=post_status_counts.get("pending", 0),
         failed_posts_count=post_status_counts.get("failed", 0),
     )
@@ -1097,7 +1097,9 @@ def promote_lead(
         ) from exc
 
     job_detail = compose_current_job_detail(db, result.job)
-    serialized_lead = _load_serialized_lead(db, result.lead.id)
+    if result.lead.id is None:
+        raise HTTPException(status_code=500, detail="Promoted lead ID is missing")
+    serialized_lead = _load_serialized_lead(db, cast(UUID, result.lead.id))
     return LeadPromoteResponseSchema(
         lead=serialized_lead,
         job=job_detail,
@@ -1125,7 +1127,9 @@ def dismiss_lead(
             detail=exc.to_detail(),
         ) from exc
 
-    return LeadDismissResponseSchema(lead=_load_serialized_lead(db, lead.id))
+    if lead.id is None:
+        raise HTTPException(status_code=500, detail="Dismissed lead ID is missing")
+    return LeadDismissResponseSchema(lead=_load_serialized_lead(db, cast(UUID, lead.id)))
 
 
 __all__ = ["router"]

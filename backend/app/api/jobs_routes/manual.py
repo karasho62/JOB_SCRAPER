@@ -95,6 +95,10 @@ def _execute_manual_job_mutation(
         )
         # Accessing an expired Job here would start a new transaction before HTTP.
         saved_id = result.job.id
+        if saved_id is None:
+            raise HTTPException(
+                status_code=500, detail="Created Manual Job ID was missing"
+            )
         db.commit()
         sync_job_id_best_effort(db, saved_id)
     except ManualJobIntakeError as exc:
@@ -103,7 +107,7 @@ def _execute_manual_job_mutation(
     except IntegrityError as exc:
         db.rollback()
         try:
-            result = service.replay(
+            replayed = service.replay(
                 job_data,
                 idempotency_key=idempotency_key,
                 command_kind=command_kind,
@@ -114,7 +118,7 @@ def _execute_manual_job_mutation(
                 status_code=replay_exc.status_code,
                 detail=replay_exc.detail,
             ) from replay_exc
-        if result is None:
+        if replayed is None or replayed.job.id is None:
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -122,7 +126,7 @@ def _execute_manual_job_mutation(
                     "message": "Manual Job could not be persisted due to a conflict",
                 },
             ) from exc
-        saved_id = result.job.id
+        saved_id = replayed.job.id
 
     job = (
         db.query(Job).filter(Job.id == saved_id, Job.is_deleted.is_(False)).first()

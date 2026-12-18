@@ -5,10 +5,11 @@ from sqlalchemy import and_, case, exists, func, or_
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from uuid import UUID
-from typing import Literal
+from typing import Any, Literal, cast
 import uuid
 from app.api.query_limits import query_page_offset
 from app.data.company_industries import (
+    CompanyIndustrySeed,
     get_industry_code_with_descendants,
     get_industry_seed,
     get_industry_tree,
@@ -59,7 +60,9 @@ def _build_company_canonical_payloads(
     if not companies:
         return {}
 
-    company_ids = [company.id for company in companies]
+    company_ids = [company.id for company in companies if company.id is not None]
+    if not company_ids:
+        return {}
     tables = runtime_table_names(db)
     has_ce = CanonicalEmployer.__tablename__ in tables
     has_ci = CompanyIndustry.__tablename__ in tables
@@ -80,21 +83,23 @@ def _build_company_canonical_payloads(
     )
     # One aggregate for the page and all live siblings. Never join descriptions
     # to jobs here, as they would be transferred once per country.
-    members = db.query(*columns).filter(
+    members_query: Any = db.query(*columns).filter(
         Company.is_deleted.is_(False),
         or_(Company.id.in_(company_ids), Company.canonical_employer_id.in_(canonical_ids)),
     )
     if has_jobs:
-        members = (
-            members.outerjoin(Job, and_(Job.company_id == Company.id, Job.is_deleted.is_(False)))
+        members_query = (
+            members_query.outerjoin(
+                Job, and_(Job.company_id == Company.id, Job.is_deleted.is_(False))
+            )
             .add_columns(Job.country_code, func.count(Job.id).label("job_count"))
             .group_by(*columns, Job.country_code)
         )
 
-    sibling_rows_by_group: dict[UUID, dict[UUID, tuple]] = defaultdict(dict)
+    sibling_rows_by_group: dict[UUID, dict[UUID, tuple[Any, ...]]] = defaultdict(dict)
     countries_by_company: dict[UUID, set[str]] = defaultdict(set)
     job_counts_by_company: dict[UUID, int] = defaultdict(int)
-    for member in members:
+    for member in members_query:
         group_id = member.canonical_employer_id or member.id
         sibling_rows_by_group[group_id][member.id] = tuple(member[:6])
         if has_jobs:
@@ -104,14 +109,21 @@ def _build_company_canonical_payloads(
 
     enriched: dict[UUID, dict[str, object]] = {}
     for company in companies:
+        if company.id is None:
+            continue
+        company_id = cast(UUID, company.id)
         source_site = company.source_site
-        ce_id = company.canonical_employer_id
-        employer = company.canonical_employer if has_ce and ce_id else None
-        sibling_rows = sibling_rows_by_group[ce_id or company.id].values()
+        ce_id = cast(UUID | None, company.canonical_employer_id)
+        employer = (
+            cast(CanonicalEmployer | None, company.canonical_employer)
+            if has_ce and ce_id
+            else None
+        )
+        sibling_rows = sibling_rows_by_group[ce_id or company_id].values()
         countries: set[str] = set()
         grouped_sources = sorted({str(row[3]) for row in sibling_rows if row[3]})
         total_jobs = 0
-        linked_companies: list[dict[str, object]] = []
+        linked_companies: list[dict[str, Any]] = []
         for (
             sib_id,
             sib_company_id,
@@ -155,15 +167,19 @@ def _build_company_canonical_payloads(
         )
 
         industry_code = employer.primary_industry_code if employer is not None else None
-        industry = employer.primary_industry if has_ci and employer is not None else None
+        industry: CompanyIndustry | CompanyIndustrySeed | None = (
+            cast(CompanyIndustry | None, employer.primary_industry)
+            if has_ci and employer is not None
+            else None
+        )
         if industry is None and industry_code:
             industry = get_industry_seed(industry_code)
-        description_owner = (
+        description_owner: CanonicalEmployer | Company = (
             employer
             if employer is not None and has_company_description(employer.ai_description)
             else company
         )
-        enriched[company.id] = {
+        enriched[company_id] = {
             "ai_description": description_owner.ai_description,
             "ai_description_updated_at": description_owner.ai_description_updated_at,
             "source_site": source_site,
@@ -201,14 +217,15 @@ def _company_product_response(
     canonical_payload: dict[str, object] | None = None,
 ) -> CompanyProductSchema:
     payload = CompanySchema.model_validate(company).model_dump(mode="python")
+    company_id = cast(UUID, company.id)
     payload.update(
         product_payload if product_payload is not None
-        else JobIntelligenceProductReadModel(db).get_company_detail(company.id)
+        else JobIntelligenceProductReadModel(db).get_company_detail(company_id)
     )
     payload.update(
         canonical_payload
         if canonical_payload is not None
-        else _build_company_canonical_payloads(db, [company]).get(company.id, {})
+        else _build_company_canonical_payloads(db, [company]).get(company_id, {})
     )
     return CompanyProductSchema.model_validate(payload)
 
@@ -481,7 +498,7 @@ def create_company_enrichment_run(
     if run is None:
         return {"status": "empty", "run": None}
 
-    run_id = run.id
+    run_id = str(run.id)
     db.commit()
     service.dispatch_run_to_prefect(run_id)
     db.refresh(run)
@@ -521,7 +538,7 @@ def retry_failed_company_enrichment_run(
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
     db.commit()
-    service.dispatch_run_to_prefect(run.id)
+    service.dispatch_run_to_prefect(str(run.id))
     db.refresh(run)
     return _serialize_run(run, db)
 
@@ -613,10 +630,10 @@ def list_companies(
     if effective_status not in {"all", "pending", "ready"}:
         raise HTTPException(status_code=422, detail="Unsupported company status filter")
     has_employers = CanonicalEmployer.__tablename__ in runtime_table_names(db)
-    matches = []
+    matches: list[Any] = []
     if q:
         pattern = f"%{escape_like_literal(q)}%"
-        name_match = Company.name.ilike(pattern, escape="\\")
+        name_match: Any = Company.name.ilike(pattern, escape="\\")
         if projection != "lookup" and has_employers:
             name_match = or_(name_match, CanonicalEmployer.canonical_name.ilike(pattern, escape="\\"))
         matches.append(name_match)
@@ -654,37 +671,55 @@ def list_companies(
         else:
             matches.append(has_matching_job)
 
+    ordering: tuple[Any, ...] = (Company.created_at.desc(), Company.id.desc())
     if projection == "lookup":
         # A manual Job must retain the selected Source Company identity.
-        query = db.query(Company.id, Company.name, Company.location)
+        lookup_query = db.query(Company.id, Company.name, Company.location)
         if has_employers:
-            query = query.outerjoin(CanonicalEmployer, Company.canonical_employer_id == CanonicalEmployer.id)
-        query = query.filter(Company.is_deleted.is_(False), *matches)
+            lookup_query = lookup_query.outerjoin(
+                CanonicalEmployer, Company.canonical_employer_id == CanonicalEmployer.id
+            )
+        lookup_query = lookup_query.filter(Company.is_deleted.is_(False), *matches)
         pending = ~description_present(db)
-    else:
-        groups = ranked_employers(db, matches=tuple(matches))
-        query = (
-            db.query(Company, func.count().over().label("total"))
-            .join(groups, Company.id == groups.c.company_id)
-            .options(*company_profile_options(db))
+        if effective_status == "all":
+            ordering = (case((pending, 0), else_=1), *ordering)
+        else:
+            lookup_query = lookup_query.filter(pending if effective_status == "pending" else ~pending)
+        lookup_rows = lookup_query.order_by(*ordering).offset(current_offset).limit(page_size).all()
+        if len(lookup_rows) < page_size and (page == 1 or lookup_rows):
+            total = current_offset + len(lookup_rows)
+        else:
+            total = lookup_query.count()
+        total_pages = (total + page_size - 1) // page_size if total else 0
+        return CompanyLookupListResponse(
+            items=[
+                CompanyLookupItem(
+                    id=cast(UUID, row.id),
+                    name=str(row.name or ""),
+                    location=row.location,
+                )
+                for row in lookup_rows
+            ],
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
         )
-        pending = groups.c.missing == 1
 
-    ordering = (Company.created_at.desc(), Company.id.desc())
+    groups = ranked_employers(db, matches=tuple(matches))
+    full_query = (
+        db.query(Company, func.count().over().label("total"))
+        .join(groups, Company.id == groups.c.company_id)
+        .options(*company_profile_options(db))
+    )
+    pending = groups.c.missing == 1
     if effective_status == "all":
         ordering = (case((pending, 0), else_=1), *ordering)
     else:
-        query = query.filter(pending if effective_status == "pending" else ~pending)
-    rows = query.order_by(*ordering).offset(current_offset).limit(page_size).all()
-    if projection == "lookup":
-        companies = rows
-        if len(rows) < page_size and (page == 1 or rows):
-            total = current_offset + len(rows)
-        else:
-            total = query.count()
-    else:
-        companies = [row[0] for row in rows]
-        total = rows[0].total if rows else (query.count() if current_offset else 0)
+        full_query = full_query.filter(pending if effective_status == "pending" else ~pending)
+    full_rows = full_query.order_by(*ordering).offset(current_offset).limit(page_size).all()
+    companies = [row[0] for row in full_rows]
+    total = int(full_rows[0].total) if full_rows else (full_query.count() if current_offset else 0)
     total_pages = (total + page_size - 1) // page_size if total else 0
 
     page_metadata = {
@@ -693,17 +728,8 @@ def list_companies(
         "page_size": page_size,
         "total_pages": total_pages,
     }
-    if projection == "lookup":
-        return CompanyLookupListResponse(
-            items=[
-                CompanyLookupItem(id=row.id, name=row.name, location=row.location)
-                for row in companies
-            ],
-            **page_metadata,
-        )
-
     product_payloads = JobIntelligenceProductReadModel(db).get_company_details(
-        [company.id for company in companies]
+        [cast(UUID, company.id) for company in companies]
     )
     canonical_payloads = _build_company_canonical_payloads(db, companies)
     return CompanyListResponse(
@@ -711,8 +737,8 @@ def list_companies(
             _company_product_response(
                 db,
                 company,
-                product_payload=product_payloads[company.id],
-                canonical_payload=canonical_payloads.get(company.id, {}),
+                product_payload=product_payloads[cast(UUID, company.id)],
+                canonical_payload=canonical_payloads.get(cast(UUID, company.id), {}),
             )
             for company in companies
         ],

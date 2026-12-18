@@ -146,10 +146,13 @@ def get_skill_stats(
         .group_by(CurrentJobSkillAssignment.skill_code)
         .subquery("skill_counts")
     )
-    ranked = select(metadata, counts.c.count).join(counts, counts.c.code == metadata.c.code)
+    ranked_subquery = (
+        select(metadata, counts.c.count)
+        .join(counts, counts.c.code == metadata.c.code)
+    )
     if category:
-        ranked = ranked.where(metadata.c.category == category)
-    ranked = ranked.order_by(
+        ranked_subquery = ranked_subquery.where(metadata.c.category == category)
+    ranked = ranked_subquery.order_by(
         counts.c.count.desc(), metadata.c.code.asc(),
     ).limit(limit).subquery("ranked_skills")
     has_governed_skill = exists(
@@ -174,7 +177,7 @@ def get_skill_stats(
     # One statement gives all metrics the same PostgreSQL snapshot. The outer
     # join retains the totals even when the requested ranking has no rows.
     results = db.execute(
-        select(totals, ranked)
+        select(*totals.c, *ranked.c)
         .select_from(totals.outerjoin(ranked, true()))
         .order_by(ranked.c.count.desc(), ranked.c.code.asc())
     ).all()
@@ -189,8 +192,10 @@ def get_skill_stats(
                 "code": row.code,
                 "name": row.name,
                 "category": row.category,
-                "count": int(row.count or 0),
-                "prevalence": _percentage(int(row.count or 0), processed_total),
+                "count": int(row._mapping["count"] or 0),
+                "prevalence": _percentage(
+                    int(row._mapping["count"] or 0), processed_total
+                ),
                 "dashboard_bucket": get_skill_dashboard_bucket(
                     row.name,
                     row.category,

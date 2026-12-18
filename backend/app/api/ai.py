@@ -4,7 +4,7 @@ AI Enrichment API Endpoints
 
 import asyncio
 import logging
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, TypedDict
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -487,13 +487,15 @@ def _serialize_run(
         if str(run.status or "").lower() in ACTIVE_AI_RUN_STATUSES
         else 0
     )
+    run_key = str(run.id or "")
     failed_items = int(run.failed_items or 0)
     resolved_failed_title = None
     if failed_items > 0:
         if last_failed_job_titles is not None:
-            resolved_failed_title = last_failed_job_titles.get(run.id)
-        elif db is not None:
-            resolved_failed_title = _derive_last_failed_job_title(db, run.id)
+            resolved_failed_title = last_failed_job_titles.get(run_key)
+        elif db is not None and run_key:
+            resolved_failed_title = _derive_last_failed_job_title(db, run_key)
+    stop_requested_at = getattr(run, "stop_requested_at", None)
     payload = {
         "id": run.id,
         "source_type": run.source_type,
@@ -512,9 +514,7 @@ def _serialize_run(
         "completed_at": run.completed_at.isoformat() if run.completed_at else None,
         "created_at": run.created_at.isoformat() if run.created_at else None,
         "stop_requested_at": (
-            run.stop_requested_at.isoformat()
-            if getattr(run, "stop_requested_at", None)
-            else None
+            stop_requested_at.isoformat() if stop_requested_at is not None else None
         ),
         "current_job_title": getattr(run, "current_job_title", None),
         "latest_started_job_title": getattr(run, "current_job_title", None),
@@ -557,13 +557,16 @@ def _serialize_runs(
     pending_gate_map: dict[str, dict[str, object] | None] = {}
     if db is not None:
         failed_run_ids = [
-            run.id for run in runs if int(getattr(run, "failed_items", 0) or 0) > 0
+            str(run.id)
+            for run in runs
+            if run.id is not None and int(getattr(run, "failed_items", 0) or 0) > 0
         ]
         failed_title_map = _derive_last_failed_job_titles(db, failed_run_ids)
         excluded_run_ids = [
-            run.id
+            str(run.id)
             for run in runs
-            if not (
+            if run.id is not None
+            and not (
                 type(getattr(run, "excluded_items", None)) is int
                 and run.excluded_items == 0
             )
@@ -576,9 +579,10 @@ def _serialize_runs(
             )
         service = EnrichmentRunService(db)
         pending_gate_map = {
-            run.id: service.describe_pending_gate(run)
+            str(run.id): service.describe_pending_gate(run)
             for run in runs
-            if str(getattr(run, "status", "") or "").lower() in {"waiting", "pending"}
+            if run.id is not None
+            and str(getattr(run, "status", "") or "").lower() in {"waiting", "pending"}
         }
     return [
         _serialize_run(
@@ -586,8 +590,8 @@ def _serialize_runs(
             db,
             include_job_ids=include_job_ids,
             last_failed_job_titles=failed_title_map,
-            pending_gate=pending_gate_map.get(run.id),
-            excluded_details=excluded_details_map.get(run.id),
+            pending_gate=pending_gate_map.get(str(run.id or "")),
+            excluded_details=excluded_details_map.get(str(run.id or "")),
         )
         for run in runs
     ]
@@ -742,7 +746,7 @@ def start_enrichment(
     if run is None:
         return {"task_id": None, "run_id": None, "status": "no_jobs"}
 
-    requested = _publish_run_request(db, service=service, run_id=run.id)
+    requested = _publish_run_request(db, service=service, run_id=str(run.id))
     db.refresh(run)
     return {
         "task_id": run.id,
@@ -801,7 +805,7 @@ def start_single_job_enrichment(
             "status": "no_jobs",
         }
 
-    requested = _publish_run_request(db, service=service, run_id=run.id)
+    requested = _publish_run_request(db, service=service, run_id=str(run.id))
     db.refresh(run)
     return {
         "task_id": run.id,
@@ -872,11 +876,41 @@ def get_ai_overview(
     }
 
 
+class _FilterOptionNode(TypedDict):
+    id: str
+    name: str
+    source_position: int
+
+
+class _FilterOptionPath(TypedDict):
+    nodes: list[_FilterOptionNode]
+
+
+class _FilterOptionSubclassification(TypedDict):
+    id: str
+    source_site: str
+    name: str
+    breadcrumb: str
+
+
+class _FilterOptionClassification(TypedDict):
+    id: str
+    source_site: str
+    name: str
+    subclassifications: set[str]
+    subclassification_options: dict[str, _FilterOptionSubclassification]
+
+
+class _FilterOptionSourceState(TypedDict):
+    classification_paths: dict[tuple[str, ...], _FilterOptionPath]
+    classifications: dict[str, _FilterOptionClassification]
+
+
 @router.get("/pending/filter-options", response_model=AIPendingFilterOptionsResponse)
 def get_pending_filter_options(db: Session = Depends(get_db)):
     """Return the current pending candidate hierarchy for local cascading filters."""
     rows = EnrichmentRunService(db).get_pending_filter_options()
-    hierarchy: dict[str, dict[str, object]] = {}
+    hierarchy: dict[str, _FilterOptionSourceState] = {}
     for row in rows:
         source = str(row.get("source_site") or "").strip().lower()
         if not source:
@@ -889,7 +923,7 @@ def get_pending_filter_options(db: Session = Depends(get_db)):
         if not isinstance(nodes, list) or not nodes:
             continue
 
-        normalized_nodes = [
+        normalized_nodes: list[_FilterOptionNode] = [
             {
                 "id": str(node.get("source_classification_id") or "").strip(),
                 "name": str(node.get("label") or "").strip(),
@@ -900,11 +934,11 @@ def get_pending_filter_options(db: Session = Depends(get_db)):
             and str(node.get("source_classification_id") or "").strip()
             and str(node.get("label") or "").strip()
         ]
-        normalized_nodes.sort(key=lambda node: int(node["source_position"]))
-        if not normalized_nodes or int(normalized_nodes[0]["source_position"]) != 0:
+        normalized_nodes.sort(key=lambda node: node["source_position"])
+        if not normalized_nodes or normalized_nodes[0]["source_position"] != 0:
             continue
 
-        path_key = tuple(str(node["id"]) for node in normalized_nodes)
+        path_key = tuple(node["id"] for node in normalized_nodes)
         source_state["classification_paths"].setdefault(
             path_key,
             {"nodes": normalized_nodes},
@@ -913,26 +947,26 @@ def get_pending_filter_options(db: Session = Depends(get_db)):
         root = normalized_nodes[0]
         classifications = source_state["classifications"]
         classification = classifications.setdefault(
-            str(root["id"]),
+            root["id"],
             {
-                "id": str(root["id"]),
+                "id": root["id"],
                 "source_site": source,
-                "name": str(root["name"]),
+                "name": root["name"],
                 "subclassifications": set(),
                 "subclassification_options": {},
             },
         )
         for index, child in enumerate(normalized_nodes[1:], start=1):
             breadcrumb = " / ".join(
-                str(node["name"]) for node in normalized_nodes[: index + 1]
+                node["name"] for node in normalized_nodes[: index + 1]
             )
-            classification["subclassifications"].add(str(child["name"]))
+            classification["subclassifications"].add(child["name"])
             classification["subclassification_options"].setdefault(
-                str(child["id"]),
+                child["id"],
                 {
-                    "id": str(child["id"]),
+                    "id": child["id"],
                     "source_site": source,
-                    "name": str(child["name"]),
+                    "name": child["name"],
                     "breadcrumb": breadcrumb,
                 },
             )
@@ -943,7 +977,7 @@ def get_pending_filter_options(db: Session = Depends(get_db)):
                 "source_site": source,
                 "classification_paths": sorted(
                     source_state["classification_paths"].values(),
-                    key=lambda path: tuple(str(node["id"]) for node in path["nodes"]),
+                    key=lambda path: tuple(node["id"] for node in path["nodes"]),
                 ),
                 "classifications": [
                     {
@@ -956,16 +990,16 @@ def get_pending_filter_options(db: Session = Depends(get_db)):
                         "subclassification_options": sorted(
                             classification["subclassification_options"].values(),
                             key=lambda option: (
-                                str(option["name"]).casefold(),
-                                str(option["id"]),
+                                option["name"].casefold(),
+                                option["id"],
                             ),
                         ),
                     }
                     for classification in sorted(
                         source_state["classifications"].values(),
                         key=lambda item: (
-                            str(item["name"]).casefold(),
-                            str(item["id"]),
+                            item["name"].casefold(),
+                            item["id"],
                         ),
                     )
                 ],
@@ -1028,7 +1062,7 @@ def create_enrichment_run(
     if run is None:
         return {"status": "empty", "run": None}
 
-    requested = _publish_run_request(db, service=service, run_id=run.id)
+    requested = _publish_run_request(db, service=service, run_id=str(run.id))
     db.refresh(run)
     payload = _serialize_single_run(run, db)
     payload["execution_dispatched"] = requested
@@ -1142,7 +1176,7 @@ def retry_failed_enrichment_run(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
-    _publish_run_request(db, service=service, run_id=run.id)
+    _publish_run_request(db, service=service, run_id=str(run.id))
     db.refresh(run)
     return _serialize_single_run(run, db)
 

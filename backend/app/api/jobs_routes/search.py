@@ -130,7 +130,9 @@ def _source_attribute_load_options(*, include_labels: bool = False):
     return tuple(options)
 
 
-def _validate_scope_expressions(request: JobSearchRequestSchema) -> None:
+def _validate_scope_expressions(
+    request: JobSearchRequestSchema | JobSearchFacetsRequestSchema,
+) -> None:
     for layer in request.scope.layers:
         try:
             parse_search_expression(layer.text_expression)
@@ -326,7 +328,7 @@ def _location_matches_region(
     else:
         special_values = _all_special_region_values()
         district_map = _all_district_to_region()
-        scoped_country = country_code
+        scoped_country = country_code or ""
 
     exact_values = [
         raw_value
@@ -445,31 +447,34 @@ def _apply_structured_filters(
 ):
     if filters.source_site:
         query = query.filter(Job.source_site == filters.source_site)
-    if getattr(filters, "source_sites", None):
-        query = query.filter(Job.source_site.in_(filters.source_sites))
+    source_sites = getattr(filters, "source_sites", None)
+    if source_sites:
+        query = query.filter(Job.source_site.in_(source_sites))
 
     canonical_id_col = getattr(Company, "canonical_employer_id", None)
-    if getattr(filters, "canonical_employer_id", None) is not None:
+    canonical_employer_id = getattr(filters, "canonical_employer_id", None)
+    if canonical_employer_id is not None:
         if canonical_id_col is not None:
             query = query.filter(
-                Job.company.has(canonical_id_col == filters.canonical_employer_id)
+                Job.company.has(canonical_id_col == canonical_employer_id)
             )
         else:
             query = query.filter(false())
 
-    if getattr(filters, "company_id", None) is not None:
+    company_id = getattr(filters, "company_id", None)
+    if company_id is not None:
         linked_ce_id = _lookup_company_canonical_employer_id(
-            query.session, filters.company_id
+            query.session, company_id
         )
         if linked_ce_id is not None and canonical_id_col is not None:
             query = query.filter(
                 or_(
-                    Job.company_id == filters.company_id,
+                    Job.company_id == company_id,
                     Job.company.has(canonical_id_col == linked_ce_id),
                 )
             )
         else:
-            query = query.filter(Job.company_id == filters.company_id)
+            query = query.filter(Job.company_id == company_id)
 
     if filters.country_code:
         country_col = getattr(Job, "country_code", None)
@@ -556,7 +561,7 @@ def _apply_structured_filters(
     query = SourceJobAttributes(query.session).build_filters(
         query,
         source_classification_ids=filters.source_classification_ids or [],
-        employment_type_codes=filters.employment_type_codes or [],
+        employment_type_codes=tuple(filters.employment_type_codes or ()),
     )
     query = apply_posted_date_filters(
         query,
@@ -717,11 +722,12 @@ def _summarize_layer(layer: JobSearchLayerSchema) -> JobSearchLayerSummarySchema
         parts.append(
             f"Source: {SOURCE_SITE_LABELS.get(filters.source_site, filters.source_site)}"
         )
-    if getattr(filters, "source_sites", None):
+    source_sites = getattr(filters, "source_sites", None)
+    if source_sites:
         parts.append(
             "Sources: "
             + ", ".join(
-                SOURCE_SITE_LABELS.get(site, site) for site in filters.source_sites
+                SOURCE_SITE_LABELS.get(site, site) for site in source_sites
             )
         )
     if getattr(filters, "company_id", None) is not None:
@@ -972,7 +978,8 @@ def _apply_duplicate_folding(
         if isinstance(entry, dict) and "job" in entry:
             job_obj = entry["job"]
             comp_obj = company_by_job_id.get(job_obj.id)
-            folded_rows.append((job_obj, comp_obj))
+            if comp_obj is not None:
+                folded_rows.append((job_obj, comp_obj))
             raw_alts = entry.get("alternate_sources") or []
             if raw_alts:
                 alternates_map[job_obj.id] = [
@@ -1073,12 +1080,13 @@ def _build_search_response(
         sort_by=sort_by,
     )
     facets = facets_override
+    target_facet_scope = facet_scope or applied_scope
     if (
         facets is None
         and include_facets
-        and (facet_scope is not None or applied_scope is not None)
+        and target_facet_scope is not None
     ):
-        facets = JobSearchFacets(query.session).build(facet_scope or applied_scope)
+        facets = JobSearchFacets(query.session).build(target_facet_scope)
     return _build_search_response_from_results(
         results,
         total=total,
@@ -1519,7 +1527,7 @@ def search_jobs(
         scope = _build_legacy_scope(
             q=q,
             source_site=source_site,
-            source_sites=source_sites,
+            source_sites=list(source_sites) if source_sites is not None else None,
             job_origin=job_origin,
             company_id=company_id,
             canonical_employer_id=canonical_employer_id,
@@ -1654,11 +1662,14 @@ def get_filter_options(
         ]
 
     raw_locations = list(dict.fromkeys(row[0] for row in location_rows if row[0]))
+    location_entries: list[tuple[str, str | None, str | None]] = [
+        (row[0], row[1], row[2]) for row in location_rows if row[0] is not None
+    ]
 
     return FilterOptionsResponse(
         locations=raw_locations,
         regions=REGION_ORDER,
-        location_hierarchy=_build_location_hierarchy(location_rows),
+        location_hierarchy=_build_location_hierarchy(location_entries),
         employment_types=[
             EmploymentTypeOption(
                 code=item.code,
