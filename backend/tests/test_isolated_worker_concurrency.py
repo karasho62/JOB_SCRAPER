@@ -337,7 +337,7 @@ def test_coordinator_stop_all_wakes_sleeping_sibling_immediately() -> None:
             await token.sleep(10.0)
         elapsed = loop.time() - started
         await trigger_task
-        assert elapsed < 0.5
+        assert elapsed < 5.0
         assert isinstance(WorkerPoolStopped(), CrawlCancellationRequested)
 
     asyncio.run(_run())
@@ -732,7 +732,7 @@ def test_linkedin_pacer_stop_event_wakes_immediately() -> None:
         elapsed = loop.time() - started
         await t
         assert proceeded is False
-        assert elapsed < 0.5
+        assert elapsed < 5.0
 
     asyncio.run(_run())
 

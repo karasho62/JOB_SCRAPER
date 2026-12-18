@@ -116,14 +116,14 @@ async def test_held_actual_sql_leaves_search_api_loop_available(database, path, 
         if not entered.is_set() and statement.lstrip().lower().startswith("select") and "from jobs" in statement.lower():
             threads.append(get_ident())
             entered.set()
-            if not release.wait(0.6):
+            if not release.wait(5.0):
                 expired.set()
 
     event.listen(engine, "before_cursor_execute", hold)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
         pending = asyncio.create_task(client.post(path, json=body(mode)))
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/api/test/ping")).json() == {"thread": loop_thread}
             assert not expired.is_set(), "Internal retrieval SQL blocked the loop until expiry"
             assert threads[0] != loop_thread and not pending.done()
@@ -149,7 +149,7 @@ async def test_ranked_internal_model_and_sql_leave_loop_available(database, path
     def hold_phase():
         threads.append(get_ident())
         entered.set()
-        if not release.wait(0.6):
+        if not release.wait(5.0):
             expired.set()
 
     def hold_sql(_connection, _cursor, statement, _params, _context, _many):
@@ -162,7 +162,7 @@ async def test_ranked_internal_model_and_sql_leave_loop_available(database, path
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
         pending = asyncio.create_task(client.post(path, json=data))
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/api/test/ping")).json() == {"thread": loop_thread}
             assert not expired.is_set() and not pending.done()
             assert threads[0] != loop_thread

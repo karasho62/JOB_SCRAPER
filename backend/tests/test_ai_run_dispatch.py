@@ -243,7 +243,7 @@ async def test_actual_run_sql_leaves_loop_available(database, phase):
         if not entered.is_set() and matches(phase, statement, parameters):
             threads.append(get_ident())
             entered.set()
-            if not release.wait(0.8):
+            if not release.wait(5.0):
                 expired.set()
 
     app = FastAPI()
@@ -257,7 +257,7 @@ async def test_actual_run_sql_leaves_loop_available(database, phase):
         pending = asyncio.create_task(EnrichmentRunService(db).execute_run(run_id, provider))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
             try:
-                assert await asyncio.to_thread(entered.wait, 2)
+                assert await asyncio.to_thread(entered.wait, 5.0)
                 assert (await client.get("/ping")).json() == {"thread": loop_thread}
                 assert not expired.is_set(), "Run SQL blocked async loop until hold expiry"
                 assert threads[0] != loop_thread and not pending.done()

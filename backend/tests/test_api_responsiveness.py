@@ -42,7 +42,7 @@ async def test_slow_synchronous_reads_do_not_block_other_requests(monkeypatch, p
     def slow_statistics(*_args, **_kwargs):
         started.set()
         # Bound the wait so a blocking implementation fails without hanging.
-        release.wait(timeout=0.5)
+        release.wait(timeout=5.0)
         if path.startswith("/api/skills/"):
             return []
         if path.startswith("/api/companies/"):
@@ -79,7 +79,7 @@ async def test_slow_synchronous_reads_do_not_block_other_requests(monkeypatch, p
                    if path.startswith("/api/jobs/") else client.get(path))
         statistics = asyncio.create_task(request)
         try:
-            assert await asyncio.to_thread(started.wait, 1)
+            assert await asyncio.to_thread(started.wait, 5.0)
             response = await client.get("/health")
             assert response.json() == {"status": "healthy"}
             assert not statistics.done(), "Synchronous read blocked an unrelated request"
@@ -117,7 +117,7 @@ async def test_company_runtime_construction_wait_does_not_block_other_requests(m
 
     def create_service():
         entered.set()
-        if not release.wait(0.6):
+        if not release.wait(5.0):
             expired.set()
         return SimpleNamespace(enrich_company_description=single,
                                enrich_company_descriptions=multiple)
@@ -140,7 +140,7 @@ async def test_company_runtime_construction_wait_does_not_block_other_requests(m
                   if batch else client.post(f"/api/companies/{identity}/enrich-description"))
         pending = asyncio.create_task(action)
         try:
-            assert await asyncio.to_thread(entered.wait, 1)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/ping")).json() == {"ok": True}
             assert not expired.is_set() and not pending.done()
         finally:

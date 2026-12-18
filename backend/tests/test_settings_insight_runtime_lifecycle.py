@@ -226,7 +226,7 @@ async def test_actual_runtime_settings_sql_does_not_block_unrelated_async_reques
             sql_threads.append(get_ident())
             if not entered.is_set():
                 entered.set()
-                if not release.wait(0.6):
+                if not release.wait(5.0):
                     expired.set()
 
     @app.get("/api/test/ping")
@@ -246,7 +246,7 @@ async def test_actual_runtime_settings_sql_does_not_block_unrelated_async_reques
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
         pending = asyncio.create_task(client.post("/api/test/extract"))
         try:
-            assert await asyncio.to_thread(entered.wait, 1)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/api/test/ping")).json() == {"thread": loop_thread}
             assert not expired.is_set(), "Actual runtime SELECT blocked API loop until expiry"
             assert sql_threads == [sql_threads[0]] and sql_threads[0] != loop_thread

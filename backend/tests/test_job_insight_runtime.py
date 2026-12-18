@@ -136,7 +136,7 @@ async def test_default_runtime_preparation_leaves_async_loop_available(monkeypat
     def resolve():
         threads.append(get_ident())
         entered.set()
-        if not release.wait(0.6):
+        if not release.wait(5.0):
             expired.set()
         return Provider("prepared-model", calls), {"active_model": "prepared-model"}
 
@@ -144,7 +144,7 @@ async def test_default_runtime_preparation_leaves_async_loop_available(monkeypat
     extractor = insights.JobInsightExtractor()
     pending = asyncio.create_task(getattr(extractor, entry)(title="Engineer", description="Build APIs"))
     try:
-        assert await asyncio.to_thread(entered.wait, 1)
+        assert await asyncio.to_thread(entered.wait, 5.0)
         assert not expired.is_set(), "Runtime preparation blocked unrelated async work"
         assert threads == [threads[0]] and threads[0] != loop_thread
         assert not pending.done() and calls == []

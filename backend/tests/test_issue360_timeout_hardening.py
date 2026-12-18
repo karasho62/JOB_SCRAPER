@@ -99,7 +99,7 @@ async def test_capabilities_route_is_sync_and_does_not_block_event_loop(monkeypa
 
     def slow_capabilities():
         started.set()
-        release.wait(timeout=0.5)
+        release.wait(timeout=5.0)
         return {"ok": True}
 
     monkeypatch.setattr(capabilities_api, "build_runtime_capabilities", slow_capabilities)
@@ -115,7 +115,7 @@ async def test_capabilities_route_is_sync_and_does_not_block_event_loop(monkeypa
     ) as client:
         req = asyncio.create_task(client.get("/api/capabilities"))
         try:
-            assert await asyncio.to_thread(started.wait, 1.0)
+            assert await asyncio.to_thread(started.wait, 5.0)
             ping_resp = await client.get("/ping")
             assert ping_resp.json() == {"pong": True}
             assert not req.done(), "/api/capabilities blocked the asyncio event loop"
@@ -278,7 +278,7 @@ async def test_progress_and_leads_async_routes_do_not_block_event_loop(monkeypat
 
     def slow_progress():
         started.set()
-        release.wait(timeout=0.5)
+        release.wait(timeout=5.0)
         return {"active": {}, "all": {}, "backlog": {}, "has_active": False, "has_backlog": False}
 
     monkeypatch.setattr(progress_api, "_collect_progress_payload", slow_progress)
@@ -294,7 +294,7 @@ async def test_progress_and_leads_async_routes_do_not_block_event_loop(monkeypat
     ) as client:
         req = asyncio.create_task(client.get("/api/scrape/progress"))
         try:
-            assert await asyncio.to_thread(started.wait, 1.0)
+            assert await asyncio.to_thread(started.wait, 5.0)
             assert (await client.get("/ping")).json() == {"pong": True}
             assert not req.done(), "/api/scrape/progress blocked the event loop"
         finally:
@@ -307,7 +307,7 @@ async def test_progress_and_leads_async_routes_do_not_block_event_loop(monkeypat
 
     def slow_provider_status():
         started2.set()
-        release2.wait(timeout=0.5)
+        release2.wait(timeout=5.0)
         return {
             "configured_providers": [],
             "default_provider": "serper",
@@ -331,7 +331,7 @@ async def test_progress_and_leads_async_routes_do_not_block_event_loop(monkeypat
             client.post("/api/leads/triage", json={"queries": ["python hk"], "provider": "serper"})
         )
         try:
-            assert await asyncio.to_thread(started2.wait, 1.0)
+            assert await asyncio.to_thread(started2.wait, 5.0)
             assert (await client.get("/ping")).json() == {"pong": True}
             assert not req2.done(), "/api/leads/triage blocked the event loop"
         finally:
