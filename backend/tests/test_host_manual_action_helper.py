@@ -511,3 +511,749 @@ def test_helper_loopback_cdp_probes_bypass_proxy_env(monkeypatch) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_port_range_config_validation_and_allocator_range_and_fallback(monkeypatch) -> None:
+    from app.config import Settings
+
+    with pytest.raises(ValueError, match="must not overlap"):
+        Settings(
+            _env_file=None,
+            manual_action_cdp_port_range_start=47650,
+            manual_action_cdp_port_range_end=47660,
+        )
+    with pytest.raises(ValueError, match="1024 <= start <= end <= 65535"):
+        Settings(
+            _env_file=None,
+            manual_action_cdp_port_range_start=47900,
+            manual_action_cdp_port_range_end=47800,
+        )
+
+    import socket
+
+    s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s1.bind(("127.0.0.1", 0))
+    busy_port = int(s1.getsockname()[1])
+    s1.listen(1)
+    s2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s2.bind(("127.0.0.1", 0))
+    free_port = int(s2.getsockname()[1])
+    s2.close()
+    try:
+        monkeypatch.setattr(helper_module.settings, "manual_action_cdp_port_range_start", busy_port)
+        monkeypatch.setattr(helper_module.settings, "manual_action_cdp_port_range_end", busy_port)
+        registry = LiveBrowserRegistry()
+        allocator = helper_module._PortAllocator()
+        # Range exhausted -> falls back to ephemeral port.
+        fallback_port, bridge_sock = allocator.reserve(registry, None)
+        assert 1024 <= fallback_port <= 65535
+        assert fallback_port != busy_port
+        assert bridge_sock is None
+        allocator.release(fallback_port)
+
+        # Range with available port -> chooses within configured range and avoids duplicates.
+        monkeypatch.setattr(helper_module.settings, "manual_action_cdp_port_range_start", free_port)
+        monkeypatch.setattr(helper_module.settings, "manual_action_cdp_port_range_end", free_port)
+        allocated, _ = allocator.reserve(registry, None)
+        assert allocated == free_port
+        # Second reservation while pending must not return the same port.
+        other, _ = allocator.reserve(registry, None)
+        assert other != free_port
+        allocator.release(allocated)
+        allocator.release(other)
+    finally:
+        s1.close()
+
+
+def test_concurrent_open_browser_serializes_same_profile_and_avoids_duplicate_ports(
+    monkeypatch,
+) -> None:
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    crawl_job_id = UUID("11111111-1111-1111-1111-111111111111")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        "/tmp/jobsdb-profile",
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/",
+            "browser_channel": "chromium",
+            "source_site": "jobsdb",
+            "browser_profile_path": "/tmp/jobsdb-profile",
+        },
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_resolve_browser_executable",
+        lambda *_args, **_kwargs: "/usr/bin/chromium",
+    )
+    launch_count = 0
+    launch_lock = threading.Lock()
+    launched_ports: list[int] = []
+    registry = LiveBrowserRegistry()
+
+    def fake_popen(cmd, **_kwargs):
+        nonlocal launch_count
+        time.sleep(0.05)
+        with launch_lock:
+            launch_count += 1
+            for token in cmd:
+                if token.startswith("--remote-debugging-port="):
+                    launched_ports.append(int(token.split("=", 1)[1]))
+        return object()
+
+    def _managed_launcher(
+        *,
+        browser_channel: str,
+        browser_profile_path: str,
+        blocked_url: str,
+        live_browser_registry: LiveBrowserRegistry,
+        source_site: str | None = None,
+        port_reserver=helper_module.reserve_remote_debugging_port,
+        initial_status: str = "live",
+    ) -> dict[str, Any]:
+        return helper_module.launch_browser_process(
+            browser_channel=browser_channel,
+            browser_profile_path=browser_profile_path,
+            blocked_url=blocked_url,
+            source_site=source_site,
+            live_browser_registry=live_browser_registry,
+            port_reserver=port_reserver,
+            process_launcher=cast(Any, fake_popen),
+            initial_status=initial_status,
+        )
+
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        browser_launcher=_managed_launcher,
+        live_browser_registry=registry,
+        session_reachability_probe=lambda session: session.debug_port in launched_ports,
+    )
+    client = TestClient(app)
+
+    def _open_once(_idx: int):
+        return client.post(
+            "/manual-actions/open-browser",
+            json={"crawl_job_id": str(crawl_job_id)},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(_open_once, range(2)))
+
+    assert all(r.status_code == 200 for r in responses)
+    assert launch_count == 1
+    assert responses[0].json()["debug_port"] == responses[1].json()["debug_port"]
+
+
+def test_bridge_failure_marks_slot_unavailable_and_preserves_healthy_partial_workers(
+    monkeypatch,
+) -> None:
+    crawl_job_id = UUID("22222222-2222-2222-2222-222222222222")
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/",
+            "browser_channel": "chromium",
+            "source_site": "jobsdb",
+            "browser_profile_path": "/tmp/jobsdb-profile",
+        },
+    )
+
+    class _SelectiveBridge:
+        enabled = True
+        bind_host = "172.17.0.1"
+
+        def __init__(self, failing_ports: set[int]) -> None:
+            self.failing_ports = failing_ports
+            self.active_ports: set[int] = set()
+            self.failed_ports: dict[str, str] = {}
+
+        def start(self) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+        def ensure_port(self, debug_port: int, *, prebound_sock=None) -> tuple[bool, str | None]:
+            if prebound_sock is not None:
+                prebound_sock.close()
+            if debug_port in self.failing_ports:
+                msg = f"bind failed on {debug_port}"
+                self.failed_ports[str(debug_port)] = msg
+                self.active_ports.discard(debug_port)
+                return False, msg
+            self.active_ports.add(debug_port)
+            self.failed_ports.pop(str(debug_port), None)
+            return True, None
+
+        def remove_port(self, debug_port: int) -> None:
+            self.active_ports.discard(debug_port)
+            self.failed_ports.pop(str(debug_port), None)
+
+        def sync_ports(self, live_ports, *, keep_ports=()) -> dict[str, Any]:
+            desired = set(live_ports) | set(keep_ports)
+            self.active_ports &= desired
+            self.failed_ports = {
+                k: v for k, v in self.failed_ports.items() if int(k) in desired
+            }
+            for port in desired:
+                self.ensure_port(port)
+            return self.status()
+
+        def is_port_bridged(self, debug_port: int) -> bool:
+            return debug_port in self.active_ports
+
+        def port_error(self, debug_port: int) -> str | None:
+            return self.failed_ports.get(str(debug_port))
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "bind_host": self.bind_host,
+                "allowed_cidrs": ["172.16.0.0/12"],
+                "active_ports": sorted(self.active_ports),
+                "failed_ports": dict(self.failed_ports),
+            }
+
+    # Case 1: Single worker bridge fails -> ready_workers=0, available=False, cdp_bridge_unavailable.
+    reg1 = LiveBrowserRegistry()
+    reg1.register(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/jobsdb-profile",
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=47810,
+        status="live",
+    )
+    bridge1 = _SelectiveBridge({47810})
+    app1 = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        live_browser_registry=reg1,
+        session_reachability_probe=lambda _s: True,
+        cdp_bridge=cast(Any, bridge1),
+    )
+    reuse1 = TestClient(app1).post(
+        "/manual-actions/reuse-status",
+        json={"crawl_job_id": str(crawl_job_id)},
+    )
+    assert reuse1.status_code == 200
+    body1 = reuse1.json()
+    assert body1["available"] is False
+    assert body1["reason"] == "cdp_bridge_unavailable"
+    assert body1["ready_workers"] == 0
+    assert "bind failed on 47810" in body1["bridge_error"]
+    assert reg1.get("/tmp/jobsdb-profile").status == "stale"
+
+    # Case 2: Multi-worker partial failure preserves healthy slot.
+    reg2 = LiveBrowserRegistry()
+    reg2.register(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/jobsdb-profile",
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=47811,
+        status="live",
+    )
+    reg2.register(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/jobsdb-profile-w2",
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=47812,
+        status="live",
+    )
+    bridge2 = _SelectiveBridge({47811})
+    app2 = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        live_browser_registry=reg2,
+        session_reachability_probe=lambda _s: True,
+        cdp_bridge=cast(Any, bridge2),
+    )
+    open2 = TestClient(app2).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(crawl_job_id), "worker_count": 2},
+    )
+    assert open2.status_code == 200
+    body2 = open2.json()
+    assert body2["ready_workers"] == 1
+    assert body2["requested_workers"] == 2
+    assert body2["debug_port"] == 47812
+    assert body2["bridge_ready"] is True
+    assert "bind failed on 47811" in body2["bridge_error"]
+    assert reg2.get("/tmp/jobsdb-profile").status == "stale"
+    assert reg2.get("/tmp/jobsdb-profile-w2").status == "live"
+
+
+def test_health_is_fast_and_coalesced_across_10_slow_sessions() -> None:
+    import time
+
+    registry = LiveBrowserRegistry()
+    for i in range(10):
+        registry.register(
+            browser_channel="chromium",
+            browser_profile_path=f"/tmp/slow-profile-{i}",
+            blocked_url="https://hk.jobsdb.com/",
+            debug_port=47820 + i,
+            status="live",
+        )
+
+    def slow_probe(_session) -> bool:
+        time.sleep(1.5)
+        return True
+
+    app = helper_module.build_host_manual_action_helper_app(
+        live_browser_registry=registry,
+        session_reachability_probe=slow_probe,
+    )
+    client = TestClient(app)
+    start = time.monotonic()
+    resp = client.get("/health")
+    elapsed = time.monotonic() - start
+    assert resp.status_code == 200
+    assert elapsed < 1.2
+    payload = resp.json()
+    assert payload["status"] == "ok"
+    assert payload["total_sessions"] == 10
+    assert "checked_at" in payload
+    assert payload["cdp_bridge_enabled"] is False
+    assert payload["cdp_bridge_active_ports"] == []
+    assert payload["cdp_bridge_errors"] == {}
+    app.state.reconciler.stop()
+
+
+def test_helper_server_bridges_existing_live_ports_and_rolls_back_on_uvicorn_failure(
+    monkeypatch,
+) -> None:
+    import socket
+
+    from app.manual_actions.cdp_bridge import LoopbackCdpBridgeManager, parse_allowed_bridge_cidrs
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        live_port = int(s.getsockname()[1])
+
+    registry = LiveBrowserRegistry()
+    registry.register(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/preexisting-live",
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=live_port,
+        status="live",
+    )
+    bridge = LoopbackCdpBridgeManager(
+        bind_host="127.0.0.1",
+        allowed_cidrs=parse_allowed_bridge_cidrs("127.0.0.0/8", allow_loopback=True),
+        allow_loopback_bind=True,
+    )
+
+    # Occupy helper port so uvicorn fails to bind.
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    helper_port = int(blocker.getsockname()[1])
+    seen_bridged_before_fail: list[bool] = []
+
+    orig_sync = bridge.sync_ports
+
+    def spy_sync(ports, *, keep_ports=()):
+        res = orig_sync(ports, keep_ports=keep_ports)
+        seen_bridged_before_fail.append(bridge.is_port_bridged(live_port))
+        return res
+
+    monkeypatch.setattr(bridge, "sync_ports", spy_sync)
+    try:
+        server = helper_module.HostManualActionHelperServer(
+            host="127.0.0.1",
+            port=helper_port,
+            live_browser_registry=registry,
+            session_reachability_probe=lambda _s: True,
+            cdp_bridge=bridge,
+        )
+        with pytest.raises(RuntimeError, match="failed to start"):
+            server.start()
+        assert seen_bridged_before_fail == [True]
+        # Rollback stopped the bridge cleanly.
+        assert bridge.is_port_bridged(live_port) is False
+        assert bridge.status()["active_ports"] == []
+    finally:
+        blocker.close()
+
+
+def test_periodic_reconciler_tears_down_externally_closed_browser_listener() -> None:
+    import socket
+    import time
+
+    from app.manual_actions.cdp_bridge import LoopbackCdpBridgeManager, parse_allowed_bridge_cidrs
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        live_port = int(s.getsockname()[1])
+
+    registry = LiveBrowserRegistry()
+    registry.register(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/external-close-profile",
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=live_port,
+        status="live",
+    )
+    bridge = LoopbackCdpBridgeManager(
+        bind_host="127.0.0.1",
+        allowed_cidrs=parse_allowed_bridge_cidrs("127.0.0.0/8", allow_loopback=True),
+        allow_loopback_bind=True,
+    )
+    browser_alive = {"value": True}
+    reconciler = helper_module._SessionReconciler(
+        registry=registry,
+        cdp_bridge=bridge,
+        reachability_probe=lambda _s: browser_alive["value"],
+        interval_seconds=0.5,
+    )
+    try:
+        bridge.start()
+        reconciler.refresh_sync()
+        assert bridge.is_port_bridged(live_port) is True
+        reconciler.start_periodic()
+
+        browser_alive["value"] = False
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline and bridge.is_port_bridged(live_port):
+            time.sleep(0.05)
+
+        assert bridge.is_port_bridged(live_port) is False
+        assert registry.get("/tmp/external-close-profile").status == "stale"
+    finally:
+        reconciler.stop()
+        bridge.stop()
+
+
+def test_concurrent_distinct_profiles_allocate_distinct_ports_in_range(monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    job_a = UUID("33333333-3333-3333-3333-333333333333")
+    job_b = UUID("44444444-4444-4444-4444-444444444444")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        "/tmp/jobsdb-profile",
+    )
+    monkeypatch.setattr(
+        helper_module.settings,
+        "manual_action_cdp_port_range_start",
+        47800,
+    )
+    monkeypatch.setattr(
+        helper_module.settings,
+        "manual_action_cdp_port_range_end",
+        47899,
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_resolve_browser_executable",
+        lambda *_args, **_kwargs: "/usr/bin/chromium",
+    )
+
+    def _fake_load(_db, *, crawl_job_id, **_kwargs):
+        profile = "/tmp/jobsdb-profile" if crawl_job_id == job_a else "/tmp/jobsdb-profile-w2"
+        return {
+            "blocked_url": "https://hk.jobsdb.com/",
+            "browser_channel": "chromium",
+            "source_site": "jobsdb",
+            "browser_profile_path": profile,
+        }
+
+    monkeypatch.setattr(helper_module, "_load_manual_action_payload", _fake_load)
+    barrier = threading.Barrier(2, timeout=3.0)
+    launched_ports: list[int] = []
+    launch_lock = threading.Lock()
+    registry = LiveBrowserRegistry()
+
+    def _fake_popen(cmd, **_kwargs):
+        port = next(
+            int(tok.split("=", 1)[1])
+            for tok in cmd
+            if tok.startswith("--remote-debugging-port=")
+        )
+        with launch_lock:
+            launched_ports.append(port)
+        barrier.wait()
+        return object()
+
+    def _managed_launcher(
+        *,
+        browser_channel: str,
+        browser_profile_path: str,
+        blocked_url: str,
+        live_browser_registry: LiveBrowserRegistry,
+        source_site: str | None = None,
+        port_reserver=helper_module.reserve_remote_debugging_port,
+        initial_status: str = "live",
+    ) -> dict[str, Any]:
+        return helper_module.launch_browser_process(
+            browser_channel=browser_channel,
+            browser_profile_path=browser_profile_path,
+            blocked_url=blocked_url,
+            source_site=source_site,
+            live_browser_registry=live_browser_registry,
+            port_reserver=port_reserver,
+            process_launcher=cast(Any, _fake_popen),
+            initial_status=initial_status,
+        )
+
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        browser_launcher=_managed_launcher,
+        live_browser_registry=registry,
+        session_reachability_probe=lambda session: session.debug_port in launched_ports,
+    )
+    client = TestClient(app)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        resp_a, resp_b = list(
+            pool.map(
+                lambda cid: client.post(
+                    "/manual-actions/open-browser",
+                    json={"crawl_job_id": str(cid)},
+                ),
+                (job_a, job_b),
+            )
+        )
+
+    assert resp_a.status_code == 200
+    assert resp_b.status_code == 200
+    port_a = resp_a.json()["debug_port"]
+    port_b = resp_b.json()["debug_port"]
+    assert port_a != port_b
+    assert 47800 <= port_a <= 47899
+    assert 47800 <= port_b <= 47899
+
+
+def test_profile_removed_before_touch_live_tears_down_bridge_and_returns_stale(
+    monkeypatch,
+) -> None:
+    crawl_job_id = UUID("55555555-5555-5555-5555-555555555555")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        "/tmp/jobsdb-profile",
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/",
+            "browser_channel": "chromium",
+            "source_site": "jobsdb",
+            "browser_profile_path": "/tmp/jobsdb-profile",
+        },
+    )
+
+    removed_ports: list[int] = []
+
+    class _TrackingBridge:
+        enabled = True
+        bind_host = "172.17.0.1"
+
+        def ensure_port(self, debug_port: int, *, prebound_sock=None) -> tuple[bool, str | None]:
+            if prebound_sock is not None:
+                prebound_sock.close()
+            return True, None
+
+        def remove_port(self, debug_port: int) -> None:
+            removed_ports.append(debug_port)
+
+        def sync_ports(self, _live_ports, *, keep_ports=()) -> dict[str, Any]:
+            return self.status()
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "bind_host": self.bind_host,
+                "allowed_cidrs": ["172.16.0.0/12"],
+                "active_ports": [],
+                "failed_ports": {},
+            }
+
+    registry = LiveBrowserRegistry()
+
+    def _fake_launcher(
+        *,
+        browser_channel: str,
+        browser_profile_path: str,
+        blocked_url: str,
+        live_browser_registry: LiveBrowserRegistry,
+        initial_status: str = "starting",
+    ) -> dict[str, Any]:
+        return live_browser_registry.register(
+            browser_channel=browser_channel,
+            browser_profile_path=browser_profile_path,
+            blocked_url=blocked_url,
+            debug_port=47855,
+            status=initial_status,
+        ).to_dict()
+
+    def _probe_then_delete(session) -> bool:
+        if session.debug_port == 47855:
+            # Remove concurrently right after readiness probe succeeds? Remove inside touch hook.
+            return True
+        return False
+
+    orig_touch = registry.touch
+
+    def _touch_missing(profile_path: str, *, status: str = "live"):
+        if status == "live":
+            registry.remove(profile_path)
+            return None
+        return orig_touch(profile_path, status=status)
+
+    monkeypatch.setattr(registry, "touch", _touch_missing)
+
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        browser_launcher=_fake_launcher,
+        live_browser_registry=registry,
+        session_reachability_probe=_probe_then_delete,
+        cdp_bridge=cast(Any, _TrackingBridge()),
+    )
+    resp = TestClient(app).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(crawl_job_id)},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "stale"
+    assert body["bridge_ready"] is False
+    assert body["ready_workers"] == 0
+    assert removed_ports == [47855]
+
+
+def test_linkedin_social_ignores_stale_alias_and_reports_aliased_bridge_failure(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    social_dir = tmp_path / "runtime" / "manual_actions" / "linkedin-social-browser-profile"
+    social_dir.mkdir(parents=True)
+    alias_path = "/app/runtime/manual_actions/linkedin-social-browser-profile"
+    monkeypatch.setattr(
+        helper_module.settings,
+        "linkedin_social_browser_user_data_dir",
+        str(social_dir),
+    )
+    monkeypatch.setattr(
+        helper_module.settings,
+        "linkedin_social_browser_channel",
+        "chromium",
+    )
+
+    class _FailBridge:
+        enabled = True
+        bind_host = "172.17.0.1"
+
+        def __init__(self) -> None:
+            self.ensured_ports: list[int] = []
+
+        def ensure_port(self, debug_port: int, *, prebound_sock=None) -> tuple[bool, str | None]:
+            if prebound_sock is not None:
+                prebound_sock.close()
+            self.ensured_ports.append(debug_port)
+            return False, f"bridge down for {debug_port}"
+
+        def remove_port(self, _debug_port: int) -> None:
+            return None
+
+        def sync_ports(self, _live_ports, *, keep_ports=()) -> dict[str, Any]:
+            return self.status()
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "bind_host": self.bind_host,
+                "allowed_cidrs": ["172.16.0.0/12"],
+                "active_ports": [],
+                "failed_ports": {},
+            }
+
+    # Case 1: Stale alias must NOT be reused/probed/bridged on open-browser.
+    reg_stale = LiveBrowserRegistry()
+    reg_stale.register(
+        browser_channel="chromium",
+        browser_profile_path=alias_path,
+        blocked_url="https://www.linkedin.com/feed/",
+        debug_port=47861,
+        status="stale",
+    )
+    launched: list[str] = []
+    probed: list[int] = []
+    bridge1 = _FailBridge()
+
+    def _launch_fresh(**kwargs):
+        launched.append(kwargs["browser_profile_path"])
+        return {
+            "browser_channel": kwargs["browser_channel"],
+            "browser_profile_path": kwargs["browser_profile_path"],
+            "blocked_url": kwargs["blocked_url"],
+            "debug_port": 47862,
+            "status": "starting",
+        }
+
+    app1 = helper_module.build_host_manual_action_helper_app(
+        browser_launcher=_launch_fresh,
+        live_browser_registry=reg_stale,
+        session_reachability_probe=lambda s: (probed.append(s.debug_port) or True),
+        cdp_bridge=cast(Any, bridge1),
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_wait_for_live_browser_session_ready",
+        lambda **_kwargs: None,
+    )
+    resp1 = TestClient(app1).post("/manual-actions/linkedin-social/open-browser")
+    assert resp1.status_code == 200
+    assert 47861 not in probed
+    assert 47861 not in bridge1.ensured_ports
+    assert launched == [str(social_dir)]
+
+    # Case 2: Aliased live session bridge failure is surfaced on GET status.
+    reg_live = LiveBrowserRegistry()
+    reg_live.register(
+        browser_channel="chromium",
+        browser_profile_path=alias_path,
+        blocked_url="https://www.linkedin.com/feed/",
+        debug_port=47863,
+        status="live",
+    )
+    bridge2 = _FailBridge()
+    monkeypatch.setattr(
+        "app.leads.cdp_session._fetch_cdp_json",
+        lambda url, **_kwargs: (
+            {"Browser": "Chrome/130"}
+            if url.endswith("/json/version")
+            else [{"type": "page", "url": "https://www.linkedin.com/feed/", "title": "Feed"}]
+        ),
+    )
+    app2 = helper_module.build_host_manual_action_helper_app(
+        live_browser_registry=reg_live,
+        cdp_bridge=cast(Any, bridge2),
+    )
+    resp2 = TestClient(app2).get("/manual-actions/linkedin-social/status")
+    assert resp2.status_code == 200
+    body2 = resp2.json()
+    assert body2["available"] is False
+    assert body2["ready_for_capture"] is False
+    assert body2["bridge_ready"] is False
+    assert "bridge down for 47863" in body2["bridge_error"]
+    assert reg_live.get(alias_path).status == "stale"
+
+
+def test_extra_cors_origins_rejects_wildcard_and_malformed_entries(monkeypatch) -> None:
+    monkeypatch.setattr(helper_module.settings, "cors_origins", "https://nas.tailnet.ts.net")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "manual_action_helper_extra_cors_origins",
+        "*, not-a-url, ftp://bad.example.test, http://127.0.0.1:8080/path, http://127.0.0.1:8080, https://user:pass@example.test",
+    )
+    origins = helper_module._resolve_cors_origins()
+    assert origins == ["https://nas.tailnet.ts.net", "http://127.0.0.1:8080"]

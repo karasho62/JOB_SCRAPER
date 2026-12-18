@@ -108,3 +108,59 @@ def test_linkedin_tab_handles_uppercase_trailing_dot_and_skips_userinfo():
     )
     context = SimpleNamespace(pages=[userinfo_tab, valid_tab])
     assert linkedin_tab(context, "social") is valid_tab
+
+
+def test_registry_enforces_unique_live_port_and_retires_stale_port_collision(tmp_path):
+    state = tmp_path / "sessions.json"
+    registry = LiveBrowserRegistry(storage_path=state)
+    register(registry, "/tmp/profile-a", 47800)
+
+    # Active live collision across distinct profiles is rejected.
+    with pytest.raises(ValueError, match="already owned by live profile"):
+        register(registry, "/tmp/profile-b", 47800)
+    assert registry.get("/tmp/profile-a").debug_port == 47800
+    assert registry.get("/tmp/profile-b") is None
+
+    # Stale collision on the recycled port is retired atomically.
+    registry.mark_stale("/tmp/profile-a")
+    register(registry, "/tmp/profile-b", 47800)
+    assert registry.get("/tmp/profile-a") is None
+    profile_b = registry.get("/tmp/profile-b")
+    assert profile_b is not None
+    assert profile_b.debug_port == 47800
+    assert profile_b.status == "live"
+
+
+def test_registry_revalidate_never_resurrects_stale_session(tmp_path):
+    state = tmp_path / "sessions.json"
+    registry = LiveBrowserRegistry(storage_path=state)
+    register(registry, "/tmp/profile-stale", 47801)
+    registry.mark_stale("/tmp/profile-stale")
+
+    probed_ports: list[int] = []
+
+    def always_true_probe(session):
+        probed_ports.append(session.debug_port)
+        return True
+
+    summary = registry.revalidate(always_true_probe)
+    assert probed_ports == []
+    assert summary == {"total_sessions": 1, "live_sessions": 0, "stale_sessions": 1}
+    assert registry.get("/tmp/profile-stale").status == "stale"
+
+
+def test_registry_rejects_colliding_starting_port_across_distinct_profiles(tmp_path):
+    state = tmp_path / "sessions.json"
+    registry = LiveBrowserRegistry(storage_path=state)
+    registry.register(
+        browser_channel="chromium",
+        browser_profile_path="/tmp/profile-starting",
+        debug_port=47802,
+        blocked_url="https://example.test/",
+        status="starting",
+    )
+
+    with pytest.raises(ValueError, match="already owned"):
+        register(registry, "/tmp/profile-other", 47802)
+    assert registry.get("/tmp/profile-other") is None
+    assert registry.get("/tmp/profile-starting").debug_port == 47802

@@ -86,6 +86,13 @@ class Settings(BaseSettings):
     manual_action_helper_host: str = "127.0.0.1"
     manual_action_cdp_host: str | None = None
     jobsdb_headed_manual_action_helper_port: int = 47652
+    manual_action_cdp_bridge_bind_host: str | None = None
+    manual_action_cdp_bridge_allowed_cidrs: str = "172.16.0.0/12"
+    manual_action_cdp_port_range_start: int = 47800
+    manual_action_cdp_port_range_end: int = 47899
+    manual_action_helper_extra_cors_origins: str = (
+        "http://127.0.0.1:8080,http://localhost:8080"
+    )
     manual_action_registry_state_path: str = str(
         DEFAULT_RUNTIME_DIR / "manual_actions" / "live_browser_sessions.json"
     )
@@ -158,6 +165,7 @@ class Settings(BaseSettings):
         "offertoday_headed_browser_executable_path",
         "linkedin_social_browser_channel",
         "linkedin_social_browser_user_data_dir",
+        "manual_action_cdp_bridge_bind_host",
         "ctgoodjobs_proxy_static_url",
         "ctgoodjobs_proxy_pool_api_base_url",
         "ctgoodjobs_proxy_pool_delete_path",
@@ -191,6 +199,28 @@ class Settings(BaseSettings):
                 "Crawl execution heartbeat stale threshold must exceed the "
                 "OfferToday browser request timeout"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_manual_action_cdp_port_range(self):
+        start = int(self.manual_action_cdp_port_range_start)
+        end = int(self.manual_action_cdp_port_range_end)
+        if not (1024 <= start <= end <= 65535):
+            raise ValueError(
+                "Manual action CDP port range must satisfy 1024 <= start <= end <= 65535"
+            )
+        for label, port in (
+            ("jobsdb_headed_worker_lock_port", int(self.jobsdb_headed_worker_lock_port)),
+            (
+                "jobsdb_headed_manual_action_helper_port",
+                int(self.jobsdb_headed_manual_action_helper_port),
+            ),
+        ):
+            if start <= port <= end:
+                raise ValueError(
+                    f"Manual action CDP port range [{start}, {end}] must not overlap "
+                    f"{label} ({port})"
+                )
         return self
 
     # LinkedIn Hiring Posts Cookieless Discovery (Stage 5)

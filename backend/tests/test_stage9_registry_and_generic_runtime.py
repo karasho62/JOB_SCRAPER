@@ -2010,20 +2010,42 @@ async def test_linkedin_resume_reads_exact_event_and_keeps_frozen_targets(
 
 
 async def test_generic_resume_uses_only_distinct_verified_workers_including_gaps(
-    stage9_session_factory, recorded_browsers, monkeypatch,
+    stage9_session_factory, recorded_browsers, monkeypatch, tmp_path,
 ):
+    import json
+
     from app.manual_actions.live_browser_registry import LiveBrowserRegistry
     from app.scraper import isolated_worker_pool
 
-    registry = LiveBrowserRegistry()
     base = "/operator/robert-walters"
-    for index, status, port in [(1, "live", 9221), (2, "stale", 9222), (3, "live", 9223), (4, "live", 9223)]:
-        registry.register(
-            browser_channel="chromium",
-            browser_profile_path=base if index == 1 else f"{base}-w{index}",
-            blocked_url="https://www.robertwalters.com.hk/jobs.html",
-            debug_port=port, status=status,
-        )
+    # Seed a legacy/corrupt snapshot on disk containing duplicate live port 9223
+    # to verify worker-slot deduplication even when bypassing register().
+    state_path = tmp_path / "live_browser_sessions.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "sessions": [
+                    {
+                        "browser_channel": "chromium",
+                        "browser_profile_path": base if index == 1 else f"{base}-w{index}",
+                        "blocked_url": "https://www.robertwalters.com.hk/jobs.html",
+                        "debug_port": port,
+                        "launched_at": "2026-12-18T00:00:00+00:00",
+                        "last_seen_at": "2026-12-18T00:00:00+00:00",
+                        "status": status,
+                    }
+                    for index, status, port in [
+                        (1, "live", 9221),
+                        (2, "stale", 9222),
+                        (3, "live", 9223),
+                        (4, "live", 9223),
+                    ]
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry = LiveBrowserRegistry(storage_path=state_path)
     monkeypatch.setattr(isolated_worker_pool, "get_live_browser_registry", lambda: registry)
     result = await generic_source_crawl_flow.fn(
         source_site="robert_walters", connector=_FakeAgencyConnector(), concurrency=4,
