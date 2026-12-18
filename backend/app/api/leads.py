@@ -53,7 +53,10 @@ from app.schemas.leads import (
     LeadListResponseSchema,
     LeadPromoteRequestSchema,
     LeadPromoteResponseSchema,
+    LeadTriageTriggerResponseSchema,
+    LeadsDiscoveryStatusResponseSchema,
     LinkedInSocialBrowserStatusSchema,
+    ManualSocialPostIngestResponseSchema,
     OutboundJobMatchSchema,
     SocialCaptureConfigSchema,
     SocialCaptureConfigUpdateSchema,
@@ -418,8 +421,8 @@ def _load_serialized_lead(
     )
 
 
-@router.get("/providers")
-@router.get("/discovery-status")
+@router.get("/providers", response_model=LeadsDiscoveryStatusResponseSchema)
+@router.get("/discovery-status", response_model=LeadsDiscoveryStatusResponseSchema)
 def get_leads_discovery_providers() -> dict[str, Any]:
     """Report configured LinkedIn hiring post discovery providers and browser readiness."""
     return _discovery_provider_status()
@@ -610,7 +613,11 @@ async def trigger_social_capture_run(
     return await run_sync_step(_serialize_inline)
 
 
-@router.post("/triage")
+@router.post(
+    "/triage",
+    response_model=LeadTriageTriggerResponseSchema,
+    response_model_exclude_unset=True,
+)
 async def trigger_leads_triage(
     request: LeadTriageTriggerRequest | None = OPTIONAL_TRIAGE_BODY,
     db: Session = DB_SESSION,
@@ -823,7 +830,11 @@ async def trigger_leads_triage(
     }
 
 
-@router.post("/ingest-posts")
+@router.post(
+    "/ingest-posts",
+    response_model=ManualSocialPostIngestResponseSchema,
+    response_model_exclude_unset=True,
+)
 async def ingest_manual_social_posts(
     request: ManualSocialPostIngestRequest,
     db: Session = DB_SESSION,

@@ -241,14 +241,181 @@ class SocialCaptureTriggerResponseSchema(BaseModel):
     reason: str | None = None
 
 
+class ApiKeyDiscoveryProviderStatusSchema(BaseModel):
+    configured: bool
+    env_var: str
+
+
+class BrowserDiscoveryProviderStatusSchema(BaseModel):
+    configured: bool
+    env_var: str
+    status: str
+
+
+class LinkedInLiveBrowserStatusSchema(BaseModel):
+    available: bool
+    status: str
+    browser_profile_path: str | None = None
+
+
+class LeadsDiscoveryStatusResponseSchema(BaseModel):
+    configured_providers: list[str]
+    default_provider: str
+    providers: dict[
+        str,
+        BrowserDiscoveryProviderStatusSchema | ApiKeyDiscoveryProviderStatusSchema,
+    ]
+    linkedin_live_browser: LinkedInLiveBrowserStatusSchema
+    linkedin_social_browser: LinkedInSocialBrowserStatusSchema
+    manual_ingest_available: bool
+
+
+class LeadTriagePostOutcomeSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    post_id: str
+    triage_status: str | None = None
+    status: str | None = None
+    reason: str | None = None
+    error: str | None = None
+    outbound_job_urls: list[dict[str, str]] | None = None
+    leads_created: int = 0
+    lead_ids: list[str] | None = None
+    auto_promoted_count: int = 0
+    auto_promoted_job_ids: list[str] | None = None
+
+
+class LeadTriagePrefectCaptureQueuedSchema(BaseModel):
+    status: Literal["queued"]
+    triggered: Literal[True]
+    execution: Literal["prefect"]
+    provider: str
+    queries: list[str]
+    include_pending: bool
+    capture_run_id: str
+    flow_run_id: str | None = None
+    prefect_ui_url: str | None = None
+
+
+class LeadTriagePrefectQueuedSchema(BaseModel):
+    status: Literal["queued"]
+    triggered: Literal[True]
+    execution: Literal["prefect"]
+    provider: str
+    queries: list[str]
+    include_pending: bool
+    retry_failed: bool
+    flow_run_id: str | None = None
+    prefect_ui_url: str | None = None
+
+
+class LeadTriagePrefectCaptureNotDispatchedSchema(BaseModel):
+    status: Literal["not_dispatched"]
+    triggered: Literal[False]
+    execution: Literal["prefect"]
+    provider: str
+    queries: list[str]
+    include_pending: bool
+    reason: str | None = None
+
+
+class LeadTriagePrefectNotDispatchedSchema(BaseModel):
+    status: Literal["not_dispatched"]
+    triggered: Literal[False]
+    execution: Literal["prefect"]
+    provider: str
+    queries: list[str]
+    include_pending: bool
+    retry_failed: bool
+    reason: str | None = None
+
+
+class LeadTriageInlineCaptureResponseSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    status: str
+    triggered: Literal[False]
+    execution: Literal["inline"]
+    provider: str
+    queries: list[str]
+    include_pending: bool
+    run_id: str
+    error: str | None = None
+    stop_reason: str | None = None
+    queries_executed: int = 0
+    cards_scanned: int = 0
+    skipped_promoted: int = 0
+    skipped_duplicate: int = 0
+    skipped_prefilter: int = 0
+    posts_ingested: int = 0
+    leads_created: int = 0
+    auto_promoted_count: int = 0
+
+
+class LeadTriageInlineFlowResponseSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    status: str
+    triggered: Literal[False]
+    execution: Literal["inline"]
+    provider: str
+    queries: list[str]
+    include_pending: bool
+    retry_failed: bool
+    posts_processed: int = 0
+    leads_created: int = 0
+    auto_promoted_count: int = 0
+    results: list[LeadTriagePostOutcomeSchema] = Field(default_factory=list)
+
+
+LeadTriageTriggerResponseSchema = (
+    LeadTriagePrefectCaptureQueuedSchema
+    | LeadTriagePrefectQueuedSchema
+    | LeadTriagePrefectCaptureNotDispatchedSchema
+    | LeadTriagePrefectNotDispatchedSchema
+    | LeadTriageInlineCaptureResponseSchema
+    | LeadTriageInlineFlowResponseSchema
+)
+
+
+class SkippedSocialPostSchema(BaseModel):
+    post_url: str
+    reason: str
+    message: str
+
+
+class ManualSocialPostIngestResponseSchema(BaseModel):
+    ingested_count: int = Field(ge=0)
+    duplicate_count: int = Field(ge=0)
+    skipped: list[SkippedSocialPostSchema]
+    post_ids: list[str]
+    triage_results: list[LeadTriagePostOutcomeSchema]
+    leads_created: int = Field(ge=0)
+    auto_promoted_count: int = Field(ge=0)
+
+
 __all__ = [
+    "ApiKeyDiscoveryProviderStatusSchema",
+    "BrowserDiscoveryProviderStatusSchema",
     "LeadDismissRequestSchema",
     "LeadDismissResponseSchema",
     "LeadListResponseSchema",
     "LeadPromoteRequestSchema",
     "LeadPromoteResponseSchema",
+    "LeadTriageInlineCaptureResponseSchema",
+    "LeadTriageInlineFlowResponseSchema",
+    "LeadTriagePostOutcomeSchema",
+    "LeadTriagePrefectCaptureNotDispatchedSchema",
+    "LeadTriagePrefectCaptureQueuedSchema",
+    "LeadTriagePrefectNotDispatchedSchema",
+    "LeadTriagePrefectQueuedSchema",
+    "LeadTriageTriggerResponseSchema",
+    "LeadsDiscoveryStatusResponseSchema",
+    "LinkedInLiveBrowserStatusSchema",
     "LinkedInSocialBrowserStatusSchema",
+    "ManualSocialPostIngestResponseSchema",
     "OutboundJobMatchSchema",
+    "SkippedSocialPostSchema",
     "SocialCaptureConfigSchema",
     "SocialCaptureConfigUpdateSchema",
     "SocialCaptureRunListResponseSchema",
