@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, ClassVar, Literal, TypeVar
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.ai.gateway import (
     DEFAULT_ANTHROPIC_MODEL,
@@ -24,10 +24,12 @@ from app.ai.gateway import (
     LLMCapabilityError,
     LLMResponseShapeError,
     LLMUpstreamError,
+    MAX_OUTPUT_TOKEN_BUDGET,
     RETRY_DELAYS_SECONDS,
     _call_with_retry,
     _extract_json_payload,
     _strip_markdown_code_fence,
+    sanitize_prompt_text,
 )
 from app.services.ai_runtime_settings_service import EffectiveAIRuntimeSettings
 
@@ -131,6 +133,45 @@ class BatchRequestItem(BaseModel):
     system_prompt: str | None = None
     max_tokens: int = Field(default=4096, ge=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("custom_id", mode="before")
+    @classmethod
+    def _sanitize_custom_id(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("custom_id must be a non-empty string")
+        cleaned = sanitize_prompt_text(value, preserve_whitespace=False)
+        if not cleaned:
+            raise ValueError("custom_id must not be blank")
+        return cleaned
+
+    @field_validator("user_prompt", mode="before")
+    @classmethod
+    def _sanitize_user_prompt(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("user_prompt must be a non-empty string")
+        cleaned = sanitize_prompt_text(value, preserve_whitespace=True)
+        if not cleaned.strip():
+            raise ValueError("user_prompt must not be blank")
+        return cleaned
+
+    @field_validator("system_prompt", mode="before")
+    @classmethod
+    def _sanitize_system_prompt(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("system_prompt must be a string")
+        cleaned = sanitize_prompt_text(value, preserve_whitespace=True)
+        return cleaned if cleaned.strip() else None
+
+    @field_validator("max_tokens", mode="before")
+    @classmethod
+    def _validate_max_tokens_budget(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("max_tokens must be a positive integer")
+        if value <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        return min(value, MAX_OUTPUT_TOKEN_BUDGET)
 
 
 class BatchSubmissionResult(BaseModel):
@@ -307,19 +348,25 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
     ) -> str:
         """Build a Gemini Batch API JSONL document."""
         lines: list[str] = []
+        safe_shared = sanitize_prompt_text(shared_system_prompt, preserve_whitespace=False)
         for item in items:
-            system_parts = [
-                part.strip()
-                for part in (shared_system_prompt, item.system_prompt)
-                if part and part.strip()
-            ]
+            safe_item_system = sanitize_prompt_text(
+                item.system_prompt, preserve_whitespace=False
+            )
+            system_parts = [part for part in (safe_shared, safe_item_system) if part]
+            safe_user_prompt = sanitize_prompt_text(
+                item.user_prompt, preserve_whitespace=True
+            )
+            safe_custom_id = sanitize_prompt_text(
+                item.custom_id, preserve_whitespace=False
+            )
             request_body: dict[str, Any] = {
                 "contents": [
-                    {"role": "user", "parts": [{"text": item.user_prompt}]}
+                    {"role": "user", "parts": [{"text": safe_user_prompt}]}
                 ],
                 "generationConfig": {
                     "responseMimeType": "application/json",
-                    "maxOutputTokens": item.max_tokens,
+                    "maxOutputTokens": min(max(1, int(item.max_tokens)), MAX_OUTPUT_TOKEN_BUDGET),
                 },
             }
             if system_parts:
@@ -328,7 +375,7 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                 }
             lines.append(
                 json.dumps(
-                    {"key": item.custom_id, "request": request_body},
+                    {"key": safe_custom_id, "request": request_body},
                     ensure_ascii=False,
                 )
             )
@@ -615,20 +662,24 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
     ) -> dict[str, Any]:
         """Build Anthropic Message Batches payload with ephemeral system prompt caching."""
         requests_payload: list[dict[str, Any]] = []
+        safe_shared = sanitize_prompt_text(shared_system_prompt, preserve_whitespace=False)
         for item in items:
             system_blocks: list[dict[str, Any]] = []
-            if shared_system_prompt and shared_system_prompt.strip():
+            if safe_shared:
                 system_blocks.append(
                     {
                         "type": "text",
-                        "text": shared_system_prompt.strip(),
+                        "text": safe_shared,
                         "cache_control": {"type": "ephemeral"},
                     }
                 )
-            if item.system_prompt and item.system_prompt.strip():
+            safe_item_system = sanitize_prompt_text(
+                item.system_prompt, preserve_whitespace=False
+            )
+            if safe_item_system:
                 block: dict[str, Any] = {
                     "type": "text",
-                    "text": item.system_prompt.strip(),
+                    "text": safe_item_system,
                 }
                 if not system_blocks:
                     block["cache_control"] = {"type": "ephemeral"}
@@ -636,14 +687,26 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
 
             params: dict[str, Any] = {
                 "model": self.model,
-                "max_tokens": item.max_tokens,
-                "messages": [{"role": "user", "content": item.user_prompt}],
+                "max_tokens": min(max(1, int(item.max_tokens)), MAX_OUTPUT_TOKEN_BUDGET),
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": sanitize_prompt_text(
+                            item.user_prompt, preserve_whitespace=True
+                        ),
+                    }
+                ],
             }
             if system_blocks:
                 params["system"] = system_blocks
 
             requests_payload.append(
-                {"custom_id": item.custom_id, "params": params}
+                {
+                    "custom_id": sanitize_prompt_text(
+                        item.custom_id, preserve_whitespace=False
+                    ),
+                    "params": params,
+                }
             )
         return {"requests": requests_payload}
 
