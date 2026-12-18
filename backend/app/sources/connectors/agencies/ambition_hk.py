@@ -26,6 +26,7 @@ from app.sources.connectors.base import (
     format_json_ld_salary,
     html_to_text,
     normalize_url,
+    raise_for_browser_status,
     stable_slug_id,
 )
 from app.sources.connectors.detail_identity import select_detail_posting
@@ -183,6 +184,7 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             )
             if blocked is not None:
                 raise blocked
+            raise_for_browser_status(self.source_site, result.final_url or target_url, result.status_code)
             return result.html, result.final_url
 
         response = await client.get(

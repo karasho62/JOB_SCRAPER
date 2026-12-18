@@ -22,7 +22,7 @@ from app.scraper.browser_lightweight import (
     install_async_lightweight_routes,
     should_enable_lightweight_page_mode,
 )
-from app.scraper.retry_after import RetryWindow
+from app.scraper.retry_after import RetryAfterTooLong, RetryWindow
 from app.scraper.browser_worker_budget import GlobalBrowserWorkerBudgetCoordinator
 from app.scraper.isolated_worker_pool import (
     IsolatedWorkerPoolCoordinator,
@@ -33,10 +33,12 @@ from app.scraper.manual_action import (
     derive_source_browser_profile_path,
     resolve_manual_action_cdp_connect_host,
 )
+from app.services.crawl_cancellation_token import CrawlCancellationRequested
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
     SourceBlockedError,
     detect_waf_or_block,
+    raise_for_browser_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,6 +65,22 @@ _CLOSED_TARGET_MARKERS = (
     "connection closed",
     "session closed",
 )
+
+
+_PROXY_TRANSPORT_MARKERS = (
+    "err_proxy",
+    "err_tunnel",
+    "err_socks",
+)
+_NETWORK_ERR_MARKERS = (
+    "net::err_",
+    "ns_error_",
+    *_PROXY_TRANSPORT_MARKERS,
+)
+
+
+class _PaginationStallTimeoutError(TimeoutError):
+    """Raised when a JS pagination click settles without rendering new cards."""
 
 
 def is_target_closed_error(exc: BaseException) -> bool:
@@ -375,18 +393,89 @@ class GenericBrowserSourceRunner:
         )
         if blocked is not None:
             raise blocked
-        if status_code >= 400:
-            request = httpx.Request("GET", final_url)
-            raise httpx.HTTPStatusError(
-                f"{self.source_site} navigation returned HTTP {status_code}",
-                request=request,
-                response=httpx.Response(status_code, request=request),
-            )
+        raise_for_browser_status(self.source_site, final_url, status_code)
         return BrowserFetchResult(
             html=html,
             final_url=final_url,
             status_code=status_code,
         )
+
+    def _normalize_browser_transport_error(
+        self, url: str, exc: BaseException
+    ) -> httpx.TransportError | None:
+        """Normalize Playwright timeouts and network/proxy errors into httpx.TransportError."""
+        if isinstance(
+            exc,
+            (
+                SourceBlockedError,
+                httpx.HTTPError,
+                RetryAfterTooLong,
+                CrawlCancellationRequested,
+                _PaginationStallTimeoutError,
+                asyncio.CancelledError,
+                KeyboardInterrupt,
+                SystemExit,
+            ),
+        ):
+            return None
+        if _is_target_closed_error(exc):
+            return None
+        exc_type = type(exc)
+        module = str(getattr(exc_type, "__module__", "") or "")
+        type_name = exc_type.__name__
+        msg = str(exc or "").lower()
+        is_playwright_exc = module.startswith("playwright.")
+        is_timeout = type_name in {"TimeoutError", "PlaywrightTimeoutError"} or isinstance(
+            exc, TimeoutError
+        )
+        is_network_msg = any(marker in msg for marker in _NETWORK_ERR_MARKERS)
+        if not (is_playwright_exc or is_timeout or is_network_msg):
+            return None
+
+        request = httpx.Request("GET", url)
+        if any(marker in msg for marker in _PROXY_TRANSPORT_MARKERS):
+            return httpx.ProxyError(
+                f"{self.source_site} browser proxy transport failed ({type_name})",
+                request=request,
+            )
+        if is_timeout or "err_timed_out" in msg:
+            return httpx.ReadTimeout(
+                f"{self.source_site} browser navigation timed out",
+                request=request,
+            )
+        return httpx.ConnectError(
+            f"{self.source_site} browser transport failed ({type_name})",
+            request=request,
+        )
+
+    async def _fetch_with_page(
+        self,
+        page: Any,
+        *,
+        url: str,
+        wait_selector: str | None,
+        wait_ms: int,
+    ) -> BrowserFetchResult:
+        try:
+            status_code = await self._navigate(page, url)
+            return await self._read_and_validate_page(
+                page,
+                url=url,
+                status_code=status_code,
+                wait_selector=wait_selector,
+                wait_ms=wait_ms,
+            )
+        except SourceBlockedError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if (self.reuse_open_browser or self._attached_over_cdp) and _is_target_closed_error(
+                exc
+            ):
+                self._raise_cdp_closed_block(url, exc)
+            transport_exc = self._normalize_browser_transport_error(url, exc)
+            if transport_exc is not None:
+                raise transport_exc from exc
+            raise
 
     async def _get_or_create_cdp_work_page(self, url: str) -> Any:
         if self._cdp_work_page is not None and page_is_closed(self._cdp_work_page):
@@ -451,21 +540,12 @@ class GenericBrowserSourceRunner:
 
             page = await self._get_or_create_cdp_work_page(url)
             self._pagination_base_url = None
-            try:
-                status_code = await self._navigate(page, url)
-                return await self._read_and_validate_page(
-                    page,
-                    url=url,
-                    status_code=status_code,
-                    wait_selector=wait_selector,
-                    wait_ms=wait_ms,
-                )
-            except SourceBlockedError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                if _is_target_closed_error(exc):
-                    self._raise_cdp_closed_block(url, exc)
-                raise
+            return await self._fetch_with_page(
+                page,
+                url=url,
+                wait_selector=wait_selector,
+                wait_ms=wait_ms,
+            )
 
         try:
             page = await self._context.new_page()
@@ -474,20 +554,12 @@ class GenericBrowserSourceRunner:
                 self._raise_cdp_closed_block(url, exc)
             raise
         try:
-            status_code = await self._navigate(page, url)
-            return await self._read_and_validate_page(
+            return await self._fetch_with_page(
                 page,
                 url=url,
-                status_code=status_code,
                 wait_selector=wait_selector,
                 wait_ms=wait_ms,
             )
-        except SourceBlockedError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            if self.reuse_open_browser and _is_target_closed_error(exc):
-                self._raise_cdp_closed_block(url, exc)
-            raise
         finally:
             try:
                 await page.close()
@@ -529,7 +601,7 @@ class GenericBrowserSourceRunner:
                 await self._read_and_validate_page(
                     page, url=base_url, status_code=200, wait_selector=None, wait_ms=0,
                 )
-                raise TimeoutError(
+                raise _PaginationStallTimeoutError(
                     f"{self.source_site} pagination did not display new job cards"
                 ) from exc
         elif wait_ms > 0:
@@ -616,6 +688,9 @@ class GenericBrowserSourceRunner:
         except Exception as exc:  # noqa: BLE001
             if (self.reuse_open_browser or self._attached_over_cdp) and _is_target_closed_error(exc):
                 self._raise_cdp_closed_block(base_url, exc)
+            transport_exc = self._normalize_browser_transport_error(base_url, exc)
+            if transport_exc is not None:
+                raise transport_exc from exc
             raise
 
     async def close(self) -> None:

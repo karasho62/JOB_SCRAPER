@@ -237,6 +237,17 @@ def stable_slug_id(*parts: Any, prefix: str = "") -> str:
     return f"{prefix}{digest}" if prefix else digest
 
 
+def raise_for_browser_status(source_site: str, url: str, status_code: int) -> None:
+    """Raise httpx.HTTPStatusError for >=400 browser responses after WAF checks."""
+    if status_code >= 400:
+        request = httpx.Request("GET", url)
+        raise httpx.HTTPStatusError(
+            f"{source_site} navigation returned HTTP {status_code}",
+            request=request,
+            response=httpx.Response(status_code, request=request),
+        )
+
+
 def detect_waf_or_block(
     *,
     source_site: str,
@@ -607,6 +618,7 @@ class BaseSourceConnector(ABC):
             )
             if blocked is not None:
                 raise blocked
+            raise_for_browser_status(self.source_site, result.final_url or url, result.status_code)
             return result.html, result.final_url
 
         merged_headers = {**DEFAULT_HTTP_HEADERS, **(dict(headers or {}))}

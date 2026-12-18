@@ -2382,3 +2382,584 @@ async def test_long_retry_wait_keeps_pause_without_opening_new_transport(stage9_
     state = paused.value.resume_context
     assert state["retry_after_utc"].startswith("2999-01-01")
     assert state["listing_checkpoint"]["pages_completed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_browser_transport_failures_and_http_statuses_report_proxy_metrics_once(
+    stage9_session_factory, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from playwright.async_api import Error as PlaywrightError
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    from app.sources.connectors.agencies.ambition_hk import AmbitionHKConnector
+    from app.sources.connectors.browser_runner import (
+        BrowserFetchResult,
+        GenericBrowserSourceRunner,
+    )
+
+    source = "ambition_hk"
+    now = utc_now()
+    leases = [
+        ProxyLease(
+            proxy_url=f"http://10.88.0.{i}:8080",
+            identity=f"browser-proxy-{i}",
+            provider_name="recording_test_pool",
+        )
+        for i in (1, 2)
+    ]
+    provider = _RecordingProxyProvider(leases)
+    runtime = SourceProxyRuntime(
+        source_site=source,
+        mode="sticky_session",
+        provider=provider,
+        clock=lambda: now,
+    )
+
+    job_id = uuid4()
+    listing_rows = [
+        ("1001", "https://www.ambition.com.hk/job/role-1001"),
+        ("1002", "https://www.ambition.com.hk/job/role-1002"),
+        ("1003", "https://www.ambition.com.hk/job/role-1003"),
+        ("1004", "https://www.ambition.com.hk/job/role-1004"),
+        ("1005", "https://www.ambition.com.hk/job/role-1005"),
+        ("1006", "https://www.ambition.com.hk/job/role-1006"),
+    ]
+    with stage9_session_factory.begin() as db:
+        db.add(
+            CrawlJob(
+                id=job_id,
+                source_site=source,
+                status="running",
+                trigger_type="manual",
+                request_payload={"crawl_phase": "detail"},
+            )
+        )
+        for rank, (jid, url) in enumerate(listing_rows, start=1):
+            db.add(
+                CrawlJobListing(
+                    id=uuid4(),
+                    crawl_job_id=job_id,
+                    source_site=source,
+                    source_job_id=jid,
+                    source_url=url,
+                    listing_page=1,
+                    listing_rank=rank,
+                    detail_status="pending",
+                    listing_payload={
+                        "source_job_id": jid,
+                        "source_url": url,
+                        "title": f"Role {jid}",
+                        "has_full_detail": False,
+                    },
+                )
+            )
+
+    seen_proxy_configs: list[dict[str, str] | None] = []
+    closed_contexts = 0
+
+    class _FakeBrowserPage:
+        def __init__(self) -> None:
+            self.url = "about:blank"
+            self.closed = False
+
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def wait_for_selector(self, selector: str, timeout: int = 0) -> None:
+            del selector, timeout
+
+        async def goto(self, url: str, **_kwargs: Any) -> Any:
+            self.url = url
+            if url.endswith("1001"):
+                raise PlaywrightTimeoutError("Page.goto: Timeout 30000ms exceeded.")
+            if url.endswith("1002"):
+                raise PlaywrightError("Page.goto: net::ERR_PROXY_CONNECTION_FAILED at " + url)
+            if url.endswith("1003"):
+                return SimpleNamespace(status=500, headers={})
+            if url.endswith("1004"):
+                return SimpleNamespace(status=404, headers={})
+            if url.endswith("1005"):
+                return SimpleNamespace(status=410, headers={})
+            return SimpleNamespace(status=200, headers={})
+
+        async def content(self) -> str:
+            if self.url.endswith("1003"):
+                return "<html><body><h1>Internal Server Error</h1></body></html>"
+            if self.url.endswith(("1004", "1005")):
+                return "<html><body><h1>Not Found</h1></body></html>"
+            return (
+                "<html><body>"
+                "<h1 class='job-title'>Staff Platform Engineer</h1>"
+                "<div class='job-description'>Build resilient crawling infrastructure in HK.</div>"
+                "</body></html>"
+            )
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class _FakeBrowserContext:
+        def __init__(self) -> None:
+            self.pages: list[Any] = []
+
+        async def new_page(self) -> _FakeBrowserPage:
+            page = _FakeBrowserPage()
+            self.pages.append(page)
+            return page
+
+        async def close(self) -> None:
+            nonlocal closed_contexts
+            closed_contexts += 1
+
+    async def fake_enter(runner: GenericBrowserSourceRunner) -> GenericBrowserSourceRunner:
+        seen_proxy_configs.append(runner.proxy_config)
+        runner._context = _FakeBrowserContext()
+        return runner
+
+    monkeypatch.setattr(GenericBrowserSourceRunner, "__aenter__", fake_enter)
+
+    result = await generic_source_crawl_flow.fn(
+        source_site=source,
+        crawl_phase="detail",
+        crawl_job_id=str(job_id),
+        session_factory=stage9_session_factory,
+        connector=AmbitionHKConnector(),
+        proxy_runtime=runtime,
+        sync_meilisearch=False,
+        enable_pacing=False,
+    )
+    assert result["jobs_created"] == 1
+    assert result["jobs_failed"] == 3  # 1001 timeout, 1002 proxy net err, 1003 HTTP 500
+    assert closed_contexts == 2
+    assert seen_proxy_configs == [
+        {"server": "http://10.88.0.1:8080"},
+        {"server": "http://10.88.0.2:8080"},
+    ]
+    assert runtime.health_service.is_quarantined("browser-proxy-1", now=now) is True
+    assert runtime.health_service.is_quarantined("browser-proxy-2", now=now) is False
+    snap = runtime.metrics_snapshot()["proxy_metrics_by_stage"]["detail_page"]
+    # 2 network fails on proxy-1 + 1 HTTP 500 on proxy-2 + 1 success on proxy-2; 404 & 410 are neutral
+    assert snap["proxy_requests_total"] == 4
+    assert snap["proxy_requests_network_fail"] == 2
+    assert snap["proxy_requests_http_fail"] == 1
+    assert snap["proxy_requests_success"] == 1
+    assert snap["proxy_requests_challenge"] == 0
+
+    with stage9_session_factory() as db:
+        by_id = {
+            row.source_job_id: row
+            for row in db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).all()
+        }
+        assert by_id["1001"].detail_status == "failed"
+        assert "timed out" in (by_id["1001"].detail_error_message or "").lower()
+        assert by_id["1002"].detail_status == "failed"
+        assert "ProxyError" in (by_id["1002"].detail_error_message or "")
+        assert by_id["1003"].detail_status == "failed"
+        assert "HTTP 500" in (by_id["1003"].detail_error_message or "")
+        assert by_id["1004"].detail_status == "terminal_unavailable"
+        assert by_id["1005"].detail_status == "terminal_unavailable"
+        assert by_id["1006"].detail_status == "completed"
+
+    # Defense-in-depth: custom browser_runner returning >=400 without raising still raises HTTPStatusError
+    class _Status500Runner:
+        async def fetch_page(self, url: str, **_kwargs: Any) -> BrowserFetchResult:
+            return BrowserFetchResult(
+                html="<html><body><h1>Error</h1></body></html>",
+                final_url=url,
+                status_code=500,
+            )
+
+    connector = AmbitionHKConnector()
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(httpx.HTTPStatusError) as http_exc:
+            await connector.get_html(
+                client,
+                "https://www.ambition.com.hk/jobs",
+                browser_runner=_Status500Runner(),  # type: ignore[arg-type]
+            )
+        assert http_exc.value.response.status_code == 500
+        with pytest.raises(httpx.HTTPStatusError) as ambition_exc:
+            await connector._get_ambition_html(
+                client,
+                "https://www.ambition.com.hk/jobs",
+                browser_runner=_Status500Runner(),
+            )
+        assert ambition_exc.value.response.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_browser_runner_click_pagination_normalizes_goto_timeout_but_keeps_stall_timeout():
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
+
+    class _GotoTimeoutPage:
+        url = "about:blank"
+
+        async def goto(self, _url: str, **_kwargs: Any) -> Any:
+            raise PlaywrightTimeoutError("Page.goto: Timeout 30000ms exceeded.")
+
+    runner = GenericBrowserSourceRunner(source_site="robert_walters")
+    runner._context = type(
+        "Ctx",
+        (),
+        {"new_page": AsyncMock(return_value=_GotoTimeoutPage()), "close": AsyncMock()},
+    )()
+    with pytest.raises(httpx.ReadTimeout):
+        await runner.click_pagination_item(
+            base_url="https://www.robertwalters.com.hk/jobs.html",
+            item_selectors=(".searchResults-pagination-item",),
+            target_page=2,
+            wait_ms=0,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["listing", "detail"])
+async def test_multi_worker_proxy_acquisition_failure_cancels_siblings_and_closes_browsers(
+    stage9_session_factory, recorded_browsers, monkeypatch, phase
+):
+    source = "robert_walters"
+    job_id = uuid4()
+    with stage9_session_factory.begin() as db:
+        db.add(
+            CrawlJob(
+                id=job_id,
+                source_site=source,
+                status="running",
+                trigger_type="manual",
+                request_payload={"crawl_phase": phase},
+            )
+        )
+        if phase == "detail":
+            for rank in (1, 2):
+                db.add(
+                    CrawlJobListing(
+                        id=uuid4(),
+                        crawl_job_id=job_id,
+                        source_site=source,
+                        source_job_id=f"rw-{rank}",
+                        source_url=f"https://www.robertwalters.com.hk/jobs/rw-{rank}.html",
+                        listing_page=1,
+                        listing_rank=rank,
+                        detail_status="pending",
+                        listing_payload={
+                            "source_job_id": f"rw-{rank}",
+                            "source_url": f"https://www.robertwalters.com.hk/jobs/rw-{rank}.html",
+                            "title": f"Role {rank}",
+                        },
+                    )
+                )
+
+    worker_one_in_flight = asyncio.Event()
+    worker_one_cancelled = asyncio.Event()
+
+    runtime = SourceProxyRuntime(
+        source_site=source,
+        mode="sticky_session",
+        provider=StaticProxyProvider(proxy_url="http://10.77.0.1:8080", identity="proxy-1"),
+        enabled=True,
+    )
+    orig_acquire = runtime.acquire_lease
+    acquire_calls = 0
+
+    async def fail_on_second_worker() -> ProxyLease | None:
+        nonlocal acquire_calls
+        acquire_calls += 1
+        if acquire_calls == 1:
+            return await orig_acquire()
+        await worker_one_in_flight.wait()
+        raise RuntimeError("proxy pool exhausted")
+
+    monkeypatch.setattr(runtime, "acquire_lease", fail_on_second_worker)
+
+    class _BlockingAgencyConnector(_ProxyAgencyConnector):
+        async def fetch_listing_page(self, client, target, page, *, browser_runner=None):
+            del client, target, page, browser_runner
+            worker_one_in_flight.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                worker_one_cancelled.set()
+            raise AssertionError("unreachable")
+
+        async def fetch_job_detail(self, client, card, *, browser_runner=None):
+            del client, card, browser_runner
+            worker_one_in_flight.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                worker_one_cancelled.set()
+            raise AssertionError("unreachable")
+
+    with pytest.raises(RuntimeError, match="proxy pool exhausted"):
+        await asyncio.wait_for(
+            generic_source_crawl_flow.fn(
+                source_site=source,
+                crawl_phase=phase,
+                crawl_job_id=str(job_id),
+                query_targets=[{"native_id": "a"}, {"native_id": "b"}]
+                if phase == "listing"
+                else None,
+                concurrency=2,
+                session_factory=stage9_session_factory,
+                connector=_BlockingAgencyConnector(source),
+                proxy_runtime=runtime,
+                sync_meilisearch=False,
+                enable_pacing=False,
+            ),
+            timeout=5,
+        )
+
+    assert worker_one_cancelled.is_set()
+    opened = [runner for event, runner in recorded_browsers if event == "open"]
+    closed = [runner for event, runner in recorded_browsers if event == "close"]
+    assert len(opened) == 1 and opened == closed
+    with stage9_session_factory() as db:
+        assert db.query(Job).filter_by(source_site=source).count() == 0
+        if phase == "listing":
+            assert db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).count() == 0
+        else:
+            statuses = {
+                row.detail_status
+                for row in db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).all()
+            }
+            assert statuses == {"pending"}
+
+
+@pytest.mark.asyncio
+async def test_generic_source_flow_routes_real_httpx_traffic_through_local_proxy_and_rotates_expired_listing_lease(
+    stage9_session_factory,
+):
+    proxied_requests: list[tuple[str, str]] = []
+
+    async def handle_proxy(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2)
+            request_line = raw.decode("latin1").splitlines()[0]
+            method, target, _proto = request_line.split(" ", 2)
+            proxied_requests.append((method, target))
+            body = b"ok"
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+                + body
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_proxy, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    proxy_url = f"http://127.0.0.1:{port}"
+    try:
+        from app.scraper.proxy_rotation import StickySessionLease
+
+        now = utc_now()
+        leases = [
+            StickySessionLease(
+                proxy_url=proxy_url,
+                provider_name="local_http_proxy",
+                identity="local-proxy-1",
+                expires_at=now + timedelta(minutes=5),
+            ),
+            StickySessionLease(
+                proxy_url=proxy_url,
+                provider_name="local_http_proxy",
+                identity="local-proxy-2",
+                expires_at=now + timedelta(minutes=15),
+            ),
+        ]
+        runtime = SourceProxyRuntime(
+            source_site="jobs_gov_hk",
+            mode="rotating_request",
+            provider=_RecordingProxyProvider(leases),
+            clock=lambda: now,
+            enabled=True,
+        )
+
+        job_id = uuid4()
+        with stage9_session_factory.begin() as db:
+            db.add(
+                CrawlJob(
+                    id=job_id,
+                    source_site="jobs_gov_hk",
+                    status="running",
+                    trigger_type="manual",
+                    request_payload={"crawl_phase": "listing"},
+                )
+            )
+
+        observed_clients: list[httpx.AsyncClient] = []
+
+        class _RealHttpProxyConnector(BaseSourceConnector):
+            source_site = "jobs_gov_hk"
+            payload_hydrates_detail = False
+
+            def categories(self) -> tuple[ConnectorCategory, ...]:
+                return (ConnectorCategory(native_id="eng", label="Engineering"),)
+
+            async def fetch_listing_page(
+                self, client, target, page, *, browser_runner=None
+            ) -> ListingPageResult:
+                nonlocal now
+                del browser_runner
+                observed_clients.append(client)
+                html, _ = await self.get_html(
+                    client, f"http://proxy-test.example.invalid/list/{target['native_id']}/{page}"
+                )
+                assert html == "ok"
+                if page == 1:
+                    # Expire the sticky lease before page 2 to verify listing worker rotation.
+                    now += timedelta(minutes=runtime.policy.sticky_ttl_minutes)
+                return ListingPageResult(
+                    cards=[
+                        ListingCard(
+                            source_job_id=f"proxy-real-{page}",
+                            source_url=f"http://proxy-test.example.invalid/job/{page}",
+                            title=f"Proxy Engineer {page}",
+                            company_name="HK Gov Tech",
+                            has_full_detail=False,
+                        )
+                    ],
+                    has_more=page == 1,
+                    next_page=2 if page == 1 else None,
+                )
+
+            async def fetch_job_detail(
+                self, client, card, *, browser_runner=None
+            ) -> JobDetailData:
+                del browser_runner
+                html, _ = await self.get_html(client, str(card["source_url"]))
+                assert html == "ok"
+                return JobDetailData(
+                    source_job_id=str(card["source_job_id"]),
+                    source_url=str(card["source_url"]),
+                    title=str(card["title"]),
+                    description="Fetched through real local HTTP proxy.",
+                    company_name="HK Gov Tech",
+                    location="Hong Kong",
+                )
+
+        connector = _RealHttpProxyConnector()
+        listing_res = await generic_source_crawl_flow.fn(
+            source_site="jobs_gov_hk",
+            crawl_phase="listing",
+            query_targets=[{"native_id": "eng"}],
+            max_pages=2,
+            crawl_job_id=str(job_id),
+            session_factory=stage9_session_factory,
+            connector=connector,
+            proxy_runtime=runtime,
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+        assert listing_res["listings_staged"] == 2
+        assert len(observed_clients) == 2
+        assert observed_clients[0] is not observed_clients[1]
+        assert observed_clients[0].is_closed and observed_clients[1].is_closed
+
+        detail_res = await generic_source_crawl_flow.fn(
+            source_site="jobs_gov_hk",
+            crawl_phase="detail",
+            crawl_job_id=str(job_id),
+            session_factory=stage9_session_factory,
+            connector=connector,
+            proxy_runtime=runtime,
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+        assert detail_res["jobs_created"] == 2
+        assert proxied_requests == [
+            ("GET", "http://proxy-test.example.invalid/list/eng/1"),
+            ("GET", "http://proxy-test.example.invalid/list/eng/2"),
+            ("GET", "http://proxy-test.example.invalid/job/1"),
+            ("GET", "http://proxy-test.example.invalid/job/2"),
+        ]
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_browser_cdp_target_closed_remains_manual_action_and_proxy_neutral(
+    stage9_session_factory, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from app.sources.connectors.agencies.ambition_hk import AmbitionHKConnector
+    from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
+
+    class TargetClosedError(Exception):
+        pass
+
+    runtime = SourceProxyRuntime(
+        source_site="ambition_hk",
+        mode="sticky_session",
+        provider=StaticProxyProvider(proxy_url="http://10.88.0.1:8080", identity="unused"),
+        enabled=True,
+    )
+    job_id = uuid4()
+    with stage9_session_factory.begin() as db:
+        db.add(
+            CrawlJob(
+                id=job_id,
+                source_site="ambition_hk",
+                status="running",
+                trigger_type="manual",
+                request_payload={"crawl_phase": "detail"},
+            )
+        )
+        db.add(
+            CrawlJobListing(
+                id=uuid4(),
+                crawl_job_id=job_id,
+                source_site="ambition_hk",
+                source_job_id="2001",
+                source_url="https://www.ambition.com.hk/job/role-2001",
+                listing_page=1,
+                listing_rank=1,
+                detail_status="pending",
+                listing_payload={
+                    "source_job_id": "2001",
+                    "source_url": "https://www.ambition.com.hk/job/role-2001",
+                    "title": "Closed Window Role",
+                },
+            )
+        )
+
+    class _ClosedTabPage:
+        url = "about:blank"
+
+        async def goto(self, _url: str, **_kwargs: Any) -> Any:
+            raise TargetClosedError("Target page, context or browser has been closed")
+
+    async def fake_enter(runner: GenericBrowserSourceRunner) -> GenericBrowserSourceRunner:
+        runner._attached_over_cdp = True
+        runner._context = SimpleNamespace(
+            pages=[],
+            new_page=AsyncMock(return_value=_ClosedTabPage()),
+        )
+        return runner
+
+    monkeypatch.setattr(GenericBrowserSourceRunner, "__aenter__", fake_enter)
+    with pytest.raises(ManualActionRequiredError) as paused:
+        await generic_source_crawl_flow.fn(
+            source_site="ambition_hk",
+            crawl_phase="detail",
+            crawl_job_id=str(job_id),
+            session_factory=stage9_session_factory,
+            connector=AmbitionHKConnector(),
+            proxy_runtime=runtime,
+            resume_context={
+                "resume_strategy": "reuse_open_browser",
+                "browser_profile_path": "/tmp/test-profiles/ambition-hk-browser-profile",
+            },
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+    assert paused.value.classification == "waf_challenge"
+    assert runtime.metrics_snapshot()["proxy_requests_total"] == 0
