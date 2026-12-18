@@ -143,8 +143,8 @@ def test_lookup_projection_measures_unused_description_transfer_and_sql(company_
     for projection in ("full", "lookup"):
         statements = []
 
-        def record_sql(_connection, _cursor, statement, _parameters, _context, _many):
-            statements.append(statement)
+        def record_sql(_connection, _cursor, statement, _parameters, _context, _many, captured=statements):
+            captured.append(statement)
 
         event.listen(db.bind, "before_cursor_execute", record_sql)
         try:

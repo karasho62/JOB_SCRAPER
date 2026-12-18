@@ -267,7 +267,7 @@ async def test_api_errors_and_unusable_rows_are_not_empty_pages(site):
     key = "jobs" if site == "adecco" else "data"
     connector = _api_connector(site)
     for response in ([], {}, {key: None}, {key: [], "success": False}, {key: [None]}, {key: [{}]}):
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=response))
+        transport = httpx.MockTransport(lambda request, payload=response: httpx.Response(200, json=payload))
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(ValueError):
                 await connector.fetch_listing_page(client, {}, 1)
@@ -314,7 +314,7 @@ async def test_api_detail_requires_confirmed_identity_and_accepts_matching_short
     item = {"jobId": "DB1", "_id": "DB1", "jobTitle": "New title"}
     ref = "shortId" if site == "jobmarket" else "externalReference"
     for bad in ({}, {"success": False, **item, ref: "QA123"}, item):
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json=bad))
+        transport = httpx.MockTransport(lambda request, payload=bad: httpx.Response(200, json=payload))
         async with httpx.AsyncClient(transport=transport) as client:
             with pytest.raises(ValueError):
                 await connector.fetch_job_detail(client, card)

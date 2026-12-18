@@ -125,7 +125,9 @@ def _cosine_similarity(lhs: list[float] | None, rhs: list[float] | None) -> floa
     clean_rhs = sanitize_finite_vector(rhs)
     if clean_lhs is None or clean_rhs is None or len(clean_lhs) != len(clean_rhs):
         return 0.0
-    numerator = sum(left * right for left, right in zip(clean_lhs, clean_rhs))
+    numerator = sum(
+        left * right for left, right in zip(clean_lhs, clean_rhs, strict=True)
+    )
     lhs_magnitude = sum(value * value for value in clean_lhs) ** 0.5
     rhs_magnitude = sum(value * value for value in clean_rhs) ** 0.5
     if (

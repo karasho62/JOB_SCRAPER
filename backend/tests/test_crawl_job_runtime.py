@@ -157,7 +157,7 @@ async def test_cancellation_sleep_checks_in_at_most_one_second_slices(
     token = CrawlCancellationToken(crawl_job_id=None)
     checks: list[None] = []
     sleeps: list[float] = []
-    setattr(token, "raise_if_cancelled", lambda: checks.append(None))
+    cast(Any, token).raise_if_cancelled = lambda: checks.append(None)
 
     async def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
@@ -189,13 +189,9 @@ def test_acknowledgement_preserves_metrics_marks_listing_partial_and_orders_even
         session_factory=lambda: _CancellationDb(),
         crawl_job_repository=cast(Any, repository),
     )
-    setattr(
-        service,
-        "_release_running_detail_rows",
-        lambda *_args, **_kwargs: [
-            {"listing_id": "listing-id", "after_status": "pending"}
-        ],
-    )
+    cast(Any, service)._release_running_detail_rows = lambda *_args, **_kwargs: [
+        {"listing_id": "listing-id", "after_status": "pending"}
+    ]
 
     assert service.acknowledge_cancelled(
         crawl_job_id=job.id,
@@ -245,7 +241,7 @@ def test_failed_detail_run_releases_owned_rows_and_records_recovery() -> None:
             }
         ]
 
-    setattr(runtime.cancellation_service, "release_running_detail_rows", release_rows)
+    cast(Any, runtime.cancellation_service).release_running_detail_rows = release_rows
 
     runtime.mark_detail_run_failed(
         crawl_job_id=job.id,

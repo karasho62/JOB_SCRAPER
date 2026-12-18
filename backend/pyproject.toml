@@ -76,7 +76,9 @@ line-length = 100
 extend-exclude = ["alembic/versions"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
+select = ["E4", "E7", "E9", "F", "B"]
+# FastAPI routes use Depends(...)/Query(...) parameter defaults across app/api/.
+ignore = ["B008"]
 
 [tool.mypy]
 python_version = "3.12"

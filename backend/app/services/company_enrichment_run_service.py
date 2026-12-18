@@ -748,7 +748,9 @@ class CompanyEnrichmentRunService:
 
             failed_run = await db_step(_fail_and_commit)
             if failed_run is None:
-                raise NoResultFound(f"Company Enrichment run not found: {run_id}")
+                raise NoResultFound(
+                    f"Company Enrichment run not found: {run_id}"
+                ) from exc
             return cast(CompanyEnrichmentRun, failed_run)
         finally:
             await run_sync_step(sync_buffer.flush)

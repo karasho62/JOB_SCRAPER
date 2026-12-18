@@ -1366,7 +1366,7 @@ def test_raw_source_classification_codes_resolve_in_facets_filters_search_and_de
             )
             assert search_res.status_code == 200
             card_by_job_id = {item["job_id"]: item for item in search_res.json()["jobs"]}
-            for job, (source_site, native_id, expected_label) in zip(jobs, samples):
+            for job, (_source_site, _native_id, expected_label) in zip(jobs, samples, strict=False):
                 node = card_by_job_id[job.job_id]["source_classification_paths"][0]["nodes"][0]
                 assert node["label"] == expected_label
 

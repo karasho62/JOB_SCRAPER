@@ -1343,7 +1343,7 @@ async def test_execute_run_caches_llm_runtime_once_and_batches_meilisearch_sync(
 
         with factory() as db:
             run_svc = EnrichmentRunService(db)
-            setattr(run_svc, "_resolve_run_concurrency", lambda: 2)
+            cast(Any, run_svc)._resolve_run_concurrency = lambda: 2
             finalized = await run_svc.execute_run(
                 run_id,
                 enrichment_service=ai_svc,

@@ -7,6 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 import sys
+from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -103,7 +104,7 @@ def create_app():
         model = values.get("company_custom_model" if scope == "companies" else "custom_model")
         return DeterministicProfileClient(scope, model, control, calls)
 
-    setattr(AIRuntimeSettingsService, "build_draft_client", build_client)
+    cast(Any, AIRuntimeSettingsService).build_draft_client = build_client
 
     @asynccontextmanager
     async def lifespan(_app):

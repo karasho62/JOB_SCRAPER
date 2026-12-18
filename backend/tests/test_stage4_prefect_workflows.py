@@ -591,7 +591,7 @@ async def test_enrichment_flow_lazy_imports_batch_adapter(monkeypatch) -> None:
             submitted_calls.append((run_id, list(job_ids)))
             return {"provider_batch_id": "gemini-batch-001"}
 
-    setattr(fake_module, "BatchEnrichmentAdapter", FakeBatchAdapter)
+    cast(Any, fake_module).BatchEnrichmentAdapter = FakeBatchAdapter
     monkeypatch.setitem(sys.modules, "app.ai.batch_adapter", fake_module)
 
     fake_run = SimpleNamespace(
