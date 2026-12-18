@@ -39,6 +39,8 @@ dev = [
     "pytest-asyncio>=0.25.0",
     "pytest-cov>=6.0.0",
     "ruff>=0.9.0",
+    "types-croniter>=8.0.0.20261217",
+    "types-psutil>=7.2.2.20261217",
 ]
 crawler = [
     "playwright==1.58.0",
@@ -67,3 +69,25 @@ extend-exclude = ["alembic/versions"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["sqlalchemy.ext.mypy.plugin", "pydantic.mypy"]
+exclude = ["alembic/versions"]
+follow_imports = "silent"
+show_error_codes = true
+warn_unused_configs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+# Hardened packages enforced with strict body checking and zero errors.
+# Expand this list package-by-package as Wave 7 progresses (Issue #439).
+[[tool.mypy.overrides]]
+module = ["app.utils.*", "app.schemas.*"]
+check_untyped_defs = true
+warn_return_any = true
+
+# Third-party libraries without upstream py.typed markers or types-* stub packages.
+[[tool.mypy.overrides]]
+module = ["onnxruntime"]
+ignore_missing_imports = true

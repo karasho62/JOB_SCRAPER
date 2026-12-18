@@ -227,10 +227,11 @@ def parse_salary_range(
         )
         if not 1 <= len(matches) <= 2 or len(matches) != salary_str.count('$'):
             return None, None, currency
-        values = [_parse_salary_value(match[1], match[2]) for match in matches]
-        if any(value is None for value in values):
+        raw_values = [_parse_salary_value(match[1], match[2]) for match in matches]
+        values = [value for value in raw_values if value is not None]
+        if len(values) != len(raw_values):
             return None, None, currency
-        if len(matches) == 2:
+        if len(values) == 2:
             separator = salary_str[matches[0].end():matches[1].start()]
             if not re.fullmatch(
                 r'\s*(?:[-–—]|to|至)\s*(?:[A-Za-z]{1,4}\s*)?',

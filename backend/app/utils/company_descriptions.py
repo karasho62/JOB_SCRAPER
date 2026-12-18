@@ -27,12 +27,17 @@ def company_description_present_clause(column):
     )
 
 
-def effective_company_description(company) -> str | None:
+def effective_company_description(company: object) -> str | None:
     """Prefer the shared description while retaining unlinked and legacy data."""
     if company is None:
         return None
     if getattr(company, "canonical_employer_id", None) is not None:
         employer = getattr(company, "canonical_employer", None)
-        if employer is not None and has_company_description(employer.ai_description):
-            return employer.ai_description
-    return company.ai_description
+        if employer is not None:
+            employer_description = getattr(employer, "ai_description", None)
+            if isinstance(employer_description, str) and has_company_description(
+                employer_description
+            ):
+                return employer_description
+    company_description = getattr(company, "ai_description", None)
+    return company_description if isinstance(company_description, str) else None
