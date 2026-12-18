@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import hashlib
 import re
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
 from app.leads.discovery import (
     DiscoveredSocialPost,
@@ -349,14 +349,39 @@ def extract_card_activity_urn(card: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _has_disallowed_url_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in value)
+
+
+def _parse_valid_http_url(candidate: str) -> SplitResult | None:
+    if _has_disallowed_url_chars(candidate):
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or not parsed.hostname
+    ):
+        return None
+    if port is not None and port <= 0:
+        return None
+    return parsed
+
+
 def _is_linkedin_hostname(hostname: str | None) -> bool:
     host = str(hostname or "").rstrip(".").lower()
     return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
 def _unwrap_linkedin_safety_url(raw_url: str) -> str:
-    candidate = str(raw_url or "").strip()
-    if not candidate:
+    if not isinstance(raw_url, str):
+        return ""
+    candidate = raw_url.strip()
+    if not candidate or _has_disallowed_url_chars(candidate):
         return ""
     try:
         parsed = urlsplit(candidate)
@@ -370,25 +395,26 @@ def _unwrap_linkedin_safety_url(raw_url: str) -> str:
         target = parse_qs(parsed.query).get("url", [None])[0]
         if isinstance(target, str) and target.strip():
             decoded = unquote(target.strip())
-            if decoded.startswith(("http://", "https://")):
+            if _parse_valid_http_url(decoded) is not None:
                 return decoded
     return candidate
 
 
 def _clean_linkedin_url(raw_url: str | None) -> str | None:
-    candidate = _unwrap_linkedin_safety_url(str(raw_url or "").strip())
+    if not isinstance(raw_url, str):
+        return None
+    candidate = _unwrap_linkedin_safety_url(raw_url.strip())
     if not candidate:
         return None
-    if candidate.startswith("/"):
+    if candidate.startswith("//"):
+        candidate = f"https:{candidate}"
+    elif candidate.startswith("/"):
         candidate = f"https://www.linkedin.com{candidate}"
-    if not candidate.startswith(("http://", "https://")):
-        return None
-    try:
-        parsed = urlsplit(candidate)
-    except ValueError:
+    parsed = _parse_valid_http_url(candidate)
+    if parsed is None:
         return None
     if _is_linkedin_hostname(parsed.hostname):
-        return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+        return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, "", ""))
     return candidate
 
 
@@ -396,8 +422,10 @@ def filter_post_content_image_urls(raw_urls: Sequence[str] | None) -> list[str]:
     """Retain only real post media/poster URLs, filtering avatars and UI icons."""
     cleaned: list[str] = []
     for item in raw_urls or ():
-        url = str(item or "").strip()
-        if not url.startswith(("http://", "https://")):
+        if not isinstance(item, str):
+            continue
+        url = item.strip()
+        if _parse_valid_http_url(url) is None:
             continue
         lowered = url.lower()
         if any(marker in lowered for marker in _AVATAR_OR_ICON_URL_MARKERS):

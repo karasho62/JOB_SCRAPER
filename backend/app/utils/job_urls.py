@@ -35,10 +35,13 @@ def _clean_http_url(value: Any) -> str | None:
         return None
     try:
         parsed = urlsplit(candidate)
+        port = parsed.port
     except ValueError:
         return None
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        return None
+    if port is not None and port <= 0:
         return None
     if "://" not in candidate:
         return None
