@@ -66,3 +66,9 @@ export {
   NativeSelect,
   type NativeSelectProps,
 } from './select';
+export {
+  WorkspaceErrorBoundary,
+  WorkspaceErrorFallback,
+  type WorkspaceErrorBoundaryProps,
+  type WorkspaceErrorFallbackProps,
+} from './WorkspaceErrorBoundary';
