@@ -35,6 +35,13 @@ DEFAULT_WORK_POOL = "default"
 CRAWLER_WORK_POOL = "crawler"
 BROWSER_WORKERS_CONCURRENCY_LIMIT_NAME = "browser-workers"
 DIRECT_SUPPORTED_HEADED_SOURCES = frozenset(ACTIVE_CRAWL_SOURCE_SITES)
+_PREFECT_CLIENT_ERRORS = (
+    httpx.HTTPError,
+    httpx.InvalidURL,
+    ValueError,
+    RuntimeError,
+    OSError,
+)
 
 
 class HeadedCrawlWorkerUnavailableError(RuntimeError):
@@ -126,7 +133,8 @@ class PrefectOrchestrator:
     def _client(self) -> httpx.Client:
         if self._http_client is not None:
             return self._http_client
-        return httpx.Client(timeout=self.timeout_seconds)
+        # Prefect runs on the internal Docker/localhost network and must not use ambient proxy env vars.
+        return httpx.Client(timeout=self.timeout_seconds, trust_env=False)
 
     def _close_if_owned(self, client: httpx.Client) -> None:
         if self._http_client is None:
@@ -142,7 +150,7 @@ class PrefectOrchestrator:
             )
             response.raise_for_status()
             run = response.json()
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError):
+        except _PREFECT_CLIENT_ERRORS:
             if not verify_crawl:
                 raise
             run = None
@@ -261,7 +269,7 @@ class PrefectOrchestrator:
                 reason=None if flow_run_id else "flow_run_id_missing",
                 submission_attempted=True,
             )
-        except (httpx.HTTPError, httpx.InvalidURL, ValueError, RuntimeError, OSError) as exc:
+        except _PREFECT_CLIENT_ERRORS as exc:
             logger.warning(
                 "Prefect one-way trigger failed for deployment=%s: %s",
                 deployment_name,
@@ -459,7 +467,7 @@ class PrefectOrchestrator:
                 else ""
             )
             return state_type if accepted and state_type else None
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+        except _PREFECT_CLIENT_ERRORS as exc:
             logger.warning(
                 "Prefect cancel_flow_run failed for flow_run_id=%s: %s",
                 normalized_id,
@@ -510,7 +518,7 @@ class PrefectOrchestrator:
             response.raise_for_status()
             payload = response.json() if response.content else {}
             return self.confirmed_flow_state(payload, normalized_id)
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+        except _PREFECT_CLIENT_ERRORS as exc:
             logger.debug(
                 "Prefect get_flow_run_state_type failed for flow_run_id=%s: %s",
                 normalized_id,
@@ -558,7 +566,7 @@ class PrefectOrchestrator:
                 isinstance(payload, dict)
                 and str(payload.get("status") or "").upper() == "ACCEPT"
             )
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+        except _PREFECT_CLIENT_ERRORS as exc:
             logger.warning(
                 "Prefect pause_crawl_flow_run failed for flow_run_id=%s: %s",
                 normalized_id,
@@ -725,7 +733,7 @@ class PrefectOrchestrator:
                 if self.confirmed_flow_state(latest.json(), normalized_id) in PREFECT_TERMINAL_STATES:
                     return False
             return None
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+        except _PREFECT_CLIENT_ERRORS as exc:
             logger.warning(
                 "Prefect resume unconfirmed for flow_run_id=%s: %s", normalized_id, exc,
             )
@@ -769,7 +777,7 @@ class PrefectOrchestrator:
             try:
                 health_resp = client.get(f"{self.api_url}/health")
                 health_resp.raise_for_status()
-            except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+            except _PREFECT_CLIENT_ERRORS as exc:
                 return {
                     "engine": "prefect",
                     "enabled": True,
@@ -795,6 +803,8 @@ class PrefectOrchestrator:
                 pools_payload = pools_resp.json()
                 if isinstance(pools_payload, list):
                     for item in pools_payload:
+                        if not isinstance(item, dict):
+                            continue
                         name = str(item.get("name") or "")
                         if name not in base_pools:
                             continue
@@ -807,7 +817,7 @@ class PrefectOrchestrator:
                             "is_paused": is_paused,
                             "concurrency_limit": item.get("concurrency_limit"),
                         }
-            except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+            except _PREFECT_CLIENT_ERRORS as exc:
                 logger.debug("Prefect work_pools/filter inspection failed: %s", exc)
         finally:
             self._close_if_owned(client)
@@ -846,9 +856,17 @@ class PrefectOrchestrator:
                         "active": True,
                     },
                 )
-                return create_resp.status_code in {200, 201}
+                if create_resp.status_code in {200, 201}:
+                    return True
+                if create_resp.status_code == 409:
+                    retry_patch = client.patch(
+                        f"{self.api_url}/v2/concurrency_limits/{BROWSER_WORKERS_CONCURRENCY_LIMIT_NAME}",
+                        json={"limit": clamped, "active": True},
+                    )
+                    return retry_patch.status_code in {200, 204}
+                return False
             return False
-        except (httpx.HTTPError, ValueError, RuntimeError, OSError) as exc:
+        except _PREFECT_CLIENT_ERRORS as exc:
             logger.debug(
                 "Prefect browser-workers concurrency limit sync skipped: %s",
                 exc,
