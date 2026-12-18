@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 import logging
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -226,8 +226,9 @@ def test_pagination_offset_and_export_row_limit_boundaries():
             JobSearchCsvExport(content="x", row_count=JOB_SEARCH_EXPORT_MAX_ROWS + 1)
         )
     assert getattr(export_exc.value, "status_code", None) == 422
-    assert export_exc.value.detail["code"] == "job_search_export_too_large"  # type: ignore[attr-defined]
-    assert export_exc.value.detail["details"] == {  # type: ignore[attr-defined]
+    detail = cast(Any, export_exc.value).detail
+    assert detail["code"] == "job_search_export_too_large"
+    assert detail["details"] == {
         "max_rows": JOB_SEARCH_EXPORT_MAX_ROWS,
         "total": JOB_SEARCH_EXPORT_MAX_ROWS + 1,
     }
