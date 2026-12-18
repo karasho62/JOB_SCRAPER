@@ -10,12 +10,19 @@ const descriptionTags = [
   'table', 'thead', 'tbody', 'tr', 'th', 'td',
 ];
 
+function escapePlainText(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export function buildSafeDescriptionHtml(raw?: string | null): string {
   if (!raw?.trim()) return '';
   const candidate = /<[a-z][\s\S]*>/i.test(raw)
     ? raw
     : raw.split(/\n{2,}/)
-        .map((paragraph) => '<p>' + paragraph.replace(/\n/g, '<br />') + '</p>')
+        .map((paragraph) => '<p>' + escapePlainText(paragraph).replace(/\n/g, '<br />') + '</p>')
         .join('');
   const fragment = DOMPurify.sanitize(candidate, {
     ALLOWED_TAGS: descriptionTags,
@@ -36,6 +43,7 @@ export function buildSafeDescriptionHtml(raw?: string | null): string {
   }
   const container = document.createElement('div');
   container.append(fragment);
+  if (!container.textContent?.trim()) return '';
   return container.innerHTML;
 }
 
