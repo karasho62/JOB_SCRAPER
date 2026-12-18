@@ -1,4 +1,5 @@
 import {
+  act,
   render,
   screen,
   waitFor,
@@ -2149,5 +2150,127 @@ describe('AiLeadsWorkspace', () => {
     // ArrowLeft returns cleanly to Canonical Employer AI
     await user.keyboard('{ArrowLeft}');
     expect(employersTab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('targets only errored JobEnrichmentTab queries on Retry with Retrying state and clears sibling preview errors on launch', async () => {
+    const user = userEvent.setup();
+    let overviewCalls = 0;
+    let runsCalls = 0;
+    let resolveRunsRetry!: (res: Response) => void;
+    let resolveLaunch!: (res: Response) => void;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+          'http://localhost',
+        );
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.pathname === '/api/settings/ai') {
+          return jsonResponse({
+            provider: 'anthropic',
+            enabled: true,
+            batch_size: 25,
+            auto_promote_high_confidence_leads: false,
+          });
+        }
+        if (url.pathname === '/api/ai/overview') {
+          overviewCalls += 1;
+          return jsonResponse({
+            total_jobs: 10,
+            enriched_jobs: 4,
+            pending_jobs: 6,
+            running_runs: 0,
+            active_runs: 0,
+            failed_jobs: 0,
+            failed_items: 0,
+          });
+        }
+        if (url.pathname === '/api/ai/pending/filter-options') {
+          return jsonResponse({ sources: [] });
+        }
+        if (url.pathname === '/api/ai/runs' && method === 'GET') {
+          runsCalls += 1;
+          if (runsCalls === 1) {
+            return jsonResponse(
+              { detail: { message: 'AI runs feed temporarily unavailable' } },
+              503,
+            );
+          }
+          if (runsCalls === 2) {
+            return await new Promise<Response>((resolve) => {
+              resolveRunsRetry = resolve;
+            });
+          }
+          return jsonResponse({ runs: [] });
+        }
+        if (url.pathname === '/api/ai/pending/preview' && method === 'POST') {
+          return jsonResponse(
+            { detail: { message: 'Preview estimation timed out' } },
+            422,
+          );
+        }
+        if (url.pathname === '/api/ai/runs' && method === 'POST') {
+          return await new Promise<Response>((resolve) => {
+            resolveLaunch = resolve;
+          });
+        }
+        return jsonResponse({});
+      }),
+    );
+
+    renderAiLeadsWorkspace({ initialTab: 'jobs' });
+
+    const loadErrorText = await screen.findByText(
+      'AI runs feed temporarily unavailable',
+    );
+    const loadAlert = loadErrorText.closest('[role="alert"]') as HTMLElement;
+    expect(overviewCalls).toBe(1);
+
+    await user.click(within(loadAlert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(runsCalls).toBe(2));
+    expect(overviewCalls).toBe(1);
+
+    await act(async () => {
+      resolveRunsRetry(jsonResponse({ runs: [] }));
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByText('AI runs feed temporarily unavailable'),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      await screen.findByText(
+        'No enrichment runs yet. Launch a run above to enrich pending jobs.',
+      ),
+    ).toBeInTheDocument();
+    expect(overviewCalls).toBe(1);
+
+    // Sibling preview error clears as soon as Launch Batch starts
+    await user.click(
+      screen.getByRole('button', { name: /Preview Scope/i }),
+    );
+    expect(
+      await screen.findByText('Preview estimation timed out'),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: /Launch Run/i }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByText('Preview estimation timed out'),
+      ).not.toBeInTheDocument();
+    });
+
+    await act(async () => {
+      resolveLaunch(jsonResponse({ status: 'empty' }));
+    });
   });
 });

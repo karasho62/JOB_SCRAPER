@@ -862,9 +862,10 @@ export function PacingProxyPanel() {
                 size="sm"
                 variant="outline"
                 className="shrink-0"
+                disabled={pacingQuery.isFetching}
                 onClick={() => void pacingQuery.refetch()}
               >
-                Retry
+                {pacingQuery.isFetching ? 'Retrying...' : 'Retry'}
               </Button>
             </div>
             {pacingError.requestId && (
@@ -1406,9 +1407,10 @@ export function PacingProxyPanel() {
               size="sm"
               variant="outline"
               className="shrink-0"
+              disabled={proxyPolicyQuery.isFetching}
               onClick={() => void proxyPolicyQuery.refetch()}
             >
-              Retry
+              {proxyPolicyQuery.isFetching ? 'Retrying...' : 'Retry'}
             </Button>
           </div>
         )}

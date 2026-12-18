@@ -4332,4 +4332,54 @@ describe('CollectionWorkspace', () => {
     });
     expect(await screen.findByText(/Cancellation requested/i)).toBeInTheDocument();
   });
+
+  it('disables or clears AutomationsPanel error on Retry while board refetch settles', async () => {
+    const { fetchMock } = createApiMock();
+    let boardCalls = 0;
+    let resolveBoardRetry!: (res: Response) => void;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('/api/task-control-board')) {
+          boardCalls += 1;
+          if (boardCalls === 1) {
+            return Promise.resolve(
+              jsonResponse(
+                { detail: { message: 'Control board unavailable' } },
+                { status: 503 },
+              ),
+            );
+          }
+          if (boardCalls === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveBoardRetry = resolve;
+            });
+          }
+        }
+        return fetchMock(input, init);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderCollectionWorkspace({ initialTab: 'automations' });
+
+    const errorBanner = await screen.findByText(/Control board unavailable/i);
+    const alert = errorBanner.closest('[role="alert"]') as HTMLElement;
+    const retryBtn = within(alert).getByRole('button', { name: 'Retry' });
+
+    await user.click(retryBtn);
+    await waitFor(() => expect(boardCalls).toBe(2));
+
+    const okResp = await fetchMock('/api/task-control-board?source_site=jobsdb');
+    await act(async () => {
+      resolveBoardRetry(okResp);
+    });
+
+    await screen.findByText(/Morning jobsdb sweep/i);
+    expect(
+      screen.queryByText(/Control board unavailable/i),
+    ).not.toBeInTheDocument();
+  });
 });
