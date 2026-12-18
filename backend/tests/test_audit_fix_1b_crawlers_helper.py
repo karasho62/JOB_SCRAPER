@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -300,10 +301,15 @@ def test_open_browser_reuses_live_session_and_opens_new_blocked_url_and_offloads
     )
 
     opened_urls: list[tuple[int, str]] = []
+
+    def _open_url(session: Any, url: str) -> bool:
+        opened_urls.append((session.debug_port, url))
+        return True
+
     monkeypatch.setattr(
         helper_module,
         "_open_url_in_live_browser_session",
-        lambda session, url: opened_urls.append((session.debug_port, url)) or True,
+        _open_url,
     )
 
     close_threads: list[int] = []
@@ -343,8 +349,8 @@ def test_open_browser_reuses_live_session_and_opens_new_blocked_url_and_offloads
             return None
 
     app = helper_module.build_host_manual_action_helper_app(
-        session_factory=lambda: _Session(),
-        crawl_job_repository=_Repo(),
+        session_factory=cast(Any, lambda: _Session()),
+        crawl_job_repository=cast(Any, _Repo()),
         close_profile_windows=fake_close,
         live_browser_registry=registry,
         session_reachability_probe=lambda _session: True,
@@ -677,10 +683,10 @@ def test_scraper_pacing_service_rejects_empty_source_and_recovers_integrity_erro
     # Pre-seed row so nested insert triggers IntegrityError, proving recovery via re-fetch
     seeded = ScraperPacingSettings(
         source_site="jobsdb",
-        interval_min_seconds=2.0,
-        interval_max_seconds=4.0,
+        interval_min_seconds=cast(Any, 2.0),
+        interval_max_seconds=cast(Any, 4.0),
         burst_size=15,
-        burst_pause_seconds=45.0,
+        burst_pause_seconds=cast(Any, 45.0),
     )
     sqlite_db.add(seeded)
     sqlite_db.commit()
@@ -690,6 +696,7 @@ def test_scraper_pacing_service_rejects_empty_source_and_recovers_integrity_erro
 
     recovered = service._get_or_create("jobsdb", None)
     assert recovered.source_site == "jobsdb"
+    assert recovered.interval_min_seconds is not None
     assert float(recovered.interval_min_seconds) == 2.0
 
 
@@ -869,7 +876,7 @@ async def test_verified_browser_cdp_listing_client_prefers_same_origin_page_fetc
         browser_channel="chromium",
         browser_profile_path="/app/.host_browser_profiles/chromium",
     )
-    client._context = SimpleNamespace(pages=[_FakePage()], request=_FakeRequest())
+    client._context = cast(Any, SimpleNamespace(pages=[_FakePage()], request=_FakeRequest()))
 
     resp = await client.get(
         "https://hk.jobsdb.com/api/jobsearch/v5/search",
@@ -905,7 +912,7 @@ async def test_verified_browser_cdp_listing_client_fallback_strips_spoofed_ua_he
         browser_channel="chromium",
         browser_profile_path="/app/.host_browser_profiles/chromium",
     )
-    client._context = SimpleNamespace(pages=[], request=_FakeRequest())
+    client._context = cast(Any, SimpleNamespace(pages=[], request=_FakeRequest()))
 
     resp = await client.get(
         "https://hk.jobsdb.com/api/jobsearch/v5/search",
@@ -1021,7 +1028,7 @@ async def test_verified_browser_cdp_listing_skips_devtools_and_parses_apollo_v7_
         browser_channel="msedge",
         browser_profile_path="/app/.host_browser_profiles/chromium",
     )
-    cdp_client._context = SimpleNamespace(pages=[devtools_tab, jobsdb_tab])
+    cdp_client._context = cast(Any, SimpleNamespace(pages=[devtools_tab, jobsdb_tab]))
     picked = await cdp_client._pick_reusable_page()
     assert picked is jobsdb_tab
 
@@ -1107,7 +1114,7 @@ async def test_fetch_category_page_ignores_passive_precursor_script_on_200_with_
         browser_channel="msedge",
         browser_profile_path="/app/.host_browser_profiles/chromium",
     )
-    client._context = SimpleNamespace(pages=[_FakeTab()])
+    client._context = cast(Any, SimpleNamespace(pages=[_FakeTab()]))
     payload = await client.fetch_category_page(
         classification_id=6281,
         page=1,
@@ -1133,7 +1140,7 @@ async def test_fetch_category_page_ignores_passive_precursor_script_on_200_with_
         async def evaluate(self, _script):
             return {"apolloCache": None, "domCards": [], "bodyText": "Verify you are human", "totalCountText": "", "hasNextPage": False}
 
-    client._context = SimpleNamespace(pages=[_BlockedTab()])
+    client._context = cast(Any, SimpleNamespace(pages=[_BlockedTab()]))
     with pytest.raises(ManualActionRequiredError) as exc_info:
         await client.fetch_category_page(
             classification_id=6281,
@@ -1255,8 +1262,8 @@ async def test_offertoday_runtime_closes_attached_page_and_maps_profile_lock(
             closed_contexts.append("context")
 
     runtime = OfferTodayBrowserRuntime(headed=True)
-    runtime._page = _FakePage()
-    runtime._context = _FakeContext()
+    runtime._page = cast(Any, _FakePage())
+    runtime._context = cast(Any, _FakeContext())
     runtime._owns_context = False
     runtime._owns_browser = False
     await runtime.stop()
@@ -1274,7 +1281,7 @@ async def test_offertoday_runtime_closes_attached_page_and_maps_profile_lock(
         failing_launch,
     )
     locked_runtime = OfferTodayBrowserRuntime(headed=True)
-    locked_runtime._playwright = SimpleNamespace(chromium=object())
+    locked_runtime._playwright = cast(Any, SimpleNamespace(chromium=object()))
     with pytest.raises(ManualActionRequiredError) as lock_exc:
         await locked_runtime._launch_fresh_profile()
     assert lock_exc.value.stage == "browser_profile_in_use"
@@ -1347,6 +1354,9 @@ async def test_condition_executor_computes_cross_condition_duplicate_rate() -> N
 
     class _FakeStagingSink:
         async def stage_page(self, **_kwargs) -> None:
+            return None
+
+        async def defer_identity_conflict(self, **_kwargs) -> None:
             return None
 
     class _FakeTransport:
@@ -1605,10 +1615,14 @@ async def test_jobsdb_and_ctgoodjobs_acknowledge_cancelled_and_sync_meilisearch(
             upsert_source_job=lambda *_a, **_k: (SimpleNamespace(id="job-uuid-1"), True)
         ),
     )
+    def _sync_job(_db: Any, job_id: Any) -> bool:
+        synced_ids.append(str(job_id))
+        return True
+
     monkeypatch.setattr(
         ct_crawl,
         "sync_job_id_best_effort",
-        lambda _db, job_id: synced_ids.append(str(job_id)) or True,
+        _sync_job,
     )
     saved_id = await ct_crawl._persist_ctgoodjobs_job(
         canonical_job={"source_job_id": "12345"}

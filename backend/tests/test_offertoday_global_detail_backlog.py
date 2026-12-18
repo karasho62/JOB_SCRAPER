@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -236,10 +237,10 @@ def test_runtime_global_scope_includes_null_classification_and_groups_duplicates
     )
     crawl_job_repository = _DetailCrawlJobRepository()
     runtime = CrawlJobRuntime(
-        lambda: _FakeSession(),
-        crawl_job_repository=crawl_job_repository,
-        crawl_job_listing_repository=candidate_repository,
-        job_repository=_EmptyJobRepository(),
+        cast(Any, lambda: _FakeSession()),
+        crawl_job_repository=cast(Any, crawl_job_repository),
+        crawl_job_listing_repository=cast(Any, candidate_repository),
+        job_repository=cast(Any, _EmptyJobRepository()),
     )
 
     result = runtime.load_detail_targets(
@@ -314,7 +315,7 @@ async def test_successful_segments_continue_until_refreshed_backlog_is_empty(
     result = await offertoday_crawl._run_detail_recovery(
         args=_args(),
         browser_runtime=object(),
-        crawl_runtime=runtime,
+        crawl_runtime=cast(CrawlJobRuntime, runtime),
         crawl_job_id="detail-task",
         detail_load_result=first,
     )
@@ -349,7 +350,7 @@ async def test_failed_segment_stops_without_selecting_it_forever(monkeypatch) ->
     result = await offertoday_crawl._run_detail_recovery(
         args=_args(),
         browser_runtime=object(),
-        crawl_runtime=runtime,
+        crawl_runtime=cast(CrawlJobRuntime, runtime),
         crawl_job_id="detail-task",
         detail_load_result=first,
     )
@@ -378,7 +379,7 @@ async def test_manual_action_segment_preserves_remaining_backlog(monkeypatch) ->
     result = await offertoday_crawl._run_detail_recovery(
         args=_args(),
         browser_runtime=object(),
-        crawl_runtime=runtime,
+        crawl_runtime=cast(CrawlJobRuntime, runtime),
         crawl_job_id="detail-task",
         detail_load_result=first,
     )

@@ -9,6 +9,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -612,6 +613,7 @@ def test_live_meilisearch_index_settings_bilingual_symbols_phrases_and_facets(
         include_facets=True,
     )
     export = retrieval.export_csv(req_colon)
+    assert isinstance(export.content, str)
     rows = list(csv.DictReader(StringIO(export.content)))
     assert [row["job_id"] for row in rows] == ["ctgoodjobs:9988"]
     assert export.row_count == 1
@@ -799,14 +801,19 @@ def test_post_commit_sync_hooks_and_description_projection(monkeypatch) -> None:
 
     synced_batches: list[list] = []
     synced_companies: list = []
+
+    def _sync_job_ids(_db: Any, ids: Any, wait: bool = False) -> dict[str, int]:
+        synced_batches.append(list(ids))
+        return {"indexed": len(ids), "deleted": 0}
+
+    def _sync_company_jobs(_db: Any, cid: Any, wait: bool = False) -> dict[str, int]:
+        synced_companies.append(cid)
+        return {"indexed": 1, "deleted": 0}
+
     fake_service = SimpleNamespace(
         is_available=lambda: True,
-        sync_job_ids=lambda _db, ids, wait=False: (
-            synced_batches.append(list(ids)) or {"indexed": len(ids), "deleted": 0}
-        ),
-        sync_company_jobs=lambda _db, cid, wait=False: (
-            synced_companies.append(cid) or {"indexed": 1, "deleted": 0}
-        ),
+        sync_job_ids=_sync_job_ids,
+        sync_company_jobs=_sync_company_jobs,
     )
     monkeypatch.setattr(meili_module, "_is_sqlite_session", lambda _db: False)
     monkeypatch.setattr(meili_module, "get_meilisearch_service", lambda: fake_service)
@@ -821,7 +828,7 @@ def test_post_commit_sync_hooks_and_description_projection(monkeypatch) -> None:
         db.add(company)
         db.flush()
         job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobsdb:sync-hook-1",
             source_site="jobsdb",
             source_job_id="sync-hook-1",
@@ -833,8 +840,8 @@ def test_post_commit_sync_hooks_and_description_projection(monkeypatch) -> None:
         db.flush()
 
         # Rolled-back changes must never publish to Meilisearch
-        meili_module.schedule_post_commit_job_sync(db, job.id)
-        meili_module.schedule_post_commit_company_sync(db, company.id)
+        meili_module.schedule_post_commit_job_sync(db, cast(Any, job.id))
+        meili_module.schedule_post_commit_company_sync(db, cast(Any, company.id))
         db.rollback()
         assert synced_batches == []
         assert synced_companies == []
@@ -850,7 +857,7 @@ def test_post_commit_sync_hooks_and_description_projection(monkeypatch) -> None:
         assert synced_batches == []
 
         JobDescriptionProjection(db).sync(job, previous_hash="0" * 64)
-        meili_module.schedule_post_commit_company_sync(db, company.id)
+        meili_module.schedule_post_commit_company_sync(db, cast(Any, company.id))
         db.commit()
 
         assert synced_batches == [[job.id]]

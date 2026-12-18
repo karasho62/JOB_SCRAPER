@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -1364,6 +1364,7 @@ async def test_ecosystem_http_detail_404_410_terminal_classification(
     engine, session_factory = _make_ecosystem_session_factory()
     try:
         job_id = uuid4()
+        connector: Any
         if source_site == "jobs_gov_hk":
             connector = JobsGovHKConnector()
             rows = [
@@ -1398,7 +1399,7 @@ async def test_ecosystem_http_detail_404_410_terminal_classification(
         with session_factory.begin() as db:
             db.add(
                 CrawlJob(
-                    id=job_id,
+                    id=cast(Any, job_id),
                     source_site=source_site,
                     status="running",
                     trigger_type="manual",
@@ -1408,8 +1409,8 @@ async def test_ecosystem_http_detail_404_410_terminal_classification(
             for rank, (jid, url, title) in enumerate(rows, start=1):
                 db.add(
                     CrawlJobListing(
-                        id=uuid4(),
-                        crawl_job_id=job_id,
+                        id=cast(Any, uuid4()),
+                        crawl_job_id=cast(Any, job_id),
                         source_site=source_site,
                         source_job_id=jid,
                         source_url=url,
@@ -1476,7 +1477,7 @@ async def test_cyberport_browser_detail_404_410_and_large_cloudflare_block(
         with session_factory.begin() as db:
             db.add(
                 CrawlJob(
-                    id=job_id,
+                    id=cast(Any, job_id),
                     source_site="cyberport",
                     status="running",
                     trigger_type="manual",
@@ -1489,8 +1490,8 @@ async def test_cyberport_browser_detail_404_410_and_large_cloudflare_block(
             ):
                 db.add(
                     CrawlJobListing(
-                        id=uuid4(),
-                        crawl_job_id=job_id,
+                        id=cast(Any, uuid4()),
+                        crawl_job_id=cast(Any, job_id),
                         source_site="cyberport",
                         source_job_id=jid,
                         source_url=url,

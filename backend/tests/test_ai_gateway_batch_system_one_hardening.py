@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 import pytest
@@ -22,6 +23,7 @@ from app.ai.system_one import (
     ChoiceQuestion,
     NativeSystemOneClient,
     NoulQuestion,
+    ScoreAnswer,
     ScoreQuestion,
     SystemOneRequest,
 )
@@ -47,7 +49,7 @@ def _sample_system_one_request() -> SystemOneRequest:
 
 @pytest.mark.asyncio
 async def test_system_one_context_manager_and_valid_round_trip() -> None:
-    observed_timeouts: list[object] = []
+    observed_timeouts: list[Any] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         observed_timeouts.append(request.extensions.get("timeout"))
@@ -90,7 +92,9 @@ async def test_system_one_context_manager_and_valid_round_trip() -> None:
     assert http_client.is_closed is True
     assert result.status == "answered"
     assert result.request_id == "req-1"
-    assert result.answers["fit"].legend[2] == "strong"
+    fit_answer = result.answers["fit"]
+    assert isinstance(fit_answer, ScoreAnswer)
+    assert fit_answer.legend[2] == "strong"
     assert observed_timeouts[0]["read"] == 12.5
 
 
@@ -102,7 +106,7 @@ def test_system_one_rejects_invalid_timeout_seconds() -> None:
                 endpoint="https://sys1.example/evaluate",
                 api_key="sys1-key",
                 http_client=http_client,
-                timeout_seconds=bad_timeout,  # type: ignore[arg-type]
+                timeout_seconds=bad_timeout,
             )
 
 
@@ -460,7 +464,7 @@ async def test_gateway_half_open_probe_slot_released_on_non_auth_failure(
 async def test_responses_client_honors_timeout_max_tokens_and_error_envelopes(
     monkeypatch,
 ) -> None:
-    observed: list[dict[str, object]] = []
+    observed: list[dict[str, Any]] = []
 
     class _FakeHttpClient:
         def __init__(self, *, timeout: float) -> None:

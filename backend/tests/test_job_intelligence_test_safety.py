@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path
+from typing import TypeGuard
 
 import pytest
 from sqlalchemy.engine import make_url
@@ -86,7 +87,7 @@ _DATABASE_OPERATION_NAMES = {
 }
 
 
-def _is_engine_open(node: ast.AST) -> bool:
+def _is_engine_open(node: ast.AST) -> TypeGuard[ast.Call]:
     return isinstance(node, ast.Call) and _call_name(node) == "create_engine"
 
 
@@ -102,7 +103,7 @@ def _enclosing_function(
     functions: list[FunctionNode],
     node: ast.AST,
 ) -> FunctionNode | None:
-    if not hasattr(node, "lineno"):
+    if not isinstance(node, (ast.stmt, ast.expr)):
         return None
     node_end = node.end_lineno or node.lineno
     candidates = [
@@ -148,7 +149,7 @@ def _line_of_call(
     return min(lines, default=None)
 
 
-def _is_parsed_database_name(node: ast.AST) -> bool:
+def _is_parsed_database_name(node: ast.AST) -> TypeGuard[ast.Attribute]:
     return (
         isinstance(node, ast.Attribute)
         and node.attr == "database"
@@ -174,7 +175,7 @@ def _assigned_parsed_database_names(
     *,
     before_line: int,
 ) -> set[str]:
-    names = set()
+    names: set[str] = set()
     for node in nodes:
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
@@ -250,7 +251,9 @@ def _test_database_guards(
             for child in ast.walk(statement)
             if isinstance(child, ast.Raise)
         ]
-        failure_lines = [child.lineno for child in (*failure_calls, *raises)]
+        failure_lines = [child.lineno for child in failure_calls] + [
+            child.lineno for child in raises
+        ]
         if suffix_checks and failure_lines:
             guards.append(
                 (

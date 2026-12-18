@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -156,7 +157,7 @@ async def test_cancellation_sleep_checks_in_at_most_one_second_slices(
     token = CrawlCancellationToken(crawl_job_id=None)
     checks: list[None] = []
     sleeps: list[float] = []
-    token.raise_if_cancelled = lambda: checks.append(None)
+    setattr(token, "raise_if_cancelled", lambda: checks.append(None))
 
     async def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
@@ -186,11 +187,15 @@ def test_acknowledgement_preserves_metrics_marks_listing_partial_and_orders_even
     repository = _CrawlRepository(job)
     service = CrawlJobCancellationService(
         session_factory=lambda: _CancellationDb(),
-        crawl_job_repository=repository,
+        crawl_job_repository=cast(Any, repository),
     )
-    service._release_running_detail_rows = lambda *_args, **_kwargs: [
-        {"listing_id": "listing-id", "after_status": "pending"}
-    ]
+    setattr(
+        service,
+        "_release_running_detail_rows",
+        lambda *_args, **_kwargs: [
+            {"listing_id": "listing-id", "after_status": "pending"}
+        ],
+    )
 
     assert service.acknowledge_cancelled(
         crawl_job_id=job.id,
@@ -229,7 +234,7 @@ def test_failed_detail_run_releases_owned_rows_and_records_recovery() -> None:
     db = _CancellationDb()
     runtime = CrawlJobRuntime(
         db_session_factory=lambda: db,
-        crawl_job_repository=repository,
+        crawl_job_repository=cast(Any, repository),
     )
     def release_rows(*_args, **kwargs):
         return [
@@ -240,7 +245,7 @@ def test_failed_detail_run_releases_owned_rows_and_records_recovery() -> None:
             }
         ]
 
-    runtime.cancellation_service.release_running_detail_rows = release_rows
+    setattr(runtime.cancellation_service, "release_running_detail_rows", release_rows)
 
     runtime.mark_detail_run_failed(
         crawl_job_id=job.id,
@@ -292,21 +297,21 @@ def test_revert_detail_running_to_pending_delegates_to_crawl_job_listing_reposit
             db.add_all(
                 [
                     CrawlJob(
-                        id=listing_job_id,
+                        id=cast(Any, listing_job_id),
                         source_site="jobsdb",
                         status="completed",
                         trigger_type="manual",
                         request_payload={},
                     ),
                     CrawlJob(
-                        id=detail_job_id,
+                        id=cast(Any, detail_job_id),
                         source_site="jobsdb",
                         status="running",
                         trigger_type="manual",
                         request_payload={},
                     ),
                     CrawlJob(
-                        id=other_detail_job_id,
+                        id=cast(Any, other_detail_job_id),
                         source_site="jobsdb",
                         status="running",
                         trigger_type="manual",
@@ -318,38 +323,38 @@ def test_revert_detail_running_to_pending_delegates_to_crawl_job_listing_reposit
             db.add_all(
                 [
                     CrawlJobListing(
-                        id=listing_1_id,
-                        crawl_job_id=listing_job_id,
+                        id=cast(Any, listing_1_id),
+                        crawl_job_id=cast(Any, listing_job_id),
                         source_site="jobsdb",
                         source_job_id="job-1",
                         source_url="https://hk.jobsdb.com/job/job-1",
                         listing_payload={"id": "job-1"},
                         detail_status="running",
-                        last_detail_crawl_job_id=detail_job_id,
+                        last_detail_crawl_job_id=cast(Any, detail_job_id),
                         detail_started_at=now,
                         detail_error_message="transient error",
                     ),
                     CrawlJobListing(
-                        id=listing_2_id,
-                        crawl_job_id=listing_job_id,
+                        id=cast(Any, listing_2_id),
+                        crawl_job_id=cast(Any, listing_job_id),
                         source_site="jobsdb",
                         source_job_id="job-2",
                         source_url="https://hk.jobsdb.com/job/job-2",
                         listing_payload={"id": "job-2"},
                         detail_status="running",
-                        last_detail_crawl_job_id=detail_job_id,
+                        last_detail_crawl_job_id=cast(Any, detail_job_id),
                         detail_started_at=now,
                         detail_error_message="another transient error",
                     ),
                     CrawlJobListing(
-                        id=listing_other_id,
-                        crawl_job_id=listing_job_id,
+                        id=cast(Any, listing_other_id),
+                        crawl_job_id=cast(Any, listing_job_id),
                         source_site="jobsdb",
                         source_job_id="job-other",
                         source_url="https://hk.jobsdb.com/job/job-other",
                         listing_payload={"id": "job-other"},
                         detail_status="running",
-                        last_detail_crawl_job_id=other_detail_job_id,
+                        last_detail_crawl_job_id=cast(Any, other_detail_job_id),
                         detail_started_at=now,
                         detail_error_message="owned by another detail run",
                     ),

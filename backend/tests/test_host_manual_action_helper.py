@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 from types import SimpleNamespace
+from typing import Any, cast
 from pathlib import Path
 from uuid import UUID
 
@@ -173,8 +174,8 @@ def test_open_browser_runs_sync_launcher_outside_async_event_loop() -> None:
 
     registry = LiveBrowserRegistry()
     app = helper_module.build_host_manual_action_helper_app(
-        session_factory=lambda: _Session(),
-        crawl_job_repository=_Repository(),
+        session_factory=cast(Any, lambda: _Session()),
+        crawl_job_repository=cast(Any, _Repository()),
         browser_launcher=fake_launcher,
         live_browser_registry=registry,
         session_reachability_probe=lambda _session: False,
@@ -300,7 +301,7 @@ def test_helper_rejects_disallowed_blocked_urls_before_launch_or_cdp(
         },
     )
     app = helper_module.build_host_manual_action_helper_app(
-        session_factory=lambda: SimpleNamespace(close=lambda: None),
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
         browser_launcher=forbid_launch,
         screenshot_capturer=forbid_launch,
     )
@@ -345,7 +346,7 @@ def test_unready_launch_is_marked_stale_in_registry(monkeypatch) -> None:
         return session.to_dict()
 
     app = helper_module.build_host_manual_action_helper_app(
-        session_factory=lambda: SimpleNamespace(close=lambda: None),
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
         browser_launcher=fake_launcher,
         live_browser_registry=registry,
         session_reachability_probe=lambda _s: False,
@@ -441,8 +442,9 @@ def test_list_browser_processes_falls_back_to_ps_when_psutil_incomplete(monkeypa
         "200 Chromium S /usr/bin/chromium --user-data-dir=/tmp/jobsdb-profile\n"
     )
     procs = helper_module._list_browser_processes(
-        process_runner=lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0, stdout=ps_stdout
+        process_runner=cast(
+            Any,
+            lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout=ps_stdout),
         )
     )
     pids_by_pid = {proc["pid"]: proc for proc in procs}
