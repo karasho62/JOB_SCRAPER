@@ -20,6 +20,8 @@ x-shared-runtime-env: &shared-runtime-env
   MEILISEARCH_EMBEDDING_BACKEND: ${MEILISEARCH_EMBEDDING_BACKEND:-${EMBEDDING_BACKEND:-onnx}}
   ONNX_EMBEDDING_MODEL: ${ONNX_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
   HF_HOME: /cache/huggingface
+  HF_HUB_DISABLE_TELEMETRY: ${HF_HUB_DISABLE_TELEMETRY:-1}
+  HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-}
   CUSTOM_API_KEY: ${CUSTOM_API_KEY:-}
   CUSTOM_BASE_URL: ${CUSTOM_BASE_URL:-https://api.deepseek.com/anthropic}
   CUSTOM_API_FORMAT: ${CUSTOM_API_FORMAT:-anthropic}
