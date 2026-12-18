@@ -1034,6 +1034,8 @@ def _persist_seek_detail_job(
         job_repository = JobRepository()
         try:
             with suppress_post_commit_meilisearch_sync(db):
+                if hasattr(ingest_service, "_validate_canonical_job"):
+                    ingest_service._validate_canonical_job(canonical)
                 company_data = ingest_service._build_company_data(canonical)
                 company, _ = company_repository.upsert_company(
                     db,
@@ -1069,9 +1071,15 @@ def _persist_seek_detail_job(
             raise
         except Exception as exc:
             db.rollback()
+            logger.exception(
+                "Detail persistence failed for source_site=%s source_job_id=%s",
+                source_site,
+                source_job_id,
+            )
             raise DetailPersistenceError(
                 source_site=source_site,
                 source_job_id=source_job_id,
+                cause=exc,
             ) from exc
     finally:
         db.close()

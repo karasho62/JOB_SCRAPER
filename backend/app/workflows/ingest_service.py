@@ -51,6 +51,33 @@ from app.utils.source_identity import (
 logger = logging.getLogger(__name__)
 
 
+def _strip_nul_bytes(value: Any) -> Any:
+    """Recursively remove NUL bytes that PostgreSQL rejects in Text/JSON columns."""
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {
+            _strip_nul_bytes(key): _strip_nul_bytes(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_strip_nul_bytes(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_nul_bytes(item) for item in value)
+    return value
+
+
+def _truncate_column_text(value: Any, max_length: int) -> str | None:
+    if value is None:
+        return None
+    cleaned = _strip_nul_bytes(str(value)).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_length:
+        return cleaned[:max_length].rstrip()
+    return cleaned
+
+
 @dataclass(frozen=True)
 class IngestActionResult:
     action: str
@@ -312,7 +339,7 @@ class JobIngestService:
         job,
         canonical_job: dict[str, Any],
     ):
-        source_attribute_payload = canonical_job.get("source_attribute_evidence")
+        source_attribute_payload = _strip_nul_bytes(canonical_job.get("source_attribute_evidence"))
         if source_attribute_payload is None:
             raise InvalidIngestPayloadError(
                 "missing_source_attribute_evidence",
@@ -439,7 +466,7 @@ class JobIngestService:
             source_site,
             canonical_job.get("raw_data"),
         )
-        company_name = str(canonical_job.get("company_name") or "").strip()
+        company_name = _strip_nul_bytes(str(canonical_job.get("company_name") or "")).strip()
         spec = get_source_spec(source_site)
         if spec is not None and spec.is_agency and spec.canonical_agency_name:
             # Client identifiers embedded in an agency advert are not employer IDs.
@@ -455,6 +482,8 @@ class JobIngestService:
                 source_site=source_site,
                 company_name=company_name,
             )
+        elif not company_name:
+            company_name = "Confidential Employer"
 
         compat_company_id = build_compat_company_id(source_site, source_company_id)
         if source_site != "jobsdb" and not compat_company_id.startswith(
@@ -466,10 +495,10 @@ class JobIngestService:
 
         return {
             "source_site": source_site,
-            "source_company_id": source_company_id,
-            "company_id": compat_company_id,
-            "name": company_name,
-            "location": canonical_job.get("location"),
+            "source_company_id": _truncate_column_text(source_company_id, 255),
+            "company_id": _truncate_column_text(compat_company_id, 255),
+            "name": _truncate_column_text(company_name, 255),
+            "location": _truncate_column_text(canonical_job.get("location"), 255),
         }
 
     def _derive_fallback_source_company_id(
@@ -529,12 +558,16 @@ class JobIngestService:
         self, canonical_job: dict[str, Any], company_id
     ) -> dict[str, Any]:
         source_site = normalize_source_site(canonical_job.get("source_site"))
-        source_job_id = str(canonical_job.get("source_job_id") or "").strip()
-        salary_range = self._normalize_salary_range(canonical_job.get("salary_range"))
+        source_job_id = _truncate_column_text(
+            str(canonical_job.get("source_job_id") or "").strip(), 255
+        ) or ""
+        salary_range = _truncate_column_text(
+            self._normalize_salary_range(canonical_job.get("salary_range")), 255
+        )
         salary_min, salary_max, salary_currency = parse_salary_range(
             salary_range if isinstance(salary_range, str) else None
         )
-        raw_data = canonical_job.get("raw_data")
+        raw_data = _strip_nul_bytes(canonical_job.get("raw_data"))
         raw_country = (
             canonical_job.get("country_code")
             or (raw_data.get("country_code") if isinstance(raw_data, dict) else None)
@@ -562,13 +595,17 @@ class JobIngestService:
                 f"{source_site}:{strip_source_prefix(source_job_id, source_site)}"
             )
 
+        title = _truncate_column_text(canonical_job.get("title"), 255)
+        description = _strip_nul_bytes(canonical_job.get("description"))
+        location = _strip_nul_bytes(canonical_job.get("location"))
+
         return {
-            "job_id": compat_job_id,
+            "job_id": _truncate_column_text(compat_job_id, 255),
             "source_site": source_site,
             "source_job_id": source_job_id,
             "company_id": company_id,
-            "title": canonical_job.get("title"),
-            "description": canonical_job.get("description"),
+            "title": title,
+            "description": description,
             "salary_range": salary_range,
             "salary_min": salary_min,
             "salary_max": salary_max,
@@ -579,7 +616,7 @@ class JobIngestService:
             "normalized_monthly_salary_min": projection.normalized_monthly_salary_min,
             "normalized_monthly_salary_max": projection.normalized_monthly_salary_max,
             "country_code": country_code,
-            "location": canonical_job.get("location"),
+            "location": location,
             "posted_date": self._parse_optional_datetime(
                 canonical_job.get("posted_date")
             ),
