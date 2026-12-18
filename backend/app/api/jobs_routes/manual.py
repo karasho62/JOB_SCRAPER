@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException
@@ -133,7 +133,7 @@ def _execute_manual_job_mutation(
         saved_id = replayed.job.id
 
     if jobs_api.compose_current_job_detail is compose_current_job_detail:
-        detail = compose_current_job_detail_by_id(db, saved_id)
+        detail = compose_current_job_detail_by_id(db, cast(UUID, saved_id))
         if detail is None:
             raise HTTPException(status_code=500, detail="Created Manual Job was not found")
         return detail
