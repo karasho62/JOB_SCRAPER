@@ -104,6 +104,11 @@ if [[ -n "$TARGET_BRANCH" ]]; then
   validate_branch_name "$TARGET_BRANCH"
 fi
 
+if [[ ! "$HEALTH_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: NAS_DEPLOY_HEALTH_WAIT_SECONDS must be a positive integer (got '$HEALTH_WAIT_SECONDS')" >&2
+  exit 2
+fi
+
 # Canonicalize BEFORE changing working directory to REPO_DIR
 BACKUP_ROOT="$(nas_canonical_path "$BACKUP_ROOT")"
 mkdir -p "$BACKUP_ROOT"

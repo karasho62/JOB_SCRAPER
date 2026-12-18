@@ -418,6 +418,39 @@ def test_backup_preserves_referenced_dumps_until_they_are_replaced(tmp_path):
     assert set(bucket.glob("*.dump")) == {pending, latest}
 
 
+def test_backup_lock_wait_timeout_and_deploy_rollback_health_wait_validation(tmp_path: Path) -> None:
+    _, repo = _init_git_pair(tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    backup_root = tmp_path / "backups"
+    env = _env_with_bin(fake)
+
+    res_backup = subprocess.run(
+        ["bash", str(NAS_DIR / "backup.sh"), "--bucket", "daily", "--backup-root", str(backup_root)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_backup.returncode == 0, res_backup.stderr
+    assert "pg_dump --lock-wait-timeout=30000 " in log.read_text()
+
+    res_bad_lock_wait = subprocess.run(
+        ["bash", str(NAS_DIR / "backup.sh"), "--bucket", "daily", "--backup-root", str(backup_root)],
+        env={**env, "NAS_PG_DUMP_LOCK_WAIT_MS": "0"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_bad_lock_wait.returncode == 2
+    assert "NAS_PG_DUMP_LOCK_WAIT_MS" in res_bad_lock_wait.stderr
+
+    for script in ("deploy", "rollback"):
+        bad = _run_nas(repo, fake, script=script, NAS_DEPLOY_HEALTH_WAIT_SECONDS="abc")
+        assert bad.returncode == 2
+        assert "NAS_DEPLOY_HEALTH_WAIT_SECONDS" in bad.stderr
+
+
 def test_smoke_passes_on_healthy_stack_and_fails_on_non_loopback_port(tmp_path: Path) -> None:
     _, nas_repo = _init_git_pair(tmp_path)
     ok_bin = _make_fake_bin(tmp_path / "ok", bad_port=False)
