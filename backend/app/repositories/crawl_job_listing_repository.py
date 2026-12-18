@@ -4,15 +4,16 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched
-from typing import Any
+from typing import Any, cast as typing_cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import JSON, Row, and_, case, cast, func, literal, or_, select, update
+from sqlalchemy import JSON, Row, and_, case, cast, false, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.orm import Query, Session, aliased, defer
 from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy.sql import ColumnElement
 
 from app.crawl_phases import DEFAULT_DETAIL_RETRY_STATUSES, resolve_detail_statuses
 from app.models.crawl_dispatch_plan import CrawlDispatchPlanTarget, CrawlDispatchPlanTargetRow
@@ -258,7 +259,7 @@ class CrawlJobListingRepository:
         )
         if exclude_crawl_job_id is not None:
             query = query.where(CrawlJobListing.crawl_job_id != exclude_crawl_job_id)
-        found = set()
+        found: set[str] = set()
         for ids in batched(dict.fromkeys(normalized_source_job_ids), 500):
             found.update(db.scalars(query.where(CrawlJobListing.source_job_id.in_(ids)).distinct()))
         return found
@@ -412,7 +413,9 @@ class CrawlJobListingRepository:
                 CrawlJobExecution.status.in_(("launching", "running", "stop_requested")),
             ).correlate(CrawlJob).exists(),
         )
-        allowed_owner = CrawlJobListing.last_detail_crawl_job_id.in_(stale_owners)
+        allowed_owner: ColumnElement[bool] = CrawlJobListing.last_detail_crawl_job_id.in_(
+            stale_owners
+        )
         if detail_crawl_job_id is not None:
             allowed_owner = or_(allowed_owner, CrawlJobListing.last_detail_crawl_job_id == detail_crawl_job_id)
         return or_(
@@ -476,7 +479,7 @@ class CrawlJobListingRepository:
                 if str(source_job_id).strip()
             ]
             if not normalized_source_job_ids:
-                return query.filter(False)
+                return query.filter(false())
             query = query.filter(
                 CrawlJobListing.source_job_id.in_(normalized_source_job_ids)
             )
@@ -556,7 +559,7 @@ class CrawlJobListingRepository:
     ) -> list[tuple[str, bool | None, int]]:
         """Each target's first frozen row is authoritative, regardless of sibling count."""
         belongs_to_run = CrawlJobListing.last_detail_crawl_job_id == detail_crawl_job_id
-        return (
+        rows = (
             db.query(CrawlJobListing.detail_status, belongs_to_run, func.count())
             .select_from(CrawlDispatchPlanTarget)
             .join(CrawlDispatchPlanTargetRow)
@@ -571,6 +574,10 @@ class CrawlJobListingRepository:
             .group_by(CrawlJobListing.detail_status, belongs_to_run)
             .all()
         )
+        return [
+            (str(status or ""), bool(belongs) if belongs is not None else None, int(total))
+            for status, belongs, total in rows
+        ]
 
     def list_by_ids(
         self,
@@ -684,7 +691,7 @@ class CrawlJobListingRepository:
             .execution_options(synchronize_session="fetch")
         ).all()
         if affected_batches is not None:
-            affected_batches.update(changed)
+            affected_batches.update(cid for cid in changed if isinstance(cid, UUID))
         if auto_commit:
             db.commit()
         return len(changed)
@@ -860,7 +867,7 @@ class CrawlJobListingRepository:
         return {str(status): int(count) for status, count in rows}
 
     def count_listing_batches(self, db: Session, *, crawl_job_ids, source_site: str) -> dict:
-        counts = {job_id: {} for job_id in crawl_job_ids}
+        counts: dict[Any, dict[str, int]] = {job_id: {} for job_id in crawl_job_ids}
         rows = (
             db.query(CrawlJobListing.crawl_job_id, CrawlJobListing.detail_status, func.count())
             .filter(
@@ -924,7 +931,9 @@ class CrawlJobListingRepository:
         conflict_errors: Mapping[str, str],
     ) -> None:
         """Resolve mixed outcomes under one lock order, without a query per row."""
-        members = {row.id: row for row in rows}
+        members: dict[UUID, CrawlJobListing] = {
+            typing_cast(Any, row.id): row for row in rows
+        }
         if not members:
             return
 
@@ -955,9 +964,12 @@ class CrawlJobListingRepository:
         # Keep large source payloads in PostgreSQL. All rows have already
         # been locked in a stable order, including any identity conflicts.
         if db.get_bind().dialect.name == "postgresql":
-            published = {
-                row.id: published_jobs[row.source_job_id.strip()].id
-                for row in members.values() if row.source_job_id.strip() not in conflict_errors
+            published: dict[UUID, UUID] = {
+                typing_cast(Any, row.id): typing_cast(
+                    Any, published_jobs[str(row.source_job_id or "").strip()].id
+                )
+                for row in members.values()
+                if str(row.source_job_id or "").strip() not in conflict_errors
             }
             self._reconcile_published_jobs(
                 db, published=published, detail_crawl_job_id=detail_crawl_job_id, timestamp=timestamp,
@@ -969,7 +981,7 @@ class CrawlJobListingRepository:
                     "published_job_id", "updated_at",
                 ])
         for row in members.values():
-            source_id = row.source_job_id.strip()
+            source_id = str(row.source_job_id or "").strip()
             if source_id in conflict_errors:
                 self._apply_detail_transition(
                     row, status="identity_conflict", timestamp=timestamp,
@@ -1013,7 +1025,8 @@ class CrawlJobListingRepository:
                 )
                 .returning(listings.c.id, listings.c.published_job_id)
             )
-            if dict(db.execute(statement).all()) != {key: published[key] for key in ids}:
+            returned = {row[0]: row[1] for row in db.execute(statement).all()}
+            if returned != {key: published[key] for key in ids}:
                 raise StaleDataError("Published job changed during detail reconciliation")
 
     @staticmethod
@@ -1266,7 +1279,7 @@ class CrawlJobListingRepository:
             if identity is not None:
                 cls.require_listing_identity(locked, identity)
             db.query(CrawlJobListing).filter(CrawlJobListing.id.in_(chunk)).update(
-                updates, synchronize_session=False,
+                typing_cast(Any, updates), synchronize_session=False,
             )
 
     def mark_detail_failed(

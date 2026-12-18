@@ -5,7 +5,7 @@ Handles company lookup, creation, and deduplication logic.
 """
 
 import logging
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, cast
 from sqlalchemy.orm import Session, undefer
 from sqlalchemy.exc import IntegrityError
 
@@ -87,7 +87,7 @@ class CompanyRepository:
             if auto_commit:
                 # A skip still acquired the row lock; release owned locks before
                 # returning instead of leaving later work waiting on this Session.
-                company_id = existing.id
+                company_id = cast(Any, existing.id)
                 db.commit()
                 if name_changed:
                     from app.search.meilisearch_service import (
@@ -103,7 +103,7 @@ class CompanyRepository:
                         schedule_post_commit_company_sync,
                     )
 
-                    schedule_post_commit_company_sync(db, existing.id)
+                    schedule_post_commit_company_sync(db, cast(Any, existing.id))
             return existing, "updated" if changed else "skipped"
         except Exception:
             if auto_commit and db.in_transaction():

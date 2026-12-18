@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -39,14 +39,18 @@ class CrawlJobExecutionRepository:
             return set()
         tables = runtime_table_names(db)
         now = utc_now()
-        active = set()
+        active: set[UUID] = set()
         if BrowserWorkerSlotLease.__tablename__ in tables:
             by_key = {str(key): key for key in job_ids}
             leases = db.scalars(select(BrowserWorkerSlotLease.crawl_job_id).where(
                 BrowserWorkerSlotLease.crawl_job_id.in_(by_key.keys()),
                 BrowserWorkerSlotLease.expires_at > now.replace(tzinfo=None),
             ))
-            active.update(by_key[key] for key in leases)
+            active.update(
+                by_key[str(key)]
+                for key in leases
+                if key is not None and str(key) in by_key
+            )
         if CrawlJobExecution.__tablename__ in tables:
             executions = select(CrawlJobExecution.crawl_job_id).where(
                 CrawlJobExecution.crawl_job_id.in_(job_ids),
@@ -68,7 +72,7 @@ class CrawlJobExecutionRepository:
     ) -> CrawlJobExecution:
         execution = CrawlJobExecution(
             crawl_job_id=crawl_job_id,
-            generation=self._generation_uuid(generation),
+            generation=cast(Any, self._generation_uuid(generation)),
             launcher_instance_id=launcher_instance_id,
             status="launching",
             command=list(command),
@@ -145,7 +149,7 @@ class CrawlJobExecutionRepository:
         timestamp = utc_now()
         execution.status = "running"
         execution.pid = int(pid)
-        execution.process_create_time = float(process_create_time)
+        execution.process_create_time = cast(Any, float(process_create_time))
         execution.launched_at = execution.launched_at or timestamp
         execution.heartbeat_at = timestamp
 
