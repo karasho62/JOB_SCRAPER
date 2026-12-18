@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from contextlib import aclosing
-from itertools import batched
 from datetime import UTC, datetime
+from decimal import Decimal
+from itertools import batched
 import logging
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -45,6 +46,17 @@ from app.workflows.schedule_sync import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _int_attr(value: int | None, default: int) -> int:
+    return int(value) if value is not None else default
+
+
+def _float_attr(value: object, default: float) -> float:
+    if isinstance(value, (int, float, Decimal, str)):
+        return float(value)
+    return default
+
 
 BUDGET_COUNTED_RUN_STATUSES: tuple[str, ...] = (
     "queued",
@@ -157,10 +169,11 @@ class SocialCaptureService:
                 max_home_feed_posts=30,
                 max_new_posts_per_run=60,
                 max_runs_per_day=4,
-                scroll_delay_min_s=2.5,
-                scroll_delay_max_s=6.0,
-                query_delay_min_s=6.0,
-                query_delay_max_s=12.0,
+                # Column(Float) leaves SQLAlchemy's _N TypeVar unbound until mapped.
+                scroll_delay_min_s=cast(Any, 2.5),
+                scroll_delay_max_s=cast(Any, 6.0),
+                query_delay_min_s=cast(Any, 6.0),
+                query_delay_max_s=cast(Any, 12.0),
                 schedule_enabled=False,
                 cron_expression=None,
                 timezone="Asia/Hong_Kong",
@@ -284,12 +297,12 @@ class SocialCaptureService:
         next_scroll_min = (
             float(patch["scroll_delay_min_s"])
             if "scroll_delay_min_s" in patch and patch["scroll_delay_min_s"] is not None
-            else float(config.scroll_delay_min_s)
+            else _float_attr(config.scroll_delay_min_s, 2.5)
         )
         next_scroll_max = (
             float(patch["scroll_delay_max_s"])
             if "scroll_delay_max_s" in patch and patch["scroll_delay_max_s"] is not None
-            else float(config.scroll_delay_max_s)
+            else _float_attr(config.scroll_delay_max_s, 6.0)
         )
         if not (1.5 <= next_scroll_min <= 15.0) or not (
             next_scroll_min <= next_scroll_max <= 20.0
@@ -299,18 +312,18 @@ class SocialCaptureService:
                 "scroll_delay_min_s must be in [1.5, 15.0] and scroll_delay_max_s in [scroll_delay_min_s, 20.0]",
                 status_code=422,
             )
-        config.scroll_delay_min_s = next_scroll_min
-        config.scroll_delay_max_s = next_scroll_max
+        config.scroll_delay_min_s = cast(Any, next_scroll_min)
+        config.scroll_delay_max_s = cast(Any, next_scroll_max)
 
         next_query_min = (
             float(patch["query_delay_min_s"])
             if "query_delay_min_s" in patch and patch["query_delay_min_s"] is not None
-            else float(config.query_delay_min_s)
+            else _float_attr(config.query_delay_min_s, 6.0)
         )
         next_query_max = (
             float(patch["query_delay_max_s"])
             if "query_delay_max_s" in patch and patch["query_delay_max_s"] is not None
-            else float(config.query_delay_max_s)
+            else _float_attr(config.query_delay_max_s, 12.0)
         )
         if not (3.0 <= next_query_min <= 30.0) or not (
             next_query_min <= next_query_max <= 60.0
@@ -320,8 +333,8 @@ class SocialCaptureService:
                 "query_delay_min_s must be in [3.0, 30.0] and query_delay_max_s in [query_delay_min_s, 60.0]",
                 status_code=422,
             )
-        config.query_delay_min_s = next_query_min
-        config.query_delay_max_s = next_query_max
+        config.query_delay_min_s = cast(Any, next_query_min)
+        config.query_delay_max_s = cast(Any, next_query_max)
 
         if "timezone" in patch and patch["timezone"] is not None:
             tz_name = str(patch["timezone"]).strip() or "Asia/Hong_Kong"
@@ -343,9 +356,10 @@ class SocialCaptureService:
         if "schedule_enabled" in patch and patch["schedule_enabled"] is not None:
             config.schedule_enabled = bool(patch["schedule_enabled"])
 
+        timezone_name = config.timezone or "Asia/Hong_Kong"
         if config.cron_expression:
             try:
-                validate_cron_expression(config.cron_expression, config.timezone)
+                validate_cron_expression(config.cron_expression, timezone_name)
             except ValueError as exc:
                 raise SocialCaptureError(
                     "INVALID_CRON_EXPRESSION",
@@ -431,7 +445,7 @@ class SocialCaptureService:
             if "queries" in override_map and override_map["queries"] is not None
             else (config.queries or [])
         )
-        max_queries = int(config.max_queries_per_run)
+        max_queries = _int_attr(config.max_queries_per_run, 5)
         queries = _normalize_queries(raw_queries)[:max_queries]
 
         date_posted = (
@@ -453,7 +467,9 @@ class SocialCaptureService:
         if provider != "linkedin_cdp":
             include_home_feed = False
 
-        max_home_feed_posts = int(config.max_home_feed_posts) if include_home_feed else 0
+        max_home_feed_posts = (
+            _int_attr(config.max_home_feed_posts, 30) if include_home_feed else 0
+        )
         if not queries and max_home_feed_posts <= 0:
             raise SocialCaptureError(
                 "EMPTY_CAPTURE_TARGETS",
@@ -461,8 +477,10 @@ class SocialCaptureService:
                 status_code=422,
             )
 
-        runs_today = self.count_runs_today(timezone_name=config.timezone)
-        if runs_today >= int(config.max_runs_per_day):
+        timezone_name = config.timezone or "Asia/Hong_Kong"
+        max_runs_per_day = _int_attr(config.max_runs_per_day, 4)
+        runs_today = self.count_runs_today(timezone_name=timezone_name)
+        if runs_today >= max_runs_per_day:
             if trigger_source == "scheduled":
                 now = utc_now()
                 skipped_run = SocialCaptureRun(
@@ -475,11 +493,11 @@ class SocialCaptureService:
                         "date_posted": date_posted,
                         "sort_by": sort_by,
                         "include_home_feed": include_home_feed,
-                        "max_runs_per_day": int(config.max_runs_per_day),
+                        "max_runs_per_day": max_runs_per_day,
                     },
                     stop_reason="daily_budget_exhausted",
                     error_message=(
-                        f"Daily capture budget reached ({runs_today}/{config.max_runs_per_day}). "
+                        f"Daily capture budget reached ({runs_today}/{max_runs_per_day}). "
                         "Scheduled run skipped safely."
                     ),
                     started_at=now,
@@ -494,16 +512,22 @@ class SocialCaptureService:
             raise SocialCaptureError(
                 "DAILY_CAPTURE_BUDGET_EXHAUSTED",
                 (
-                    f"Daily capture run limit reached ({runs_today}/{config.max_runs_per_day} runs today). "
+                    f"Daily capture run limit reached ({runs_today}/{max_runs_per_day} runs today). "
                     "Increase max_runs_per_day in Watchlist Settings or wait until tomorrow."
                 ),
                 status_code=409,
                 extra={
                     "runs_today": runs_today,
-                    "max_runs_per_day": int(config.max_runs_per_day),
+                    "max_runs_per_day": max_runs_per_day,
                 },
             )
 
+        raw_max_posts = override_map.get("max_posts_per_query")
+        max_posts_per_query = (
+            int(raw_max_posts)
+            if raw_max_posts is not None
+            else _int_attr(config.max_posts_per_query, 20)
+        )
         snapshot: dict[str, Any] = {
             "provider": provider,
             "queries": queries,
@@ -512,15 +536,13 @@ class SocialCaptureService:
             "include_home_feed": include_home_feed,
             "home_feed_prefilter_mode": config.home_feed_prefilter_mode,
             "max_queries_per_run": max_queries,
-            "max_posts_per_query": int(
-                override_map.get("max_posts_per_query") or config.max_posts_per_query
-            ),
+            "max_posts_per_query": max_posts_per_query,
             "max_home_feed_posts": max_home_feed_posts,
-            "max_new_posts_per_run": int(config.max_new_posts_per_run),
-            "scroll_delay_min_s": float(config.scroll_delay_min_s),
-            "scroll_delay_max_s": float(config.scroll_delay_max_s),
-            "query_delay_min_s": float(config.query_delay_min_s),
-            "query_delay_max_s": float(config.query_delay_max_s),
+            "max_new_posts_per_run": _int_attr(config.max_new_posts_per_run, 60),
+            "scroll_delay_min_s": _float_attr(config.scroll_delay_min_s, 2.5),
+            "scroll_delay_max_s": _float_attr(config.scroll_delay_max_s, 6.0),
+            "query_delay_min_s": _float_attr(config.query_delay_min_s, 6.0),
+            "query_delay_max_s": _float_attr(config.query_delay_max_s, 12.0),
             "include_pending": bool(override_map.get("include_pending", True)),
         }
 
@@ -563,7 +585,7 @@ class SocialCaptureService:
             self.db.commit()
             return snapshot, {}
         run = self.db.get(SocialCaptureRun, run_id, populate_existing=True)
-        state = {"run_id": str(run_id), "status": "not_found"}
+        state: dict[str, Any] = {"run_id": str(run_id), "status": "not_found"}
         if run is not None:
             state.update(
                 status=run.status, stop_reason=run.stop_reason,

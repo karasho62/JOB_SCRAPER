@@ -42,10 +42,11 @@ def _load_bundled_labels() -> dict[str, str]:
         OfferTodaySourceClassificationAdapter,
         SeekSourceClassificationAdapter,
     )
+    from app.source_classifications.adapters.base import SourceClassificationAdapter
     from app.sources.registry import GENERIC_SOURCE_KEYS
     from app.sources.seek.config import JOBSTREET_SG_CONFIG
 
-    adapters = (
+    adapters: tuple[SourceClassificationAdapter, ...] = (
         JobsDBSourceClassificationAdapter(),
         SeekSourceClassificationAdapter(JOBSTREET_SG_CONFIG),
         CTgoodjobsSourceClassificationAdapter(

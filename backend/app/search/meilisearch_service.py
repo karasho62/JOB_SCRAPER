@@ -706,18 +706,30 @@ def _membership_filter(hits: Sequence[Mapping[str, Any]]) -> str | None:
     return f"({expression})" if len(predicates) > 1 else expression
 
 
+def _extract_total_hits(raw_response: Mapping[str, Any], default: int = 0) -> int:
+    total_hits = raw_response.get("totalHits")
+    if total_hits is not None:
+        return int(total_hits)
+    estimated = raw_response.get("estimatedTotalHits")
+    return int(estimated) if estimated is not None else default
+
+
 def _location_filter(db: Session, location: str) -> str | None:
     # Many thousands of jobs can share a location. Match the original substring
     # in SQL and send distinct, already indexed labels, preserving literal % and _.
-    labels = db.scalars(
-        select(Job.location)
-        .where(
-            Job.is_deleted.is_(False),
-            Job.location.ilike(f"%{escape_like_literal(location)}%", escape="\\"),
-        )
-        .distinct()
-        .limit(_SCOPE_BATCH_SIZE + 1)
-    ).all()
+    labels = [
+        label
+        for label in db.scalars(
+            select(Job.location)
+            .where(
+                Job.is_deleted.is_(False),
+                Job.location.ilike(f"%{escape_like_literal(location)}%", escape="\\"),
+            )
+            .distinct()
+            .limit(_SCOPE_BATCH_SIZE + 1)
+        ).all()
+        if label is not None
+    ]
     if not labels:
         return None
     if len(labels) > _SCOPE_BATCH_SIZE or any(len(label.encode()) > 400 for label in labels):
@@ -1274,10 +1286,11 @@ def build_job_document(
                 "application_cta": _safe_orm_attr(orm_evidence, "application_cta", None),
             }
 
+    job_id_str = job.job_id or ""
     doc: dict[str, Any] = {
-        "id": encode_meilisearch_doc_id(job.job_id),
+        "id": encode_meilisearch_doc_id(job_id_str),
         "db_id": str(job.id),
-        "job_id": job.job_id,
+        "job_id": job_id_str,
         "title": job.title or "",
         "company_id": str(job.company_id),
         "company_name": company_name,
@@ -1443,14 +1456,14 @@ def build_meilisearch_filter(
             clauses.append(
                 f"source_site = {_escape_filter_string(filters.source_site)}"
             )
-        if getattr(filters, "source_sites", None):
+        if filters.source_sites:
             clauses.append(_build_in_filter("source_site", filters.source_sites))
-        if getattr(filters, "canonical_employer_id", None) is not None:
+        if filters.canonical_employer_id is not None:
             clauses.append(
                 "canonical_employer_id = "
                 f"{_escape_filter_string(str(filters.canonical_employer_id))}"
             )
-        if getattr(filters, "company_id", None) is not None:
+        if filters.company_id is not None:
             linked_ce_id = _lookup_company_canonical_employer_id(db, filters.company_id)
             if linked_ce_id is not None:
                 clauses.append(
@@ -1998,7 +2011,7 @@ class MeilisearchSyncService:
     ) -> list[dict[str, Any]]:
         if not rows:
             return []
-        job_ids = [job.id for job, _company in rows]
+        job_ids = [job.id for job, _company in rows if isinstance(job.id, UUID)]
         (
             skill_names_map,
             skill_codes_map,
@@ -2026,18 +2039,19 @@ class MeilisearchSyncService:
                 if raw_ind_code
                 else None
             )
+            job_id = job.id if isinstance(job.id, UUID) else None
             docs.append(
                 build_job_document(
                     job,
                     company=company,
                     canonical_employer=canonical_employer,
                     company_industry_parent_code=parent_code,
-                    governed_skills=skill_names_map.get(job.id, ()),
-                    governed_skill_codes=skill_codes_map.get(job.id, ()),
-                    source_classification_ids=cls_ids_map.get(job.id, ()),
-                    employment_type_codes=emp_codes_map.get(job.id, ()),
-                    hiring_contact_evidence=social_contact_map.get(job.id),
-                    country_hint=country_hints.get(job.id) if country_hints is not None else None,
+                    governed_skills=skill_names_map.get(job_id, ()) if job_id is not None else (),
+                    governed_skill_codes=skill_codes_map.get(job_id, ()) if job_id is not None else (),
+                    source_classification_ids=cls_ids_map.get(job_id, ()) if job_id is not None else (),
+                    employment_type_codes=emp_codes_map.get(job_id, ()) if job_id is not None else (),
+                    hiring_contact_evidence=social_contact_map.get(job_id) if job_id is not None else None,
+                    country_hint=country_hints.get(job_id) if (country_hints is not None and job_id is not None) else None,
                     vector=(vectors[idx] if vectors is not None else None),
                 )
             )
@@ -2233,7 +2247,7 @@ class MeilisearchSyncService:
             return {"indexed": 0, "deleted": 0}
         self._ensure_settings_once()
         indexed = deleted = 0
-        confirmed = set()
+        confirmed: set[str] = set()
         for docs, removed in self._iter_index_batches(db, job_ids=unique_ids, batch_size=batch_size):
             indexed += self.sync_documents(docs, wait=wait)
             self._delete_db_ids(removed, wait=wait)
@@ -2346,7 +2360,11 @@ class MeilisearchSyncService:
                 if last_key is not None:
                     query = query.where(Job.id > last_key)
                 with nullcontext() if db.in_transaction() else db.begin():
-                    chunk = db.scalars(query.order_by(Job.id).limit(step)).all()
+                    chunk = [
+                        uid
+                        for uid in db.scalars(query.order_by(Job.id).limit(step)).all()
+                        if uid is not None
+                    ]
                 self._delete_db_ids(chunk, wait=wait)
                 deleted += len(chunk)
                 if len(chunk) < step:
@@ -2512,6 +2530,7 @@ class MeilisearchSyncService:
         query_vector: Sequence[float] | None = None,
     ) -> tuple[str, str | _RankedIntersection | None, bool, str, Sequence[float] | None]:
         """Return (query_text, filter_expression, impossible, effective_mode, vector)."""
+        filter_expr: str | _RankedIntersection | None
         filter_expr, impossible = build_meilisearch_filter(scope, db=db)
         if impossible:
             return "", None, True, retrieval_mode, None
@@ -2675,11 +2694,7 @@ class MeilisearchSyncService:
                     query_vector=resolved_vector,
                     attributes_to_retrieve=["id", "db_id", "job_id"],
                 )
-                estimated = int(
-                    raw_response.get("totalHits")
-                    if raw_response.get("totalHits") is not None
-                    else raw_response.get("estimatedTotalHits", 0)
-                )
+                estimated = _extract_total_hits(raw_response)
                 total = min(estimated, RANKED_RESULT_LIMIT)
                 hits: list[dict[str, Any]] = []
             else:
@@ -2701,11 +2716,7 @@ class MeilisearchSyncService:
                         show_ranking_score=True,
                         attributes_to_retrieve=["id", "db_id", "job_id"],
                     )
-                    estimated = int(
-                        raw_response.get("totalHits")
-                        if raw_response.get("totalHits") is not None
-                        else raw_response.get("estimatedTotalHits", 0)
-                    )
+                    estimated = _extract_total_hits(raw_response)
                     hits = list(raw_response.get("hits") or [])[:effective_limit]
                     if estimated == 0 and not hits:
                         use_semantic_pool_sort = True
@@ -2723,11 +2734,7 @@ class MeilisearchSyncService:
                         show_ranking_score=True,
                         attributes_to_retrieve=["id", "db_id", "job_id"],
                     )
-                    estimated = int(
-                        raw_response.get("totalHits")
-                        if raw_response.get("totalHits") is not None
-                        else raw_response.get("estimatedTotalHits", 0)
-                    )
+                    estimated = _extract_total_hits(raw_response)
                     total = min(estimated, RANKED_RESULT_LIMIT)
                     hits = list(raw_response.get("hits") or [])[:effective_limit]
 
@@ -2782,11 +2789,7 @@ class MeilisearchSyncService:
                 retrieval_mode="lexical",
                 attributes_to_retrieve=["id", "db_id", "job_id"],
             )
-            total = int(
-                raw_response.get("totalHits")
-                if raw_response.get("totalHits") is not None
-                else raw_response.get("estimatedTotalHits", 0)
-            )
+            total = _extract_total_hits(raw_response)
             hits = list(raw_response.get("hits") or [])
             ranked_candidate_count = None
             if piggyback_facets and isinstance(raw_response.get("facetDistribution"), dict):
@@ -2799,7 +2802,7 @@ class MeilisearchSyncService:
                 retrieval_mode=effective_mode,
                 _prefetched_distribution=prefetched_facet_distribution,
                 _prefetched_filter_expr=filter_expr
-                if prefetched_facet_distribution is not None
+                if prefetched_facet_distribution is not None and isinstance(filter_expr, str)
                 else None,
                 _prefetched_plan=prefetched_plan,
             )
@@ -2864,11 +2867,7 @@ class MeilisearchSyncService:
                 attributes_to_retrieve=["id", "db_id", "job_id"],
             )
             hits = list(raw_response.get("hits") or [])
-            estimated = int(
-                raw_response.get("totalHits")
-                if raw_response.get("totalHits") is not None
-                else raw_response.get("estimatedTotalHits", len(hits))
-            )
+            estimated = _extract_total_hits(raw_response, len(hits))
             if estimated == 0 and not hits:
                 use_semantic_pool_sort = True
             else:
@@ -2885,11 +2884,7 @@ class MeilisearchSyncService:
                 attributes_to_retrieve=["id", "db_id", "job_id"],
             )
             hits = list(raw_response.get("hits") or [])
-            estimated = int(
-                raw_response.get("totalHits")
-                if raw_response.get("totalHits") is not None
-                else raw_response.get("estimatedTotalHits", len(hits))
-            )
+            estimated = _extract_total_hits(raw_response, len(hits))
             total = (
                 min(estimated, RANKED_RESULT_LIMIT)
                 if is_ranked
@@ -3339,11 +3334,12 @@ def sync_job_ids_best_effort(
     *,
     service: MeilisearchSyncService | None = None,
 ) -> JobSyncResult:
+    fallback: JobSyncResult = {"indexed": 0, "deleted": 0}
     if not job_ids:
-        return {"indexed": 0, "deleted": 0}
+        return fallback
     return _try_index_write(
         db, service, "batch sync", lambda target: target.sync_job_ids(db, job_ids, wait=False),
-        {"indexed": 0, "deleted": 0},
+        fallback,
     )
 
 
@@ -3448,9 +3444,9 @@ class BatchedMeilisearchSyncBuffer:
         return total
 
     def _send_batch(self, batch: list[UUID]):
-        sync_fn = self._sync_fn or sync_job_ids_best_effort
         if self._manages_own_session and self._sync_fn is not None:
-            return sync_fn(None, batch)
+            return self._sync_fn(None, batch)
+        sync_fn = self._sync_fn or sync_job_ids_best_effort
         session_factory = self._session_factory
         if session_factory is None:
             from app.database import SessionLocal

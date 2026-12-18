@@ -7,7 +7,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from itertools import batched
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from prefect import flow, task
@@ -269,6 +269,8 @@ class SocialHiringTriageService:
                     .returning(SocialHiringPost)
                 )
                 for row in self.db.scalars(stmt):
+                    if row.activity_urn is None:
+                        continue
                     created[row.activity_urn] = row
                     # Callers need the IDs after commit. Avoid an expired-object
                     # SELECT per post and a transaction held during remote I/O.
@@ -552,7 +554,8 @@ class SocialHiringTriageService:
                 post_id=post.id,
                 role_index=role_index,
                 status="pending_review",
-                confidence=float(vacancy.confidence),
+                # Column(Float) leaves SQLAlchemy's _N TypeVar unbound until mapped.
+                confidence=cast(Any, float(vacancy.confidence)),
                 title=vacancy.title.strip(),
                 company_name=(
                     vacancy.company_name.strip() if vacancy.company_name else None
@@ -609,7 +612,11 @@ class SocialHiringTriageService:
         post.updated_at = utc_now()
         self.db.flush()
         created_ids = [str(lead.id) for lead in created_leads]
-        eligible_ids = [lead.id for lead in created_leads if self._should_auto_promote(lead)]
+        eligible_ids = [
+            lead.id
+            for lead in created_leads
+            if isinstance(lead.id, UUID) and self._should_auto_promote(lead)
+        ]
         self.db.commit()
 
         # Stage (d): Opt-in auto-promotion gate (>= 0.90 AND matched direct employer ONLY)

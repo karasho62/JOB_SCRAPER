@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from sqlalchemy import case, func
 
 from app.models.job import Job
@@ -44,6 +46,7 @@ def apply_deterministic_lexical_order(
         Job.id.asc(),
     )
 
+    primary: tuple[Any, ...]
     if normalized_sort == "posted_date_desc":
         primary = (
             Job.posted_date.desc().nulls_last(),
