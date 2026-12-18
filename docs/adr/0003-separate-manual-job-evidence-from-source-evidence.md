@@ -1,5 +1,7 @@
 # Keep Manual Job evidence separate from Source evidence
 
+Status: accepted
+
 Manual Jobs participate in shared Job enrichment through a dedicated Manual evidence adapter, not by adding `manual` to Source Attribute Projection tables or Source Taxonomy identities. Manual Entry is a Job Origin rather than an external Source; keeping the evidence models separate preserves Source-owned classification invariants while one shared enrichment inspection interface supports both origins.
 
 ## Considered Options
