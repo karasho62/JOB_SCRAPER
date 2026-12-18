@@ -1140,3 +1140,57 @@ def test_ingest_posts_accepts_valid_author_profile_and_image_urls():
         assert resp.json()["ingested_count"] == 1
     finally:
         engine.dispose()
+
+
+def test_ingest_posts_filters_unsafe_hydrated_author_and_image_urls(monkeypatch):
+    engine, factory = _make_leads_sqlite_session_factory()
+    try:
+        async def _fake_fetch(_self, url: str):
+            return (
+                {
+                    "post_url": url,
+                    "author_name": "Mallory",
+                    "author_profile_url": "http://127.0.0.1:8000/internal-admin",
+                    "raw_text": "Hiring engineer in HK",
+                    "image_urls": [
+                        "http://169.254.169.254/latest/meta-data/",
+                        "https://postgres-db/secret.png",
+                        "https://media.licdn.com/dms/image/safe-poster.jpg",
+                    ],
+                    "_hydration_mode": "public_json_ld",
+                },
+                None,
+            )
+
+        monkeypatch.setattr(
+            SerperBraveSerpProvider,
+            "fetch_public_post_json_ld",
+            _fake_fetch,
+        )
+
+        app = FastAPI()
+        app.include_router(leads_api.router, prefix="/api")
+
+        def override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_db
+        client = TestClient(app)
+
+        resp = client.post(
+            "/api/leads/ingest-posts",
+            json={
+                "posts": [
+                    {"post_url": "https://www.linkedin.com/posts/mallory-activity-733333333333"}
+                ],
+                "run_triage": False,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        with factory() as db:
+            persisted = db.query(SocialHiringPost).one()
+            assert persisted.author_profile_url is None
+            assert persisted.image_urls == ["https://media.licdn.com/dms/image/safe-poster.jpg"]
+    finally:
+        engine.dispose()

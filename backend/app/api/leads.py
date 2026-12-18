@@ -96,6 +96,15 @@ class LeadTriageTriggerRequest(BaseModel):
 _MANUAL_PASTED_POST_URL = "manual://pasted-hiring-post"
 
 
+def _filter_public_https_url(raw_url: Any) -> str | None:
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        return None
+    try:
+        return validate_public_https_url(raw_url)
+    except ValueError:
+        return None
+
+
 class ManualSocialPostIngestItem(BaseModel):
     """One operator-submitted LinkedIn hiring post URL or copied post payload."""
 
@@ -712,6 +721,10 @@ async def trigger_leads_triage(
                     )
                 run.status = "failed"
                 run.stop_reason = trigger_result.reason or "prefect_dispatch_failed"
+                run.error_message = (
+                    "Could not dispatch linkedin-social-capture flow to Prefect crawler work pool "
+                    f"({run.stop_reason}). Ensure prefect-deploy and prefect-worker-crawler are running."
+                )
                 run.completed_at = utc_now()
                 run.updated_at = utc_now()
                 db.commit()
@@ -864,12 +877,13 @@ async def ingest_manual_social_posts(
                 raw_text = str(hydrated.get("raw_text") or "").strip()
                 author_name = author_name or hydrated.get("author_name")
                 author_headline = author_headline or hydrated.get("author_headline")
-                author_profile_url = author_profile_url or hydrated.get(
-                    "author_profile_url"
+                author_profile_url = author_profile_url or _filter_public_https_url(
+                    hydrated.get("author_profile_url")
                 )
                 for img in hydrated.get("image_urls") or []:
-                    if img not in image_urls:
-                        image_urls.append(img)
+                    cleaned_img = _filter_public_https_url(img)
+                    if cleaned_img and cleaned_img not in image_urls:
+                        image_urls.append(cleaned_img)
                 hydrated_url = str(hydrated.get("post_url") or "").strip()
                 if hydrated_url and is_allowed_linkedin_post_url(hydrated_url):
                     post_url = hydrated_url
