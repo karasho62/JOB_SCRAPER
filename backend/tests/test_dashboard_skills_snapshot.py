@@ -17,6 +17,8 @@ from app.database import Base, get_db
 from app.models import Company, CurrentJobSkillAssignment, CurrentTaxonomyNodeRecord, Job
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def skills_db():

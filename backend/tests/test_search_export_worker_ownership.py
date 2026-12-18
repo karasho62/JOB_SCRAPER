@@ -19,6 +19,8 @@ from app.database import Base, get_db
 from app.models import Company, Job
 from app.services.retrieval_service import RetrievalService
 
+pytestmark = pytest.mark.integration
+
 
 PATHS = ["/api/jobs/search", "/api/jobs/search/export", "/internal/jobs/search", "/internal/jobs/search/export"]
 

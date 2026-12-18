@@ -12,6 +12,8 @@ from app.database import Base
 from app.models import Company, Job
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 
+pytestmark = pytest.mark.integration
+
 
 ROW_COUNT = 25_000
 SELECTIVE_START = datetime(2026, 10, 8)

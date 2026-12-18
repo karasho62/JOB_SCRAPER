@@ -27,6 +27,8 @@ from app.repositories.crawl_job_execution_repository import CrawlJobExecutionRep
 from tests.db_test_helpers import bootstrap_database
 from test_dispatch_plan_service import _classification_fixture, _listing_content, _ready
 
+pytestmark = pytest.mark.integration
+
 
 TASK_ID = str(UUID(int=12))
 MISSING_ID = str(UUID(int=9999))

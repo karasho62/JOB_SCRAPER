@@ -23,6 +23,8 @@ from app.search.meilisearch_service import BatchedMeilisearchSyncBuffer
 from app.services import ai_enrichment_service as service_module
 from app.services.ai_enrichment_service import AIEnrichmentService
 
+pytestmark = pytest.mark.integration
+
 
 ORIGINS = ["manual", "jobsdb", "ctgoodjobs", "offertoday"]
 

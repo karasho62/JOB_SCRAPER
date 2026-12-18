@@ -47,6 +47,8 @@ from app.services.offertoday_job_repair_service import OfferTodayJobRepairServic
 from app.services.related_jobs_service import RelatedJobsService
 from app.services.embedding_document_builder import EmbeddingDocumentBuilder
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def database():

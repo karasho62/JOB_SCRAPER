@@ -23,6 +23,8 @@ from app.services.manual_job_intake import (
     ManualJobNotEditableError,
 )
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def db():

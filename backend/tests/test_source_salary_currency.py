@@ -148,6 +148,7 @@ def scope(filters=None):
             "include_facets": False, "page_size": 100}
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("source", ["jobsdb", "ctgoodjobs", "offertoday"])
 @pytest.mark.parametrize("label,expected", [LABELS[0], LABELS[4], LABELS[7], LABELS[12], LABELS[14]])
 def test_source_ingest_public_reads_csv_and_hkd_windows_agree(database, broker, source, label, expected):
@@ -187,6 +188,7 @@ def test_source_ingest_public_reads_csv_and_hkd_windows_agree(database, broker, 
         assert len(list(csv.DictReader(StringIO(export.text)))) == matched
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("label,expected", [LABELS[0], LABELS[7], LABELS[12], LABELS[14]])
 def test_jobsdb_repair_currency_and_rollback_retain_current_facts(database, broker, label, expected):
     job_id = ingest(database, broker, label=LABELS[4][0])
@@ -226,6 +228,7 @@ def test_explicit_ctgoodjobs_currency_precedes_label_inference():
     assert result["salary_currency"] == "USD"
 
 
+@pytest.mark.integration
 def test_source_currency_omission_persists_unknown_without_legacy_default(database, broker):
     job_id = ingest(database, broker, label=None)
     with database[1]() as db:

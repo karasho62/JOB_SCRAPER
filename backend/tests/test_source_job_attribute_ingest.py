@@ -150,6 +150,7 @@ def source_attribute_engine():
         engine.dispose()
 
 
+@pytest.mark.integration
 def test_ingest_event_persists_source_attributes_without_legacy_dual_write(
     source_attribute_engine,
 ):
@@ -228,6 +229,7 @@ def test_ingest_event_persists_source_attributes_without_legacy_dual_write(
         db.close()
 
 
+@pytest.mark.integration
 def test_offertoday_detail_pipeline_persists_governed_employment_types(
     source_attribute_engine,
 ):

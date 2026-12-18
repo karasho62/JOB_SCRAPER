@@ -69,6 +69,7 @@ def database():
         engine.dispose()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("source", ["jobsdb", "ctgoodjobs", "offertoday"])
 @pytest.mark.parametrize("label,expected", [LABELS[0], LABELS[8], LABELS[10], LABELS[13], LABELS[16], LABELS[22]])
 def test_real_ingest_preserves_posting_and_public_amount_membership(database, broker, source, label, expected):
@@ -113,6 +114,7 @@ def test_real_ingest_preserves_posting_and_public_amount_membership(database, br
             assert len(list(csv.DictReader(StringIO(export.text)))) == matched
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("label,expected", [LABELS[0], LABELS[8], LABELS[10], LABELS[13], LABELS[16]])
 def test_jobsdb_repair_and_rollback_preserve_exact_amount_facts(database, broker, label, expected):
     job_id = currency.ingest(database, broker, label="HK$30,000 - HK$40,000")
@@ -138,6 +140,7 @@ def test_all_direct_and_compatibility_label_consumers_retain_exact_amounts(label
     currency.test_all_compatibility_mappers_and_direct_offertoday_keep_evidence(label, expected)
 
 
+@pytest.mark.integration
 def test_source_salary_update_skip_and_rollback_retain_transaction_ownership(database, broker):
     job_id = currency.ingest(database, broker, label="HK$30,000 - HK$40,000")
     with database[1]() as db:

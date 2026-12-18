@@ -13,6 +13,8 @@ from app.database import Base
 from app.models import Company, CompanyEnrichmentRun, CompanyEnrichmentRunItem
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 
+pytestmark = pytest.mark.integration
+
 
 TARGET_RUN_ID = "company-index-test-target"
 ACTIVE_RUN_ID = "company-index-test-active"

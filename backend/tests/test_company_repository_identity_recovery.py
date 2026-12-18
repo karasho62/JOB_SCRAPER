@@ -26,6 +26,8 @@ from app.repositories.company_repository import CompanyRepository
 from app.repositories.job_repository import JobRepository
 from tests.db_test_helpers import COMPANY_TABLES, bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def company_identity_engine(request):

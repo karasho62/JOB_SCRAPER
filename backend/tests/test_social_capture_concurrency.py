@@ -40,6 +40,7 @@ def factory():
         engine.dispose()
 
 
+@pytest.mark.integration
 def test_two_reservations_and_daily_budget_are_serialized_on_postgres():
     url = os.getenv("JOB_INTELLIGENCE_TEST_DATABASE_URL")
     if not url:

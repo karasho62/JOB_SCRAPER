@@ -19,6 +19,8 @@ from app.services.embedding_document_builder import EmbeddingDocumentBuilder
 from app.services.job_description_projection import JobDescriptionProjection
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def database():

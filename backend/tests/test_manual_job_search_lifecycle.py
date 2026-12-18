@@ -112,6 +112,7 @@ def _create(client, command=None):
     return response.json()
 
 
+@pytest.mark.integration
 def test_manual_create_detail_and_edit_never_invent_an_original_source_url(client):
     created = _create(client)
     assert created["original_job_url"] is None
@@ -127,6 +128,7 @@ def test_manual_create_detail_and_edit_never_invent_an_original_source_url(clien
     assert updated.json()["original_job_url"] is None
 
 
+@pytest.mark.integration
 def test_manual_write_sync_holds_no_post_commit_reads(client, database, monkeypatch):
     engine = database.kw["bind"]
     database.configure(expire_on_commit=True)
@@ -151,6 +153,7 @@ def test_manual_write_sync_holds_no_post_commit_reads(client, database, monkeypa
     assert observed == [(created["id"], False, 0)] * 2
 
 
+@pytest.mark.integration
 def test_manual_entry_can_be_filtered_counted_and_exported(client, database):
     created = _create(client)
     with database() as db:
@@ -196,6 +199,7 @@ def test_manual_entry_can_be_filtered_counted_and_exported(client, database):
     assert rows[0]["original_job_url"] == ""
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("mode", ["lexical", "semantic", "hybrid"])
 def test_public_csv_exact_limit_and_retrieval_fallback_metadata(client, database, monkeypatch, mode):
     import httpx
@@ -255,6 +259,7 @@ def test_public_csv_exact_limit_and_retrieval_fallback_metadata(client, database
     assert len(list(csv.DictReader(StringIO(narrowed.text)))) == 1
 
 
+@pytest.mark.integration
 def test_export_rechecks_materialized_rows_when_count_was_outdated(client, database, monkeypatch):
     _create(client)
     build = jobs_api._build_export_rows
@@ -267,6 +272,7 @@ def test_export_rechecks_materialized_rows_when_count_was_outdated(client, datab
     assert rejected.json()["detail"]["details"] == {"max_rows": 10000, "total": 10001}
 
 
+@pytest.mark.integration
 def test_public_search_counts_survivors_on_out_of_range_and_empty_pages(client, database):
     created = _create(client)
     with database() as db:
@@ -345,6 +351,7 @@ def test_original_job_url_contract_is_shared_by_model_and_export(
     assert jobs_api._build_original_job_url(job) == (expected or "")
 
 
+@pytest.mark.integration
 def test_manual_description_edits_persist_idempotently(client, database):
     created = _create(client)
     identity = UUID(created["id"])
@@ -380,6 +387,7 @@ def test_manual_description_edits_persist_idempotently(client, database):
         assert job.title == "Updated Title"
 
 
+@pytest.mark.integration
 def test_projection_event_rolls_back_with_the_manual_edit(client, database):
     created = _create(client)
     identity = UUID(created["id"])
@@ -395,6 +403,7 @@ def test_projection_event_rolls_back_with_the_manual_edit(client, database):
         assert db.get(Job, identity).description == "Build reliable Python platforms"
 
 
+@pytest.mark.integration
 def test_related_jobs_require_the_current_manual_evidence(client, database):
     created = _create(client)
     identity = UUID(created["id"])
@@ -529,6 +538,7 @@ def _seed_manual_intelligence(database, identity):
         )
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("changes", [
     {"description": "Operate Kubernetes clusters", "experience_min_years": 7,
      "experience_max_years": 9},
@@ -617,6 +627,7 @@ def test_manual_ai_response_is_fenced_by_current_evidence(
             assert db.query(JobRelatedJobsSnapshotItem).count() == 0
 
 
+@pytest.mark.integration
 def test_manual_ai_capture_refreshes_preloaded_facts_and_authority(
     client, database, monkeypatch,
 ):
@@ -648,6 +659,7 @@ def test_manual_ai_capture_refreshes_preloaded_facts_and_authority(
     assert detail["experience_max_years"] == 9
 
 
+@pytest.mark.integration
 def test_manual_ai_run_reports_superseded_response_and_retries_current_facts(
     client, database, monkeypatch,
 ):
@@ -705,6 +717,7 @@ def test_manual_ai_run_reports_superseded_response_and_retries_current_facts(
         assert db.get(JobRelatedJobsSnapshot, identity).source_evidence_hash == evidence.evidence_hash
 
 
+@pytest.mark.integration
 def test_manual_edit_waits_for_guarded_ai_publication_transaction(
     client, database, monkeypatch,
 ):

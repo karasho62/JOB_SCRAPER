@@ -1057,6 +1057,7 @@ def test_rollback_aborts_before_checkout_when_new_job_starts_during_build(tmp_pa
     assert " up " not in log.read_text() and " stop " not in log.read_text()
 
 
+@pytest.mark.integration
 def test_postgres_task_guard_counts_queues_and_only_live_browser_leases(tmp_path):
     from sqlalchemy import create_engine
     from sqlalchemy.engine import make_url

@@ -23,6 +23,8 @@ from app.models.current_taxonomy import (
 from tests.db_test_helpers import bootstrap_database
 from test_ai_run_item_pagination import seed_history
 
+pytestmark = pytest.mark.integration
+
 
 MAX_SQL_COUNT = 2**63 - 1
 
