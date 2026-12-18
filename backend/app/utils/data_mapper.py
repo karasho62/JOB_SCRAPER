@@ -79,7 +79,7 @@ def parse_listing_date(date_string: Optional[str]) -> Optional[datetime]:
     Returns:
         datetime object or None if parsing fails
     """
-    if not date_string:
+    if not isinstance(date_string, str) or not date_string.strip():
         return None
 
     # Try OfferToday Chinese relative date formats first
@@ -91,7 +91,10 @@ def parse_listing_date(date_string: Optional[str]) -> Optional[datetime]:
             now = datetime.now(timezone.utc)
             is_nearly = "\u8fd1" in date_string  # "近" — nearly
             days = int(months * 30 * 0.85) if is_nearly else months * 30
-            return datetime(now.year, now.month, now.day) - timedelta(days=days)
+            try:
+                return datetime(now.year, now.month, now.day) - timedelta(days=days)
+            except OverflowError:
+                return None
         return None
 
     stripped = date_string.strip()
@@ -122,21 +125,24 @@ def parse_listing_date(date_string: Optional[str]) -> Optional[datetime]:
     if rel_match:
         amount = int(rel_match.group(1))
         unit = rel_match.group(2)
-        if unit in {"s", "sec", "secs", "second", "seconds"}:
-            delta = timedelta(seconds=amount)
-        elif unit in {"m", "min", "mins", "minute", "minutes"}:
-            delta = timedelta(minutes=amount)
-        elif unit in {"h", "hr", "hrs", "hour", "hours"}:
-            delta = timedelta(hours=amount)
-        elif unit in {"d", "day", "days"}:
-            delta = timedelta(days=amount)
-        elif unit in {"w", "wk", "wks", "week", "weeks"}:
-            delta = timedelta(weeks=amount)
-        elif unit in {"mo", "mon", "month", "months"}:
-            delta = timedelta(days=amount * 30)
-        else:
-            delta = timedelta(days=amount * 365)
-        return (now_utc - delta).replace(tzinfo=None)
+        try:
+            if unit in {"s", "sec", "secs", "second", "seconds"}:
+                delta = timedelta(seconds=amount)
+            elif unit in {"m", "min", "mins", "minute", "minutes"}:
+                delta = timedelta(minutes=amount)
+            elif unit in {"h", "hr", "hrs", "hour", "hours"}:
+                delta = timedelta(hours=amount)
+            elif unit in {"d", "day", "days"}:
+                delta = timedelta(days=amount)
+            elif unit in {"w", "wk", "wks", "week", "weeks"}:
+                delta = timedelta(weeks=amount)
+            elif unit in {"mo", "mon", "month", "months"}:
+                delta = timedelta(days=amount * 30)
+            else:
+                delta = timedelta(days=amount * 365)
+            return (now_utc - delta).replace(tzinfo=None)
+        except OverflowError:
+            return None
 
     # Try OfferToday short date formats: "發布於06-15", "更新於06-24"
     short_m = re.search(r"(?<!\d)(\d{2})-(\d{2})$", stripped)
@@ -203,7 +209,7 @@ def parse_salary_range(
         Original units remain in the label, without pay-period conversion.
         Numeric bounds require complete, exact stored-integer amount evidence.
     """
-    if not salary_label:
+    if not isinstance(salary_label, str) or not salary_label.strip():
         return None, None, None
 
     # Clean the string
@@ -495,11 +501,11 @@ def map_ctgoodjobs_scraped_job_to_db(
     )
 
     salary_min = scraped_job.get("salary_min")
-    if not isinstance(salary_min, int):
+    if not isinstance(salary_min, int) or isinstance(salary_min, bool):
         salary_min = parsed_salary_min
 
     salary_max = scraped_job.get("salary_max")
-    if not isinstance(salary_max, int):
+    if not isinstance(salary_max, int) or isinstance(salary_max, bool):
         salary_max = parsed_salary_max
 
     salary_currency = scraped_job.get("salary_currency")

@@ -320,7 +320,7 @@ def normalize_location(
     country_code: Optional[str] = None,
     source_site: Optional[str] = None,
 ) -> NormalizedLocation:
-    value = (raw or "").strip()
+    value = raw.strip() if isinstance(raw, str) else ""
     resolved_country = resolve_default_country_code(
         country_code=country_code,
         source_site=source_site,

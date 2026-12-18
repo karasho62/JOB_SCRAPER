@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import math
 from typing import Any, cast
 from uuid import UUID
 
@@ -161,6 +162,12 @@ class CurrentTaxonomyReader:
         for mention in mention_rows:
             if mention.candidate_id is None:
                 continue
+            raw_conf = mention.confidence
+            parsed_conf: float | None = None
+            if raw_conf is not None:
+                cand_conf = float(raw_conf)
+                if math.isfinite(cand_conf):
+                    parsed_conf = cand_conf
             candidate_mentions[cast(UUID, mention.job_id)].append(
                 CurrentSkillCandidateMentionView(
                     id=cast(UUID, mention.id),
@@ -168,11 +175,7 @@ class CurrentTaxonomyReader:
                     normalized_key=str(mention.normalized_key or ""),
                     candidate_id=cast(UUID, mention.candidate_id),
                     source=str(mention.source or ""),
-                    confidence=(
-                        float(mention.confidence)
-                        if mention.confidence is not None
-                        else None
-                    ),
+                    confidence=parsed_conf,
                     provenance=dict(mention.provenance or {}),
                 )
             )
