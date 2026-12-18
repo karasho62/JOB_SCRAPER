@@ -71,7 +71,11 @@ export function EmployerEnrichmentTab({
   const currentRun = currentRunQuery.data ?? null;
   const prefectUrl = getSafeHttpUrl(currentRun?.prefect_ui_url);
   const active = isActiveCompanyRun(currentRun);
-  const itemsQuery = useCompanyRunItemsQuery(currentRun?.id ?? null, showItems);
+  const itemsQuery = useCompanyRunItemsQuery(currentRun?.id ?? null, {
+    enabled: showItems,
+    isRunActive: active,
+    pollIntervalMs,
+  });
 
   const companyCapabilities = capabilitiesQuery.data?.ai?.companies;
   const webSearchAvailable = Boolean(

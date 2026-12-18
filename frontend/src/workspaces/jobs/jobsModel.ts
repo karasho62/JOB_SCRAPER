@@ -281,6 +281,20 @@ export function parseOptionalNonNegativeInt(raw: string): number | null {
   return Math.floor(value);
 }
 
+export function parseStrictOptionalNonNegativeInt(raw: string): {
+  valid: boolean;
+  value: number | null;
+} {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: true, value: null };
+  if (!/^\d+$/.test(trimmed)) return { valid: false, value: null };
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: parsed };
+}
+
 export interface JobSearchRequestPayload {
   scope: {
     layers: Array<{
@@ -574,6 +588,8 @@ export interface FormattedSalary {
   currency: string | null;
   inferred: boolean;
   inferredBadge: string | null;
+  isNormalizedMonthly: boolean;
+  rawSalaryEvidence: string | null;
 }
 
 function formatCompactMoney(amount: number): string {
@@ -583,9 +599,28 @@ function formatCompactMoney(amount: number): string {
   return amount.toLocaleString('en-US');
 }
 
+function formatNumericSalaryBounds(
+  minVal: number | null,
+  maxVal: number | null,
+  currency: string | null,
+  suffix = '',
+): string {
+  const rangeText =
+    minVal !== null && minVal === maxVal
+      ? formatCompactMoney(minVal)
+      : minVal !== null && maxVal !== null
+        ? `${formatCompactMoney(minVal)}–${formatCompactMoney(maxVal)}`
+        : minVal !== null
+          ? `${formatCompactMoney(minVal)}+`
+          : `Up to ${formatCompactMoney(maxVal as number)}`;
+  const prefix = currency ? `${currency} ` : '';
+  return `${prefix}${rangeText}${suffix}`;
+}
+
 export function formatJobSalary(
   job: JobListItem | JobDetailRecord,
 ): FormattedSalary | null {
+  const rawCurrency = job.salary_currency?.trim().toUpperCase() || null;
   const currency =
     (
       job.effective_salary_currency ??
@@ -607,6 +642,11 @@ export function formatJobSalary(
       : null;
   const rawMin = typeof job.salary_min === 'number' ? job.salary_min : null;
   const rawMax = typeof job.salary_max === 'number' ? job.salary_max : null;
+  const trimmedRawSalary = job.salary_range?.trim() ?? '';
+  const usableRawSalary =
+    trimmedRawSalary && !/^(?:n\/?a|none|null|-{1,2}|—)$/i.test(trimmedRawSalary)
+      ? trimmedRawSalary
+      : null;
 
   // Never combine monthly and raw (possibly annual or hourly) bounds.
   const monthly = normMin !== null || normMax !== null;
@@ -614,31 +654,49 @@ export function formatJobSalary(
   const maxVal = monthly ? normMax : rawMax;
 
   if (minVal !== null || maxVal !== null) {
-    const rangeText =
-      minVal !== null && minVal === maxVal
-        ? formatCompactMoney(minVal)
-        : minVal !== null && maxVal !== null
-          ? `${formatCompactMoney(minVal)}–${formatCompactMoney(maxVal)}`
-          : minVal !== null
-            ? `${formatCompactMoney(minVal)}+`
-            : `Up to ${formatCompactMoney(maxVal as number)}`;
-    const prefix = currency ? `${currency} ` : '';
-    const suffix = monthly ? '/mo' : '';
+    const text = formatNumericSalaryBounds(
+      minVal,
+      maxVal,
+      currency,
+      monthly ? '/mo' : '',
+    );
+    let rawSalaryEvidence: string | null = null;
+    if (monthly) {
+      if (usableRawSalary) {
+        rawSalaryEvidence = usableRawSalary;
+      } else if (
+        (rawMin !== null || rawMax !== null) &&
+        (rawMin !== normMin ||
+          rawMax !== normMax ||
+          Boolean(job.salary_period && job.salary_period !== 'month'))
+      ) {
+        const periodSuffix = job.salary_period ? `/${job.salary_period}` : '';
+        rawSalaryEvidence = formatNumericSalaryBounds(
+          rawMin,
+          rawMax,
+          rawCurrency,
+          periodSuffix,
+        );
+      }
+    }
     return {
-      text: `${prefix}${rangeText}${suffix}`,
+      text,
       currency,
       inferred,
       inferredBadge: inferred && currency ? `~${currency}` : inferred ? '~inferred' : null,
+      isNormalizedMonthly: monthly,
+      rawSalaryEvidence,
     };
   }
 
-  const rawSalary = job.salary_range?.trim();
-  if (rawSalary && !/^(?:n\/?a|none|null|-{1,2}|—)$/i.test(rawSalary)) {
+  if (usableRawSalary) {
     return {
-      text: rawSalary,
+      text: usableRawSalary,
       currency,
       inferred,
       inferredBadge: inferred && currency ? `~${currency}` : inferred ? '~inferred' : null,
+      isNormalizedMonthly: false,
+      rawSalaryEvidence: null,
     };
   }
 
@@ -1158,7 +1216,12 @@ export function jobPageSummary(
   }
   const pageCount = page === 1 && represented.size === total ? 1 : Math.max(1, totalPages);
   const formattedTotal = total.toLocaleString('en-US');
-  if (represented.size > jobs.length || jobs.length < Math.min(pageSize, total - (page - 1) * pageSize)) {
+  if (
+    jobs.length === 0 ||
+    page > pageCount ||
+    represented.size > jobs.length ||
+    jobs.length < Math.min(pageSize, total - (page - 1) * pageSize)
+  ) {
     const cards = jobs.length === 1 ? '1 card' : jobs.length + ' cards';
     return { label: cards + ' on this page · ' + formattedTotal + ' source postings', pageCount };
   }

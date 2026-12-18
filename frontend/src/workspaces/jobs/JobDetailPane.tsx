@@ -87,10 +87,12 @@ export function JobDetailPane({
   const enrichMutation = useEnrichJobMutation();
 
   const [alternatesExpanded, setAlternatesExpanded] = React.useState(true);
+  const enrichLockRef = React.useRef(false);
   const [enrichFeedback, setEnrichFeedback] = React.useState<{
     jobId: string;
     tone: 'success' | 'error';
     message: string;
+    requestId?: string | null;
   } | null>(null);
 
   const job: JobDetailRecord | JobListItem | null =
@@ -99,6 +101,13 @@ export function JobDetailPane({
   const detailError = detailQuery.error
     ? extractRequestError(detailQuery.error, 'Could not load job details.')
     : null;
+  const similarError =
+    debouncedSimilarJobId === selectedJobId && similarQuery.isError
+      ? extractRequestError(
+          similarQuery.error,
+          'Could not load related jobs.',
+        )
+      : null;
 
   const visibleFeedback =
     enrichFeedback && enrichFeedback.jobId === selectedJobId
@@ -127,7 +136,10 @@ export function JobDetailPane({
   }
 
   const handleEnrich = async () => {
-    if (!selectedJobId) return;
+    if (!selectedJobId || enrichLockRef.current || enrichMutation.isPending) {
+      return;
+    }
+    enrichLockRef.current = true;
     setEnrichFeedback(null);
     try {
       const result = await enrichMutation.mutateAsync({ jobId: selectedJobId });
@@ -146,7 +158,10 @@ export function JobDetailPane({
         jobId: selectedJobId,
         tone: 'error',
         message: parsed.message,
+        requestId: parsed.requestId ?? null,
       });
+    } finally {
+      enrichLockRef.current = false;
     }
   };
 
@@ -178,10 +193,12 @@ export function JobDetailPane({
             <Button
               variant="secondary"
               size="sm"
+              disabled={detailQuery.isFetching}
+              aria-busy={detailQuery.isFetching}
               onClick={() => void detailQuery.refetch()}
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-              Retry
+              {detailQuery.isFetching ? 'Retrying...' : 'Retry'}
             </Button>
           </div>
           {detailError.requestId && (
@@ -256,9 +273,11 @@ export function JobDetailPane({
             <Button
               variant="secondary"
               size="sm"
+              disabled={detailQuery.isFetching}
+              aria-busy={detailQuery.isFetching}
               onClick={() => void detailQuery.refetch()}
             >
-              Retry
+              {detailQuery.isFetching ? 'Retrying...' : 'Retry'}
             </Button>
           </div>
           {detailError.requestId && (
@@ -357,8 +376,23 @@ export function JobDetailPane({
           )}
           {industryLabel && <Badge variant="secondary">{industryLabel}</Badge>}
           {salary && (
-            <span className="font-semibold text-status-success">
+            <span
+              className="font-semibold text-status-success"
+              title={
+                salary.isNormalizedMonthly
+                  ? 'Normalized Monthly Salary derived from source pay bounds and period'
+                  : undefined
+              }
+            >
               {salary.text}
+            </span>
+          )}
+          {salary?.isNormalizedMonthly && salary.rawSalaryEvidence && (
+            <span
+              className="text-ink-muted"
+              title="Original posted salary evidence"
+            >
+              ({salary.rawSalaryEvidence})
             </span>
           )}
           {salary?.inferredBadge && (
@@ -393,13 +427,20 @@ export function JobDetailPane({
           <div
             role={visibleFeedback.tone === 'error' ? 'alert' : 'status'}
             className={cn(
-              'rounded-md border px-3 py-2 text-xs',
+              'flex flex-col gap-2 rounded-md border px-3 py-2 text-xs',
               visibleFeedback.tone === 'error'
                 ? 'border-status-danger/40 bg-status-danger/10 text-status-danger'
                 : 'border-status-success/40 bg-status-success/10 text-status-success',
             )}
           >
-            {visibleFeedback.message}
+            <span>{visibleFeedback.message}</span>
+            {visibleFeedback.tone === 'error' && visibleFeedback.requestId && (
+              <TechnicalDetails>
+                <span className="font-mono">
+                  Diagnostic ID: {visibleFeedback.requestId}
+                </span>
+              </TechnicalDetails>
+            )}
           </div>
         )}
       </header>
@@ -414,49 +455,59 @@ export function JobDetailPane({
             <UserCheck className="h-4 w-4" aria-hidden="true" />
             <span>Hiring Contact Evidence</span>
           </div>
-          <div className="flex flex-col gap-1 text-sm">
-            {contact?.author_name && (
-              <div className="font-semibold text-ink-primary">
-                {contact.author_name}
-              </div>
-            )}
-            {contact?.author_headline && (
-              <div className="text-xs text-ink-secondary">
-                {contact.author_headline}
-              </div>
-            )}
-            {contact?.application_cta && (
-              <p className="mt-1 rounded bg-surface-0/70 px-2.5 py-2 text-xs text-ink-primary">
-                {contact.application_cta}
-              </p>
-            )}
-            {(authorProfileUrl || postUrl) && (
-              <div className="mt-1.5 flex flex-wrap gap-3 text-xs">
-                {authorProfileUrl && (
-                  <a
-                    href={authorProfileUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-brand hover:text-brand-hover"
-                  >
-                    Author Profile
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                )}
-                {postUrl && (
-                  <a
-                    href={postUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 text-brand hover:text-brand-hover"
-                  >
-                    Original Post
-                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                  </a>
-                )}
-              </div>
-            )}
-          </div>
+          {contact?.author_name ||
+          contact?.author_headline ||
+          contact?.application_cta ||
+          authorProfileUrl ||
+          postUrl ? (
+            <div className="flex flex-col gap-1 text-sm">
+              {contact?.author_name && (
+                <div className="font-semibold text-ink-primary">
+                  {contact.author_name}
+                </div>
+              )}
+              {contact?.author_headline && (
+                <div className="text-xs text-ink-secondary">
+                  {contact.author_headline}
+                </div>
+              )}
+              {contact?.application_cta && (
+                <p className="mt-1 rounded bg-surface-0/70 px-2.5 py-2 text-xs text-ink-primary">
+                  {contact.application_cta}
+                </p>
+              )}
+              {(authorProfileUrl || postUrl) && (
+                <div className="mt-1.5 flex flex-wrap gap-3 text-xs">
+                  {authorProfileUrl && (
+                    <a
+                      href={authorProfileUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-brand hover:text-brand-hover"
+                    >
+                      Author Profile
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  )}
+                  {postUrl && (
+                    <a
+                      href={postUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-brand hover:text-brand-hover"
+                    >
+                      Original Post
+                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="m-0 text-xs text-ink-secondary">
+              No structured hiring contact metadata recorded for this Social Hiring Post.
+            </p>
+          )}
         </section>
       )}
 
@@ -595,7 +646,7 @@ export function JobDetailPane({
       </section>
 
       {/* Related Jobs */}
-      {recommendations.length > 0 && (
+      {(recommendations.length > 0 || similarError) && (
         <section
           aria-label="Related jobs"
           className="flex flex-col gap-2 border-t border-border-subtle pt-4"
@@ -603,24 +654,51 @@ export function JobDetailPane({
           <h3 className="text-xs font-semibold uppercase tracking-wider text-ink-muted">
             Related Jobs
           </h3>
-          <div className="grid gap-2 sm:grid-cols-2">
-            {recommendations.map((rec) => (
-              <button
-                key={rec.id}
-                type="button"
-                onClick={() => onSelectJobById(rec.id)}
-                className="flex flex-col gap-0.5 rounded-md border border-border-subtle bg-surface-0/70 p-2.5 text-left transition-colors hover:border-brand/40 hover:bg-surface-2/70"
-              >
-                <span className="line-clamp-1 text-xs font-semibold text-ink-primary">
-                  {rec.title}
-                </span>
-                <span className="truncate text-[11px] text-ink-secondary">
-                  {rec.company_name || 'Unknown company'}
-                  {rec.location ? ` · ${rec.location}` : ''}
-                </span>
-              </button>
-            ))}
-          </div>
+          {similarError ? (
+            <div
+              role="alert"
+              className="flex flex-col gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-3 text-xs"
+            >
+              <div className="flex items-center justify-between gap-2 text-ink-primary">
+                <span>{similarError.message}</span>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={similarQuery.isFetching}
+                  onClick={() => void similarQuery.refetch()}
+                >
+                  {similarQuery.isFetching ? 'Retrying...' : 'Retry'}
+                </Button>
+              </div>
+              {similarError.requestId && (
+                <TechnicalDetails>
+                  <span className="font-mono">
+                    Diagnostic ID: {similarError.requestId}
+                  </span>
+                </TechnicalDetails>
+              )}
+            </div>
+          ) : (
+            <div className="grid gap-2 sm:grid-cols-2">
+              {recommendations.map((rec) => (
+                <button
+                  key={rec.id}
+                  type="button"
+                  onClick={() => onSelectJobById(rec.id)}
+                  className="flex flex-col gap-0.5 rounded-md border border-border-subtle bg-surface-0/70 p-2.5 text-left transition-colors hover:border-brand/40 hover:bg-surface-2/70"
+                >
+                  <span className="line-clamp-1 text-xs font-semibold text-ink-primary">
+                    {rec.title}
+                  </span>
+                  <span className="truncate text-[11px] text-ink-secondary">
+                    {rec.company_name || 'Unknown company'}
+                    {rec.location ? ` · ${rec.location}` : ''}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 

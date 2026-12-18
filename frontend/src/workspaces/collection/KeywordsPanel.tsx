@@ -138,6 +138,10 @@ function KeywordCatalog({
     typeof extractErrorInfo
   > | null>(null);
   const [actionSuccess, setActionSuccess] = React.useState<string | null>(null);
+  const rowMutationLockRef = React.useRef(false);
+  const csvPreviewLockRef = React.useRef(false);
+  const csvConfirmLockRef = React.useRef(false);
+  const csvDownloadLockRef = React.useRef(false);
 
   const packsQuery = useKeywordPacksQuery(source);
   const catalogChanged =
@@ -241,6 +245,7 @@ function KeywordCatalog({
 
   const discardCsvReview = () => {
     csvRevision.current += 1;
+    csvPreviewLockRef.current = false;
     setCsvReview(null);
     setCsvReceipt(null);
     setReadingFile(false);
@@ -248,6 +253,8 @@ function KeywordCatalog({
   };
 
   const handleToggleEnabled = async (entry: KeywordEntry, checked: boolean) => {
+    if (rowMutationLockRef.current) return;
+    rowMutationLockRef.current = true;
     setActionError(null);
     setActionSuccess(null);
     try {
@@ -258,11 +265,14 @@ function KeywordCatalog({
       discardCsvReview();
     } catch (error) {
       setActionError(extractErrorInfo(error));
+    } finally {
+      rowMutationLockRef.current = false;
     }
   };
 
   const handleCreateEntry = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (rowMutationLockRef.current) return;
     setActionError(null);
     setActionSuccess(null);
 
@@ -286,6 +296,7 @@ function KeywordCatalog({
       return;
     }
 
+    rowMutationLockRef.current = true;
     try {
       await createMutation.mutateAsync({
         classification_id: formCategory,
@@ -302,6 +313,8 @@ function KeywordCatalog({
       setActionSuccess(`Added keyword "${trimmedKeyword}".`);
     } catch (error) {
       setActionError(extractErrorInfo(error));
+    } finally {
+      rowMutationLockRef.current = false;
     }
   };
 
@@ -314,6 +327,7 @@ function KeywordCatalog({
   };
 
   const handleSaveEdit = async (entryId: string) => {
+    if (rowMutationLockRef.current) return;
     const trimmedKeyword = editKeyword.trim();
     if (!trimmedKeyword) {
       setActionError({
@@ -324,6 +338,7 @@ function KeywordCatalog({
       });
       return;
     }
+    rowMutationLockRef.current = true;
     setActionError(null);
     setActionSuccess(null);
     try {
@@ -339,10 +354,14 @@ function KeywordCatalog({
       setActionSuccess(`Updated keyword "${trimmedKeyword}".`);
     } catch (error) {
       setActionError(extractErrorInfo(error));
+    } finally {
+      rowMutationLockRef.current = false;
     }
   };
 
   const handleDeleteEntry = async (entry: KeywordEntry) => {
+    if (rowMutationLockRef.current) return;
+    rowMutationLockRef.current = true;
     setActionError(null);
     setActionSuccess(null);
     try {
@@ -355,10 +374,14 @@ function KeywordCatalog({
       setActionSuccess(`Deleted keyword "${entry.keyword}".`);
     } catch (error) {
       setActionError(extractErrorInfo(error));
+    } finally {
+      rowMutationLockRef.current = false;
     }
   };
 
   const handleDownloadCsv = async () => {
+    if (csvDownloadLockRef.current) return;
+    csvDownloadLockRef.current = true;
     setActionError(null);
     setActionSuccess(null);
     setIsDownloadingCsv(true);
@@ -368,6 +391,7 @@ function KeywordCatalog({
     } catch (error) {
       setActionError(extractErrorInfo(error));
     } finally {
+      csvDownloadLockRef.current = false;
       setIsDownloadingCsv(false);
     }
   };
@@ -397,6 +421,7 @@ function KeywordCatalog({
   };
 
   const handlePreviewCsv = async () => {
+    if (csvPreviewLockRef.current || previewCsvMutation.isPending) return;
     if (!csvContent.trim()) {
       setActionError({
         message: 'Upload or paste CSV content before previewing.',
@@ -408,6 +433,7 @@ function KeywordCatalog({
     }
     discardCsvReview();
     const revision = csvRevision.current;
+    csvPreviewLockRef.current = true;
     setActionError(null);
     setActionSuccess(null);
     try {
@@ -422,17 +448,25 @@ function KeywordCatalog({
     } catch (error) {
       if (revision === csvRevision.current)
         setActionError(extractErrorInfo(error));
+    } finally {
+      if (revision === csvRevision.current) {
+        csvPreviewLockRef.current = false;
+      }
     }
   };
 
   const handleConfirmCsv = async () => {
     if (
+      csvConfirmLockRef.current ||
+      rowMutationLockRef.current ||
       !csvPreview?.valid ||
       !csvPreview.confirmation_token ||
       catalogChanged ||
       isMutatingRow
     )
       return;
+    csvConfirmLockRef.current = true;
+    rowMutationLockRef.current = true;
     setActionError(null);
     try {
       const receipt = await confirmCsvMutation.mutateAsync({
@@ -448,6 +482,9 @@ function KeywordCatalog({
       );
     } catch (error) {
       setActionError(extractErrorInfo(error));
+    } finally {
+      csvConfirmLockRef.current = false;
+      rowMutationLockRef.current = false;
     }
   };
 
@@ -839,7 +876,7 @@ function KeywordCatalog({
           <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
           <span>Loading keyword packs…</span>
         </div>
-      ) : filteredEntries.length === 0 ? (
+      ) : packsQuery.isError && entries.length === 0 ? null : filteredEntries.length === 0 ? (
         <div className="rounded-lg border border-border-subtle bg-surface-1 p-6 text-sm text-ink-secondary">
           No keywords match the current filter.
         </div>
@@ -971,7 +1008,10 @@ function KeywordCatalog({
                             <Button
                               size="sm"
                               variant="ghost"
-                              onClick={() => setEditingEntryId(null)}
+                              onClick={() => {
+                                setEditingEntryId(null);
+                                setActionError(null);
+                              }}
                             >
                               Cancel
                             </Button>

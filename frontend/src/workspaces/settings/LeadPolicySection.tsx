@@ -17,6 +17,7 @@ export function LeadPolicySection() {
   const settingsQuery = useAiSettingsQuery();
   const updateMutation = useUpdateAiSettingsMutation();
   const [savedNotice, setSavedNotice] = React.useState<string | null>(null);
+  const toggleLockRef = React.useRef(false);
 
   if (settingsQuery.isLoading) {
     return (
@@ -60,6 +61,8 @@ export function LeadPolicySection() {
   );
 
   const handleToggle = (checked: boolean) => {
+    if (toggleLockRef.current || updateMutation.isPending) return;
+    toggleLockRef.current = true;
     setSavedNotice(null);
     updateMutation.mutate(
       { auto_promote_high_confidence_leads: checked },
@@ -70,6 +73,9 @@ export function LeadPolicySection() {
               ? 'Auto-promote enabled for high-confidence direct employer leads.'
               : 'Auto-promote disabled. All LinkedIn hiring leads will wait for manual review.',
           );
+        },
+        onSettled: () => {
+          toggleLockRef.current = false;
         },
       },
     );

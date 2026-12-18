@@ -15,7 +15,10 @@ import {
 } from '@/components/ui';
 import { ManualJobExitContext } from './manualJobExitGuard';
 import { cn } from '@/lib/utils';
-import { extractRequestError, parseOptionalNonNegativeInt } from './jobsModel';
+import {
+  extractRequestError,
+  parseStrictOptionalNonNegativeInt,
+} from './jobsModel';
 import {
   useCompanyLookupQuery,
   useSaveManualJobMutation,
@@ -206,6 +209,7 @@ function JobIntakeSheetBody({
   );
   const idempotencyKeyRef = React.useRef<string>(createIdempotencyKey());
   const savedSuccessfullyRef = React.useRef(false);
+  const submitLockRef = React.useRef(false);
 
   const saveMutation = useSaveManualJobMutation();
   const registerExitGuard = React.useContext(ManualJobExitContext);
@@ -223,18 +227,42 @@ function JobIntakeSheetBody({
   React.useEffect(() => {
     if (!open || !registerExitGuard) return undefined;
     return registerExitGuard(() => {
-      if (savedSuccessfullyRef.current || !isDirty) return true;
+      if (savedSuccessfullyRef.current) return true;
+      if (saveMutation.isPending || submitLockRef.current) {
+        return window.confirm('A save is still in progress. Leave anyway?');
+      }
+      if (!isDirty) return true;
       return window.confirm('Discard unsaved job changes?');
     });
-  }, [isDirty, open, registerExitGuard]);
+  }, [isDirty, open, registerExitGuard, saveMutation.isPending]);
+
+  React.useEffect(() => {
+    if (
+      !open ||
+      savedSuccessfullyRef.current ||
+      (!isDirty && !saveMutation.isPending) ||
+      typeof window === 'undefined'
+    ) {
+      return undefined;
+    }
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (savedSuccessfullyRef.current) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty, open, saveMutation.isPending]);
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (
       !nextOpen &&
       !savedSuccessfullyRef.current &&
-      isDirty &&
-      !saveMutation.isPending
+      (saveMutation.isPending || submitLockRef.current)
     ) {
+      return;
+    }
+    if (!nextOpen && !savedSuccessfullyRef.current && isDirty) {
       const confirmed = window.confirm('Discard unsaved job changes?');
       if (!confirmed) return;
     }
@@ -244,6 +272,9 @@ function JobIntakeSheetBody({
   const updateDraft = (patch: Partial<IntakeFormDraft>) => {
     setValidationError(null);
     setDuplicateToken(null);
+    if (saveMutation.error) {
+      saveMutation.reset();
+    }
     idempotencyKeyRef.current = createIdempotencyKey();
     setDraft((prev) => ({ ...prev, ...patch }));
   };
@@ -258,32 +289,54 @@ function JobIntakeSheetBody({
   };
 
   const submitPayload = async (confirmToken?: string | null) => {
+    if (submitLockRef.current || saveMutation.isPending) return;
+    setValidationError(null);
+
     const trimmedTitle = draft.title.trim();
     if (!trimmedTitle) {
+      saveMutation.reset();
       setValidationError('Job title is required.');
       return;
     }
 
     if (draft.companyMode === 'existing' && !draft.existingCompanyId) {
+      saveMutation.reset();
       setValidationError('Select an existing company or switch to New Company.');
       return;
     }
 
     if (draft.companyMode === 'new' && !draft.newCompanyName.trim()) {
+      saveMutation.reset();
       setValidationError('Company name is required.');
       return;
     }
 
-    const salaryMin = parseOptionalNonNegativeInt(draft.salaryMin);
-    const salaryMax = parseOptionalNonNegativeInt(draft.salaryMax);
+    const parsedSalaryMin = parseStrictOptionalNonNegativeInt(draft.salaryMin);
+    const parsedSalaryMax = parseStrictOptionalNonNegativeInt(draft.salaryMax);
+    if (!parsedSalaryMin.valid || !parsedSalaryMax.valid) {
+      saveMutation.reset();
+      setValidationError('Salary bounds must be non-negative whole numbers.');
+      return;
+    }
+    const salaryMin = parsedSalaryMin.value;
+    const salaryMax = parsedSalaryMax.value;
     if (salaryMin !== null && salaryMax !== null && salaryMin > salaryMax) {
+      saveMutation.reset();
       setValidationError('Minimum salary cannot exceed maximum salary.');
       return;
     }
 
-    const expMin = parseOptionalNonNegativeInt(draft.experienceMin);
-    const expMax = parseOptionalNonNegativeInt(draft.experienceMax);
+    const parsedExpMin = parseStrictOptionalNonNegativeInt(draft.experienceMin);
+    const parsedExpMax = parseStrictOptionalNonNegativeInt(draft.experienceMax);
+    if (!parsedExpMin.valid || !parsedExpMax.valid) {
+      saveMutation.reset();
+      setValidationError('Experience years must be non-negative whole numbers.');
+      return;
+    }
+    const expMin = parsedExpMin.value;
+    const expMax = parsedExpMax.value;
     if (expMin !== null && expMax !== null && expMin > expMax) {
+      saveMutation.reset();
       setValidationError('Minimum experience cannot exceed maximum experience.');
       return;
     }
@@ -315,6 +368,7 @@ function JobIntakeSheetBody({
       duplicate_confirmation: confirmToken ?? null,
     };
 
+    submitLockRef.current = true;
     try {
       const saved = await saveMutation.mutateAsync({
         mode,
@@ -330,6 +384,8 @@ function JobIntakeSheetBody({
       if (dupToken) {
         setDuplicateToken(dupToken);
       }
+    } finally {
+      submitLockRef.current = false;
     }
   };
 
@@ -394,7 +450,7 @@ function JobIntakeSheetBody({
                 />
                 <span>{submitError.message}</span>
               </div>
-              {duplicateToken && (
+              {duplicateToken ? (
                 <div>
                   <Button
                     type="button"
@@ -404,6 +460,18 @@ function JobIntakeSheetBody({
                     onClick={() => void submitPayload(duplicateToken)}
                   >
                     Save Anyway
+                  </Button>
+                </div>
+              ) : (
+                <div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={saveMutation.isPending}
+                    onClick={() => void submitPayload(null)}
+                  >
+                    Retry Save
                   </Button>
                 </div>
               )}
@@ -486,6 +554,28 @@ function JobIntakeSheetBody({
                 {draft.existingCompanyId && (
                   <div className="text-xs text-status-success">
                     Selected: {draft.existingCompanyName || draft.existingCompanyId}
+                  </div>
+                )}
+                {companyLookup.isError && (
+                  <div
+                    role="alert"
+                    className="flex items-center justify-between gap-2 rounded border border-status-danger/40 bg-status-danger/10 px-2.5 py-1.5 text-xs text-ink-primary"
+                  >
+                    <span>
+                      {extractRequestError(
+                        companyLookup.error,
+                        'Could not search companies.',
+                      ).message}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={companyLookup.isFetching}
+                      onClick={() => void companyLookup.refetch()}
+                    >
+                      Retry
+                    </Button>
                   </div>
                 )}
                 {(companyLookup.data ?? []).length > 0 && (
@@ -614,6 +704,11 @@ function JobIntakeSheetBody({
                   updateDraft({ salaryCurrency: event.target.value })
                 }
               >
+                {!MANUAL_CURRENCIES.includes(draft.salaryCurrency) && (
+                  <option value={draft.salaryCurrency}>
+                    {draft.salaryCurrency}
+                  </option>
+                )}
                 {MANUAL_CURRENCIES.map((currency) => (
                   <option key={currency} value={currency}>
                     {currency}
@@ -768,6 +863,7 @@ function JobIntakeSheetBody({
           <Button
             type="button"
             variant="secondary"
+            disabled={saveMutation.isPending}
             onClick={() => handleOpenChange(false)}
           >
             Cancel
