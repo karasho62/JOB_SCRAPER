@@ -122,8 +122,18 @@ describe('sourceCatalog', () => {
       'wellfound',
       'cyberport',
       'robert_walters',
+      'ambition_hk',
     ]);
-    expect(httpSources).toHaveLength(22);
+    expect(httpSources).toHaveLength(21);
+    expect(isBrowserBackedSourceKey('ambition_hk')).toBe(true);
+    expect(FALLBACK_SOURCE_CATALOG.byKey.ambition_hk).toMatchObject({
+      transport: 'browser',
+      isBrowserBacked: true,
+      defaultMaxPages: 5,
+      defaultRunPageCap: 150,
+      supportedCrawlModes: ['headless', 'headed'],
+      defaultCrawlMode: 'headless',
+    });
     expect(isBrowserBackedSourceKey('linkedin')).toBe(false);
     expect(isBrowserBackedSourceKey('hkstp')).toBe(false);
     expect(isBrowserBackedSourceKey('michael_page')).toBe(false);
@@ -163,6 +173,9 @@ describe('sourceCatalog', () => {
     expect(balanced.gov_csb.interval_max_seconds).toBe(0.5);
     expect(balanced.linkedin.detail_concurrency).toBe(4);
     expect(balanced.robert_walters.detail_concurrency).toBe(2);
+    expect(balanced.ambition_hk.detail_concurrency).toBe(2);
+    expect(balanced.ambition_hk.listing_concurrency).toBe(1);
+    expect(polite.ambition_hk.interval_min_seconds).toBe(3.5);
     expect(balanced.michael_page.detail_concurrency).toBe(4);
 
     // Allowed proxy modes cover all 30 sources
@@ -173,6 +186,7 @@ describe('sourceCatalog', () => {
     expect(proxyModes.offertoday).toEqual(['direct', 'direct_or_static_only']);
     expect(proxyModes.michael_page).toEqual(['direct', 'rotating_request']);
     expect(proxyModes.robert_walters).toEqual(['direct', 'sticky_session']);
+    expect(proxyModes.ambition_hk).toEqual(['direct', 'sticky_session']);
   });
 
   it('groups heterogeneous items and places non-source origins under Other Origins', () => {
@@ -450,5 +464,34 @@ describe('sourceCatalog', () => {
     const aiErr2 = resolveAiPollInterval(true, 'error', 2, 5_000);
     expect(aiErr1).toBe(15_000);
     expect(aiErr2).toBe(30_000);
+  });
+
+  it('recomputes default crawl modes, proxy modes, and pacing when live capabilities change a source transport', () => {
+    const merged = mergeCapabilitiesIntoSourceCatalog({
+      sources: {
+        michael_page: {
+          transport: 'browser',
+        },
+        ambition_hk: {
+          transport: 'http',
+        },
+      },
+    });
+
+    expect(merged.byKey.michael_page).toMatchObject({
+      transport: 'browser',
+      isBrowserBacked: true,
+      supportedCrawlModes: ['headless', 'headed'],
+      allowedProxyModes: ['direct', 'sticky_session'],
+    });
+    expect(merged.byKey.michael_page.balancedPacing.detail_concurrency).toBe(2);
+
+    expect(merged.byKey.ambition_hk).toMatchObject({
+      transport: 'http',
+      isBrowserBacked: false,
+      supportedCrawlModes: ['headless'],
+      allowedProxyModes: ['direct', 'rotating_request'],
+    });
+    expect(merged.byKey.ambition_hk.balancedPacing.detail_concurrency).toBe(4);
   });
 });

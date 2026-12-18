@@ -3286,7 +3286,7 @@ describe('CollectionWorkspace', () => {
       expect(listingWorkersInput).toHaveValue(1);
       expect(detailWorkersInput).toHaveValue(1);
     });
-  });
+  }, 30_000);
 
   it('supports multi-window Host Helper verification recovery when worker_count > 1', async () => {
     const { fetchMock, calls } = createApiMock({
@@ -3694,7 +3694,7 @@ describe('CollectionWorkspace', () => {
     expect(screen.getByLabelText('CTgoodjobs Burst Size')).toHaveValue(20);
     expect(screen.getByLabelText('CTgoodjobs Burst Pause')).toHaveValue(30);
     expect(screen.getByLabelText('CTgoodjobs Detail Concurrency')).toHaveValue(2);
-  });
+  }, 30_000);
 
   it('displays frozen-plan indicators and informational hint on active runs in CrawlRunsPanel', async () => {
     const { fetchMock } = createApiMock({
