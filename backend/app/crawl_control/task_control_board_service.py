@@ -113,6 +113,7 @@ def _plan_content_from_record(plan) -> DispatchPlanContentV1:
 def _pages_requested(crawl_job, normalized: Mapping[str, Any]) -> int:
     metrics = crawl_job.metrics if isinstance(crawl_job.metrics, dict) else {}
     state = sa_inspect(crawl_job, raiseerr=False)
+    persisted_runs: Any
     if state is not None and state.detached and "crawl_runs" in state.unloaded:
         persisted_runs = ()
     else:
