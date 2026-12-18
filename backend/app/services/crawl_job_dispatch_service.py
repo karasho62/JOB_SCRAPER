@@ -778,6 +778,8 @@ class CrawlJobDispatchService:
         flow_run_id: str,
         *,
         still_idle: Callable[[], bool],
+        include_cancelling: bool = False,
+        allow_orphan_crash: bool = True,
     ) -> tuple[bool, bool, str | None]:
         if not getattr(self.prefect_orchestrator, "enabled", True):
             return False, False, None
@@ -806,7 +808,12 @@ class CrawlJobDispatchService:
                         False,
                         f"Prefect flow run already terminated ({state_type}).",
                     )
-                if state_type not in {"RUNNING", "PENDING"}:
+                allowed_states = (
+                    {"RUNNING", "PENDING", "CANCELLING"}
+                    if include_cancelling
+                    else {"RUNNING", "PENDING"}
+                )
+                if state_type not in allowed_states or not allow_orphan_crash:
                     return False, False, None
 
                 work_pool_name = str(flow_run.get("work_pool_name") or "").strip()
@@ -900,21 +907,35 @@ class CrawlJobDispatchService:
         return self.reconcile_orphaned_active_jobs(db)
 
     def _recovery_candidates(
-        self, db: Session, *, cancelling: bool, job_id=None,
-    ) -> list[tuple[Any, str | None]]:
+        self,
+        db: Session,
+        *,
+        cancelling: bool,
+        job_id=None,
+        stale_only: bool | None = None,
+    ) -> list[tuple[Any, str | None, bool]]:
         """Read small immutable observations and finish the owned read before Prefect I/O."""
         if not release_implicit_read(db):
             return []
-        query = select(CrawlJob.id, CrawlJob.prefect_flow_run_id)
+        enforce_stale = (not cancelling) if stale_only is None else stale_only
+        stale_cutoff = utc_now() - timedelta(seconds=30)
+        reference_ts = func.coalesce(
+            CrawlJob.updated_at, CrawlJob.created_at, CrawlJob.queued_at
+        )
+        query = select(
+            CrawlJob.id,
+            CrawlJob.prefect_flow_run_id,
+            (reference_ts <= stale_cutoff).label("is_stale"),
+        )
         if cancelling:
             query = query.where(CrawlJob.status == "cancelling")
         else:
             query = query.where(
                 CrawlJob.status.in_(_ORPHAN_STATUSES),
                 CrawlJob.prefect_flow_run_id.is_not(None),
-                func.coalesce(CrawlJob.updated_at, CrawlJob.created_at, CrawlJob.queued_at)
-                <= utc_now() - timedelta(seconds=30),
             )
+        if enforce_stale:
+            query = query.where(reference_ts <= stale_cutoff)
         if job_id is not None:
             query = query.where(CrawlJob.id == job_id)
         try:
@@ -923,7 +944,11 @@ class CrawlJobDispatchService:
                 active = self.execution_repository.live_worker_jobs(
                     db, [row.id for row in rows], include_all_executions=cancelling,
                 )
-                return [(key, flow) for key, flow in rows if key not in active and (cancelling or flow)]
+                return [
+                    (row.id, row.prefect_flow_run_id, bool(row.is_stale))
+                    for row in rows
+                    if row.id not in active and (cancelling or row.prefect_flow_run_id)
+                ]
         except Exception:  # noqa: BLE001
             logger.debug("Unable to read crawl recovery candidates", exc_info=True)
             return []
@@ -938,12 +963,15 @@ class CrawlJobDispatchService:
         if not getattr(self.prefect_orchestrator, "enabled", False):
             return 0
         settled = 0
-        for job_id, flow_run_id in self._recovery_candidates(db, cancelling=False):
+        for job_id, flow_run_id, _is_stale in self._recovery_candidates(db, cancelling=False):
             try:
                 is_orphaned, marked_crashed, reason = self._inspect_orphaned_prefect_flow_run(
                     flow_run_id,
-                    still_idle=lambda: (job_id, flow_run_id) in self._recovery_candidates(
-                        db, cancelling=False, job_id=job_id,
+                    still_idle=lambda cid=job_id, fid=flow_run_id: any(
+                        row_id == cid and row_flow == fid
+                        for row_id, row_flow, _ in self._recovery_candidates(
+                            db, cancelling=False, job_id=cid,
+                        )
                     ),
                 )
                 if not is_orphaned:
@@ -1046,18 +1074,34 @@ class CrawlJobDispatchService:
         return self._reconcile_terminal_cancelling_jobs_only(db)
 
     def _reconcile_terminal_cancelling_jobs_only(self, db: Session) -> int:
-        """Settle 'cancelling' runs whose Prefect flow run already terminated (lock-safe)."""
+        """Settle 'cancelling' runs whose Prefect flow run terminated or was orphaned (lock-safe)."""
         settled = 0
-        for job_id, flow_run_id in self._recovery_candidates(db, cancelling=True):
+        for job_id, flow_run_id, is_stale in self._recovery_candidates(db, cancelling=True):
             try:
+                marked_crashed = False
+                orphan_reason: str | None = None
                 if flow_run_id:
-                    state_type = self.prefect_orchestrator.get_flow_run_state_type(flow_run_id)
-                    if state_type not in _TERMINAL_PREFECT_STATES:
+                    is_orphaned, marked_crashed, orphan_reason = (
+                        self._inspect_orphaned_prefect_flow_run(
+                            flow_run_id,
+                            include_cancelling=True,
+                            allow_orphan_crash=is_stale,
+                            still_idle=lambda cid=job_id, fid=flow_run_id: any(
+                                row_id == cid and row_flow == fid
+                                for row_id, row_flow, _ in self._recovery_candidates(
+                                    db, cancelling=True, job_id=cid, stale_only=True,
+                                )
+                            ),
+                        )
+                    )
+                    if not is_orphaned:
                         continue
                 crawl_job = self.crawl_job_repository.get_crawl_job_by_id_for_update(db, job_id)
                 if (
-                    crawl_job is None or crawl_job.status != "cancelling"
+                    crawl_job is None
+                    or crawl_job.status != "cancelling"
                     or crawl_job.prefect_flow_run_id != flow_run_id
+                    or (marked_crashed and self._is_recently_updated(crawl_job, now=utc_now()))
                     or self.execution_repository.live_worker_jobs(db, [job_id], include_all_executions=True)
                 ):
                     db.rollback()
@@ -1066,6 +1110,7 @@ class CrawlJobDispatchService:
                     db,
                     crawl_job=crawl_job,
                     reason=crawl_job.error_message
+                    or orphan_reason
                     or "Cancelled after worker/Prefect flow termination.",
                 )
                 settled += 1
