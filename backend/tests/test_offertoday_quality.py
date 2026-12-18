@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -24,9 +25,9 @@ async def test_offertoday_cancellation_gate_runs_immediately_before_fetch() -> N
         def raise_if_cancelled() -> None:
             raise CrawlCancellationRequested("cancelled")
 
-    runtime = OfferTodayBrowserRuntime(cancellation_token=_CancelledToken())
-    runtime._page = page
-    runtime._read_csrf_token = _no_csrf_token
+    runtime = OfferTodayBrowserRuntime(cancellation_token=cast(Any, _CancelledToken()))
+    runtime._page = cast(Any, page)
+    setattr(runtime, "_read_csrf_token", _no_csrf_token)
 
     with pytest.raises(CrawlCancellationRequested):
         await runtime._fetch_json_response(
@@ -55,7 +56,7 @@ async def test_offertoday_browser_request_has_a_deadline_that_aborts_body_read()
         headed=False,
         request_timeout_ms=25,
     )
-    runtime._page = page
+    runtime._page = cast(Any, page)
 
     with pytest.raises(OfferTodayTransportError) as raised:
         await runtime._fetch_json_response(

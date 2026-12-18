@@ -4,6 +4,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -409,7 +410,7 @@ def test_resume_crawl_job_locks_row_and_is_idempotent_in_active_resume_cycle(
 
     with dispatch_db_factory() as db:
         job = CrawlJob(
-            id=crawl_job_id,
+            id=cast(Any, crawl_job_id),
             source_site="jobsdb",
             trigger_type="manual",
             status="manual_action_required",
@@ -448,7 +449,7 @@ def test_resume_crawl_job_locks_row_and_is_idempotent_in_active_resume_cycle(
         other_id = uuid4()
         db.add(
             CrawlJob(
-                id=other_id,
+                id=cast(Any, other_id),
                 source_site="jobsdb",
                 trigger_type="manual",
                 status="running",
@@ -539,16 +540,20 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
     )
     service = CrawlJobDispatchService(prefect_orchestrator=orch)
 
+    def _release_lease(cid: Any) -> int:
+        released_leases.append(cid)
+        return 1
+
     monkeypatch.setattr(
         "app.scraper.browser_worker_budget.get_browser_worker_budget_coordinator",
         lambda: SimpleNamespace(
-            release_all_for_crawl_job_sync=lambda cid: released_leases.append(cid) or 1
+            release_all_for_crawl_job_sync=_release_lease
         ),
     )
 
     with dispatch_db_factory() as db:
         schedule = ScrapeSchedule(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             name="Nightly",
             source_site="jobsdb",
             category_ids=["6281"],
@@ -560,7 +565,7 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
         db.add_all(
             [
                 CrawlJob(
-                    id=terminal_job_id,
+                    id=cast(Any, terminal_job_id),
                     source_site="jobsdb",
                     trigger_type="schedule",
                     schedule_id=schedule.id,
@@ -571,7 +576,7 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
                     updated_at=stale_updated,
                 ),
                 CrawlJob(
-                    id=restarted_job_id,
+                    id=cast(Any, restarted_job_id),
                     source_site="ctgoodjobs",
                     trigger_type="manual",
                     status="dispatching",
@@ -581,7 +586,7 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
                     updated_at=stale_updated,
                 ),
                 CrawlJob(
-                    id=healthy_job_id,
+                    id=cast(Any, healthy_job_id),
                     source_site="offertoday",
                     trigger_type="manual",
                     status="running",
@@ -591,7 +596,7 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
                     updated_at=stale_updated,
                 ),
                 CrawlJob(
-                    id=fresh_job_id,
+                    id=cast(Any, fresh_job_id),
                     source_site="linkedin",
                     trigger_type="manual",
                     status="queued",
@@ -606,17 +611,17 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
 
         db.add(
             ScheduleExecution(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 schedule_id=schedule.id,
-                crawl_job_id=terminal_job_id,
+                crawl_job_id=cast(Any, terminal_job_id),
                 status="running",
             )
         )
         db.add(
             CrawlJobExecution(
-                id=uuid4(),
-                crawl_job_id=restarted_job_id,
-                generation=uuid4(),
+                id=cast(Any, uuid4()),
+                crawl_job_id=cast(Any, restarted_job_id),
+                generation=cast(Any, uuid4()),
                 launcher_instance_id="old-worker",
                 status="running",
                 command=["python"],
@@ -624,13 +629,13 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
         )
         db.add(
             CrawlJobListing(
-                id=uuid4(),
-                crawl_job_id=restarted_job_id,
+                id=cast(Any, uuid4()),
+                crawl_job_id=cast(Any, restarted_job_id),
                 source_site="ctgoodjobs",
                 source_job_id="ct-stuck-1",
                 source_url="https://www.ctgoodjobs.hk/job/ct-stuck-1",
                 listing_payload={},
-                last_detail_crawl_job_id=restarted_job_id,
+                last_detail_crawl_job_id=cast(Any, restarted_job_id),
                 detail_status="running",
             )
         )
@@ -674,17 +679,27 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
         assert listing.detail_status == "pending"
 
         # Verify 15s throttling on board reads + startup helper wiring
-        calls = []
+        calls: list[int] = []
+
+        def _fake_reconcile_orphaned(_db: Any) -> int:
+            calls.append(1)
+            return 0
+
         monkeypatch.setattr(
             service,
             "reconcile_orphaned_active_jobs",
-            lambda _db: calls.append(1) or 0,
+            _fake_reconcile_orphaned,
         )
         service.reconcile_terminal_cancelling_jobs(db)
         service.reconcile_terminal_cancelling_jobs(db)
         assert len(calls) == 1
 
-        called_startup = []
+        called_startup: list[int] = []
+
+        def _fake_startup_reconcile(_self: Any, _db: Any) -> int:
+            called_startup.append(1)
+            return 0
+
         monkeypatch.setattr(
             main_module,
             "SessionLocal",
@@ -693,7 +708,7 @@ def test_reconcile_orphaned_active_jobs_handles_terminal_restarted_fresh_and_hea
         monkeypatch.setattr(
             main_module.CrawlJobDispatchService,
             "reconcile_orphaned_active_jobs",
-            lambda _self, _db: called_startup.append(1) or 0,
+            _fake_startup_reconcile,
         )
         assert main_module.reconcile_orphaned_crawl_jobs_on_startup() == 0
         assert len(called_startup) == 1
@@ -736,7 +751,7 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
                 jid = uuid4()
                 db.add(
                     Job(
-                        id=jid,
+                        id=cast(Any, jid),
                         job_id=f"jdb-{i}",
                         source_site="jobsdb",
                         source_job_id=f"jdb-{i}",
@@ -747,7 +762,7 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
                 )
                 db.add(
                     JobSourceAttributeProjection(
-                        job_id=jid,
+                        job_id=cast(Any, jid),
                         source_site="jobsdb",
                         evidence_hash="a" * 64,
                     )
@@ -755,8 +770,8 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
                 path_id = uuid4()
                 db.add(
                     JobSourceClassificationPath(
-                        id=path_id,
-                        job_id=jid,
+                        id=cast(Any, path_id),
+                        job_id=cast(Any, jid),
                         source_site="jobsdb",
                         source_order=0,
                         path_fingerprint="c" * 64,
@@ -768,7 +783,7 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
                 db.add_all(
                     [
                         JobSourceClassificationPathNode(
-                            path_id=path_id,
+                            path_id=cast(Any, path_id),
                             source_site="jobsdb",
                             source_position=0,
                             native_depth=0,
@@ -777,7 +792,7 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
                             label="IT",
                         ),
                         JobSourceClassificationPathNode(
-                            path_id=path_id,
+                            path_id=cast(Any, path_id),
                             source_site="jobsdb",
                             source_position=1,
                             native_depth=1,
@@ -791,7 +806,7 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
             manual_id = uuid4()
             db.add(
                 Job(
-                    id=manual_id,
+                    id=cast(Any, manual_id),
                     job_id=f"manual-{manual_id}",
                     source_site="manual",
                     source_job_id=str(manual_id),
@@ -802,7 +817,7 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
             )
             db.add(
                 ManualJobEvidence(
-                    job_id=manual_id,
+                    job_id=cast(Any, manual_id),
                     evidence_hash="m" * 64,
                     enriched_evidence_hash=None,
                 )

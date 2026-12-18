@@ -1349,7 +1349,7 @@ def test_generic_source_flow_does_not_swallow_proxy_programming_errors(
                 max_pages=1,
                 session_factory=stage9_session_factory,
                 connector=_NoopConnector(),
-                proxy_runtime=_BadSignatureProxyRuntime(),  # type: ignore[arg-type]
+                proxy_runtime=_BadSignatureProxyRuntime(),
                 enable_pacing=False,
             )
         )
@@ -1366,7 +1366,7 @@ def test_generic_source_flow_does_not_swallow_proxy_programming_errors(
                 max_pages=1,
                 session_factory=stage9_session_factory,
                 connector=_NoopConnector(),
-                proxy_runtime=_MissingAcquireLeaseProxyRuntime(),  # type: ignore[arg-type]
+                proxy_runtime=_MissingAcquireLeaseProxyRuntime(),
                 enable_pacing=False,
             )
         )
@@ -1375,7 +1375,10 @@ def test_generic_source_flow_does_not_swallow_proxy_programming_errors(
 class _ProxyAgencyConnector(_FakeAgencyConnector):
     def __init__(self, source: str):
         self.source_site = source
-        self.canonical_agency_name = get_source_spec(source).canonical_agency_name
+        spec = get_source_spec(source)
+        assert spec is not None
+        assert spec.canonical_agency_name is not None
+        self.canonical_agency_name = spec.canonical_agency_name
 
     async def fetch_job_detail(self, client, card, *, browser_runner=None):
         return self.build_agency_detail(
@@ -2576,7 +2579,7 @@ async def test_browser_transport_failures_and_http_statuses_report_proxy_metrics
             await connector.get_html(
                 client,
                 "https://www.ambition.com.hk/jobs",
-                browser_runner=_Status500Runner(),  # type: ignore[arg-type]
+                browser_runner=_Status500Runner(),
             )
         assert http_exc.value.response.status_code == 500
         with pytest.raises(httpx.HTTPStatusError) as ambition_exc:

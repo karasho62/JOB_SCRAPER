@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -116,6 +117,7 @@ def test_effective_crawl_mode_clause_compiles_for_postgresql_and_sqlite():
 
 
 def _build_source_target(source_site: str) -> SourceQueryTarget:
+    params: Any
     if source_site in {"jobsdb", "jobstreet_sg"}:
         params = JobsDBQueryTargetParametersV1(native_id=6281)
         return SourceQueryTarget(
@@ -225,7 +227,7 @@ def _seed_crawl_job_with_plan(
     )
     service.consume(
         preparation.plan.plan_id,
-        crawl_job_id=job.id,
+        crawl_job_id=cast(Any, job.id),
         confirmation_token=preparation.confirmation_token,
         expected_plan_fingerprint=preparation.plan.plan_fingerprint,
     )

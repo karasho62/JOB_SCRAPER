@@ -18,7 +18,7 @@ from app.api import settings as settings_api
 from app.database import get_db
 from app.models.app_runtime_settings import AppRuntimeSettings
 from app.services import ai_runtime_settings_service as runtime_service
-from e2e.settings_readiness_smoke_api import (
+from tests.e2e.settings_readiness_smoke_api import (
     DeterministicProfileClient,
     seed_ready_profiles,
 )

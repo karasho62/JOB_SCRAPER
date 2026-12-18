@@ -293,7 +293,7 @@ async def test_actual_sync_sdk_wait_keeps_settings_available_and_publishes_atomi
             await release.wait()
             if status != 200:
                 err = RuntimeError("Owned failure")
-                err.status_code = status  # type: ignore[attr-defined]
+                setattr(err, "status_code", status)
                 raise err
             output = {
                 "summary": summary,

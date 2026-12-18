@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs
 
 import httpx
@@ -71,7 +71,7 @@ def test_registry_and_adapter_discovery(
     connector = get_connector(source_site)
     assert isinstance(connector, cls)
     assert connector.source_site == source_site
-    assert connector.resolved_agency_name() == brand
+    assert cast(Any, connector).resolved_agency_name() == brand
 
     cats = connector.categories()
     assert len(cats) >= 8
@@ -233,6 +233,8 @@ async def test_adecco_hk_listing_pagination_and_detail() -> None:
             expected_sector="IT",
         )
 
+    assert seen_requests[0][2] is not None
+    assert seen_requests[1][2] is not None
     assert seen_requests[0][2]["queryString"] == "&fq=JobCategoryId:ADCAPACCAT014"
     assert seen_requests[0][2]["range"] == 0
     assert seen_requests[1][2]["range"] == 10

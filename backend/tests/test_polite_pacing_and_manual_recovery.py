@@ -687,6 +687,7 @@ def test_crawl_dispatch_flow_pauses_when_subprocess_marks_db_manual_action_requi
                 requested_by="operator@example.com",
             )
             crawl_job_id = str(dispatch_result.crawl_job.id)
+            assert dispatch_result.dispatch_plan is not None
             plan_id = str(dispatch_result.dispatch_plan.plan_id)
 
         class _SubprocessManualActionTask:
@@ -715,10 +716,14 @@ def test_crawl_dispatch_flow_pauses_when_subprocess_marks_db_manual_action_requi
             "run_listing_task",
             _SubprocessManualActionTask(),
         )
+        def _pause_for_manual_action(reason: str, timeout: int = 86400) -> bool:
+            paused_reasons.append(reason)
+            return True
+
         monkeypatch.setattr(
             crawl_flows,
             "_pause_for_manual_action",
-            lambda reason, timeout=86400: paused_reasons.append(reason) or True,
+            _pause_for_manual_action,
         )
 
         outcome = crawl_flows.crawl_dispatch_flow.fn(
@@ -782,6 +787,7 @@ def test_crawl_dispatch_flow_delegates_linkedin_source(monkeypatch) -> None:
                 requested_by="operator@example.com",
             )
             crawl_job_id = str(dispatch_result.crawl_job.id)
+            assert dispatch_result.dispatch_plan is not None
             plan_id = str(dispatch_result.dispatch_plan.plan_id)
 
         observed: list[dict[str, object]] = []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -76,8 +77,8 @@ async def test_generic_detail_propagates_manual_action_instead_of_marking_failed
     with session_factory() as db:
         db.add(
             CrawlJobListing(
-                id=listing_id,
-                crawl_job_id=uuid4(),
+                id=cast(Any, listing_id),
+                crawl_job_id=cast(Any, uuid4()),
                 source_site="cpjobs",
                 source_job_id="cp-1",
                 source_url="https://www.cpjobs.com/hk/en/job/cp-1",
@@ -189,8 +190,8 @@ async def test_generic_listing_preserves_checkpoint_on_manual_action_and_convert
             source_site="cpjobs",
             crawl_phase="listing",
             query_targets=[{"native_id": "t1"}],
-            connector=dummy_connector,
-            proxy_runtime=_ExhaustedProxyRuntime(),  # type: ignore[arg-type]
+            connector=cast(Any, dummy_connector),
+            proxy_runtime=cast(Any, _ExhaustedProxyRuntime()),
             session_factory=session_factory,
             sync_meilisearch=False,
             enable_pacing=False,

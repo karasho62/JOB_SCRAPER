@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -58,9 +59,9 @@ class FakeSimilarMeilisearchService:
 
 def _make_hit(job: Job, cosine_score: float = 1.0) -> MeilisearchSimilarHit:
     return MeilisearchSimilarHit(
-        doc_id=job.job_id,
+        doc_id=job.job_id or "",
         db_id=str(job.id),
-        job_id=job.job_id,
+        job_id=job.job_id or "",
         title=job.title or "",
         cosine_score=cosine_score,
         ranking_score=(1.0 + cosine_score) / 2.0,
@@ -143,7 +144,7 @@ def test_latest_enrichment_snapshot_returns_live_jobs_in_saved_order(
         db.add(company)
         db.flush()
         source = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="source-job",
             source_site="manual",
             source_job_id="source-job",
@@ -151,7 +152,7 @@ def test_latest_enrichment_snapshot_returns_live_jobs_in_saved_order(
             title="Backend Engineer",
         )
         first = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="first-job",
             source_site="manual",
             source_job_id="first-job",
@@ -159,7 +160,7 @@ def test_latest_enrichment_snapshot_returns_live_jobs_in_saved_order(
             title="Platform Engineer",
         )
         second = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="second-job",
             source_site="manual",
             source_job_id="second-job",
@@ -173,7 +174,7 @@ def test_latest_enrichment_snapshot_returns_live_jobs_in_saved_order(
 
         service = RelatedJobsService(db)
         service.replace_snapshot(
-            source_job_id=source.id,
+            source_job_id=cast(Any, source.id),
             source_evidence_hash="a" * 64,
             model_provenance={"provider": "test", "name": "model"},
             selections=[
@@ -183,7 +184,7 @@ def test_latest_enrichment_snapshot_returns_live_jobs_in_saved_order(
         )
         db.commit()
 
-        result = service.recommend_for_job(source.id, limit=5)
+        result = service.recommend_for_job(cast(Any, source.id), limit=5)
 
         assert result == {
             "result_source": "ai_ranked",
@@ -263,19 +264,19 @@ def test_latest_enrichment_snapshot_returns_live_jobs_in_saved_order(
             "app.services.related_jobs_service.JobRecommendationService.recommend_for_job",
             lambda _self, _job_id, *, limit: fallback[:limit],
         )
-        assert service.recommend_for_job(source.id) == {
+        assert service.recommend_for_job(cast(Any, source.id)) == {
             "result_source": "similarity",
             "recommendations": fallback,
         }
 
         service.replace_snapshot(
-            source_job_id=source.id,
+            source_job_id=cast(Any, source.id),
             source_evidence_hash="b" * 64,
             model_provenance={"provider": "test", "name": "model"},
             selections=[],
         )
         db.commit()
-        assert service.recommend_for_job(source.id) == {
+        assert service.recommend_for_job(cast(Any, source.id)) == {
             "result_source": "similarity",
             "recommendations": fallback,
         }
@@ -296,7 +297,7 @@ def test_similarity_ranking_uses_job_id_as_the_final_stable_tie_breaker() -> Non
 
     assert [
         entry[3].id
-        for entry in sorted(entries, key=_recommendation_sort_key, reverse=True)
+        for entry in sorted(entries, key=cast(Any, _recommendation_sort_key), reverse=True)
     ] == [higher_id, lower_id]
 
 
@@ -314,7 +315,7 @@ def test_similarity_adapts_candidate_window_after_duplicate_title_saturation(
     db.add(company)
     db.flush()
     source = Job(
-        id=UUID(int=1),
+        id=cast(Any, UUID(int=1)),
         job_id="adaptive-window-source",
         source_site="manual",
         source_job_id="adaptive-window-source",
@@ -324,7 +325,7 @@ def test_similarity_adapts_candidate_window_after_duplicate_title_saturation(
     )
     duplicates = [
         Job(
-            id=UUID(int=100 + index),
+            id=cast(Any, UUID(int=100 + index)),
             job_id=f"adaptive-duplicate-{index:03d}",
             source_site="manual",
             source_job_id=f"adaptive-duplicate-{index:03d}",
@@ -336,7 +337,7 @@ def test_similarity_adapts_candidate_window_after_duplicate_title_saturation(
     ]
     unique = [
         Job(
-            id=UUID(int=2 + index),
+            id=cast(Any, UUID(int=2 + index)),
             job_id=f"adaptive-unique-{index}",
             source_site="manual",
             source_job_id=f"adaptive-unique-{index}",
@@ -352,7 +353,7 @@ def test_similarity_adapts_candidate_window_after_duplicate_title_saturation(
     _stub_unavailable_intelligence(monkeypatch)
     fake_meili = FakeSimilarMeilisearchService(
         {
-            source.job_id: [
+            source.job_id or "": [
                 *(_make_hit(job, 1.0) for job in duplicates),
                 *(_make_hit(job, 0.99) for job in unique),
             ]
@@ -360,8 +361,8 @@ def test_similarity_adapts_candidate_window_after_duplicate_title_saturation(
     )
 
     result = JobRecommendationService(
-        db, meilisearch_service=fake_meili
-    ).recommend_for_job(source.id, limit=5)
+        db, meilisearch_service=cast(Any, fake_meili)
+    ).recommend_for_job(cast(Any, source.id), limit=5)
 
     assert len(result) == 5
     assert sum(item["job_id"].startswith("adaptive-unique-") for item in result) == 4
@@ -378,7 +379,7 @@ def test_similarity_ranking_keeps_missing_posting_dates_after_stored_dates() -> 
 
     assert [
         entry[3]
-        for entry in sorted(entries, key=_recommendation_sort_key, reverse=True)
+        for entry in sorted(entries, key=cast(Any, _recommendation_sort_key), reverse=True)
     ] == [dated, undated]
 
 
@@ -408,7 +409,7 @@ def test_similarity_fallback_orders_mixed_dates_through_related_http(
     db.add(company)
     db.flush()
     source = Job(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         job_id="similarity-date-source",
         source_site="jobsdb",
         source_job_id="similarity-date-source",
@@ -418,7 +419,7 @@ def test_similarity_fallback_orders_mixed_dates_through_related_http(
         posted_date=datetime(2020, 1, 1),
     )
     dated = Job(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         job_id="similarity-date-dated",
         source_site="jobsdb",
         source_job_id="similarity-date-dated",
@@ -428,7 +429,7 @@ def test_similarity_fallback_orders_mixed_dates_through_related_http(
         posted_date=datetime(2020, 1, 2),
     )
     undated = Job(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         job_id="similarity-date-undated",
         source_site="jobsdb",
         source_job_id="similarity-date-undated",
@@ -443,7 +444,7 @@ def test_similarity_fallback_orders_mixed_dates_through_related_http(
     _stub_unavailable_intelligence(monkeypatch)
     fake_meili = FakeSimilarMeilisearchService(
         {
-            source.job_id: [
+            source.job_id or "": [
                 _make_hit(undated, 1.0),
                 _make_hit(dated, 1.0),
             ]
@@ -451,8 +452,8 @@ def test_similarity_fallback_orders_mixed_dates_through_related_http(
     )
 
     result = JobRecommendationService(
-        db, meilisearch_service=fake_meili
-    ).recommend_for_job(source.id, limit=2)
+        db, meilisearch_service=cast(Any, fake_meili)
+    ).recommend_for_job(cast(Any, source.id), limit=2)
     assert [item["job_id"] for item in result] == [
         "similarity-date-dated",
         "similarity-date-undated",
