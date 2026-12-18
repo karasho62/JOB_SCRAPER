@@ -569,15 +569,26 @@ class CompanyEnrichmentRunService:
 
     async def execute_run(self, run_id: str, enrichment_service=None) -> CompanyEnrichmentRun:
         import inspect
+        from app.ai.llm_client import get_llm_client
         from app.search.meilisearch_service import BatchedMeilisearchSyncBuffer
+        from app.services import company_enrichment_service as company_enrichment_mod
         from app.services.company_enrichment_service import CompanyEnrichmentService
+        from app.services.enrichment_run_service import (
+            _resolve_db_session_budget,
+            _run_sync_with_db_retry,
+        )
 
         # All workers share this run Session, but never a database phase.
         session_lock = asyncio.Lock()
 
         async def db_step(operation, *args, **kwargs):
             async with session_lock:
-                return await run_sync_step(operation, *args, **kwargs)
+                return await _run_sync_with_db_retry(
+                    operation,
+                    *args,
+                    rollback_fn=self.db.rollback,
+                    **kwargs,
+                )
 
         try:
             existing, context = await db_step(self._prepare_execution, run_id)
@@ -594,15 +605,32 @@ class CompanyEnrichmentRunService:
         sync_buffer = BatchedMeilisearchSyncBuffer(
             batch_size=50, session_factory=(lambda: Session(bind=bind)) if bind is not None else None,
         )
+        session_factory = getattr(company_enrichment_mod, "SessionLocal", None)
+        factory_kw = getattr(session_factory, "kw", None)
+        pool_bind = factory_kw.get("bind") if isinstance(factory_kw, dict) else None
+        db_budget = _resolve_db_session_budget(
+            pool_bind or bind, context.concurrency
+        )
+        db_session_semaphore = asyncio.Semaphore(db_budget)
         try:
             service = enrichment_service or await run_sync_step(CompanyEnrichmentService)
+            cached_llm_client = None
+            if getattr(service, "llm", None) is None:
+                try:
+                    cached_llm_client = await run_sync_step(get_llm_client, "companies")
+                except Exception:
+                    cached_llm_client = None
             supports_buffer_on_id = False
             supports_employer_id = False
+            supports_db_semaphore = False
+            supports_llm_client = False
             if hasattr(service, "enrich_company_id"):
                 try:
                     sig = inspect.signature(service.enrich_company_id)
                     supports_buffer_on_id = "meilisearch_sync_buffer" in sig.parameters
                     supports_employer_id = "canonical_employer_id" in sig.parameters
+                    supports_db_semaphore = "db_semaphore" in sig.parameters
+                    supports_llm_client = "llm_client" in sig.parameters
                 except (TypeError, ValueError):
                     supports_buffer_on_id = False
 
@@ -630,12 +658,25 @@ class CompanyEnrichmentRunService:
                                     extra["meilisearch_sync_buffer"] = sync_buffer
                                 if supports_employer_id:
                                     extra["canonical_employer_id"] = item.canonical_employer_id
-                                await service.enrich_company_id(
-                                    item.company_id,
-                                    force=context.force,
-                                    web_search_enabled=context.web_search_enabled,
-                                    **extra,
-                                )
+                                if supports_db_semaphore:
+                                    extra["db_semaphore"] = db_session_semaphore
+                                if supports_llm_client and cached_llm_client is not None:
+                                    extra["llm_client"] = cached_llm_client
+                                if supports_db_semaphore:
+                                    await service.enrich_company_id(
+                                        item.company_id,
+                                        force=context.force,
+                                        web_search_enabled=context.web_search_enabled,
+                                        **extra,
+                                    )
+                                else:
+                                    async with db_session_semaphore:
+                                        await service.enrich_company_id(
+                                            item.company_id,
+                                            force=context.force,
+                                            web_search_enabled=context.web_search_enabled,
+                                            **extra,
+                                        )
                             else:
                                 # Compatibility services receive the shared Session.
                                 # Own it until their entire call has completed.
