@@ -159,7 +159,7 @@ class _BatchSubmission:
     owner: _BatchOwner
 
 
-def _submission_status(run_id, run):
+def _submission_status(run_id: str, run: Any) -> dict[str, Any]:
     return {
         "run_id": run_id,
         "execution_mode": "batch",
@@ -168,16 +168,18 @@ def _submission_status(run_id, run):
     }
 
 
-def _lock_submission(db, run_id, company):
+def _lock_submission(db: Any, run_id: str, company: bool) -> Any:
     model = CompanyEnrichmentRun if company else EnrichmentRun
     return db.get(model, run_id, populate_existing=True, with_for_update=True)
 
 
-def _submission_active(run):
-    return run is not None and run.status == "running" and not run.provider_batch_id
+def _submission_active(run: Any) -> bool:
+    return bool(run is not None and run.status == "running" and not run.provider_batch_id)
 
 
-def _settle_stopped_submission(db, run, company, batch_id=None):
+def _settle_stopped_submission(
+    db: Any, run: Any, company: bool, batch_id: str | None = None
+) -> dict[str, Any] | None:
     """The submitting worker has drained and can acknowledge an operator stop."""
     if company or run.status not in ("stopping", "cancelled") or run.provider_batch_id:
         return None
@@ -191,23 +193,36 @@ def _settle_stopped_submission(db, run, company, batch_id=None):
     return result
 
 
-def _fail_submission(db, run_id, company, owner, exc):
+def _fail_submission(
+    db: Any, run_id: str, company: bool, owner: _BatchOwner, exc: Exception
+) -> dict[str, Any] | None:
     db.rollback()
     run = _lock_submission(db, run_id, company)
     if not owner.matches(run):
         return _submission_status(run_id, run)
     if not _submission_active(run):
         return _settle_stopped_submission(db, run, company)
-    service = CompanyEnrichmentRunService(db) if company else EnrichmentRunService(db)
+    service: CompanyEnrichmentRunService | EnrichmentRunService = (
+        CompanyEnrichmentRunService(db) if company else EnrichmentRunService(db)
+    )
     service.mark_run_failed(run_id, safe_llm_error_message(exc))
     db.commit()
     return None
 
 
-def _prepare_submission(factory, run_id, company, supplied):
+def _prepare_submission(
+    factory: Any, run_id: str, company: bool, supplied: Any
+) -> dict[str, Any] | _BatchSubmission:
     """Claim once and persist exclusions and evidence before releasing the connection."""
     with factory() as db:
-        service = CompanyEnrichmentRunService(db) if company else EnrichmentRunService(db)
+        company_service = CompanyEnrichmentRunService(db) if company else None
+        job_service = None if company else EnrichmentRunService(db)
+        service: CompanyEnrichmentRunService | EnrichmentRunService
+        if company_service is not None:
+            service = company_service
+        else:
+            assert job_service is not None
+            service = job_service
         run = service.claim_run(run_id)
         if run is None:
             return _submission_status(run_id, service.get_run(run_id))
@@ -218,28 +233,37 @@ def _prepare_submission(factory, run_id, company, supplied):
                 return _settle_stopped_submission(db, run, company) or _submission_status(run_id, run)
             return _submission_status(run_id, run)
         try:
-            items = service.list_run_items(run_id) if company else service.list_run_items(run_id, status="pending")
             adapter = _resolve_batch_adapter(db, scope="companies" if company else "jobs", batch_adapter=supplied)
-            fingerprints = {}
-            related_ids = {}
-            if not company and not hasattr(adapter, "submit_batch"):
-                operation = partial(adapter.submit_job_enrichment_batch, run_id=run_id,
-                                    job_ids=[str(item.job_id) for item in items])
-                count = len(items)
-                skipped = []
-            else:
-                if company:
-                    prompt, requests, skipped = prepare_company_request(db, run, items)
-                else:
-                    prompt, requests, skipped = prepare_job_request(
-                        db, run_id, items, fingerprints=fingerprints, related_ids=related_ids,
-                    )
+            fingerprints: dict[str, Any] = {}
+            related_ids: dict[str, Any] = {}
+            if company_service is not None:
+                company_items = company_service.list_run_items(run_id)
+                prompt, requests, skipped = prepare_company_request(db, run, company_items)
                 count = len(requests)
-                label = "company" if company else "job"
                 operation = partial(
                     _submit_with_optional_system_prompt, adapter, requests,
-                    shared_system_prompt=prompt, display_name=f"{label}-enrichment-{run_id}",
+                    shared_system_prompt=prompt, display_name=f"company-enrichment-{run_id}",
                 )
+            else:
+                assert job_service is not None
+                job_items = job_service.list_run_items(run_id, status="pending")
+                if not hasattr(adapter, "submit_batch"):
+                    operation = partial(
+                        adapter.submit_job_enrichment_batch,
+                        run_id=run_id,
+                        job_ids=[str(item.job_id) for item in job_items],
+                    )
+                    count = len(job_items)
+                    skipped = []
+                else:
+                    prompt, requests, skipped = prepare_job_request(
+                        db, run_id, job_items, fingerprints=fingerprints, related_ids=related_ids,
+                    )
+                    count = len(requests)
+                    operation = partial(
+                        _submit_with_optional_system_prompt, adapter, requests,
+                        shared_system_prompt=prompt, display_name=f"job-enrichment-{run_id}",
+                    )
 
             # Evidence preparation can be long. Recheck operator intent before
             # issuing an external request or persisting changes to the items.
@@ -273,7 +297,14 @@ def _prepare_submission(factory, run_id, company, supplied):
             raise
 
 
-def _finish_submission(factory, run_id, company, submission, batch_id=None, exc=None):
+def _finish_submission(
+    factory: Any,
+    run_id: str,
+    company: bool,
+    submission: _BatchSubmission,
+    batch_id: str | None = None,
+    exc: Exception | None = None,
+) -> dict[str, Any] | None:
     with factory() as db:
         if exc is not None:
             return _fail_submission(db, run_id, company, submission.owner, exc)
@@ -288,10 +319,12 @@ def _finish_submission(factory, run_id, company, submission, batch_id=None, exc=
         return result
 
 
-async def _submit_enrichment_batch(factory, run_id, company, adapter):
+async def _submit_enrichment_batch(
+    factory: Any, run_id: str, company: bool, adapter: Any
+) -> dict[str, Any]:
     submission = await run_sync_step(_prepare_submission, factory, run_id, company, adapter)
     if not isinstance(submission, _BatchSubmission):
-        return submission
+        return dict(submission)
     try:
         result = await _call_adapter(submission.operation)
         raw = _field(result, "provider_batch_id") or _field(result, "batch_id")
@@ -301,16 +334,22 @@ async def _submit_enrichment_batch(factory, run_id, company, adapter):
     except Exception as exc:
         stopped = await run_sync_step(_finish_submission, factory, run_id, company, submission, exc=exc)
         if stopped:
-            return stopped
+            return dict(stopped)
         raise
-    return await run_sync_step(_finish_submission, factory, run_id, company, submission, batch_id)
+    finished = await run_sync_step(_finish_submission, factory, run_id, company, submission, batch_id)
+    if finished is not None:
+        return dict(finished)
+    return _submission_status(run_id, None)
 
 
-async def _submit_owned_batch(factory, run_id, *, company, adapter):
+async def _submit_owned_batch(
+    factory: Any, run_id: str, *, company: bool, adapter: Any
+) -> dict[str, Any]:
     # External submission is not idempotent. On cancellation let the owner
     # finish saving the provider handle before Prefect tears down this task.
     owner = asyncio.create_task(_submit_enrichment_batch(factory, run_id, company, adapter))
-    return await await_owned(owner)
+    result: dict[str, Any] = await await_owned(owner)
+    return result
 
 
 @task(name="submit-job-batch-enrichment-task", retries=1, retry_delay_seconds=15)
