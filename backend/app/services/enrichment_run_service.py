@@ -21,7 +21,7 @@ from app.job_intelligence.enrichment_evidence import (
     SOCIAL_POST_ORIGIN,
     source_enrichment_input_fingerprint_expression,
 )
-from app.models.crawl_job import CrawlJob
+from app.models.crawl_job import CrawlJob, CrawlJobEvent
 from app.models.enrichment_run import EnrichmentRun, EnrichmentRunItem
 from app.models.job import Job
 from app.models.manual_job import ManualJobEvidence
@@ -1193,44 +1193,41 @@ class EnrichmentRunService:
         assert isinstance(run.id, str)
         return self.request_run_execution(run.id, source_service="enrichment-worker")
 
-    def describe_pending_gate(
-        self,
+    @staticmethod
+    def _pending_gate_static_reason(
         run: EnrichmentRun,
-        *,
-        crawl_job: CrawlJob | None = None,
-    ) -> Dict[str, object] | None:
+    ) -> tuple[bool, Dict[str, object] | None]:
+        """Return (needs_crawl_lookup, static_gate_result) before querying runtime/crawl tables."""
         if (
             str(run.status or "").lower() not in {"waiting", "pending"}
             or run.started_at is not None
         ):
-            return None
+            return False, None
 
         if not run.total_items:
-            return {
+            return False, {
                 "reason": "queued_for_execution",
             }
 
         if run.source_type != "crawl_auto" or run.trigger_crawl_job_id is None:
-            return {
+            return False, {
                 "reason": "queued_for_execution",
             }
 
-        if (
-            not AIRuntimeSettingsService(self.db)
-            .get_profile_runtime_metadata("jobs")
-            .is_ready
-        ):
+        return True, None
+
+    @staticmethod
+    def _evaluate_crawl_auto_pending_gate(
+        run: EnrichmentRun,
+        *,
+        runtime_ready: bool,
+        resolved_crawl_job: CrawlJob | None,
+        settled_event_count: int,
+    ) -> Dict[str, object]:
+        if not runtime_ready:
             return {
                 "reason": "waiting_for_ai_runtime",
             }
-
-        resolved_crawl_job = crawl_job
-        if resolved_crawl_job is None:
-            resolved_crawl_job = (
-                self.db.query(CrawlJob)
-                .filter(CrawlJob.id == run.trigger_crawl_job_id)
-                .first()
-            )
 
         if resolved_crawl_job is None:
             return {
@@ -1253,11 +1250,6 @@ class EnrichmentRunService:
         ingest_items_settled = effective_ingest_items_seen + max(
             ingest_items_failed, ingest_dead_lettered
         )
-        settled_event_count = self.crawl_job_repository.count_events(
-            self.db,
-            resolved_crawl_job.id,
-            event_types={INGEST_ITEM_SETTLED_EVENT_TYPE},
-        )
         if settled_event_count > 0:
             ingest_items_settled = max(ingest_items_settled, int(settled_event_count))
         if items_emitted > 0 and ingest_items_settled < items_emitted:
@@ -1271,6 +1263,138 @@ class EnrichmentRunService:
         return {
             "reason": "queued_for_execution",
         }
+
+    def describe_pending_gate(
+        self,
+        run: EnrichmentRun,
+        *,
+        crawl_job: CrawlJob | None = None,
+    ) -> Dict[str, object] | None:
+        needs_lookup, static_gate = self._pending_gate_static_reason(run)
+        if not needs_lookup:
+            return static_gate
+
+        runtime_ready = bool(
+            AIRuntimeSettingsService(self.db)
+            .get_profile_runtime_metadata("jobs")
+            .is_ready
+        )
+        if not runtime_ready:
+            return {
+                "reason": "waiting_for_ai_runtime",
+            }
+
+        resolved_crawl_job = crawl_job
+        if resolved_crawl_job is None:
+            resolved_crawl_job = (
+                self.db.query(CrawlJob)
+                .filter(CrawlJob.id == run.trigger_crawl_job_id)
+                .first()
+            )
+
+        settled_event_count = 0
+        if (
+            resolved_crawl_job is not None
+            and resolved_crawl_job.status in {"completed", "failed"}
+        ):
+            settled_event_count = int(
+                self.crawl_job_repository.count_events(
+                    self.db,
+                    resolved_crawl_job.id,
+                    event_types={INGEST_ITEM_SETTLED_EVENT_TYPE},
+                )
+                or 0
+            )
+
+        return self._evaluate_crawl_auto_pending_gate(
+            run,
+            runtime_ready=True,
+            resolved_crawl_job=resolved_crawl_job,
+            settled_event_count=settled_event_count,
+        )
+
+    def describe_pending_gates(
+        self,
+        runs: Sequence[EnrichmentRun],
+    ) -> dict[str, Dict[str, object] | None]:
+        """Batch pending-gate resolution across runs to avoid N+1 runtime/crawl queries."""
+        results: dict[str, Dict[str, object] | None] = {}
+        crawl_auto_runs: list[EnrichmentRun] = []
+
+        for run in runs:
+            needs_lookup, static_gate = self._pending_gate_static_reason(run)
+            run_id = str(run.id) if run.id is not None else ""
+            if not needs_lookup:
+                if run_id:
+                    results[run_id] = static_gate
+                continue
+            crawl_auto_runs.append(run)
+
+        if not crawl_auto_runs:
+            return results
+
+        runtime_ready = bool(
+            AIRuntimeSettingsService(self.db)
+            .get_profile_runtime_metadata("jobs")
+            .is_ready
+        )
+        if not runtime_ready:
+            for run in crawl_auto_runs:
+                if run.id is not None:
+                    results[str(run.id)] = {"reason": "waiting_for_ai_runtime"}
+            return results
+
+        crawl_job_ids: list[Any] = list(
+            {
+                run.trigger_crawl_job_id
+                for run in crawl_auto_runs
+                if run.trigger_crawl_job_id is not None
+            }
+        )
+        crawl_jobs_by_id: dict[str, CrawlJob] = {}
+        if crawl_job_ids:
+            crawl_jobs_by_id = {
+                str(job.id): job
+                for job in self.db.query(CrawlJob)
+                .filter(CrawlJob.id.in_(crawl_job_ids))
+                .all()
+                if job.id is not None
+            }
+
+        terminal_crawl_job_ids: list[Any] = [
+            job.id
+            for job in crawl_jobs_by_id.values()
+            if job.id is not None and job.status in {"completed", "failed"}
+        ]
+        settled_counts_by_job_id: dict[str, int] = {}
+        if terminal_crawl_job_ids:
+            settled_counts_by_job_id = {
+                str(crawl_job_id): int(count or 0)
+                for crawl_job_id, count in (
+                    self.db.query(
+                        CrawlJobEvent.crawl_job_id,
+                        func.count(CrawlJobEvent.id),
+                    )
+                    .filter(
+                        CrawlJobEvent.crawl_job_id.in_(terminal_crawl_job_ids),
+                        CrawlJobEvent.event_type == INGEST_ITEM_SETTLED_EVENT_TYPE,
+                    )
+                    .group_by(CrawlJobEvent.crawl_job_id)
+                    .all()
+                )
+            }
+
+        for run in crawl_auto_runs:
+            if run.id is None or run.trigger_crawl_job_id is None:
+                continue
+            crawl_job_key = str(run.trigger_crawl_job_id)
+            results[str(run.id)] = self._evaluate_crawl_auto_pending_gate(
+                run,
+                runtime_ready=True,
+                resolved_crawl_job=crawl_jobs_by_id.get(crawl_job_key),
+                settled_event_count=settled_counts_by_job_id.get(crawl_job_key, 0),
+            )
+        return results
 
     def get_run(
         self, run_id: str, *, include_job_ids: bool = True
