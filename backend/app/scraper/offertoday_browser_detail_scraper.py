@@ -119,7 +119,11 @@ class OfferTodayBrowserDetailScraper:
         classification = await self._fetch_and_classify(identity)
 
         if (
-            classification.kind is OfferTodayResponseKind.IP_BLOCKED
+            classification.kind
+            in {
+                OfferTodayResponseKind.IP_BLOCKED,
+                OfferTodayResponseKind.WAF_CHALLENGE,
+            }
             and self.headed
             and self._page is not None
         ):
@@ -166,7 +170,11 @@ class OfferTodayBrowserDetailScraper:
                 current_url=current_url,
                 expected_job_id=identity.job_id,
                 transport_error=exc,
-                http_status=http_status if isinstance(http_status, int) else None,
+                http_status=(
+                    http_status
+                    if isinstance(http_status, int) and not isinstance(http_status, bool)
+                    else None
+                ),
             )
 
         return classify_offertoday_response(

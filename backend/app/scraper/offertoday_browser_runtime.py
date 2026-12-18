@@ -34,6 +34,7 @@ from app.scraper.proxy_rotation import (
     build_source_proxy_runtime,
     get_active_source_proxy_runtime,
 )
+from app.sources.connectors.browser_runner import is_target_closed_error
 from app.sources.offertoday.constants import (
     OFFERTODAY_BASE_URL,
     OFFERTODAY_COMMON_HEADERS,
@@ -607,9 +608,19 @@ class OfferTodayBrowserRuntime:
                     "Reopen the manual browser or choose Fresh Profile."
                 )
             )
-        self._context.set_default_navigation_timeout(self.navigation_timeout_ms)
-        # Use a dedicated page for automation probes instead of hijacking the user's current tab.
-        self._page = await self._context.new_page()
+        try:
+            self._context.set_default_navigation_timeout(self.navigation_timeout_ms)
+            # Use a dedicated page for automation probes instead of hijacking the user's current tab.
+            self._page = await self._context.new_page()
+        except Exception as exc:
+            if is_target_closed_error(exc):
+                raise self._build_reuse_open_browser_unavailable_error(
+                    message=(
+                        "The reusable OfferToday browser session was closed or disconnected. "
+                        "Reopen the manual browser or choose Fresh Profile."
+                    )
+                ) from exc
+            raise
         self._owns_context = False
         self._owns_browser = False
         logger.info(
@@ -627,11 +638,24 @@ class OfferTodayBrowserRuntime:
         if self._page is None:
             raise RuntimeError("OfferToday browser runtime was not initialized")
         await run_worker_io(self.cancellation_token.raise_if_cancelled)
-        await self._page.goto(
-            f"{OFFERTODAY_BASE_URL}/hk/search",
-            wait_until="domcontentloaded",
-            timeout=self.navigation_timeout_ms,
-        )
+        try:
+            await self._page.goto(
+                f"{OFFERTODAY_BASE_URL}/hk/search",
+                wait_until="domcontentloaded",
+                timeout=self.navigation_timeout_ms,
+            )
+        except Exception as exc:
+            if (
+                self.resume_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER
+                and is_target_closed_error(exc)
+            ):
+                raise self._build_reuse_open_browser_unavailable_error(
+                    message=(
+                        "The reusable OfferToday browser session was closed or disconnected. "
+                        "Reopen the manual browser or choose Fresh Profile."
+                    )
+                ) from exc
+            raise
 
     async def _fetch_json(
         self,
