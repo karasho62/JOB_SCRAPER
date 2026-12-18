@@ -89,6 +89,28 @@ export function AppSidebar({
   }, [activePath]);
 
   React.useEffect(() => {
+    if (!mobileOpen || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mediaQuery = window.matchMedia('(min-width: 768px)');
+    const handleMediaChange = (event: MediaQueryListEvent | MediaQueryList) => {
+      if (event.matches) {
+        closeMobileDrawer(false);
+      }
+    };
+    if (mediaQuery.matches) {
+      closeMobileDrawer(false);
+      return undefined;
+    }
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleMediaChange);
+      return () => mediaQuery.removeEventListener('change', handleMediaChange);
+    }
+    mediaQuery.addListener(handleMediaChange);
+    return () => mediaQuery.removeListener(handleMediaChange);
+  }, [closeMobileDrawer, mobileOpen]);
+
+  React.useEffect(() => {
     if (mobileOpen) {
       closeButtonRef.current?.focus({ preventScroll: true });
       return undefined;

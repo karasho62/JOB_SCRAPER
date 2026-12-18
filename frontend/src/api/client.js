@@ -145,7 +145,12 @@ async function apiFetch(url, options, bodyType) {
           : await response.json().catch((error) => {
             // A cancelled body read is still a cancelled request. Swallowing it
             // would turn a timeout into a successful null payload.
-            if (error?.name === 'AbortError' || signal?.aborted) throw error;
+            if (signal?.aborted) {
+              throw error?.name === 'AbortError' || signal.reason === undefined
+                ? error
+                : signal.reason;
+            }
+            if (error?.name === 'AbortError') throw error;
             return null;
           });
         if (signal?.aborted) {

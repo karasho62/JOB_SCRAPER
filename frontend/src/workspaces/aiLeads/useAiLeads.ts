@@ -545,6 +545,17 @@ export function useUpdateLeadAutoPromoteMutation() {
   });
 }
 
+function isAbortOrCancelled(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (error instanceof DOMException && error.name === 'AbortError') ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError')
+  );
+}
+
 export function useLeadDiscoveryProvidersQuery() {
   return useQuery<LeadDiscoveryProvidersResponse | null>({
     queryKey: aiLeadsKeys.leadProviders(),
@@ -564,7 +575,7 @@ export function useLeadDiscoveryProvidersQuery() {
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;
@@ -773,7 +784,7 @@ export function useLinkedInSocialBrowserStatusQuery() {
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;
@@ -867,7 +878,7 @@ export function useSocialCaptureConfigQuery() {
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;
@@ -916,7 +927,7 @@ export function useSocialCaptureRunsQuery(options?: {
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;

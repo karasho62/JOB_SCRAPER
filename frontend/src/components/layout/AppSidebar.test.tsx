@@ -177,4 +177,56 @@ describe('AppSidebar', () => {
     expect(skipLink).not.toHaveAttribute('inert');
     expect(skipLink).not.toHaveAttribute('aria-hidden');
   });
+
+  it('closes the mobile drawer and clears inert/aria-hidden when resizing to desktop width', async () => {
+    const user = userEvent.setup();
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    const originalMatchMedia = window.matchMedia;
+    let desktopMatches = false;
+
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(min-width: 768px)' ? desktopMatches : false,
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, cb: (event: MediaQueryListEvent) => void) => {
+        listeners.add(cb);
+      },
+      removeEventListener: (_type: string, cb: (event: MediaQueryListEvent) => void) => {
+        listeners.delete(cb);
+      },
+      addListener: (cb: (event: MediaQueryListEvent) => void) => listeners.add(cb),
+      removeListener: (cb: (event: MediaQueryListEvent) => void) => listeners.delete(cb),
+      dispatchEvent: () => true,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      render(
+        <div>
+          <AppSidebar activePath="/jobs" />
+          <main id="main-content">Content</main>
+        </div>,
+      );
+
+      await user.click(
+        screen.getByRole('button', { name: 'Open navigation menu' }),
+      );
+      expect(screen.getByRole('dialog', { name: 'Navigation menu' })).toBeInTheDocument();
+      const main = document.getElementById('main-content');
+      expect(main).toHaveAttribute('inert');
+      expect(main).toHaveAttribute('aria-hidden', 'true');
+
+      desktopMatches = true;
+      for (const listener of listeners) {
+        listener({ matches: true } as MediaQueryListEvent);
+      }
+
+      await vi.waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(main).not.toHaveAttribute('inert');
+      expect(main).not.toHaveAttribute('aria-hidden');
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });

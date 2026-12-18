@@ -1,6 +1,66 @@
 import { expect, test } from '@playwright/test';
 
 async function installAiLeadsAndCompaniesMockApi(page) {
+  const industries = [
+    {
+      code: 'fintech_financial_services',
+      name_en: 'FinTech & Financial Services',
+      name_zh_hk: '金融科技與金融服務',
+      level: 1,
+      sort_order: 0,
+      parent_code: null,
+      children: [
+        {
+          code: 'fintech_payments',
+          name_en: 'Digital Payments & Wallets',
+          name_zh_hk: '電子支付與錢包',
+          level: 2,
+          parent_code: 'fintech_financial_services',
+          sort_order: 0,
+          children: [],
+        },
+      ],
+    },
+    {
+      code: 'ai_data_cloud',
+      name_en: 'AI, Data & Cloud',
+      name_zh_hk: '人工智能、數據與雲端',
+      level: 1,
+      sort_order: 1,
+      parent_code: null,
+      children: [
+        {
+          code: 'ai_generative_ml',
+          name_en: 'Artificial Intelligence & Machine Learning',
+          name_zh_hk: '人工智能與機器學習',
+          level: 2,
+          parent_code: 'ai_data_cloud',
+          sort_order: 0,
+          children: [],
+        },
+      ],
+    },
+    {
+      code: 'professional_services',
+      name_en: 'Professional Services',
+      name_zh_hk: '專業服務',
+      level: 1,
+      sort_order: 2,
+      parent_code: null,
+      children: [
+        {
+          code: 'prof_recruitment_hr',
+          name_en: 'Recruitment & Staffing Agencies',
+          name_zh_hk: '獵頭及招聘代理',
+          level: 2,
+          parent_code: 'professional_services',
+          sort_order: 0,
+          children: [],
+        },
+      ],
+    },
+  ];
+
   const companies = [
     {
       id: '11111111-1111-4111-8111-111111111111',
@@ -11,20 +71,19 @@ async function installAiLeadsAndCompaniesMockApi(page) {
       employer_kind: 'direct',
       employer_kind_override_by_operator: false,
       primary_industry_code: 'fintech_payments',
-      primary_industry_label_en: 'Digital Payments & Wallets',
+      primary_industry_label: 'Digital Payments & Wallets',
       primary_industry_label_zh_hk: '電子支付與錢包',
-      industry_l1_code: 'fintech_financial_services',
-      industry_l1_label_en: 'FinTech & Financial Services',
-      industry_l2_code: 'fintech_payments',
-      industry_l2_label_en: 'Digital Payments & Wallets',
       industry_override_by_operator: false,
       ai_description: 'Initial AI overview for FinCore Labs.',
       ai_description_updated_at: '2026-06-15T10:00:00Z',
       website: 'https://fincore.example.com',
       location: 'Central, Hong Kong',
-      country_codes: ['HK'],
-      source_sites: ['jobsdb'],
+      countries: ['HK'],
+      source_site: 'jobsdb',
+      grouped_sources: ['jobsdb'],
       job_count: 4,
+      created_at: '2026-06-01T00:00:00Z',
+      updated_at: '2026-06-15T10:00:00Z',
     },
     {
       id: '22222222-2222-4222-8222-222222222222',
@@ -35,33 +94,35 @@ async function installAiLeadsAndCompaniesMockApi(page) {
       employer_kind: 'agency',
       employer_kind_override_by_operator: false,
       primary_industry_code: 'prof_recruitment_hr',
-      primary_industry_label_en: 'Recruitment & Staffing Agencies',
+      primary_industry_label: 'Recruitment & Staffing Agencies',
       primary_industry_label_zh_hk: '獵頭及招聘代理',
-      industry_l1_code: 'professional_services',
-      industry_l1_label_en: 'Professional Services',
-      industry_l2_code: 'prof_recruitment_hr',
-      industry_l2_label_en: 'Recruitment & Staffing Agencies',
       industry_override_by_operator: false,
       ai_description: 'Specialist technology recruiting agency in HK & SG.',
       ai_description_updated_at: '2026-06-14T10:00:00Z',
       website: 'https://harbourtalent.example.com',
       location: 'Singapore',
-      country_codes: ['SG'],
-      source_sites: ['michael_page'],
+      countries: ['SG'],
+      source_site: 'michael_page',
+      grouped_sources: ['michael_page'],
       job_count: 7,
+      created_at: '2026-06-01T00:00:00Z',
+      updated_at: '2026-06-14T10:00:00Z',
     },
   ];
 
   const aiRuns = [
     {
       id: 'run-existing-1',
+      source_type: 'manual_batch',
       status: 'completed',
       execution_mode: 'interactive',
       total_items: 2,
+      pending_items: 0,
       completed_items: 2,
       failed_items: 0,
       cancelled_items: 0,
       excluded_items: 0,
+      excluded_details: [],
       created_at: '2026-06-18T08:00:00Z',
       completed_at: '2026-06-18T08:02:00Z',
     },
@@ -75,7 +136,12 @@ async function installAiLeadsAndCompaniesMockApi(page) {
         job_id: 'jobsdb:7001',
         position: 1,
         status: 'completed',
-        title: 'Backend Engineer',
+        attempt_count: 1,
+        error_message: null,
+        error_code: null,
+        created_at: '2026-06-18T08:00:00Z',
+        started_at: '2026-06-18T08:00:01Z',
+        completed_at: '2026-06-18T08:01:00Z',
       },
     ],
   };
@@ -105,12 +171,16 @@ async function installAiLeadsAndCompaniesMockApi(page) {
     schedule_enabled: false,
     cron_expression: '0 10,18 * * 1-5',
     timezone: 'Asia/Hong_Kong',
+    updated_at: '2026-06-18T08:00:00Z',
   };
 
   const leads = [
     {
       id: 'lead-1',
+      post_id: 'post-900001',
       activity_urn: 'urn:li:activity:900001',
+      provider: 'linkedin_posts',
+      role_index: 0,
       status: 'pending_review',
       title: 'Principal Distributed Systems Engineer',
       company_name: 'FinCore Labs',
@@ -121,9 +191,12 @@ async function installAiLeadsAndCompaniesMockApi(page) {
       country_code: 'HK',
       location: 'Central, Hong Kong',
       salary_range: 'HKD 85,000 - 110,000/mo',
+      employment_type_codes: ['full_time'],
       confidence: 0.94,
       auto_promoted: false,
       description: 'Lead low-latency payment core engineering in HK.',
+      operator_edited_fields: [],
+      outbound_job_matches: [],
       promoted_job_id: null,
       hiring_contact_evidence: {
         author_name: 'Grace Wong',
@@ -137,7 +210,10 @@ async function installAiLeadsAndCompaniesMockApi(page) {
     },
     {
       id: 'lead-2',
+      post_id: 'post-900002',
       activity_urn: 'urn:li:activity:900002',
+      provider: 'linkedin_posts',
+      role_index: 0,
       status: 'pending_review',
       title: 'Contract QA Automation Lead',
       company_name: 'Harbour Talent Partners',
@@ -148,9 +224,12 @@ async function installAiLeadsAndCompaniesMockApi(page) {
       country_code: 'SG',
       location: 'Singapore',
       salary_range: 'SGD 9,000/mo',
+      employment_type_codes: ['contract'],
       confidence: 0.72,
       auto_promoted: false,
       description: '6-month agency contract role in Singapore.',
+      operator_edited_fields: [],
+      outbound_job_matches: [],
       promoted_job_id: null,
       hiring_contact_evidence: {
         author_name: 'Marcus Tan',
@@ -225,10 +304,13 @@ async function installAiLeadsAndCompaniesMockApi(page) {
 
       if (pathname === '/api/ai/overview' && method === 'GET') {
         return fulfillJson({
+          total_jobs: 223,
           pending_jobs: 42,
           enriched_jobs: 180,
+          running_runs: 0,
           active_runs: 0,
           failed_jobs: 1,
+          failed_items: 1,
         });
       }
 
@@ -237,13 +319,19 @@ async function installAiLeadsAndCompaniesMockApi(page) {
           sources: [
             {
               source_site: 'jobsdb',
-              total_pending: 25,
               classifications: [
                 {
                   id: 'cls-eng',
+                  source_site: 'jobsdb',
                   name: 'Engineering',
-                  subclassifications: [
-                    { id: 'sub-backend', name: 'Backend & Platform' },
+                  subclassifications: ['Backend & Platform'],
+                  subclassification_options: [
+                    {
+                      id: 'sub-backend',
+                      source_site: 'jobsdb',
+                      name: 'Backend & Platform',
+                      breadcrumb: 'Engineering > Backend & Platform',
+                    },
                   ],
                 },
               ],
@@ -256,9 +344,10 @@ async function installAiLeadsAndCompaniesMockApi(page) {
         recorded.aiPreviewPayloads.push(body);
         return fulfillJson({
           matching_pending_count: 12,
+          selected_item_count: 12,
           effective_item_count: 12,
           excluded_item_count: 0,
-          excluded_details: [],
+          excluded_items: [],
         });
       }
 
@@ -271,13 +360,16 @@ async function installAiLeadsAndCompaniesMockApi(page) {
         const newRunId = `run-launched-${aiRuns.length + 1}`;
         const createdRun = {
           id: newRunId,
+          source_type: 'manual_batch',
           status: 'completed',
           execution_mode: body.execution_mode || 'interactive',
           total_items: 1,
+          pending_items: 0,
           completed_items: 1,
           failed_items: 0,
           cancelled_items: 0,
           excluded_items: 0,
+          excluded_details: [],
           created_at: '2026-06-18T10:00:00Z',
           completed_at: '2026-06-18T10:00:05Z',
         };
@@ -289,10 +381,19 @@ async function installAiLeadsAndCompaniesMockApi(page) {
             job_id: 'jobsdb:8888',
             position: 1,
             status: 'completed',
-            title: 'Staff Platform Engineer (Enriched)',
+            attempt_count: 1,
+            error_message: null,
+            error_code: null,
+            created_at: '2026-06-18T10:00:00Z',
+            started_at: '2026-06-18T10:00:01Z',
+            completed_at: '2026-06-18T10:00:04Z',
           },
         ];
-        return fulfillJson(createdRun);
+        return fulfillJson({
+          ...createdRun,
+          execution_dispatched: true,
+          execution_result: { status: 'completed' },
+        });
       }
 
       const runItemsMatch = pathname.match(/^\/api\/ai\/runs\/([^/]+)\/items$/);
@@ -327,6 +428,7 @@ async function installAiLeadsAndCompaniesMockApi(page) {
         captureConfig = {
           ...captureConfig,
           ...body,
+          updated_at: '2026-06-18T10:15:00Z',
         };
         return fulfillJson(captureConfig);
       }
@@ -343,11 +445,14 @@ async function installAiLeadsAndCompaniesMockApi(page) {
       }
 
       if (pathname === '/api/leads/providers' && method === 'GET') {
-        return fulfillJson({ providers: [], default_provider: 'linkedin_cdp' });
-      }
-
-      if (pathname === '/api/leads/auto-promote' && method === 'GET') {
-        return fulfillJson({ auto_promote_high_confidence_leads: false });
+        return fulfillJson({
+          configured_providers: ['linkedin_cdp', 'serper'],
+          providers: {
+            linkedin_cdp: { configured: true },
+            serper: { configured: true },
+          },
+          linkedin_live_browser: { available: true },
+        });
       }
 
       if (pathname === '/api/leads' && method === 'GET') {
@@ -412,7 +517,7 @@ async function installAiLeadsAndCompaniesMockApi(page) {
       }
 
       if (pathname === '/api/companies/industries' && method === 'GET') {
-        return fulfillJson({ items: [] });
+        return fulfillJson({ industries });
       }
 
       if (pathname === '/api/companies/enrichment-runs/current' && method === 'GET') {
@@ -467,25 +572,14 @@ async function installAiLeadsAndCompaniesMockApi(page) {
         if (body.primary_industry_code !== undefined) {
           found.primary_industry_code = body.primary_industry_code;
           if (body.primary_industry_code === 'ai_generative_ml') {
-            found.industry_l1_code = 'ai_data_cloud';
-            found.industry_l1_label_en = 'AI, Data & Cloud';
-            found.industry_l2_code = 'ai_generative_ml';
-            found.industry_l2_label_en =
-              'Artificial Intelligence & Machine Learning';
-            found.primary_industry_label_en =
+            found.primary_industry_label =
               'Artificial Intelligence & Machine Learning';
             found.primary_industry_label_zh_hk = '人工智能與機器學習';
           }
           found.industry_override_by_operator = true;
         }
-        return fulfillJson({
-          company_id: found.id,
-          employer_kind: found.employer_kind,
-          employer_kind_override_by_operator:
-            found.employer_kind_override_by_operator,
-          primary_industry_code: found.primary_industry_code,
-          industry_override_by_operator: found.industry_override_by_operator,
-        });
+        found.updated_at = '2026-06-18T10:30:00Z';
+        return fulfillJson(found);
       }
 
       const enrichDescMatch = pathname.match(
@@ -507,7 +601,46 @@ async function installAiLeadsAndCompaniesMockApi(page) {
         });
       }
 
-      return fulfillJson({});
+      if (pathname === '/api/settings/ai' && method === 'GET') {
+        return fulfillJson({
+          persisted_config: {
+            llm_provider: 'anthropic',
+            company_llm_provider: 'gemini',
+            ai_enrichment_run_concurrency: 5,
+            company_ai_enrichment_run_concurrency: 3,
+            auto_promote_high_confidence_leads: false,
+          },
+          effective_config: {
+            llm_provider: 'anthropic',
+            company_llm_provider: 'gemini',
+            ai_enrichment_run_concurrency: 5,
+            company_ai_enrichment_run_concurrency: 3,
+            auto_promote_high_confidence_leads: false,
+          },
+          runtime_status: {
+            is_ready: true,
+            requires_test: false,
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-5',
+          },
+          company_runtime_status: {
+            is_ready: true,
+            requires_test: false,
+            provider: 'gemini',
+            model: 'gemini-2.5-flash',
+            web_search: { available: true, reason: null },
+          },
+        });
+      }
+
+      if (pathname === '/api/companies/enrichment-runs/current' && method === 'GET') {
+        return fulfillJson(null);
+      }
+
+      return fulfillJson(
+        { detail: `Unhandled mocked API route: ${method} ${pathname}` },
+        404,
+      );
     },
   );
 

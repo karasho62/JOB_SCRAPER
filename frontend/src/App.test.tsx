@@ -192,8 +192,15 @@ describe('normalizeLegacyHash', () => {
       '/collection?tab=pacing',
     );
     expect(normalizeLegacyHash('#ai')).toBe('/ai-leads');
+    expect(normalizeLegacyHash('#ai?')).toBe('/ai-leads');
     expect(normalizeLegacyHash('#ai?run=run-42')).toBe(
       '/ai-leads?tab=jobs&run=run-42',
+    );
+    expect(normalizeLegacyHash('#ai?run=run-42&tab=')).toBe(
+      '/ai-leads?tab=jobs&run=run-42',
+    );
+    expect(normalizeLegacyHash('#add-job?q=engineer&source_site=jobsdb')).toBe(
+      '/jobs?q=engineer&source_site=jobsdb&intake=1',
     );
     expect(normalizeLegacyHash('#settings')).toBe('/settings');
     expect(normalizeLegacyHash('#unknown-route')).toBe('/overview');
@@ -307,6 +314,24 @@ describe('App 5-workspace shell', () => {
       expect(parsed).toEqual({ q: 'backend' });
     });
 
+    await navigateViaLegacyHash(
+      '#jobs?q=backend&min_salary=-100&max_salary=-50',
+    );
+    await waitFor(() => {
+      const parsed = JSON.parse(
+        screen.getByTestId('jobs-search').textContent || '{}',
+      );
+      expect(parsed).toEqual({ q: 'backend' });
+    });
+
+    await navigateViaLegacyHash('#jobs?min_salary=0&max_salary=45000.9');
+    await waitFor(() => {
+      const parsed = JSON.parse(
+        screen.getByTestId('jobs-search').textContent || '{}',
+      );
+      expect(parsed).toEqual({ min_salary: 0, max_salary: 45000 });
+    });
+
     await navigateViaLegacyHash('#add-job');
     await screen.findByRole('dialog', { name: 'Add Job drawer' });
     expect(window.location.hash).toBe('#/jobs?intake=1');
@@ -362,6 +387,23 @@ describe('App 5-workspace shell', () => {
     await user.click(screen.getByRole('tab', { name: 'keywords' }));
     await screen.findByRole('heading', {
       name: 'Collection workspace keywords',
+    });
+  });
+
+  it('preserves valid query params and strips negative salaries on /add-job memory redirect', async () => {
+    const memoryHistory = createMemoryHistory({
+      initialEntries: ['/add-job?q=engineer&min_salary=-50&max_salary=80000'],
+    });
+    const router = createAppRouter(memoryHistory);
+
+    render(<App router={router} />);
+
+    await screen.findByRole('dialog', { name: 'Add Job drawer' });
+    expect(router.state.location.pathname).toBe('/jobs');
+    expect(router.state.location.search).toEqual({
+      q: 'engineer',
+      max_salary: 80000,
+      intake: '1',
     });
   });
 
