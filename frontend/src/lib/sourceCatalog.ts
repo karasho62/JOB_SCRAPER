@@ -621,13 +621,15 @@ export const FALLBACK_SOURCE_ENTRIES: readonly SourceCatalogEntry[] = [
     key: 'ambition_hk',
     label: 'Ambition HK',
     group: 'agencies',
-    transport: 'http',
+    transport: 'browser',
     defaultMaxPages: 5,
-    defaultRunPageCap: 200,
-    politeDetail: HTTP_AGENCY_POLITE_DETAIL,
-    politeListing: HTTP_AGENCY_POLITE_LISTING,
-    balancedDetail: HTTP_AGENCY_BALANCED_DETAIL,
-    balancedListing: HTTP_AGENCY_BALANCED_LISTING,
+    defaultRunPageCap: 150,
+    politeDetail: BROWSER_WAF_POLITE_DETAIL,
+    politeListing: BROWSER_WAF_POLITE_LISTING,
+    balancedDetail: BROWSER_WAF_BALANCED_DETAIL,
+    balancedListing: BROWSER_WAF_BALANCED_LISTING,
+    balancedListingConcurrency: 1,
+    balancedDetailConcurrency: 2,
     isAgency: true,
     canonicalAgencyName: 'Ambition',
   }),
@@ -815,6 +817,40 @@ function mergePacingPreset(
   };
 }
 
+function buildDefaultTransportFallbacks(
+  isBrowserBacked: boolean,
+  balancedListingConcurrency?: number,
+  balancedDetailConcurrency?: number,
+): {
+  supportedCrawlModes: readonly CrawlMode[];
+  allowedProxyModes: readonly ProxyMode[];
+  politePacing: PacingPresetValues;
+  balancedPacing: PacingPresetValues;
+} {
+  return {
+    supportedCrawlModes: isBrowserBacked ? ['headless', 'headed'] : ['headless'],
+    allowedProxyModes: isBrowserBacked
+      ? ['direct', 'sticky_session']
+      : ['direct', 'rotating_request'],
+    politePacing: isBrowserBacked
+      ? buildPacingPreset(BROWSER_WAF_POLITE_DETAIL, BROWSER_WAF_POLITE_LISTING, 1, 1)
+      : buildPacingPreset(HTTP_BOARD_POLITE_DETAIL, HTTP_BOARD_POLITE_LISTING, 1, 1),
+    balancedPacing: isBrowserBacked
+      ? buildPacingPreset(
+          BROWSER_WAF_BALANCED_DETAIL,
+          BROWSER_WAF_BALANCED_LISTING,
+          balancedListingConcurrency ?? 1,
+          balancedDetailConcurrency ?? 2,
+        )
+      : buildPacingPreset(
+          HTTP_BOARD_BALANCED_DETAIL,
+          HTTP_BOARD_BALANCED_LISTING,
+          balancedListingConcurrency ?? 2,
+          balancedDetailConcurrency ?? 4,
+        ),
+  };
+}
+
 function mergeEntry(
   key: string,
   live: CapabilitiesSourcePayload,
@@ -850,9 +886,18 @@ function mergeEntry(
           ? 'browser'
           : 'http';
 
+    const transportChanged = transport !== existing.transport;
+    const transportDefaults = buildDefaultTransportFallbacks(
+      inferredBrowser,
+      live.balanced_listing_concurrency,
+      live.balanced_detail_concurrency,
+    );
+
     const supportedCrawlModes = normalizeCrawlModes(
       live.supported_crawl_modes,
-      existing.supportedCrawlModes,
+      transportChanged
+        ? transportDefaults.supportedCrawlModes
+        : existing.supportedCrawlModes,
     );
     const rawDefaultMode = live.default_crawl_mode;
     const defaultCrawlMode: CrawlMode =
@@ -862,6 +907,20 @@ function mergeEntry(
         : supportedCrawlModes.includes(existing.defaultCrawlMode)
           ? existing.defaultCrawlMode
           : supportedCrawlModes[0];
+
+    const allowedProxyModes =
+      Array.isArray(live.allowed_proxy_modes) &&
+      live.allowed_proxy_modes.length > 0
+        ? [...live.allowed_proxy_modes]
+        : transportChanged
+          ? [...transportDefaults.allowedProxyModes]
+          : existing.allowedProxyModes;
+    const defaultProxyMode =
+      (typeof live.default_proxy_mode === 'string' &&
+        live.default_proxy_mode.trim()) ||
+      (allowedProxyModes.includes(existing.defaultProxyMode)
+        ? existing.defaultProxyMode
+        : allowedProxyModes[0] ?? 'direct');
 
     const label =
       (typeof live.label === 'string' && live.label.trim()) || existing.label;
@@ -909,18 +968,18 @@ function mergeEntry(
         live.default_run_page_cap > 0
           ? live.default_run_page_cap
           : existing.defaultRunPageCap,
-      allowedProxyModes:
-        Array.isArray(live.allowed_proxy_modes) &&
-        live.allowed_proxy_modes.length > 0
-          ? [...live.allowed_proxy_modes]
-          : existing.allowedProxyModes,
-      defaultProxyMode:
-        (typeof live.default_proxy_mode === 'string' &&
-          live.default_proxy_mode.trim()) ||
-        existing.defaultProxyMode,
-      politePacing: mergePacingPreset(existing.politePacing, live.polite_pacing),
+      allowedProxyModes,
+      defaultProxyMode,
+      politePacing: mergePacingPreset(
+        transportChanged
+          ? transportDefaults.politePacing
+          : existing.politePacing,
+        live.polite_pacing,
+      ),
       balancedPacing: mergePacingPreset(
-        existing.balancedPacing,
+        transportChanged
+          ? transportDefaults.balancedPacing
+          : existing.balancedPacing,
         live.balanced_pacing,
       ),
     };
@@ -954,12 +1013,14 @@ function mergeEntry(
         ? 'browser'
         : 'http';
 
-  const defaultSupported: readonly CrawlMode[] = isBrowserBacked
-    ? ['headless', 'headed']
-    : ['headless'];
+  const transportDefaults = buildDefaultTransportFallbacks(
+    isBrowserBacked,
+    live.balanced_listing_concurrency,
+    live.balanced_detail_concurrency,
+  );
   const supportedCrawlModes = normalizeCrawlModes(
     live.supported_crawl_modes,
-    defaultSupported,
+    transportDefaults.supportedCrawlModes,
   );
   const defaultCrawlMode: CrawlMode =
     (live.default_crawl_mode === 'headless' ||
@@ -973,23 +1034,6 @@ function mergeEntry(
     humanizeSlug(normalizedKey);
   const originLabel =
     (typeof live.origin_label === 'string' && live.origin_label.trim()) || label;
-
-  const defaultPolite = isBrowserBacked
-    ? buildPacingPreset(BROWSER_WAF_POLITE_DETAIL, BROWSER_WAF_POLITE_LISTING, 1, 1)
-    : buildPacingPreset(HTTP_BOARD_POLITE_DETAIL, HTTP_BOARD_POLITE_LISTING, 1, 1);
-  const defaultBalanced = isBrowserBacked
-    ? buildPacingPreset(
-        BROWSER_WAF_BALANCED_DETAIL,
-        BROWSER_WAF_BALANCED_LISTING,
-        live.balanced_listing_concurrency ?? 1,
-        live.balanced_detail_concurrency ?? 2,
-      )
-    : buildPacingPreset(
-        HTTP_BOARD_BALANCED_DETAIL,
-        HTTP_BOARD_BALANCED_LISTING,
-        live.balanced_listing_concurrency ?? 2,
-        live.balanced_detail_concurrency ?? 4,
-      );
 
   return {
     key: normalizedKey,
@@ -1023,15 +1067,19 @@ function mergeEntry(
       Array.isArray(live.allowed_proxy_modes) &&
       live.allowed_proxy_modes.length > 0
         ? [...live.allowed_proxy_modes]
-        : isBrowserBacked
-          ? ['direct', 'sticky_session']
-          : ['direct', 'rotating_request'],
+        : [...transportDefaults.allowedProxyModes],
     defaultProxyMode:
       (typeof live.default_proxy_mode === 'string' &&
         live.default_proxy_mode.trim()) ||
       'direct',
-    politePacing: mergePacingPreset(defaultPolite, live.polite_pacing),
-    balancedPacing: mergePacingPreset(defaultBalanced, live.balanced_pacing),
+    politePacing: mergePacingPreset(
+      transportDefaults.politePacing,
+      live.polite_pacing,
+    ),
+    balancedPacing: mergePacingPreset(
+      transportDefaults.balancedPacing,
+      live.balanced_pacing,
+    ),
   };
 }
 
