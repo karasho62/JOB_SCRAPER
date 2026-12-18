@@ -590,6 +590,12 @@ export interface FormattedSalary {
   rawSalaryEvidence: string | null;
 }
 
+function parseFiniteNonNegativeNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
 function formatCompactMoney(amount: number): string {
   if (amount >= 1000 && amount % 1000 === 0) {
     return `${amount / 1000}k`;
@@ -603,14 +609,18 @@ function formatNumericSalaryBounds(
   currency: string | null,
   suffix = '',
 ): string {
+  const [lo, hi] =
+    minVal !== null && maxVal !== null && minVal > maxVal
+      ? [maxVal, minVal]
+      : [minVal, maxVal];
   const rangeText =
-    minVal !== null && minVal === maxVal
-      ? formatCompactMoney(minVal)
-      : minVal !== null && maxVal !== null
-        ? `${formatCompactMoney(minVal)}–${formatCompactMoney(maxVal)}`
-        : minVal !== null
-          ? `${formatCompactMoney(minVal)}+`
-          : `Up to ${formatCompactMoney(maxVal as number)}`;
+    lo !== null && lo === hi
+      ? formatCompactMoney(lo)
+      : lo !== null && hi !== null
+        ? `${formatCompactMoney(lo)}–${formatCompactMoney(hi)}`
+        : lo !== null
+          ? `${formatCompactMoney(lo)}+`
+          : `Up to ${formatCompactMoney(hi as number)}`;
   const prefix = currency ? `${currency} ` : '';
   return `${prefix}${rangeText}${suffix}`;
 }
@@ -630,16 +640,10 @@ export function formatJobSalary(
       .toUpperCase() || null;
   const inferred = Boolean(job.currency_inferred);
 
-  const normMin =
-    typeof job.normalized_monthly_salary_min === 'number'
-      ? job.normalized_monthly_salary_min
-      : null;
-  const normMax =
-    typeof job.normalized_monthly_salary_max === 'number'
-      ? job.normalized_monthly_salary_max
-      : null;
-  const rawMin = typeof job.salary_min === 'number' ? job.salary_min : null;
-  const rawMax = typeof job.salary_max === 'number' ? job.salary_max : null;
+  const normMin = parseFiniteNonNegativeNumber(job.normalized_monthly_salary_min);
+  const normMax = parseFiniteNonNegativeNumber(job.normalized_monthly_salary_max);
+  const rawMin = parseFiniteNonNegativeNumber(job.salary_min);
+  const rawMax = parseFiniteNonNegativeNumber(job.salary_max);
   const trimmedRawSalary = job.salary_range?.trim() ?? '';
   const usableRawSalary =
     trimmedRawSalary && !/^(?:n\/?a|none|null|-{1,2}|—)$/i.test(trimmedRawSalary)
@@ -785,20 +789,23 @@ export function formatExperienceRange(
   minYears?: number | null,
   maxYears?: number | null,
 ): string | null {
-  if (typeof minYears === 'number' && typeof maxYears === 'number') {
-    return minYears === maxYears
-      ? `${minYears} yr${minYears === 1 ? '' : 's'}`
-      : `${minYears}–${maxYears} yrs`;
+  const minVal = parseFiniteNonNegativeNumber(minYears);
+  const maxVal = parseFiniteNonNegativeNumber(maxYears);
+  if (minVal !== null && maxVal !== null) {
+    const [lo, hi] = minVal <= maxVal ? [minVal, maxVal] : [maxVal, minVal];
+    return lo === hi ? `${lo} yr${lo === 1 ? '' : 's'}` : `${lo}–${hi} yrs`;
   }
-  if (typeof minYears === 'number') return `${minYears}+ yrs`;
-  if (typeof maxYears === 'number') return `Up to ${maxYears} yrs`;
+  if (minVal !== null) return `${minVal}+ yrs`;
+  if (maxVal !== null) return `Up to ${maxVal} yrs`;
   return null;
 }
 
 export function formatShortDate(raw?: string | null): string | null {
-  if (!raw) return null;
-  const parsed = new Date(raw);
-  if (Number.isNaN(parsed.getTime())) return raw.slice(0, 10);
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return null;
   return parsed.toLocaleDateString('en-US', {
     year: 'numeric',
     month: 'short',
