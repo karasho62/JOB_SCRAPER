@@ -1579,7 +1579,7 @@ def build_source_proxy_runtime(
         health_service=health_service,
         selection_policy=ProxySelectionPolicy(source_site=normalized_source),
         enabled=True,
-        provider_name=resolved_provider.provider_name,
+        provider_name=getattr(resolved_provider, "provider_name", "rotating_gateway"),
         request_timeout_s=request_timeout_s,
         clock=clock,
     )

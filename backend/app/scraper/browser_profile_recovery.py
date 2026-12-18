@@ -25,9 +25,9 @@ PROFILE_LOCK_MARKERS = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 PROFILE_SCOPE_FRESH = "fresh_profile"
 PROFILE_SCOPE_OPERATION = "operation_profile"
 PROFILE_SCOPE_FIXED = "fixed_profile"
-LIVENESS_LIVE = "live"
-LIVENESS_DEAD = "dead"
-LIVENESS_UNKNOWN = "unknown"
+LIVENESS_LIVE: Literal["live"] = "live"
+LIVENESS_DEAD: Literal["dead"] = "dead"
+LIVENESS_UNKNOWN: Literal["unknown"] = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,17 +282,20 @@ def _split_command_line_tokens(raw_cmdline: str | None, *, posix: bool) -> list[
 
 
 def _default_process_lister() -> list[dict[str, Any]]:
+    psutil_mod: Any
     try:
-        import psutil
+        import psutil as _psutil
     except ImportError:
-        psutil = None
+        psutil_mod = None
+    else:
+        psutil_mod = _psutil
 
-    if psutil is not None:
+    if psutil_mod is not None:
         processes: list[dict[str, Any]] = []
-        for process in psutil.process_iter(["pid", "name", "cmdline", "status"]):
+        for process in psutil_mod.process_iter(["pid", "name", "cmdline", "status"]):
             try:
                 info = process.info
-            except (psutil.AccessDenied, psutil.NoSuchProcess) as exc:
+            except (psutil_mod.AccessDenied, psutil_mod.NoSuchProcess) as exc:
                 raise RuntimeError("Browser process inspection is incomplete") from exc
             processes.append(info)
         return processes
@@ -408,7 +411,9 @@ def _matching_processes(
         if command_line is None:
             raise RuntimeError("Browser process command line is unavailable")
         if _command_profile_path(command_line) == normalized_profile:
-            matched.append(int(process.get("pid")))
+            pid = process.get("pid")
+            if pid is not None:
+                matched.append(int(pid))
     return tuple(sorted(set(matched)))
 
 

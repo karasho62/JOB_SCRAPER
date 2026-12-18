@@ -6,7 +6,15 @@ import os
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from playwright.sync_api import (
+        Browser as SyncBrowser,
+        BrowserContext as SyncBrowserContext,
+        Page as SyncPage,
+        Playwright as SyncPlaywright,
+    )
 
 from app.config import settings
 from app.crawl_modes import resolve_crawl_mode
@@ -50,6 +58,7 @@ from app.scraper.manual_action import (
     resolve_manual_action_cdp_connect_host,
 )
 from app.scraper.proxy_rotation import (
+    ProxyLease,
     ProxyLeaseUnavailableError,
     build_source_proxy_runtime,
 )
@@ -124,16 +133,16 @@ class CTGoodJobsBrowserPageScraper:
         )
         self._executor: ThreadPoolExecutor | None = None
         self._runtime_started = False
-        self._sync_playwright = None
-        self._sync_browser = None
-        self._sync_context = None
-        self._sync_page = None
+        self._sync_playwright: SyncPlaywright | None = None
+        self._sync_browser: SyncBrowser | None = None
+        self._sync_context: SyncBrowserContext | None = None
+        self._sync_page: SyncPage | None = None
         self._owns_cdp_tab = False
         self._last_page_title: str | None = None
         self._last_page_url: str | None = None
         self._last_response_status: int | None = None
         self._proxy_runtime = build_source_proxy_runtime("ctgoodjobs", settings_obj=settings)
-        self._proxy_lease = None
+        self._proxy_lease: ProxyLease | None = None
         self._resolved_user_data_dir: Path | None = None
         self._profile_scope = PROFILE_SCOPE_FIXED
         self._stale_profile_retry_attempted = False
@@ -236,7 +245,7 @@ class CTGoodJobsBrowserPageScraper:
                 classification = (
                     access_evidence.classification if access_evidence is not None else None
                 )
-                if classification == "ip_blocked":
+                if access_evidence is not None and classification == "ip_blocked":
                     if self._proxy_runtime.enabled:
                         if access_evidence.status_code in {403, 429}:
                             await self._proxy_runtime.report_http_failure(
@@ -267,7 +276,7 @@ class CTGoodJobsBrowserPageScraper:
                         evidence=access_evidence.to_payload(),
                         resume_context=self._browser_resume_context(),
                     )
-                if classification == "source_blocked":
+                if access_evidence is not None and classification == "source_blocked":
                     if self._proxy_runtime.enabled:
                         if access_evidence.status_code in {403, 429}:
                             await self._proxy_runtime.report_http_failure(
@@ -296,7 +305,7 @@ class CTGoodJobsBrowserPageScraper:
                         referer=referer,
                         evidence=access_evidence.to_payload(),
                     )
-                if classification == "access_denied":
+                if access_evidence is not None and classification == "access_denied":
                     if self._proxy_runtime.enabled:
                         await self._proxy_runtime.report_http_failure(
                             stage=stage,
@@ -454,7 +463,7 @@ class CTGoodJobsBrowserPageScraper:
             },
         )
 
-        launch_kwargs = {"headless": self.crawl_mode == "headless"}
+        launch_kwargs: dict[str, Any] = {"headless": self.crawl_mode == "headless"}
         if self.executable_path:
             launch_kwargs["executable_path"] = self.executable_path
         else:
@@ -469,10 +478,12 @@ class CTGoodJobsBrowserPageScraper:
             if proxy_config:
                 launch_kwargs["proxy"] = proxy_config
 
+        playwright = self._sync_playwright
+        assert playwright is not None
         profile_path = self._resolve_user_data_dir()
         try:
             launch_result = launch_persistent_context_with_fallback(
-                self._sync_playwright.chromium,
+                playwright.chromium,
                 user_data_dir=str(profile_path),
                 browser_channel=self.browser_channel,
                 executable_path=self.executable_path,
@@ -485,7 +496,7 @@ class CTGoodJobsBrowserPageScraper:
             if not self._retry_stale_profile_once(exc, profile_path):
                 raise
             launch_result = launch_persistent_context_with_fallback(
-                self._sync_playwright.chromium,
+                playwright.chromium,
                 user_data_dir=str(profile_path),
                 browser_channel=self.browser_channel,
                 executable_path=self.executable_path,
@@ -501,15 +512,16 @@ class CTGoodJobsBrowserPageScraper:
                 launch_result.resolved_channel,
                 self.request_payload.get("crawl_job_id"),
             )
-        self._sync_context = launch_result.context
-        self._sync_context.set_default_navigation_timeout(self.navigation_timeout_ms)
+        context = launch_result.context
+        self._sync_context = context
+        context.set_default_navigation_timeout(self.navigation_timeout_ms)
         if should_enable_lightweight_page_mode(
             lightweight_page_mode=self.lightweight_page_mode,
             crawl_mode=self.crawl_mode,
             resume_strategy=self.resume_strategy,
         ):
-            install_sync_lightweight_routes(self._sync_context)
-        self._sync_page = self._sync_context.pages[0] if self._sync_context.pages else self._sync_context.new_page()
+            install_sync_lightweight_routes(context)
+        self._sync_page = context.pages[0] if context.pages else context.new_page()
         self._runtime_started = True
 
     def _attach_to_live_browser(self) -> None:
@@ -532,11 +544,14 @@ class CTGoodJobsBrowserPageScraper:
                 "debug_port": session.debug_port,
             },
         )
+        playwright = self._sync_playwright
+        assert playwright is not None
         try:
             self.cancellation_token.raise_if_cancelled()
-            self._sync_browser = self._sync_playwright.chromium.connect_over_cdp(
+            browser = playwright.chromium.connect_over_cdp(
                 f"http://{cdp_connect_host}:{session.debug_port}"
             )
+            self._sync_browser = browser
         except ManualActionRequiredError:
             raise
         except Exception as exc:
@@ -555,8 +570,9 @@ class CTGoodJobsBrowserPageScraper:
             raise self._build_reuse_open_browser_unavailable_error(
                 message="The reusable browser session is unavailable. Reopen the manual browser or choose Fresh Profile."
             ) from exc
-        self._sync_context = self._sync_browser.contexts[0] if self._sync_browser.contexts else None
-        if self._sync_context is None:
+        context = browser.contexts[0] if browser.contexts else None
+        self._sync_context = context
+        if context is None:
             logger.info(
                 "manual_action_attach_failure",
                 extra={
@@ -573,8 +589,8 @@ class CTGoodJobsBrowserPageScraper:
                 message="The reusable browser session is unavailable. Reopen the manual browser or choose Fresh Profile."
             )
 
-        self._sync_context.set_default_navigation_timeout(self.navigation_timeout_ms)
-        self._sync_page, self._owns_cdp_tab = sync_source_tab(self._sync_context, CTGOODJOBS_BASE_URL)
+        context.set_default_navigation_timeout(self.navigation_timeout_ms)
+        self._sync_page, self._owns_cdp_tab = sync_source_tab(context, CTGOODJOBS_BASE_URL)
         self._wait_for_timeout_with_cancellation(1500)
         logger.info(
             "manual_action_attach_success",
@@ -643,7 +659,9 @@ class CTGoodJobsBrowserPageScraper:
         if not self._runtime_started:
             self._start_sync_runtime()
         self.cancellation_token.raise_if_cancelled()
-        response = self._sync_page.goto(url, wait_until="domcontentloaded")
+        page = self._sync_page
+        assert page is not None
+        response = page.goto(url, wait_until="domcontentloaded")
         response_status = getattr(response, "status", None)
         self._last_response_status = (
             response_status
@@ -652,9 +670,9 @@ class CTGoodJobsBrowserPageScraper:
         )
         if self._last_response_status not in {404, 410}:
             self._wait_until_page_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
-        self._last_page_title = self._sync_page.title()
-        self._last_page_url = str(getattr(self._sync_page, "url", url) or url)
-        return self._sync_page.content()
+        self._last_page_title = page.title()
+        self._last_page_url = str(getattr(page, "url", url) or url)
+        return page.content()
 
     def _is_page_ready_sync(self) -> bool:
         evaluate_fn = getattr(self._sync_page, "evaluate", None)
