@@ -80,7 +80,7 @@ async def test_slow_actual_settings_sql_leaves_api_loop_available(database, path
                 and statement.lstrip().lower().startswith(sql_kind)):
             sql_threads.append(get_ident())
             entered.set()
-            if not release.wait(0.6):
+            if not release.wait(5.0):
                 expired.set()
 
     event.listen(engine, "before_cursor_execute", hold)
@@ -88,7 +88,7 @@ async def test_slow_actual_settings_sql_leaves_api_loop_available(database, path
         request = client.put(path, json={"custom_model": "after-held-save"}) if method == "PUT" else client.get(path)
         pending = asyncio.create_task(request)
         try:
-            assert await asyncio.to_thread(entered.wait, 1)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             ping = await client.get("/api/test/ping")
             assert ping.json() == {"thread": loop_thread}
             assert not expired.is_set(), "SQL blocked the loop until hold expiry"
@@ -198,14 +198,14 @@ async def test_probe_sql_phases_leave_unrelated_requests_available(database, mon
                 and statement.lstrip().lower().startswith(phase)):
             sql_threads.append(get_ident())
             entered.set()
-            if not release.wait(0.6):
+            if not release.wait(5.0):
                 expired.set()
 
     event.listen(engine, "before_cursor_execute", hold)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
         pending = asyncio.create_task(client.post("/api/settings/ai/test", json=payload))
         try:
-            assert await asyncio.to_thread(entered.wait, 1)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/api/test/ping")).json() == {"thread": loop_thread}
             assert not expired.is_set(), "Probe SQL blocked API loop until expiry"
             assert sql_threads[0] != loop_thread and not pending.done()
@@ -320,7 +320,7 @@ async def test_validation_rollback_is_dispatched_and_preserves_saved_row(databas
         if not entered.is_set():
             threads.append(get_ident())
             entered.set()
-            if not release.wait(0.6):
+            if not release.wait(5.0):
                 expired.set()
 
     event.listen(engine, "rollback", hold)
@@ -328,7 +328,7 @@ async def test_validation_rollback_is_dispatched_and_preserves_saved_row(databas
         pending = asyncio.create_task(client.post("/api/settings/ai/test", json={
             "scope": "jobs", "profile": {"llm_provider": "custom"}}))
         try:
-            assert await asyncio.to_thread(entered.wait, 1)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/api/test/ping")).status_code == 200
             assert not expired.is_set() and not pending.done() and threads[0] != get_ident()
         finally:

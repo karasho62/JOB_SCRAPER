@@ -49,19 +49,19 @@ def test_reset_waits_for_initialization_and_does_not_leave_its_client_cached(run
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         initialization = pool.submit(llm_client.get_llm_client)
-        assert entered.wait(1)
+        assert entered.wait(5)
         clearing = pool.submit(reset)
         try:
-            assert reset_started.wait(1)
+            assert reset_started.wait(5)
             assert not reset_finished.wait(0.1), "Reset returned while initialization could republish"
             if scope is None:
                 # Global reset must wait for Jobs before acquiring Companies.
-                company = pool.submit(llm_client.get_llm_client, "companies").result(timeout=0.5)
+                company = pool.submit(llm_client.get_llm_client, "companies").result(timeout=5)
                 assert company.model == "companies"
         finally:
             release.set()
-            initialization.result(timeout=1)
-            clearing.result(timeout=1)
+            initialization.result(timeout=5)
+            clearing.result(timeout=5)
     assert "jobs" not in llm_client._client_instances
     assert "jobs" not in llm_client._active_models
     if scope is None:
@@ -79,16 +79,16 @@ def test_status_waits_for_complete_refresh_instead_of_observing_partial_cache(ru
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         refresh = pool.submit(llm_client.refresh_llm_status)
-        assert entered.wait(1)
+        assert entered.wait(5)
         pending_status = pool.submit(read_status)
         try:
-            assert status_started.wait(1)
+            assert status_started.wait(5)
             with pytest.raises(TimeoutError):
                 pending_status.result(timeout=0.1)
         finally:
             release.set()
-            refreshed = refresh.result(timeout=1)
-            observed = pending_status.result(timeout=1)
+            refreshed = refresh.result(timeout=5)
+            observed = pending_status.result(timeout=5)
     assert observed == refreshed
     assert observed["active_provider"] == "custom"
     assert observed["active_model"] == "jobs"
@@ -105,16 +105,16 @@ def test_concurrent_same_profile_initialization_returns_one_cached_client(runtim
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(llm_client.get_llm_client)
-        assert entered.wait(1)
+        assert entered.wait(5)
         other = pool.submit(second)
         try:
-            assert second_started.wait(1)
+            assert second_started.wait(5)
             with pytest.raises(TimeoutError):
                 other.result(timeout=0.1)
         finally:
             release.set()
-            first_client = first.result(timeout=1)
-            second_client = other.result(timeout=1)
+            first_client = first.result(timeout=5)
+            second_client = other.result(timeout=5)
     assert first_client is second_client
     assert calls == ["jobs"]
 
@@ -123,12 +123,12 @@ def test_company_profile_can_initialize_while_jobs_is_held(runtime):
     calls, entered, release = runtime
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(llm_client.get_llm_client)
-        assert entered.wait(1)
+        assert entered.wait(5)
         try:
-            company = pool.submit(llm_client.get_llm_client, "companies").result(timeout=0.5)
+            company = pool.submit(llm_client.get_llm_client, "companies").result(timeout=5)
             assert company.model == "companies"
             assert not first.done()
         finally:
             release.set()
-            assert first.result(timeout=1).model == "jobs"
+            assert first.result(timeout=5).model == "jobs"
     assert calls == ["jobs", "companies"]

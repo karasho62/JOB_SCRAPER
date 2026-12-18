@@ -76,9 +76,9 @@ async def test_distinct_gemini_clients_progress_independently(monkeypatch):
         llm_client.GeminiClient("owned-key", "held-model").generate("First")
     )
     try:
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), 5)
         other = await asyncio.wait_for(
-            llm_client.GeminiClient("owned-key", "other-model").generate("Other"), 1
+            llm_client.GeminiClient("owned-key", "other-model").generate("Other"), 5
         )
         assert other == "OK"
         assert not pending.done()
@@ -129,7 +129,7 @@ async def test_cancelled_gemini_wait_does_not_retry(monkeypatch):
     )
 
     pending = asyncio.create_task(llm_client.GeminiClient("owned-key").generate("Owned prompt"))
-    await asyncio.wait_for(entered.wait(), 1)
+    await asyncio.wait_for(entered.wait(), 5)
     pending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending

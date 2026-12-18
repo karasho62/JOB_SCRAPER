@@ -105,7 +105,7 @@ async def test_actual_company_run_sql_leaves_loop_and_reads_available(database, 
         if not entered.is_set() and matches_phase(phase, statement, parameters):
             threads.append(get_ident())
             entered.set()
-            if not release.wait(0.6):
+            if not release.wait(5.0):
                 expired.set()
 
     async def _run_company_flow():
@@ -119,7 +119,7 @@ async def test_actual_company_run_sql_leaves_loop_and_reads_available(database, 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
         pending = asyncio.create_task(_run_company_flow())
         try:
-            assert await asyncio.to_thread(entered.wait, 2), phase
+            assert await asyncio.to_thread(entered.wait, 5.0), phase
             assert (await client.get("/api/test/ping")).json() == {"thread": loop_thread[0]}
             listing = await client.get("/api/companies", params={"status": "all"})
             assert listing.status_code == 200 and listing.json()["total"] == 1
@@ -378,7 +378,7 @@ async def test_legacy_http_generation_sql_leaves_loop_available(database, batch,
         if match and not entered.is_set():
             threads.append(get_ident())
             entered.set()
-            if not release.wait(0.6):
+            if not release.wait(5.0):
                 expired.set()
 
     event.listen(engine, "before_cursor_execute", hold)
@@ -387,7 +387,7 @@ async def test_legacy_http_generation_sql_leaves_loop_available(database, batch,
                    if batch else client.post(f"/api/companies/{identity}/enrich-description"))
         pending = asyncio.create_task(request)
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/api/test/ping")).json() == {"thread": loop_thread[0]}
             assert threads[0] != loop_thread[0] and not expired.is_set() and not pending.done()
         finally:

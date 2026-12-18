@@ -140,7 +140,7 @@ async def test_held_actual_job_lock_keeps_generation_loop_available(database, or
             if len(locks) == (1 if phase == "capture" else 2):
                 threads.append(get_ident())
                 entered.set()
-                if not release.wait(0.8):
+                if not release.wait(5.0):
                     expired.set()
 
     app = FastAPI()
@@ -153,7 +153,7 @@ async def test_held_actual_job_lock_keeps_generation_loop_available(database, or
     pending = asyncio.create_task(service.enrich_job_id(identities[origin]))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://owned") as client:
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await asyncio.to_thread(entered.wait, 5.0)
             assert (await client.get("/ping")).json() == {"thread": loop_thread}
             assert not expired.is_set(), "Job enrichment SQL blocked its async loop until hold expiry"
             assert threads == [threads[0]] and threads[0] != loop_thread

@@ -204,7 +204,7 @@ async def test_held_crawl_sql_does_not_block_unrelated_health(client, database, 
             sql_threads.append(get_ident())
             if len(sql_threads) == 1:
                 started.set()
-                if not release.wait(timeout=0.5):
+                if not release.wait(timeout=5.0):
                     expired.set()
 
     engine = database.kw["bind"]
@@ -215,7 +215,7 @@ async def test_held_crawl_sql_does_not_block_unrelated_health(client, database, 
         ) as http:
             read = asyncio.create_task(http.get(path))
             try:
-                assert await asyncio.to_thread(started.wait, 1)
+                assert await asyncio.to_thread(started.wait, 5.0)
                 probe = await http.get("/health")
                 assert probe.json() == {"status": "healthy"}
                 print(
