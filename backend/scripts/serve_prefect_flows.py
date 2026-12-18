@@ -179,7 +179,7 @@ def ensure_work_pools(
     import httpx
 
     base = api_url.rstrip("/")
-    with httpx.Client(timeout=10.0) as client:
+    with httpx.Client(timeout=10.0, trust_env=False) as client:
         for pool_name in pool_names:
             resp = client.post(
                 f"{base}/work_pools/",
@@ -190,7 +190,7 @@ def ensure_work_pools(
 
 
 def deploy_work_pool_deployments(api_url: str) -> list[str]:
-    """Ensure process work pools exist and register all 7 work-pool deployments."""
+    """Ensure process work pools exist and register all 8 work-pool deployments."""
     ensure_work_pools(api_url)
     deployments = build_deployments(work_pools=True)
     registered: list[str] = []
@@ -222,7 +222,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "--deploy",
         action="store_true",
         default=False,
-        help="Register all 7 flows into Prefect process work pools ('default' & 'crawler') and exit.",
+        help="Register all 8 flows into Prefect process work pools ('default' & 'crawler') and exit.",
     )
     parser.add_argument(
         "--dry-run",

@@ -1336,6 +1336,36 @@ def test_serve_prefect_flows_registers_all_seven_and_translates_docker_hosts(mon
     assert pools_by_name["poll-batch-enrichment-runs-flow/poll-batch-enrichment-runs"] == "default"
 
 
+def test_ensure_work_pools_ignores_ambient_socks_proxy_env(monkeypatch):
+    import json
+    import httpx
+
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+
+    recorded: list[tuple[str, dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append((str(request.url), json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(201, json={"name": "ok"})
+
+    real_client = httpx.Client
+    transport = httpx.MockTransport(handler)
+
+    def _client_factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _client_factory)
+    serve_prefect_flows.ensure_work_pools("http://127.0.0.1:4200/api/")
+
+    assert recorded == [
+        ("http://127.0.0.1:4200/api/work_pools/", {"name": "default", "type": "process"}),
+        ("http://127.0.0.1:4200/api/work_pools/", {"name": "crawler", "type": "process"}),
+    ]
+
+
 def test_docker_and_env_example_contracts():
     compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     compose_dev_text = (REPO_ROOT / "docker-compose.dev.yml").read_text(encoding="utf-8")
