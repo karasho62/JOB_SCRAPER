@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 import re
 from typing import Any
 from weakref import WeakKeyDictionary
@@ -26,6 +27,12 @@ from app.sources.connectors.base import (
     html_to_text,
     normalize_url,
     stable_slug_id,
+)
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    format_employment_type_value,
+    merge_classification_paths,
+    validate_detail_html_and_description,
 )
 from app.sources.connectors.detail_identity import select_detail_posting
 
@@ -96,12 +103,13 @@ def _format_links_employment_type(item: Mapping[str, Any]) -> str | None:
 
 
 def _parse_positive_float(value: Any) -> float:
-    if value in (None, ""):
+    if value in (None, "") or isinstance(value, bool):
         return 0.0
     try:
-        return float(str(value).replace(",", "").strip())
+        parsed = float(str(value).replace(",", "").strip())
     except ValueError:
         return 0.0
+    return parsed if math.isfinite(parsed) and parsed > 0 else 0.0
 
 
 def _format_links_salary(item: Mapping[str, Any]) -> str | None:
@@ -445,11 +453,17 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
             description = html_to_text(str(desc_copy))
         else:
             description = None
-        description = (
+        dom_desc = (
             description
             or html_to_text(str(ld.get("description") or ""))
             or extract_main_description(soup)
-            or clean_text(card.get("description"))
+        )
+        description = dom_desc or clean_text(card.get("description"))
+        validate_detail_html_and_description(
+            source_site=self.source_site,
+            soup=soup,
+            has_structured_detail=bool(dom_desc),
+            description=description,
         )
 
         emp_parts: list[str] = []
@@ -457,11 +471,17 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
             v = meta_table.get(k)
             if v and v.lower() not in {p.lower() for p in emp_parts}:
                 emp_parts.append(v)
+        ld_emp = format_employment_type_value(ld.get("employmentType"))
         employment_type = (
             ", ".join(emp_parts)
             if emp_parts
-            else clean_text(ld.get("employmentType"))
+            else ld_emp
             or clean_text(card.get("employment_type"))
+        )
+        emp_tokens = extract_raw_employment_tokens(
+            emp_parts,
+            ld.get("employmentType"),
+            card.get("employment_type"),
         )
 
         raw_salary = meta_table.get("salary")
@@ -514,6 +534,24 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
             if detail_expertise
             else None
         )
+        detail_exp_id = _EXPERTISE_BY_LABEL.get(detail_expertise.lower()) if detail_expertise else None
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (
+                clean_text(card.get("source_classification_id")),
+                None,
+                clean_text(card.get("source_classification_name")) or clean_text(card.get("agency_sector")),
+            ),
+            (detail_exp_id, detail_exp_id, detail_expertise),
+        )
+        extra_raw: dict[str, Any] = {
+            "consultant_phone": consultant_phone,
+            "salary_type": meta_table.get("salary type"),
+        }
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
 
         return self.build_agency_detail(
             source_job_id=fallback_id or job_ref or stable_slug_id(self.source_site, fallback_url, title),
@@ -530,10 +568,7 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
             job_ref=job_ref,
             consultant_name=consultant_name,
             consultant_email=consultant_email,
-            extra_raw={
-                "consultant_phone": consultant_phone,
-                "salary_type": meta_table.get("salary type"),
-            },
+            extra_raw=extra_raw,
         )
 
     async def fetch_job_detail(

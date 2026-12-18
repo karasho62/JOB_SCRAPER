@@ -24,6 +24,11 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+    validate_detail_html_and_description,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 if TYPE_CHECKING:
@@ -323,14 +328,21 @@ class MichaelPageHKConnector(RecruitmentAgencyConnector):
                 if text:
                     sections.append(f"{heading}\n{text}")
 
-        description = "\n\n".join(sections) if sections else None
-        if not description and jld_detail and jld_detail.description:
-            description = jld_detail.description
-        if not description:
-            description = extract_main_description(
+        dom_description = "\n\n".join(sections) if sections else None
+        if not dom_description and jld_detail and jld_detail.description:
+            dom_description = jld_detail.description
+        if not dom_description:
+            dom_description = extract_main_description(
                 soup,
                 selectors=(".job-description", ".job-advert-content", ".job-detail-content"),
-            ) or clean_text(card.get("description"))
+            )
+        description = dom_description or clean_text(card.get("description"))
+        validate_detail_html_and_description(
+            source_site=self.source_site,
+            soup=soup,
+            has_structured_detail=bool(dom_description),
+            description=description,
+        )
 
         job_ref = (
             summary.get("job reference")
@@ -404,6 +416,22 @@ class MichaelPageHKConnector(RecruitmentAgencyConnector):
         extra_raw: dict[str, Any] = {
             "summary_fields": summary,
         }
+        emp_tokens = extract_raw_employment_tokens(
+            summary.get("job type"),
+            summary.get("contract type"),
+            posting.get("employmentType") if posting else None,
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (classification_id, None, classification_label),
+            (None, None, function_label),
+            (None, None, summary.get("specialisation")),
+        )
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
         if consultant_phone:
             extra_raw["consultant_phone"] = consultant_phone
         if summary.get("specialisation"):

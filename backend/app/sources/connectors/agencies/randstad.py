@@ -23,6 +23,11 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+    validate_detail_html_and_description,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 if TYPE_CHECKING:
@@ -223,7 +228,12 @@ class RandstadHKConnector(RecruitmentAgencyConnector):
                 if not meta_text:
                     continue
                 icon_html = str(meta_li).lower()
-                if "salary" in icon_html or "renumeration" in icon_html or "hk$" in meta_text.lower():
+                if (
+                    "salary" in icon_html
+                    or "renumeration" in icon_html
+                    or "hk$" in meta_text.lower()
+                    or "$" in meta_text
+                ):
                     salary_range = meta_text
                 elif "briefcase" in icon_html or "job type" in icon_html:
                     employment_type = meta_text
@@ -295,13 +305,19 @@ class RandstadHKConnector(RecruitmentAgencyConnector):
             or fallback_title
         )
 
-        description = (
+        dom_description = (
             (jld_detail.description if jld_detail else None)
             or extract_main_description(
                 soup,
                 selectors=(".job-detail__description", ".content-block__body", ".job-description"),
             )
-            or clean_text(card.get("description"))
+        )
+        description = dom_description or clean_text(card.get("description"))
+        validate_detail_html_and_description(
+            source_site=self.source_site,
+            soup=soup,
+            has_structured_detail=bool(dom_description),
+            description=description,
         )
 
         loc_node = soup.select_one("li.behat-location")
@@ -386,10 +402,24 @@ class RandstadHKConnector(RecruitmentAgencyConnector):
         )
 
         extra_raw: dict[str, Any] = {}
-        if sub_spec_node is not None:
-            sub_spec = clean_text(sub_spec_node.get_text(" ", strip=True))
-            if sub_spec:
-                extra_raw["sub_specialism"] = sub_spec
+        sub_spec = clean_text(sub_spec_node.get_text(" ", strip=True)) if sub_spec_node is not None else None
+        if sub_spec:
+            extra_raw["sub_specialism"] = sub_spec
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (classification_id, None, classification_label),
+            (None, None, specialism_label),
+            (None, None, sub_spec),
+        )
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        emp_tokens = extract_raw_employment_tokens(
+            clean_text(job_type_node.get_text(" ", strip=True)) if job_type_node else None,
+            jld_raw.get("employmentType") if jld_raw else None,
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
         if hours_node is not None:
             hours = clean_text(hours_node.get_text(" ", strip=True))
             if hours:
