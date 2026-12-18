@@ -2217,4 +2217,143 @@ describe('JobsWorkspace', () => {
       ).className,
     ).toContain('break-all');
   });
+
+  it('guards J/K stepping while typing in inputs/selects and recovers from empty search state via Reset filters', async () => {
+    const user = userEvent.setup({ delay: null });
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof Request
+            ? input.url
+            : String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.includes('/api/jobs/filters')) {
+        return makeJsonResponse({
+          locations: ['Singapore', 'Hong Kong'],
+          regions: ['SG', 'HK'],
+          industries: ['FinTech'],
+          source_classifications: [],
+          employment_types: [],
+        });
+      }
+      if (url.includes('/api/companies/industries')) {
+        return makeJsonResponse({ industries: [] });
+      }
+      if (url.includes('/api/job-intelligence/skills/tree')) {
+        return makeJsonResponse({ nodes: [] });
+      }
+      if (url.includes('/api/jobs/search') && method === 'POST') {
+        const body = init?.body ? (JSON.parse(String(init.body)) as {
+          scope?: { layers?: Array<{ text_expression?: string }> };
+        }) : {};
+        const query = body.scope?.layers?.[0]?.text_expression ?? '';
+        const items = query.includes('zzzz')
+          ? []
+          : [JOB_1_SUMMARY, JOB_2_SOCIAL_SUMMARY];
+        return makeJsonResponse({
+          jobs: items,
+          total: items.length,
+          page: 1,
+          page_size: 25,
+          total_pages: items.length > 0 ? 1 : 0,
+          result_kind: 'exhaustive',
+          facets: {
+            sources: [],
+            countries: [],
+            employer_kinds: [],
+            company_industries: [],
+            source_classifications: [],
+            employment_types: [],
+            skills: [],
+            companies: [],
+          },
+        });
+      }
+      if (url.includes(`/api/jobs/${JOB_1_SUMMARY.id}/similar`)) {
+        return makeJsonResponse({
+          source_job_id: JOB_1_SUMMARY.id,
+          result_source: 'similarity',
+          recommendations: [],
+        });
+      }
+      if (url.includes(`/api/jobs/${JOB_2_SOCIAL_SUMMARY.id}/similar`)) {
+        return makeJsonResponse({
+          source_job_id: JOB_2_SOCIAL_SUMMARY.id,
+          result_source: 'similarity',
+          recommendations: [],
+        });
+      }
+      if (url.includes(`/api/jobs/${JOB_1_SUMMARY.id}`)) {
+        return makeJsonResponse(JOB_DETAILS[JOB_1_SUMMARY.id]);
+      }
+      if (url.includes(`/api/jobs/${JOB_2_SOCIAL_SUMMARY.id}`)) {
+        return makeJsonResponse(JOB_DETAILS[JOB_2_SOCIAL_SUMMARY.id]);
+      }
+      return makeJsonResponse({});
+    });
+
+    renderJobsWorkspace('/jobs');
+
+    const listbox = await screen.findByRole('listbox', { name: 'Job postings' });
+    const options = within(listbox).getAllByRole('option');
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    expect(options[1]).toHaveAttribute('aria-selected', 'false');
+
+    // Typing 'j' inside the search input or select must NOT advance job selection
+    const searchInput = screen.getByLabelText('Search jobs');
+    await user.click(searchInput);
+    await user.keyboard('j');
+    expect(searchInput).toHaveValue('j');
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    expect(options[1]).toHaveAttribute('aria-selected', 'false');
+
+    const sortSelect = screen.getByLabelText('Sort by');
+    sortSelect.focus();
+    await user.keyboard('j');
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    expect(options[1]).toHaveAttribute('aria-selected', 'false');
+
+    // Outside typing targets, J advances and K rewinds selection
+    (document.activeElement as HTMLElement | null)?.blur();
+    await user.keyboard('j');
+    await waitFor(() =>
+      expect(within(listbox).getAllByRole('option')[1]).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+    await user.keyboard('k');
+    await waitFor(() =>
+      expect(within(listbox).getAllByRole('option')[0]).toHaveAttribute(
+        'aria-selected',
+        'true',
+      ),
+    );
+
+    // Search returning 0 rows shows empty state and recovers on Reset filters
+    await user.clear(searchInput);
+    await user.type(searchInput, 'zzzznonexistent{Enter}');
+
+    expect(
+      await screen.findByText('No jobs match the current filters.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('listbox', { name: 'Job postings' }),
+    ).not.toBeInTheDocument();
+
+    const resultsRegion = screen.getByRole('region', { name: 'Job results' });
+    await user.click(
+      within(resultsRegion).getByRole('button', { name: 'Reset filters' }),
+    );
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole('listbox', { name: 'Job postings' }),
+      ).toBeInTheDocument(),
+    );
+    expect(searchInput).toHaveValue('');
+  });
 });
