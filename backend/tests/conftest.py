@@ -44,6 +44,7 @@ _EXTERNAL_SERVICE_MARKERS = (
     "No disposable *_test PostgreSQL URL is configured",
     "PostgreSQL index test requires a disposable database",
     "Live Meilisearch is not reachable",
+    "Docker Compose CLI is unavailable",
 )
 
 

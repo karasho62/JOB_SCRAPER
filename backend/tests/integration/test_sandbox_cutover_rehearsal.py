@@ -3,7 +3,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
-from uuid import uuid4
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -64,7 +65,7 @@ def _seed_retained_and_runtime_cycle(engine) -> dict[str, str]:
             job_id="offertoday:job-1",
             source_site="offertoday",
             source_job_id="job-1",
-            company=company,
+            company=cast(Any, company),
             title="Retained Engineer",
             description="Retained detail",
             ai_summary="Retained AI enrichment",
@@ -72,6 +73,8 @@ def _seed_retained_and_runtime_cycle(engine) -> dict[str, str]:
         )
         db.add_all((company, job))
         db.flush()
+        assert job.id is not None
+        job_uuid = UUID(str(job.id))
         source_root = SourceClassification(
             source_site="offertoday",
             classification_id="offertoday:100",
@@ -103,18 +106,18 @@ def _seed_retained_and_runtime_cycle(engine) -> dict[str, str]:
                     normalized_alias="py",
                 ),
                 CurrentJobSkillAssignment(
-                    job_id=job.id, skill_code="python", taxonomy="skill",
-                    source="ai", confidence=0.9, provenance={}, mention_count=1,
+                    job_id=cast(Any, job_uuid), skill_code="python", taxonomy="skill",
+                    source="ai", confidence=cast(Any, 0.9), provenance={}, mention_count=1,
                     updated_at=now,
                 ),
                 CurrentSkillCandidate(
-                    id=candidate_id, taxonomy="skill", normalized_key="new tool",
+                    id=cast(Any, candidate_id), taxonomy="skill", normalized_key="new tool",
                     canonical_raw_name="New Tool", raw_variants=["New Tool"],
                     occurrence_count=5, distinct_job_count=5, evidence_summary={},
                     first_seen_at=now, last_seen_at=now, created_at=now, updated_at=now,
                 ),
                 GovernanceAuditEvent(
-                    id=audit_id, domain="skill", subject_type="candidate",
+                    id=cast(Any, audit_id), domain="skill", subject_type="candidate",
                     subject_id=str(candidate_id), action="auto-create",
                     actor="local-operator", command_hash="c" * 64,
                     idempotency_key="candidate:auto-create", before_summary={},
@@ -131,15 +134,15 @@ def _seed_retained_and_runtime_cycle(engine) -> dict[str, str]:
         db.add_all(
             (
                 CurrentJobSkillMention(
-                    id=mention_id, job_id=job.id, taxonomy="skill",
+                    id=cast(Any, mention_id), job_id=cast(Any, job_uuid), taxonomy="skill",
                     raw_name="New Tool", normalized_key="new tool",
-                    resolution="candidate", status="active", candidate_id=candidate_id,
-                    source="ai-extraction", confidence=0.8, provenance={},
+                    resolution="candidate", status="active", candidate_id=cast(Any, candidate_id),
+                    source="ai-extraction", confidence=cast(Any, 0.8), provenance={},
                     evidence_hash="f" * 64, created_at=now, updated_at=now,
                 ),
                 GovernanceIdempotencyRecord(
                     domain="skill", idempotency_key="candidate:auto-create",
-                    command_hash="c" * 64, audit_event_id=audit_id,
+                    command_hash="c" * 64, audit_event_id=cast(Any, audit_id),
                     result_payload={"skill_code": "python", "version": 9},
                     created_at=now,
                 ),
@@ -158,13 +161,16 @@ def _seed_retained_and_runtime_cycle(engine) -> dict[str, str]:
             job_id=job.id, source_site="offertoday", source_order=0,
             path_fingerprint="1" * 64, is_primary=False, provenance={}, captured_at=now,
         )
-        path.nodes = [
-            JobSourceClassificationPathNode(
-                source_site="offertoday", source_position=0, native_depth=0,
-                source_classification_id="offertoday:100", native_id="100",
-                label="Technology",
-            )
-        ]
+        path.nodes = cast(
+            Any,
+            [
+                JobSourceClassificationPathNode(
+                    source_site="offertoday", source_position=0, native_depth=0,
+                    source_classification_id="offertoday:100", native_id="100",
+                    label="Technology",
+                )
+            ],
+        )
         db.add(path)
         company_id = str(company.id)
         job_id = str(job.id)
