@@ -25,6 +25,8 @@ from app.services import company_enrichment_service
 from app.workflows.enrichment_flows import canonical_employer_enrichment_flow, poll_batch_enrichment_runs_flow
 from app.workflows.prefect_runtime import PrefectOrchestrator, PrefectTriggerResult
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def company_database():

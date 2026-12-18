@@ -4,6 +4,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import re
 from typing import Any
 from uuid import UUID
 
@@ -29,7 +30,10 @@ _GENERIC_RAW_ATTRIBUTE_FIELDS = frozenset(
     {
         "source_classifications",
         "source_classification_id",
+        "source_classification_native_id",
         "source_classification_name",
+        "source_subclassification_id",
+        "source_subclassification_name",
         "employment_type",
         "employment_types",
         "employmentType",
@@ -38,6 +42,7 @@ _GENERIC_RAW_ATTRIBUTE_FIELDS = frozenset(
         "workplace_type",
     }
 )
+_NON_SOURCE_ORIGINS = frozenset({"manual", "social_post"})
 
 _RAW_ATTRIBUTE_FIELDS_BY_SOURCE: dict[str, frozenset[str]] = {
     "jobsdb": frozenset({"classifications", "workTypes", "workArrangements"}),
@@ -464,6 +469,9 @@ class SourceJobAttributeRebuildInspector:
                 listing_ambiguous,
             )
 
+        if str(job.source_site or "").strip().lower() in _NON_SOURCE_ORIGINS:
+            return None, None, malformed, False
+
         evidence, payload_malformed = self._evidence_candidate(
             job.raw_data,
             source_site=job.source_site,
@@ -587,7 +595,7 @@ class SourceJobAttributeRebuildInspector:
 
         legacy_employment = {
             normalized
-            for part in str(job.employment_type or "").split(",")
+            for part in re.split(r"\s*[,/|、]\s*", str(job.employment_type or ""))
             if (normalized := cls._normalized_comparison(part)) is not None
         }
         if not legacy_employment:

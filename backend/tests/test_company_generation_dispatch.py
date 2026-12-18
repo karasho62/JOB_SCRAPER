@@ -20,6 +20,8 @@ from app.services import company_enrichment_service
 from app.services.company_enrichment_service import CompanyEnrichmentService
 from app.services.company_enrichment_run_service import CompanyEnrichmentRunService
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def database(monkeypatch):

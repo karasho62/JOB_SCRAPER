@@ -10,6 +10,10 @@ from urllib.parse import urlencode, urlsplit
 from bs4 import BeautifulSoup
 import httpx
 
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
@@ -406,11 +410,12 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
                 attrib_map.get("salary")
                 or (clean_text(sal_el.get_text(" ", strip=True)) if sal_el else None)
             )
-            employment_type = (
-                attrib_map.get("contract type")
-                or attrib_map.get("job type")
-                or (clean_text(type_el.get_text(" ", strip=True)) if type_el else None)
+            emp_tokens = extract_raw_employment_tokens(
+                attrib_map.get("contract type"),
+                attrib_map.get("job type"),
+                clean_text(type_el.get_text(" ", strip=True)) if type_el else None,
             )
+            employment_type = ", ".join(emp_tokens) if emp_tokens else None
             posted_date = attrib_map.get("date posted")
             if not posted_date and date_el is not None:
                 posted_date = clean_text(date_el.get("datetime") or date_el.get_text(" ", strip=True))
@@ -421,6 +426,22 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
                 if ref_text
                 else _extract_ref_from_text(node.get_text(" ", strip=True))
             )
+
+            card_extra_raw: dict[str, Any] = {}
+            cls_paths = merge_classification_paths(
+                self.source_site,
+                (classification_native_id, classification_native_id, classification_label),
+                (None, None, attrib_map.get("specialism") or attrib_map.get("discipline")),
+                (
+                    None,
+                    None,
+                    attrib_map.get("sub-specialism") or attrib_map.get("sub specialism"),
+                ),
+            )
+            if cls_paths:
+                card_extra_raw["source_classifications"] = cls_paths
+            if emp_tokens:
+                card_extra_raw["employment_types"] = emp_tokens
 
             cards.append(
                 self.build_agency_card(
@@ -436,6 +457,7 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
                     classification_label=classification_label,
                     work_arrangement=_infer_work_arrangement(title, location, snippet),
                     job_ref=job_ref,
+                    extra_raw=card_extra_raw or None,
                     has_full_detail=False,
                 )
             )
@@ -463,10 +485,18 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
                 seen_ids.add(source_job_id)
 
                 emp_raw = posting.get("employmentType")
-                if isinstance(emp_raw, list):
-                    emp_type = ", ".join(str(x).strip() for x in emp_raw if str(x).strip()) or None
-                else:
-                    emp_type = clean_text(emp_raw)
+                jld_emp_tokens = extract_raw_employment_tokens(emp_raw)
+                emp_type = ", ".join(jld_emp_tokens) if jld_emp_tokens else None
+                jld_cls_paths = merge_classification_paths(
+                    self.source_site,
+                    (classification_native_id, classification_native_id, classification_label),
+                    (None, None, clean_text(posting.get("occupationalCategory"))),
+                )
+                jld_extra_raw: dict[str, Any] = {}
+                if jld_cls_paths:
+                    jld_extra_raw["source_classifications"] = jld_cls_paths
+                if jld_emp_tokens:
+                    jld_extra_raw["employment_types"] = jld_emp_tokens
 
                 cards.append(
                     self.build_agency_card(
@@ -486,6 +516,7 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
                             else None
                         ),
                         job_ref=ident,
+                        extra_raw=jld_extra_raw or None,
                         has_full_detail=False,
                     )
                 )
@@ -668,6 +699,35 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
             extra_raw["summary_fields"] = summary_fields
         if jld_raw.get("industry"):
             extra_raw["client_sector"] = clean_text(jld_raw.get("industry"))
+        raw_occ = jld_raw.get("occupationalCategory")
+        occ_cats = (
+            raw_occ
+            if isinstance(raw_occ, list)
+            else ([raw_occ] if raw_occ else [])
+        )
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (classification_id, None, classification_label),
+            (None, None, summary_fields.get("specialism")),
+            (None, None, summary_fields.get("discipline")),
+            (
+                None,
+                None,
+                summary_fields.get("sub-specialism") or summary_fields.get("sub specialism"),
+            ),
+            *((None, None, clean_text(cat_val)) for cat_val in occ_cats),
+        )
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        emp_tokens = extract_raw_employment_tokens(
+            summary_fields.get("job type"),
+            summary_fields.get("contract type"),
+            jld_raw.get("employmentType"),
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
 
         return self.build_agency_detail(
             source_job_id=source_job_id,

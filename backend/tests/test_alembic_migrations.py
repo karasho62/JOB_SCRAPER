@@ -243,6 +243,7 @@ def test_bootstrap_helper_ignores_alembic_version_and_ensure_schema_indexes_is_i
     assert "ix_migration_probe_label" in after_indexes
 
 
+@pytest.mark.integration
 def test_disposable_postgres_migrate_fresh_and_legacy_stamp() -> None:
     database_url = (
         os.getenv("SCHEMA_BOOTSTRAP_POSTGRES_TEST_URL", "").strip()
@@ -306,6 +307,7 @@ def test_disposable_postgres_migrate_fresh_and_legacy_stamp() -> None:
         engine.dispose()
 
 
+@pytest.mark.integration
 def test_upgrade_0012_preserves_historical_items_and_waits_for_captures():
     from app.models.canonical_employer import CanonicalEmployer
     from app.models.company import Company

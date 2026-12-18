@@ -17,6 +17,8 @@ from app.models import Company, EnrichmentRun, EnrichmentRunItem, Job
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 from test_salary_search_ranges import snapshot
 
+pytestmark = pytest.mark.integration
+
 
 INDEX_NAME = "ix_enrichment_run_items_run_status_position"
 TARGET_RUN_ID = "ai-page-index-target"

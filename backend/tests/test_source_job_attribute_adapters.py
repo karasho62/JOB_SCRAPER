@@ -721,3 +721,179 @@ def test_offertoday_job_write_payload_does_not_dual_write_legacy_attributes():
         "source_subclassification_id",
         "source_subclassification_name",
     }.isdisjoint(job_data)
+
+
+def test_generic_linkedin_ctgoodjobs_adapters_handle_fallbacks_hierarchies_and_zero_codes():
+    from app.job_intelligence.source_attributes.adapters import (
+        GenericSourceEvidenceAdapter,
+        LinkedInSourceEvidenceAdapter,
+    )
+
+    provenance = Provenance(
+        method="unit-test",
+        source_site=None,
+        evidence_refs=(),
+        captured_at=datetime(2026, 12, 18, 9, 0, tzinfo=timezone.utc),
+    )
+
+    # 1. GenericSourceEvidenceAdapter: empty employment_types falls back, trailing colon doesn't crash, 2-node subclassification preserved
+    generic = GenericSourceEvidenceAdapter("cpjobs").extract(
+        {
+            "employment_types": [],
+            "employment_type": "   ",
+            "employmentType": "Full-time, Contract",
+            "source_classifications": [
+                {"classification_id": "cpjobs:", "label": "Broken"},
+                {
+                    "classification_id": "cpjobs:it",
+                    "label": "Information Technology",
+                    "subclassification_id": "cpjobs:it_sw",
+                    "subclassification_label": "Software Engineering",
+                },
+            ],
+        },
+        provenance=provenance,
+    )
+    assert [e.mapped_type_code for e in generic.employment_labels] == ["full_time", "contract"]
+    assert len(generic.classification_paths) == 1
+    assert [n.source_classification_id for n in generic.classification_paths[0].nodes] == [
+        "cpjobs:it",
+        "cpjobs:it_sw",
+    ]
+
+    # Empty string alone without fallback still emits <malformed:empty-string>
+    generic_empty = GenericSourceEvidenceAdapter("cpjobs").extract(
+        {"employment_type": ""},
+        provenance=provenance,
+    )
+    assert generic_empty.employment_labels[0].raw_label == "<malformed:empty-string>"
+
+    # 2. LinkedInSourceEvidenceAdapter: empty employment_types falls back & splits comma-separated string
+    linkedin = LinkedInSourceEvidenceAdapter().extract(
+        {
+            "job_functions": ["eng"],
+            "employment_types": [],
+            "employment_type": "Full-time, Contract",
+        },
+        provenance=provenance,
+    )
+    assert [e.mapped_type_code for e in linkedin.employment_labels] == ["full_time", "contract"]
+
+    # 3. CTGoodJobsSourceEvidenceAdapter: code=0 is preserved instead of overwritten by id=None
+    ctg = CTGoodJobsSourceEvidenceAdapter().extract(
+        {"jobContent": {"workTypes": [{"code": 0, "id": None, "name": "Full-time"}]}},
+        provenance=provenance,
+    )
+    assert ctg.employment_labels[0].raw_code == "0"
+    assert ctg.employment_labels[0].mapped_type_code == "full_time"
+
+
+def test_rebuild_inspector_skips_non_source_origins_recovers_subclass_and_chunks_read_model():
+    from uuid import uuid4
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.job_intelligence.product_read_model import JobIntelligenceProductReadModel
+    from app.job_intelligence.source_attributes.module import (
+        EMPLOYMENT_TYPE_SEEDS,
+        SourceJobAttributes,
+    )
+    from app.job_intelligence.source_attributes.rebuild import SourceJobAttributeRebuildInspector
+    from app.models.company import Company
+    from app.models.job import Job
+    from app.models.source_job_attributes import EmploymentType
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    sqlite_safe_tables = [
+        table
+        for table in Base.metadata.sorted_tables
+        if not any("~" in str(getattr(c, "sqltext", "")) for c in table.constraints)
+    ]
+    Base.metadata.create_all(bind=engine, tables=sqlite_safe_tables)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    try:
+        with factory.begin() as db:
+            for code, label, sort_order in EMPLOYMENT_TYPE_SEEDS:
+                db.add(EmploymentType(code=code, label=label, sort_order=sort_order))
+            company = Company(
+                company_id="test-co-1",
+                source_site="cpjobs",
+                source_company_id="test-co-1",
+                name="Test Co",
+            )
+            db.add(company)
+            db.flush()
+
+            manual_job = Job(
+                job_id="manual:1",
+                source_site="manual",
+                source_job_id="1",
+                company_id=company.id,
+                title="Manual Role",
+                raw_data={"some_field": "val"},
+            )
+            social_job = Job(
+                job_id="social_post:1",
+                source_site="social_post",
+                source_job_id="1",
+                company_id=company.id,
+                title="Social Role",
+                raw_data={"post_url": "https://www.linkedin.com/feed/update/urn:li:activity:1/"},
+            )
+            generic_job = Job(
+                job_id="cpjobs:42",
+                source_site="cpjobs",
+                source_job_id="42",
+                company_id=company.id,
+                title="Generic Role",
+                employment_type="Part-time / Contract",
+                source_classification_id="cpjobs:it",
+                source_classification_name="IT",
+                source_subclassification_id="cpjobs:it_sw",
+                source_subclassification_name="Software",
+                raw_data={
+                    "source_classification_id": "cpjobs:it",
+                    "source_classification_name": "IT",
+                    "source_subclassification_id": "cpjobs:it_sw",
+                    "source_subclassification_name": "Software",
+                    "employment_type": "Part-time / Contract",
+                },
+            )
+            db.add_all([manual_job, social_job, generic_job])
+            db.flush()
+            generic_id = generic_job.id
+
+        with factory() as db:
+            report = SourceJobAttributeRebuildInspector(db).inspect()
+            by_source = {s.source_site: s for s in report.sources}
+            assert by_source["manual"].unrecoverable_jobs == 1
+            assert by_source["social_post"].unrecoverable_jobs == 1
+            assert by_source["cpjobs"].recoverable_jobs == 1
+            assert by_source["cpjobs"].recoverable_classification_paths == 1
+            assert by_source["cpjobs"].conflicting_legacy_jobs == 0
+
+            recovered = {
+                r.source_site: r
+                for r in SourceJobAttributeRebuildInspector(db).recover()
+            }
+            cp_ev = recovered["cpjobs"].evidence
+            assert cp_ev is not None
+            SourceJobAttributes(db).project(generic_id, cp_ev, load_view=False)
+            db.commit()
+
+            # >500 IDs triggers chunked batching cleanly
+            query_ids = tuple([generic_id] + [uuid4() for _ in range(550)])
+            states = JobIntelligenceProductReadModel(db).get_employment_type_states(query_ids)
+            assert [e["code"] for e in states[generic_id]["employment_types"]] == [
+                "part_time",
+                "contract",
+            ]
+    finally:
+        engine.dispose()

@@ -358,6 +358,7 @@ async def test_company_run_dispatches_to_prefect_one_way(monkeypatch):
     assert result["prefect_flow_run_id"] == "flow-run-abc"
 
 
+@pytest.mark.integration
 def test_global_company_run_keeps_missing_only_targeting_and_persists_mode(company_run_db):
     now = datetime(2026, 7, 1)
     missing_company = _stored_company(
@@ -388,6 +389,7 @@ def test_global_company_run_keeps_missing_only_targeting_and_persists_mode(compa
     assert [item.company_id for item in run.items] == [missing_company.id]
 
 
+@pytest.mark.integration
 def test_generate_run_has_no_product_maximum_and_orders_created_at_then_id(company_run_db):
     now = datetime(2026, 7, 1)
     newest = _stored_company(
@@ -423,6 +425,7 @@ def test_generate_run_has_no_product_maximum_and_orders_created_at_then_id(compa
     ]
 
 
+@pytest.mark.integration
 def test_regenerate_run_orders_null_then_oldest_description_timestamp(company_run_db):
     now = datetime(2026, 7, 1)
     newer = _stored_company(
@@ -471,6 +474,7 @@ def test_regenerate_run_orders_null_then_oldest_description_timestamp(company_ru
     ]
 
 
+@pytest.mark.integration
 def test_company_run_item_reads_and_execution_tie_break_by_item_id(company_run_db):
     for index in range(1, 4):
         _stored_company(
@@ -510,6 +514,7 @@ def test_company_run_item_reads_and_execution_tie_break_by_item_id(company_run_d
     assert [item.id for item in context.items] == expected_ids
 
 
+@pytest.mark.integration
 def test_retry_preserves_failed_company_ids_mode_limit_and_web_search(company_run_db):
     now = datetime(2026, 7, 1)
     first = _stored_company(
@@ -552,6 +557,7 @@ def test_retry_preserves_failed_company_ids_mode_limit_and_web_search(company_ru
     assert second.id not in [item.company_id for item in retry.items]
 
 
+@pytest.mark.integration
 def test_company_progress_is_owned_idempotent_and_requires_only_one_final_recount(
     company_run_db, monkeypatch
 ):
@@ -605,6 +611,7 @@ def test_company_progress_is_owned_idempotent_and_requires_only_one_final_recoun
     assert recounts == [key]
 
 
+@pytest.mark.integration
 def test_stale_company_progress_and_failure_do_not_reopen_or_rewrite_a_terminal_run(company_run_db):
     db = company_run_db
     _stored_company(db, identity="finished", row_id=str(uuid.uuid4()), created_at=datetime(2026, 1, 1))
@@ -633,6 +640,7 @@ def test_stale_company_progress_and_failure_do_not_reopen_or_rewrite_a_terminal_
     assert service.list_run_items(key)[0].status == "completed"
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_company_claim_rolls_back_unprepared_inputs_before_any_provider_request(
     company_run_db, monkeypatch
@@ -656,6 +664,7 @@ async def test_company_claim_rolls_back_unprepared_inputs_before_any_provider_re
         assert CompanyEnrichmentRunService(other).claim_run(key) is not None
 
 
+@pytest.mark.integration
 def test_company_run_utc_wall_times_do_not_depend_on_database_timezone(company_run_db):
     from sqlalchemy import event
 

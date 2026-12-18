@@ -26,6 +26,8 @@ from app.search.embedding_contract import EMBEDDING_DIMENSIONS
 from app.services.retrieval_service import RetrievalService
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 MISSING_NAME = "Retired Skill 中文"
 VECTOR = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)

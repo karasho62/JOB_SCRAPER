@@ -279,6 +279,7 @@ def test_manual_origin_is_a_valid_explicit_pending_scope() -> None:
     assert request.filters.to_service_filters().has_constraints
 
 
+@pytest.mark.integration
 def test_manual_jobs_use_evidence_freshness_and_description_eligibility(db, company):
     pending = make_manual_job(
         db,
@@ -321,6 +322,7 @@ def test_manual_jobs_use_evidence_freshness_and_description_eligibility(db, comp
     assert counts["needs_job_description"] == 1
 
 
+@pytest.mark.integration
 def test_manual_filter_option_has_no_source_classification_paths(db, company):
     make_manual_job(
         db,
@@ -373,6 +375,7 @@ class _StubCurrentSkillEnrichment:
         return {"skills": []}
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_ordinary_ai_enrichment_publishes_skills_in_one_result(
     db,
@@ -441,6 +444,7 @@ async def test_ordinary_ai_enrichment_publishes_skills_in_one_result(
     }
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     (
@@ -545,6 +549,7 @@ async def test_manual_enrichment_preserves_operator_experience_and_fills_only_om
     )
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_failed_manual_enrichment_preserves_old_intelligence_and_stale_hash(
     db,
@@ -598,6 +603,7 @@ async def test_failed_manual_enrichment_preserves_old_intelligence_and_stale_has
     )
 
 
+@pytest.mark.integration
 def test_pending_preview_and_create_do_not_gate_jobs_on_taxonomy_mapping(db, company):
     first = make_job(
         db,
@@ -639,6 +645,7 @@ def test_pending_preview_and_create_do_not_gate_jobs_on_taxonomy_mapping(db, com
     assert serialized["excluded_details"] == []
 
 
+@pytest.mark.integration
 def test_pending_preview_keeps_unmapped_authoritative_path_eligible(db, company):
     job = make_job(
         db,
@@ -659,6 +666,7 @@ def test_pending_preview_keeps_unmapped_authoritative_path_eligible(db, company)
     assert preview["excluded_items"] == []
 
 
+@pytest.mark.integration
 def test_persisted_exclusion_details_prefer_authoritative_path_identity(db, company):
     job = make_job(
         db,
@@ -694,6 +702,7 @@ def test_persisted_exclusion_details_prefer_authoritative_path_identity(db, comp
     ]
 
 
+@pytest.mark.integration
 def test_run_item_reads_and_exclusion_membership_tie_break_by_item_id(
     db, company
 ):
@@ -747,6 +756,7 @@ def test_run_item_reads_and_exclusion_membership_tie_break_by_item_id(
     ]
 
 
+@pytest.mark.integration
 def test_pending_execution_and_latest_running_title_use_item_id_tie_break(
     db, company
 ):
@@ -788,6 +798,7 @@ def test_pending_execution_and_latest_running_title_use_item_id_tie_break(
     assert service._resolve_latest_running_job_title(run.id) == jobs[0].title
 
 
+@pytest.mark.integration
 def test_unmapped_pending_items_start_a_normal_worker_run(db, company):
     job = make_job(
         db,
@@ -808,6 +819,7 @@ def test_unmapped_pending_items_start_a_normal_worker_run(db, company):
     assert run.items[0].status == "pending"
 
 
+@pytest.mark.integration
 def test_execute_run_does_not_block_unmapped_job_before_worker_dispatch(db, company):
     job = make_job(
         db,
@@ -857,6 +869,7 @@ def test_public_routes_expose_filtered_controls_and_remove_single_job_endpoint()
     assert not any(path == "/api/ai/enrich-job/{job_id}" for path, _ in route_paths)
 
 
+@pytest.mark.integration
 def test_pending_eligibility_uses_source_attribute_projection_not_legacy_scalar(
     db,
     company,
@@ -880,6 +893,7 @@ def test_pending_eligibility_uses_source_attribute_projection_not_legacy_scalar(
     assert run.job_ids == [str(projected.id)]
 
 
+@pytest.mark.integration
 def test_filters_use_or_within_fields_and_and_across_fields_with_inclusive_dates(
     db, company
 ):
@@ -926,6 +940,7 @@ def test_filters_use_or_within_fields_and_and_across_fields_with_inclusive_dates
     assert run.job_ids == [str(matching.id)]
 
 
+@pytest.mark.integration
 def test_source_qualified_filters_and_options_do_not_merge_duplicate_names(
     db,
     company,
@@ -1005,6 +1020,7 @@ def test_source_qualified_filters_and_options_do_not_merge_duplicate_names(
     ]
 
 
+@pytest.mark.integration
 def test_candidate_query_excludes_ineligible_enriched_deleted_and_reserved_jobs(
     db, company
 ):
@@ -1037,6 +1053,7 @@ def test_candidate_query_excludes_ineligible_enriched_deleted_and_reserved_jobs(
     assert service._query_pending_candidates(Job.id).one().id == eligible.id
 
 
+@pytest.mark.integration
 def test_manual_pending_selection_is_oldest_first_with_uuid_tie_break(db, company):
     newest = make_job(
         db,
@@ -1061,6 +1078,7 @@ def test_manual_pending_selection_is_oldest_first_with_uuid_tie_break(db, compan
     assert str(newest.id) not in run.job_ids
 
 
+@pytest.mark.integration
 def test_active_slot_rejects_manual_create_and_retry(db, company):
     job = make_job(db, company, job_id="00000000-0000-0000-0000-000000000021")
     active = make_run(
@@ -1078,6 +1096,7 @@ def test_active_slot_rejects_manual_create_and_retry(db, company):
         service.create_retry_run_from_failed_items("missing-run")
 
 
+@pytest.mark.integration
 def test_cooperative_stop_finishes_in_flight_and_cancels_untouched_items(db, company):
     first = make_job(db, company, job_id="00000000-0000-0000-0000-000000000031")
     second = make_job(db, company, job_id="00000000-0000-0000-0000-000000000032")
@@ -1109,6 +1128,7 @@ def test_cooperative_stop_finishes_in_flight_and_cancels_untouched_items(db, com
     ]
 
 
+@pytest.mark.integration
 def test_stop_is_idempotent_for_terminal_runs(db):
     run = make_run(
         db,
@@ -1122,6 +1142,7 @@ def test_stop_is_idempotent_for_terminal_runs(db):
     assert stopped.stop_requested_at is None
 
 
+@pytest.mark.integration
 def test_monitor_returns_active_plus_latest_terminal_or_latest_two_terminals(db):
     active = make_run(
         db, run_id="active", status="stopping", created_at=datetime(2026, 7, 18, 13, 0)
@@ -1149,6 +1170,7 @@ def test_monitor_returns_active_plus_latest_terminal_or_latest_two_terminals(db)
     assert older.id not in [run.id for run in service.list_runs_for_monitor()]
 
 
+@pytest.mark.integration
 def test_compact_run_projection_omits_job_ids_but_detail_projection_keeps_them(db, company):
     jobs = [make_job(db, company, job_id=str(uuid.uuid4())) for _ in range(2)]
     run = make_run(

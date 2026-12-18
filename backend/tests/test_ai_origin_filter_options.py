@@ -24,6 +24,8 @@ from app.models.source_job_attributes import JobSourceAttributeProjection
 from app.models.related_jobs_snapshot import JobRelatedJobsSnapshot
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def database():

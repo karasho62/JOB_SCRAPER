@@ -28,6 +28,8 @@ from app.search.classification_catalog import source_classification_catalog_quer
 from app.services.retrieval_service import RetrievalService
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture(scope="module")
 def catalog_engine():

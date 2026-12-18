@@ -30,6 +30,8 @@ from e2e.job_detail_evidence_smoke_api import (
     seed_evidence_state,
 )
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def evidence_client():

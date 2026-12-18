@@ -146,6 +146,15 @@ function readNumberParam(value: unknown): number | undefined {
   return undefined;
 }
 
+function readNonNegativeIntParam(value: unknown): number | undefined {
+  const parsed = readNumberParam(value);
+  if (parsed === undefined || parsed < 0) {
+    return undefined;
+  }
+  const floored = Math.floor(parsed);
+  return floored === 0 ? 0 : floored;
+}
+
 function readBooleanParam(value: unknown): boolean | undefined {
   if (typeof value === 'boolean') return value;
   if (value === 'true' || value === '1') return true;
@@ -238,16 +247,22 @@ export function normalizeLegacyHash(rawHash: string): string {
       return '/ai-leads';
     }
     const incoming = new URLSearchParams(rawQuery);
-    const run = incoming.get('run');
-    if (run && !incoming.has('tab')) {
+    const serialized = incoming.toString();
+    if (!serialized) {
+      return '/ai-leads';
+    }
+    const run = incoming.get('run')?.trim();
+    const hasTab = Boolean(incoming.get('tab')?.trim());
+    if (run && !hasTab) {
       const ordered = new URLSearchParams();
       ordered.set('tab', 'jobs');
       for (const [key, value] of incoming.entries()) {
+        if (key === 'tab' && !value.trim()) continue;
         ordered.append(key, value);
       }
       return `/ai-leads?${ordered.toString()}`;
     }
-    return `/ai-leads?${incoming.toString()}`;
+    return `/ai-leads?${serialized}`;
   }
 
   if (first === 'ai-leads') {
@@ -649,73 +664,119 @@ const overviewRoute = createRoute({
   component: OverviewRouteView,
 });
 
+function validateJobsSearch(raw: Record<string, unknown>): JobsRouteSearch {
+  const search: JobsRouteSearch = {};
+  const assignString = (
+    key:
+      | 'q'
+      | 'source_site'
+      | 'country'
+      | 'skill_ids'
+      | 'company_id'
+      | 'company_name'
+      | 'industry'
+      | 'sub_industry'
+      | 'currency'
+      | 'category'
+      | 'job_id',
+  ) => {
+    const value = readStringParam(raw[key]);
+    if (value) {
+      search[key] = value;
+    } else if (key in raw) {
+      search[key] = undefined;
+    }
+  };
+
+  assignString('q');
+  assignString('source_site');
+  assignString('country');
+  assignString('skill_ids');
+  assignString('company_id');
+  assignString('company_name');
+  assignString('industry');
+  assignString('sub_industry');
+
+  const directOnly = readBooleanParam(raw.direct_only);
+  if (directOnly !== undefined) {
+    search.direct_only = directOnly;
+  } else if ('direct_only' in raw) {
+    search.direct_only = undefined;
+  }
+
+  const foldDuplicates = readBooleanParam(raw.fold_duplicates);
+  if (foldDuplicates !== undefined) {
+    search.fold_duplicates = foldDuplicates;
+  } else if ('fold_duplicates' in raw) {
+    search.fold_duplicates = undefined;
+  }
+
+  const retrievalMode = readStringParam(raw.retrieval_mode)?.toLowerCase();
+  if (
+    retrievalMode === 'hybrid' ||
+    retrievalMode === 'lexical' ||
+    retrievalMode === 'semantic'
+  ) {
+    search.retrieval_mode = retrievalMode;
+  } else if ('retrieval_mode' in raw) {
+    search.retrieval_mode = undefined;
+  }
+
+  const sortBy = readStringParam(raw.sort_by)?.toLowerCase();
+  if (
+    sortBy === 'relevance' ||
+    sortBy === 'posted_date_desc' ||
+    sortBy === 'posted_date_asc' ||
+    sortBy === 'salary_desc' ||
+    sortBy === 'salary_asc' ||
+    sortBy === 'created_at_desc' ||
+    sortBy === 'experience_asc' ||
+    sortBy === 'experience_desc'
+  ) {
+    search.sort_by = sortBy;
+  } else if ('sort_by' in raw) {
+    search.sort_by = undefined;
+  }
+
+  assignString('currency');
+
+  const minSalary = readNonNegativeIntParam(raw.min_salary);
+  if (minSalary !== undefined) {
+    search.min_salary = minSalary;
+  } else if ('min_salary' in raw) {
+    search.min_salary = undefined;
+  }
+
+  const maxSalary = readNonNegativeIntParam(raw.max_salary);
+  if (maxSalary !== undefined) {
+    search.max_salary = maxSalary;
+  } else if ('max_salary' in raw) {
+    search.max_salary = undefined;
+  }
+
+  assignString('category');
+
+  if (raw.drawer === 'add' || raw.drawer === 'edit') {
+    search.drawer = raw.drawer;
+  } else if ('drawer' in raw) {
+    search.drawer = undefined;
+  }
+
+  const intake = readStringParam(raw.intake);
+  if (intake === '1' || intake === 'true' || raw.intake === true) {
+    search.intake = '1';
+  } else if ('intake' in raw) {
+    search.intake = undefined;
+  }
+
+  assignString('job_id');
+  return search;
+}
+
 const jobsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/jobs',
-  validateSearch: (raw: Record<string, unknown>): JobsRouteSearch => {
-    const search: JobsRouteSearch = {};
-    const q = readStringParam(raw.q);
-    if (q) search.q = q;
-    const sourceSite = readStringParam(raw.source_site);
-    if (sourceSite) search.source_site = sourceSite;
-    const country = readStringParam(raw.country);
-    if (country) search.country = country;
-    const skillIds = readStringParam(raw.skill_ids);
-    if (skillIds) search.skill_ids = skillIds;
-    const companyId = readStringParam(raw.company_id);
-    if (companyId) search.company_id = companyId;
-    const companyName = readStringParam(raw.company_name);
-    if (companyName) search.company_name = companyName;
-    const industry = readStringParam(raw.industry);
-    if (industry) search.industry = industry;
-    const subIndustry = readStringParam(raw.sub_industry);
-    if (subIndustry) search.sub_industry = subIndustry;
-    const directOnly = readBooleanParam(raw.direct_only);
-    if (directOnly !== undefined) search.direct_only = directOnly;
-    const foldDuplicates = readBooleanParam(raw.fold_duplicates);
-    if (foldDuplicates !== undefined) search.fold_duplicates = foldDuplicates;
-    const retrievalMode = readStringParam(raw.retrieval_mode)?.toLowerCase();
-    if (
-      retrievalMode === 'hybrid' ||
-      retrievalMode === 'lexical' ||
-      retrievalMode === 'semantic'
-    ) {
-      search.retrieval_mode = retrievalMode;
-    }
-    const sortBy = readStringParam(raw.sort_by)?.toLowerCase();
-    if (
-      sortBy === 'relevance' ||
-      sortBy === 'posted_date_desc' ||
-      sortBy === 'posted_date_asc' ||
-      sortBy === 'salary_desc' ||
-      sortBy === 'salary_asc' ||
-      sortBy === 'created_at_desc' ||
-      sortBy === 'experience_asc' ||
-      sortBy === 'experience_desc'
-    ) {
-      search.sort_by = sortBy;
-    } else if ('sort_by' in raw) {
-      search.sort_by = undefined;
-    }
-    const currency = readStringParam(raw.currency);
-    if (currency) search.currency = currency;
-    const minSalary = readNumberParam(raw.min_salary);
-    if (minSalary !== undefined) search.min_salary = minSalary;
-    const maxSalary = readNumberParam(raw.max_salary);
-    if (maxSalary !== undefined) search.max_salary = maxSalary;
-    const category = readStringParam(raw.category);
-    if (category) search.category = category;
-    if (raw.drawer === 'add' || raw.drawer === 'edit') {
-      search.drawer = raw.drawer;
-    }
-    const intake = readStringParam(raw.intake);
-    if (intake === '1' || intake === 'true' || raw.intake === true) {
-      search.intake = '1';
-    }
-    const jobId = readStringParam(raw.job_id);
-    if (jobId) search.job_id = jobId;
-    return search;
-  },
+  validateSearch: validateJobsSearch,
   component: JobsWorkspace,
 });
 
@@ -807,8 +868,13 @@ const legacyDashboardRoute = createRoute({
 const legacyAddJobRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/add-job',
-  beforeLoad: () => {
-    throw redirect({ to: '/jobs', search: { intake: '1' }, replace: true });
+  beforeLoad: ({ location }) => {
+    const raw = location.searchStr.startsWith('?')
+      ? location.searchStr.slice(1)
+      : location.searchStr;
+    const params = Object.fromEntries(new URLSearchParams(raw).entries());
+    const search = validateJobsSearch({ ...params, intake: '1' });
+    throw redirect({ to: '/jobs', search, replace: true });
   },
 });
 

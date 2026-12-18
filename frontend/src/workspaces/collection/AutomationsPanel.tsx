@@ -484,13 +484,16 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
           className="flex flex-col gap-2 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3.5 text-sm text-status-danger"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{(boardError ?? actionError)?.message}</span>
+              <span className="min-w-0 break-words">
+                {(boardError ?? actionError)?.message}
+              </span>
             </div>
             <Button
               size="sm"
               variant="outline"
+              className="shrink-0"
               onClick={() => {
                 setActionError(null);
                 void boardQuery.refetch();
@@ -501,7 +504,7 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
           </div>
           {(boardError ?? actionError)?.requestId && (
             <TechnicalDetails label="Technical Details">
-              <span className="font-mono text-[11px]">
+              <span className="block break-all font-mono text-[11px]">
                 Request ID: {(boardError ?? actionError)?.requestId}
               </span>
             </TechnicalDetails>
@@ -517,7 +520,7 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
             automations…
           </span>
         </div>
-      ) : (
+      ) : board ? (
         <>
           {/* Needs Attention (only rendered when items exist) */}
           {(board?.needs_attention.length ?? 0) > 0 && (
@@ -970,7 +973,7 @@ export function AutomationsPanel({ onInspectRun }: AutomationsPanelProps) {
             </Collapsible>
           )}
         </>
-      )}
+      ) : null}
 
       {/* Slide-over Composer Sheet */}
       <AutomationSheet

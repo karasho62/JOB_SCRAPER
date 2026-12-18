@@ -17,7 +17,12 @@ from app.search.meilisearch_service import MeilisearchSyncService
 from tests.db_test_helpers import COMPANY_TABLES, bootstrap_database
 
 
-@pytest.fixture(params=["sqlite", "postgresql"])
+@pytest.fixture(
+    params=[
+        "sqlite",
+        pytest.param("postgresql", marks=pytest.mark.integration),
+    ]
+)
 def index_factory(request, tmp_path):
     if request.param == "sqlite":
         url = f"sqlite:///{tmp_path / 'index-test.db'}"

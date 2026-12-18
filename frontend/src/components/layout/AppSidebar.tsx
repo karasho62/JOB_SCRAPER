@@ -67,6 +67,9 @@ export function AppSidebar({
   className,
 }: AppSidebarProps) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const mobileHeaderRef = React.useRef<HTMLDivElement | null>(null);
+  const backdropRef = React.useRef<HTMLDivElement | null>(null);
+  const drawerRef = React.useRef<HTMLElement | null>(null);
   const toggleButtonRef = React.useRef<HTMLButtonElement | null>(null);
   const closeButtonRef = React.useRef<HTMLButtonElement | null>(null);
   const restoreFocusOnCloseRef = React.useRef(false);
@@ -86,6 +89,28 @@ export function AppSidebar({
   }, [activePath]);
 
   React.useEffect(() => {
+    if (!mobileOpen || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mediaQuery = window.matchMedia('(min-width: 768px)');
+    const handleMediaChange = (event: MediaQueryListEvent | MediaQueryList) => {
+      if (event.matches) {
+        closeMobileDrawer(false);
+      }
+    };
+    if (mediaQuery.matches) {
+      closeMobileDrawer(false);
+      return undefined;
+    }
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleMediaChange);
+      return () => mediaQuery.removeEventListener('change', handleMediaChange);
+    }
+    mediaQuery.addListener(handleMediaChange);
+    return () => mediaQuery.removeListener(handleMediaChange);
+  }, [closeMobileDrawer, mobileOpen]);
+
+  React.useEffect(() => {
     if (mobileOpen) {
       closeButtonRef.current?.focus({ preventScroll: true });
       return undefined;
@@ -102,11 +127,88 @@ export function AppSidebar({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         closeMobileDrawer(true);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+
+      const focusableSelector =
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+      const focusables = Array.from(
+        drawer.querySelectorAll<HTMLElement>(focusableSelector),
+      ).filter(
+        (el) =>
+          !el.hasAttribute('disabled') &&
+          el.getAttribute('aria-hidden') !== 'true' &&
+          !el.closest('[inert]'),
+      );
+
+      if (focusables.length === 0) {
+        event.preventDefault();
+        drawer.focus({ preventScroll: true });
+        return;
+      }
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+
+      if (event.shiftKey) {
+        if (!active || !drawer.contains(active) || active === first) {
+          event.preventDefault();
+          last.focus({ preventScroll: true });
+        }
+      } else if (!active || !drawer.contains(active) || active === last) {
+        event.preventDefault();
+        first.focus({ preventScroll: true });
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [closeMobileDrawer, mobileOpen]);
+
+  React.useEffect(() => {
+    if (!mobileOpen) return undefined;
+    const parent = drawerRef.current?.parentElement;
+    if (!parent) return undefined;
+
+    const backgroundSiblings = Array.from(parent.children).filter(
+      (child): child is HTMLElement =>
+        child instanceof HTMLElement &&
+        child !== mobileHeaderRef.current &&
+        child !== backdropRef.current &&
+        child !== drawerRef.current,
+    );
+
+    const previousStates = backgroundSiblings.map((el) => ({
+      el,
+      hadInert: el.hasAttribute('inert'),
+      prevAriaHidden: el.getAttribute('aria-hidden'),
+    }));
+
+    for (const el of backgroundSiblings) {
+      el.setAttribute('inert', '');
+      el.setAttribute('aria-hidden', 'true');
+    }
+
+    return () => {
+      for (const { el, hadInert, prevAriaHidden } of previousStates) {
+        if (!hadInert) {
+          el.removeAttribute('inert');
+        }
+        if (prevAriaHidden === null) {
+          el.removeAttribute('aria-hidden');
+        } else {
+          el.setAttribute('aria-hidden', prevAriaHidden);
+        }
+      }
+    };
+  }, [mobileOpen]);
 
   const handleLinkClick = (
     event: React.MouseEvent<HTMLAnchorElement>,
@@ -161,7 +263,10 @@ export function AppSidebar({
 
   return (
     <>
-      <div className="flex shrink-0 items-center justify-between border-b border-border-subtle bg-surface-1 px-4 py-2.5 md:hidden">
+      <div
+        ref={mobileHeaderRef}
+        className="flex shrink-0 items-center justify-between border-b border-border-subtle bg-surface-1 px-4 py-2.5 md:hidden"
+      >
         <button
           ref={toggleButtonRef}
           type="button"
@@ -192,6 +297,7 @@ export function AppSidebar({
 
       {mobileOpen && (
         <div
+          ref={backdropRef}
           className="fixed inset-0 z-40 bg-black/60 md:hidden"
           aria-hidden="true"
           onClick={() => closeMobileDrawer(true)}
@@ -199,12 +305,14 @@ export function AppSidebar({
       )}
 
       <aside
+        ref={drawerRef}
         id="app-sidebar-nav"
         role={mobileOpen ? 'dialog' : undefined}
         aria-modal={mobileOpen ? true : undefined}
         aria-label={mobileOpen ? 'Navigation menu' : undefined}
+        tabIndex={mobileOpen ? -1 : undefined}
         className={cn(
-          'h-screen w-[220px] shrink-0 flex-col border-r border-border-subtle bg-surface-1 text-ink-primary select-none',
+          'h-dvh w-[220px] shrink-0 flex-col border-r border-border-subtle bg-surface-1 text-ink-primary select-none',
           mobileOpen
             ? 'fixed inset-y-0 left-0 z-50 flex shadow-xl md:static md:shadow-none'
             : 'hidden md:flex',

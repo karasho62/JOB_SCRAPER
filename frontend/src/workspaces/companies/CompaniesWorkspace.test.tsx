@@ -1388,4 +1388,271 @@ describe('CompaniesWorkspace', () => {
     await user.click(prevBtn);
     expect(await screen.findByRole('button', { name: 'Acme Cloud' })).toBeInTheDocument();
   });
+
+  it('wraps EmployerDetailSheet header/error rows and diagnostic metadata for narrow mobile viewports and supports Retry', async () => {
+    const user = userEvent.setup();
+    let enrichAttempts = 0;
+    const mutableAcme = { ...makeGroupedSampleCompanies()[0] };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.pathname === '/api/companies/industries') {
+        return jsonResponse({ detail: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse(null);
+      }
+      if (url.pathname === '/api/companies' && method === 'GET') {
+        return jsonResponse({
+          items: [mutableAcme],
+          total: 1,
+          page: 1,
+          page_size: 25,
+          total_pages: 1,
+        });
+      }
+      if (
+        url.pathname ===
+          '/api/companies/11111111-1111-4111-8111-111111111111/enrich-description' &&
+        method === 'POST'
+      ) {
+        enrichAttempts += 1;
+        if (enrichAttempts === 1) {
+          return jsonResponse(
+            {
+              detail:
+                'Upstream LLM gateway timed out while generating company overview for Acme Cloud Limited.',
+            },
+            {
+              status: 504,
+              headers: {
+                'X-Request-Id': 'req-enrich-mobile-wrap-0123456789abcdef',
+              },
+            },
+          );
+        }
+        mutableAcme.ai_description = 'Recovered overview description.';
+        return jsonResponse({
+          company_id: mutableAcme.id,
+          ai_description: mutableAcme.ai_description,
+        });
+      }
+      if (
+        url.pathname ===
+          '/api/companies/11111111-1111-4111-8111-111111111111/classification' &&
+        method === 'PATCH'
+      ) {
+        return jsonResponse(
+          {
+            detail:
+              'Classification update conflicted with an ongoing operator override update.',
+          },
+          {
+            status: 409,
+            headers: {
+              'X-Request-Id': 'req-save-mobile-wrap-fedcba9876543210',
+            },
+          },
+        );
+      }
+      return jsonResponse({}, { status: 404 });
+    });
+
+    renderCompaniesWorkspace();
+    await user.click(await screen.findByRole('button', { name: 'Acme Cloud' }));
+
+    const dialog = await screen.findByRole('dialog');
+    const overviewHeading = within(dialog).getByRole('heading', {
+      name: 'Company Overview',
+    });
+    expect(overviewHeading.parentElement?.className).toContain('flex-wrap');
+
+    const enrichBtn = within(dialog).getByRole('button', {
+      name: /Regenerate Description/i,
+    });
+    expect(enrichBtn.className).toContain('shrink-0');
+    await user.click(enrichBtn);
+
+    const enrichAlert = await within(dialog).findByRole('alert');
+    expect(enrichAlert).toHaveTextContent(/Upstream LLM gateway timed out/i);
+    const enrichRetry = within(enrichAlert).getByRole('button', {
+      name: 'Retry',
+    });
+    expect(enrichRetry.className).toContain('shrink-0');
+    expect(enrichRetry.parentElement?.className).toContain('flex-wrap');
+    expect(enrichRetry.previousElementSibling?.className).toContain('min-w-0');
+    expect(enrichRetry.previousElementSibling?.className).toContain(
+      'break-words',
+    );
+    await user.click(
+      within(enrichAlert).getByRole('button', { name: /Technical Details/i }),
+    );
+    const enrichDiagDd = within(enrichAlert).getByText(
+      'req-enrich-mobile-wrap-0123456789abcdef',
+    );
+    expect(enrichDiagDd.className).toContain('break-all');
+
+    // Trigger saveError as well and verify identical wrapping & break-all
+    await user.selectOptions(
+      within(dialog).getByLabelText('Employer Kind'),
+      'agency',
+    );
+    await user.click(
+      within(dialog).getByRole('button', { name: /Save Classification/i }),
+    );
+
+    const alerts = await within(dialog).findAllByRole('alert');
+    expect(alerts).toHaveLength(2);
+    const saveAlert = alerts[1];
+    const saveRetry = within(saveAlert).getByRole('button', { name: 'Retry' });
+    expect(saveRetry.className).toContain('shrink-0');
+    expect(saveRetry.parentElement?.className).toContain('flex-wrap');
+    expect(saveRetry.previousElementSibling?.className).toContain('break-words');
+    await user.click(
+      within(saveAlert).getByRole('button', { name: /Technical Details/i }),
+    );
+    expect(
+      within(saveAlert).getByText('req-save-mobile-wrap-fedcba9876543210')
+        .className,
+    ).toContain('break-all');
+
+    const detailToggles = within(dialog).getAllByRole('button', {
+      name: /Technical Details/i,
+    });
+    await user.click(detailToggles[detailToggles.length - 1]);
+    const industryDd = within(dialog).getByText('tech_enterprise_saas');
+    expect(industryDd.className).toContain('break-all');
+    const updatedDd = within(dialog).getByText('2026-11-28T10:00:00Z');
+    expect(updatedDd.className).toContain('break-all');
+
+    // Verify Retry recovers the enrich error cleanly
+    await user.click(enrichRetry);
+    expect(
+      await within(dialog).findByText('Recovered overview description.'),
+    ).toBeInTheDocument();
+  });
+
+  it('surfaces deep-link ?company_id detail error with Retry/Diagnostic ID and blocks synchronous double-click on batch and card enrich', async () => {
+    const user = userEvent.setup({ delay: null });
+    const allCompanies = makeGroupedSampleCompanies();
+    const companies = [allCompanies[0], allCompanies[2]];
+    const missingId = '99999999-9999-4999-8999-999999999999';
+    let detailAttempts = 0;
+    let startRunCalls = 0;
+    const singleEnrichCalls: string[] = [];
+
+    let resolveBatchRun!: (res: Response) => void;
+    const resolveCardEnrich = new Map<string, (res: Response) => void>();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.pathname === '/api/companies/industries') {
+        return jsonResponse({ detail: 'Not Found' }, { status: 404 });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse(null);
+      }
+      if (url.pathname === '/api/companies' && method === 'GET') {
+        return jsonResponse({
+          items: companies.map((item) => ({ ...item, ai_description: null })),
+          total: 2,
+          page: 1,
+          page_size: 25,
+          total_pages: 1,
+        });
+      }
+      if (url.pathname === `/api/companies/${missingId}` && method === 'GET') {
+        detailAttempts += 1;
+        if (detailAttempts === 1) {
+          return jsonResponse(
+            { detail: 'Employer record temporarily unavailable' },
+            { status: 503, headers: { 'X-Request-ID': 'req-comp-detail-503' } },
+          );
+        }
+        return jsonResponse({
+          ...companies[0],
+          id: missingId,
+          canonical_employer_id: 'ce-deep-link',
+          canonical_employer_name: 'Deep Link BioLabs',
+          name: 'Deep Link BioLabs',
+          linked_companies: [],
+        });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs' && method === 'POST') {
+        startRunCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveBatchRun = resolve;
+        });
+      }
+      const match = url.pathname.match(/^\/api\/companies\/([^/]+)\/enrich-description$/);
+      if (match && method === 'POST') {
+        const id = match[1];
+        singleEnrichCalls.push(id);
+        return new Promise<Response>((resolve) => {
+          resolveCardEnrich.set(id, resolve);
+        });
+      }
+      return jsonResponse({}, { status: 404 });
+    });
+
+    renderCompaniesWorkspace({
+      initialPath: `/companies?company_id=${missingId}`,
+    });
+
+    // Deep-link load error displays inline alert with Diagnostic ID and recovers on Retry
+    const detailAlert = await screen.findByRole('alert');
+    expect(within(detailAlert).getByText('Unable to load selected employer')).toBeInTheDocument();
+    await user.click(
+      within(detailAlert).getByRole('button', { name: /Technical Details/i }),
+    );
+    expect(within(detailAlert).getByText('req-comp-detail-503')).toBeInTheDocument();
+
+    await user.click(within(detailAlert).getByRole('button', { name: 'Retry' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByRole('heading', { name: 'Deep Link BioLabs' }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+
+    // Synchronous double-click on Enrich Missing Companies fires only 1 POST
+    const batchBtn = screen.getByRole('button', {
+      name: /Enrich Missing Companies/i,
+    });
+    batchBtn.click();
+    batchBtn.click();
+    await waitFor(() => expect(startRunCalls).toBe(1));
+    resolveBatchRun(jsonResponse({ status: 'empty', run: null }));
+
+    // Synchronous double-click on single card fires once while a second card can enrich concurrently
+    const enrichButtons = await screen.findAllByRole('button', {
+      name: /Enrich Description/i,
+    });
+    enrichButtons[0].click();
+    enrichButtons[0].click();
+    enrichButtons[1].click();
+    await waitFor(() => expect(singleEnrichCalls).toHaveLength(2));
+
+    for (const [id, resolve] of resolveCardEnrich.entries()) {
+      resolve(
+        jsonResponse({
+          company_id: id,
+          ai_description: 'Generated profile.',
+          ai_description_updated_at: '2026-12-18T00:00:00Z',
+        }),
+      );
+    }
+  });
 });

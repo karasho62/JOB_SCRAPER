@@ -28,7 +28,8 @@ jobs:
       - name: Ruff check
         run: .venv/bin/python -m ruff check app tests scripts
       - name: Pytest collection & unit suite
-        run: .venv/bin/python -m pytest -q -m "not integration and not e2e" tests
+        # Unit tier must run with zero silent external-service skips (-rs surfaces any skip reason).
+        run: .venv/bin/python -m pytest -q -m "not integration and not e2e" -rs tests
 
   frontend:
     name: Frontend Lint, Test & Build

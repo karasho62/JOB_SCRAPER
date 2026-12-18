@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ast
 import inspect
 import os
 from pathlib import Path
 import sys
+import textwrap
 from typing import Any
 import urllib.request
 
@@ -39,6 +41,8 @@ _EXTERNAL_SERVICE_MARKERS = (
     "SANDBOX_CUTOVER_TEST_DATABASE_URL",
     "Requires PostgreSQL",
     "Requires a dedicated PostgreSQL database",
+    "No disposable *_test PostgreSQL URL is configured",
+    "PostgreSQL index test requires a disposable database",
     "Live Meilisearch is not reachable",
 )
 
@@ -91,6 +95,20 @@ def host_proxy_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     return dict(_HOST_PROXY_ENV)
 
 
+def _iter_owned_ast_nodes(root: ast.AST) -> list[ast.AST]:
+    """Yield AST nodes in root's own body without descending into nested defs/classes."""
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [root]
+    while stack:
+        current = stack.pop()
+        nodes.append(current)
+        for child in ast.iter_child_nodes(current):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            stack.append(child)
+    return nodes
+
+
 def _source_requires_external_service(func: Any, cache: dict[Any, bool]) -> bool:
     if func is None:
         return False
@@ -102,13 +120,28 @@ def _source_requires_external_service(func: Any, cache: dict[Any, bool]) -> bool
         return cached
 
     try:
-        source = inspect.getsource(func)
-    except (OSError, TypeError):
+        source = textwrap.dedent(inspect.getsource(func))
+        module = ast.parse(source)
+    except (OSError, TypeError, SyntaxError):
         result = False
     else:
-        result = "pytest.skip" in source and any(
-            marker in source for marker in _EXTERNAL_SERVICE_MARKERS
+        root = module.body[0] if module.body else module
+        owned_nodes = _iter_owned_ast_nodes(root)
+        has_pytest_skip = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "skip"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "pytest"
+            for node in owned_nodes
         )
+        has_external_marker = any(
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and any(marker in node.value for marker in _EXTERNAL_SERVICE_MARKERS)
+            for node in owned_nodes
+        )
+        result = has_pytest_skip and has_external_marker
 
     try:
         cache[func] = result

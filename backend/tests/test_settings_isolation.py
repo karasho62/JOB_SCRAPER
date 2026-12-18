@@ -164,9 +164,22 @@ def test_collection_classifier_marks_postgres_and_meilisearch_items_only() -> No
         )
     )
 
+    self_item = FakeItem(
+        "test_settings_isolation.py",
+        test_collection_classifier_marks_postgres_and_meilisearch_items_only,
+    )
+
     tests_conftest.pytest_collection_modifyitems(
         SimpleNamespace(),
-        [pg_item, unit_item, meili_item, batch_pg_item, batch_sqlite_item, dynamic_pg_item],  # type: ignore[list-item]
+        [
+            pg_item,
+            unit_item,
+            meili_item,
+            batch_pg_item,
+            batch_sqlite_item,
+            dynamic_pg_item,
+            self_item,
+        ],  # type: ignore[list-item]
     )
 
     assert "integration" in pg_item.markers
@@ -175,3 +188,4 @@ def test_collection_classifier_marks_postgres_and_meilisearch_items_only() -> No
     assert "integration" in batch_pg_item.markers
     assert "integration" not in batch_sqlite_item.markers
     assert "integration" in dynamic_pg_item.markers
+    assert "integration" not in self_item.markers

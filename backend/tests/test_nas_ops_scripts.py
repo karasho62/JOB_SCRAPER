@@ -1057,6 +1057,7 @@ def test_rollback_aborts_before_checkout_when_new_job_starts_during_build(tmp_pa
     assert " up " not in log.read_text() and " stop " not in log.read_text()
 
 
+@pytest.mark.integration
 def test_postgres_task_guard_counts_queues_and_only_live_browser_leases(tmp_path):
     from sqlalchemy import create_engine
     from sqlalchemy.engine import make_url
@@ -1227,3 +1228,31 @@ def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: P
     )
     assert res_bad_health.returncode != 0
     assert "backend /health JSON payload invalid" in res_bad_health.stderr
+
+
+def test_python_healthchecks_use_loopback_ip_with_explicit_timeout_and_docs_stay_current() -> None:
+    dockerfile_dev = (REPO_ROOT / "backend" / "Dockerfile.dev").read_text(encoding="utf-8")
+    assert "http://127.0.0.1:8000/health" in dockerfile_dev
+    assert "timeout=" in dockerfile_dev
+    assert "http://localhost:" not in dockerfile_dev
+
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    for svc_name in ("prefect-server", "backend-api", "prefect-worker-default", "prefect-worker-crawler"):
+        test_cmd = " ".join(compose["services"][svc_name]["healthcheck"]["test"])
+        assert "127.0.0.1:" in test_cmd, f"{svc_name} healthcheck must bind 127.0.0.1"
+        assert "timeout=" in test_cmd, f"{svc_name} healthcheck must set urlopen timeout"
+        assert "localhost:" not in test_cmd, f"{svc_name} healthcheck must avoid localhost IPv6 ambiguity"
+
+    readme = (NAS_DIR / "README.md").read_text(encoding="utf-8")
+    for token in (
+        "27-check",
+        "/app/runtime",
+        "/cache/huggingface",
+        "SMOKE_BASIC_AUTH",
+        "HF_HUB_OFFLINE",
+        "NAS_DEPLOY_HEALTH_WAIT_SECONDS",
+        "`--redeploy`",
+        "`redeploy`",
+        "deploy/nas/Caddyfile",
+    ):
+        assert token in readme, f"deploy/nas/README.md missing documented token: {token}"

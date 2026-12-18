@@ -235,7 +235,10 @@ async function fetchCompanyIndustries(
     );
     return normalizeIndustryCatalog(payload);
   } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
+    if (
+      signal?.aborted ||
+      (error && typeof error === 'object' && (error as { name?: string }).name === 'AbortError')
+    ) {
       throw error;
     }
     return [...DEFAULT_INDUSTRY_CATALOG];

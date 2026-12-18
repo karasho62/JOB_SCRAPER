@@ -207,6 +207,7 @@ def test_nonempty_database_fails_without_mutation(table_name: str) -> None:
     assert inspect(engine).get_table_names() == before
 
 
+@pytest.mark.integration
 def test_disposable_postgres_bootstrap_creates_current_schema() -> None:
     database_url = os.getenv("SCHEMA_BOOTSTRAP_POSTGRES_TEST_URL", "").strip()
     if not database_url:
@@ -239,6 +240,7 @@ def test_disposable_postgres_bootstrap_creates_current_schema() -> None:
         engine.dispose()
 
 
+@pytest.mark.integration
 def test_disposable_postgres_bootstrap_rolls_back_schema_when_seed_fails(
     monkeypatch,
 ) -> None:

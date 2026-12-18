@@ -16,6 +16,8 @@ from app.models.app_runtime_settings import AppRuntimeSettings
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def database():

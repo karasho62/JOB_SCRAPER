@@ -18,6 +18,7 @@ import {
   YAxis,
 } from 'recharts';
 import { Badge, Button } from '@/components/ui';
+import { useMediaQuery } from '@/lib/useMediaQuery';
 import {
   useManualActionCrawlTasksQuery,
   useOverviewAiQuery,
@@ -28,8 +29,10 @@ import {
 } from './useOverview';
 import {
   extractOverviewErrorMessage,
+  formatCompactAxisLabel,
   formatRegionLabel,
   formatSourceLabel,
+  resolveOverviewChartLayout,
   type RegionChartDatum,
   type SkillChartDatum,
   type SourceChartDatum,
@@ -103,6 +106,9 @@ export function OverviewWorkspace({
       pendingLeadsQuery.data?.total ??
       0,
   );
+
+  const isCompactViewport = useMediaQuery('(width < 40rem)');
+  const chartLayout = resolveOverviewChartLayout(isCompactViewport);
 
   const hasActionableAlerts =
     failedAiJobs > 0 || manualActionCrawlRuns > 0 || pendingLeadsCount > 0;
@@ -261,43 +267,43 @@ export function OverviewWorkspace({
       )}
 
       {/* Plain KPI Cards */}
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <div className="rounded-xl border border-border-subtle bg-surface-1 p-5">
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        <div className="min-w-0 rounded-xl border border-border-subtle bg-surface-1 p-3.5 sm:p-5">
           <div className="text-xs font-medium text-ink-secondary">
             Published Jobs
           </div>
-          <div className="mt-2 text-3xl font-bold tabular-nums text-ink-primary">
+          <div className="mt-2 truncate text-2xl font-bold tabular-nums text-ink-primary sm:text-3xl">
             {activeJobsCount !== undefined
               ? activeJobsCount.toLocaleString()
               : '—'}
           </div>
         </div>
 
-        <div className="rounded-xl border border-border-subtle bg-surface-1 p-5">
+        <div className="min-w-0 rounded-xl border border-border-subtle bg-surface-1 p-3.5 sm:p-5">
           <div className="text-xs font-medium text-ink-secondary">Enriched</div>
-          <div className="mt-2 text-3xl font-bold tabular-nums text-ink-primary">
+          <div className="mt-2 truncate text-2xl font-bold tabular-nums text-ink-primary sm:text-3xl">
             {enrichedJobsCount !== undefined
               ? enrichedJobsCount.toLocaleString()
               : '—'}
           </div>
         </div>
 
-        <div className="rounded-xl border border-border-subtle bg-surface-1 p-5">
+        <div className="min-w-0 rounded-xl border border-border-subtle bg-surface-1 p-3.5 sm:p-5">
           <div className="text-xs font-medium text-ink-secondary">
             Pending AI
           </div>
-          <div className="mt-2 text-3xl font-bold tabular-nums text-ink-primary">
+          <div className="mt-2 truncate text-2xl font-bold tabular-nums text-ink-primary sm:text-3xl">
             {pendingAiCount !== undefined
               ? pendingAiCount.toLocaleString()
               : '—'}
           </div>
         </div>
 
-        <div className="rounded-xl border border-border-subtle bg-surface-1 p-5">
+        <div className="min-w-0 rounded-xl border border-border-subtle bg-surface-1 p-3.5 sm:p-5">
           <div className="text-xs font-medium text-ink-secondary">
             Skill Match Rate
           </div>
-          <div className="mt-2 text-3xl font-bold tabular-nums text-brand">
+          <div className="mt-2 truncate text-2xl font-bold tabular-nums text-brand sm:text-3xl">
             {skillMatchRate !== undefined ? `${skillMatchRate}%` : '—'}
           </div>
         </div>
@@ -306,9 +312,9 @@ export function OverviewWorkspace({
       {/* Charts Grid */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
         {/* Top Skills Horizontal BarChart */}
-        <article className="flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-1 p-5 xl:col-span-2">
-          <div className="flex items-center justify-between gap-2">
-            <div>
+        <article className="min-w-0 flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-1 p-4 sm:p-5 xl:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0">
               <h2 className="text-base font-semibold text-ink-primary">
                 Top Skills
               </h2>
@@ -316,7 +322,9 @@ export function OverviewWorkspace({
                 Click any skill to filter Jobs immediately.
               </p>
             </div>
-            <Badge variant="secondary">{topSkills.length} shown</Badge>
+            <Badge variant="secondary" className="shrink-0">
+              {topSkills.length} shown
+            </Badge>
           </div>
 
           {topSkills.length === 0 ? (
@@ -330,7 +338,7 @@ export function OverviewWorkspace({
                   <BarChart
                     data={topSkills}
                     layout="vertical"
-                    margin={{ top: 4, right: 20, bottom: 4, left: 16 }}
+                    margin={chartLayout.skillsMargin}
                   >
                     <XAxis
                       type="number"
@@ -341,11 +349,17 @@ export function OverviewWorkspace({
                     <YAxis
                       type="category"
                       dataKey="name"
-                      width={145}
+                      width={chartLayout.skillsAxisWidth}
                       interval={0}
                       stroke="#a7afbc"
-                      fontSize={12}
+                      fontSize={chartLayout.axisFontSize}
                       tickLine={false}
+                      tickFormatter={(val) =>
+                        formatCompactAxisLabel(
+                          val,
+                          chartLayout.skillsMaxTickChars,
+                        )
+                      }
                     />
                     <Tooltip
                       cursor={{ fill: 'rgba(106, 165, 255, 0.08)' }}
@@ -406,7 +420,7 @@ export function OverviewWorkspace({
         </article>
 
         {/* HK vs SG Regions PieChart */}
-        <article className="flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-1 p-5">
+        <article className="min-w-0 flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-1 p-4 sm:p-5">
           <div>
             <h2 className="text-base font-semibold text-ink-primary">
               HK vs SG Regions
@@ -504,7 +518,7 @@ export function OverviewWorkspace({
       </div>
 
       {/* Jobs by Source BarChart */}
-      <article className="flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-1 p-5">
+      <article className="min-w-0 flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-1 p-4 sm:p-5">
         <div>
           <h2 className="text-base font-semibold text-ink-primary">
             Jobs by Source
@@ -530,7 +544,7 @@ export function OverviewWorkspace({
                 <BarChart
                   data={sourceBreakdown}
                   layout="vertical"
-                  margin={{ top: 8, right: 20, bottom: 8, left: 16 }}
+                  margin={chartLayout.sourcesMargin}
                 >
                   <XAxis
                     type="number"
@@ -543,11 +557,17 @@ export function OverviewWorkspace({
                   <YAxis
                     type="category"
                     dataKey="label"
-                    width={165}
+                    width={chartLayout.sourcesAxisWidth}
                     interval={0}
                     stroke="#a7afbc"
-                    fontSize={12}
+                    fontSize={chartLayout.axisFontSize}
                     tickLine={false}
+                    tickFormatter={(val) =>
+                      formatCompactAxisLabel(
+                        val,
+                        chartLayout.sourcesMaxTickChars,
+                      )
+                    }
                   />
                   <Tooltip
                     cursor={{ fill: 'rgba(106, 165, 255, 0.08)' }}

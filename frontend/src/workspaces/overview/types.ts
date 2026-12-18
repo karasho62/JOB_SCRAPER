@@ -96,3 +96,47 @@ export function extractOverviewErrorMessage(error: unknown): string {
   }
   return 'Unable to load overview data. Please try again.';
 }
+
+export interface OverviewChartLayout {
+  skillsAxisWidth: number;
+  sourcesAxisWidth: number;
+  skillsMaxTickChars: number;
+  sourcesMaxTickChars: number;
+  axisFontSize: number;
+  skillsMargin: { top: number; right: number; bottom: number; left: number };
+  sourcesMargin: { top: number; right: number; bottom: number; left: number };
+}
+
+export function resolveOverviewChartLayout(
+  isCompactViewport: boolean,
+): OverviewChartLayout {
+  if (isCompactViewport) {
+    return {
+      skillsAxisWidth: 104,
+      sourcesAxisWidth: 112,
+      skillsMaxTickChars: 14,
+      sourcesMaxTickChars: 15,
+      axisFontSize: 11,
+      skillsMargin: { top: 4, right: 12, bottom: 4, left: 4 },
+      sourcesMargin: { top: 8, right: 12, bottom: 8, left: 4 },
+    };
+  }
+  return {
+    skillsAxisWidth: 145,
+    sourcesAxisWidth: 165,
+    skillsMaxTickChars: 24,
+    sourcesMaxTickChars: 26,
+    axisFontSize: 12,
+    skillsMargin: { top: 4, right: 20, bottom: 4, left: 16 },
+    sourcesMargin: { top: 8, right: 20, bottom: 8, left: 16 },
+  };
+}
+
+export function formatCompactAxisLabel(
+  value: unknown,
+  maxChars: number,
+): string {
+  const label = String(value ?? '');
+  if (label.length <= maxChars) return label;
+  return `${label.slice(0, Math.max(1, maxChars - 1))}…`;
+}

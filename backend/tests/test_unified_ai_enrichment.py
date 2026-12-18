@@ -21,6 +21,8 @@ from app.models.manual_job import ManualJobEvidence
 from app.services.ai_enrichment_service import AIEnrichmentService
 from app.services.related_jobs_service import RelatedJobsService
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def database():

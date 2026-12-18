@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy.orm import Session
 
@@ -180,6 +181,9 @@ def prepare_job_request(
                     str(candidate["id"]) for candidate in prepared_inputs.get("related_jobs_candidates") or ()
                     if candidate.get("id")
                 ]
+            except Exception:
+                prep_db.rollback()
+                raise
             finally:
                 prep_db.close()
         else:
@@ -287,15 +291,23 @@ def publish_job_batch_entry(
     except Exception as exc:  # noqa: BLE001
         return False, "failed", str(exc)
 
+    resolved_job_id = job_id
+    if isinstance(job_id, str):
+        try:
+            resolved_job_id = UUID(job_id)
+        except ValueError:
+            resolved_job_id = job_id
+
     publish_db = resolved_factory()
     try:
-        job = publish_db.get(Job, job_id)
+        job = publish_db.get(Job, resolved_job_id)
         if job is None or job.is_deleted:
+            publish_db.rollback()
             return False, "failed", f"Job not found: {job_id}"
 
         repaired = JobInsightExtractor._repair_output_experience(
             validated,
-            description=job.description or "",
+            description=getattr(job, "description", None) or "",
         )
         insight = repaired.to_insight_dict()
 
@@ -305,6 +317,7 @@ def publish_job_batch_entry(
                 job, publish_db, results, frozen_related_job_ids=frozen_related_job_ids,
             )
             if prepared is None:
+                publish_db.rollback()
                 status = str(results.get("status") or "failed")
                 return (
                     False,
@@ -313,6 +326,7 @@ def publish_job_batch_entry(
                 )
             enrichment_input, inputs = prepared
             if expected_fingerprint is not None and enrichment_input.input_fingerprint != expected_fingerprint:
+                publish_db.rollback()
                 return False, "failed", "Job evidence changed since batch submission"
             ai_service._publish_job(
                 job,
@@ -325,6 +339,7 @@ def publish_job_batch_entry(
                 defer_meilisearch_sync=True,
             )
             if results.get("status") != "success":
+                publish_db.rollback()
                 return (
                     False,
                     "failed",
@@ -373,8 +388,10 @@ def publish_company_batch_entry(
     try:
         company = publish_db.get(Company, company_id)
         if company is None or company.is_deleted:
+            publish_db.rollback()
             return False, f"Company not found: {company_id}"
         if canonical_employer_id is not None and company.canonical_employer_id != canonical_employer_id:
+            publish_db.rollback()
             return False, "Source Company no longer belongs to the scheduled employer"
         linked_ids = company_enrichment_service._stage_description(
             company, profile, db=publish_db
