@@ -18,6 +18,7 @@ from app.sources.connectors.base import (
     ListingPageResult,
     SourceBlockedError,
     clean_text,
+    extract_active_pagination_page,
     extract_main_description,
     html_to_text,
     normalize_url,
@@ -123,15 +124,20 @@ def _extract_total_count(soup: BeautifulSoup) -> int | None:
 
 
 def _has_next_page(soup: BeautifulSoup, *, page: int, total_count: int | None, card_count: int) -> bool:
+    active_page = extract_active_pagination_page(soup)
+    if active_page is not None and active_page < page:
+        return False
     # Michael Page uses 0-indexed Drupal ?page=N query params:
     # page=1 -> ?page=0 (default), page=2 -> ?page=1, so next page is ?page={page}.
     expected_next_param = page
     for anchor in soup.select('a[href*="page="], .pager__item--next a, a[rel="next"]'):
         href = str(anchor.get("href") or "")
         match = _PAGE_PARAM_RE.search(href)
-        if match and int(match.group(1)) >= expected_next_param:
-            return True
-        if anchor.get("rel") and "next" in anchor.get("rel", []):
+        if match:
+            if int(match.group(1)) >= expected_next_param:
+                return True
+            continue
+        if anchor.get("rel") and "next" in anchor.get("rel", []) and href and not href.startswith("#"):
             return True
     if total_count is not None and card_count > 0:
         return (page * PAGE_SIZE_HINT) < total_count
@@ -290,7 +296,7 @@ class MichaelPageHKConnector(RecruitmentAgencyConnector):
 
         jld_detail: JobDetailData | None = None
         posting = select_detail_posting(
-            soup, card=card, source_url=source_url,
+            soup, card=card, source_url=source_url, url_pattern=_REF_FROM_URL_RE,
         )
         if posting:
             jld_detail = parse_json_ld_to_detail(

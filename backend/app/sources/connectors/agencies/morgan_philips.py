@@ -24,6 +24,7 @@ from app.sources.connectors.base import (
     ListingCard,
     ListingPageResult,
     clean_text,
+    extract_active_pagination_page,
     extract_main_description,
     format_json_ld_location,
     format_json_ld_salary,
@@ -223,7 +224,8 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
                         break
 
         has_more = False
-        if cards:
+        active_page = extract_active_pagination_page(soup)
+        if cards and not (active_page is not None and active_page < page):
             next_page_str = str(page + 1)
             for a in soup.select(".pagination a[href], a[href*='page=']"):
                 href_val = str(a.get("href") or "")
@@ -274,16 +276,18 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
         raw_html: str,
         *,
         card: Mapping[str, Any],
+        source_url: str | None = None,
     ) -> JobDetailData:
         soup = BeautifulSoup(raw_html, "html.parser")
         fallback_id = str(card.get("source_job_id") or "").strip()
         fallback_url = str(
             card.get("source_url") or card.get("canonical_job_url") or ""
         ).strip()
+        resolved_url = str(source_url or fallback_url).strip()
         fallback_title = clean_text(card.get("title")) or ""
 
         posting = select_detail_posting(
-            soup, card=card, source_url=fallback_url,
+            soup, card=card, source_url=resolved_url, url_pattern=_JOB_ID_RE,
         )
         ld = posting or {}
         person_ld = _extract_json_ld_person(raw_html)
@@ -357,8 +361,8 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
         )
 
         return self.build_agency_detail(
-            source_job_id=fallback_id or _extract_morgan_philips_job_id(fallback_url, title),
-            source_url=clean_text(ld.get("url")) or fallback_url,
+            source_job_id=fallback_id or _extract_morgan_philips_job_id(resolved_url, title),
+            source_url=clean_text(ld.get("url")) or resolved_url,
             title=title,
             description=description,
             location=ld_location or clean_text(card.get("location")),
@@ -393,5 +397,6 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
             url,
             browser_runner=browser_runner,
         )
-        enriched_card = {**dict(card), "source_url": final_url or url}
-        return await run_worker_io(self.parse_detail_html, raw_html, card=enriched_card)
+        return await run_worker_io(
+            self.parse_detail_html, raw_html, card=card, source_url=final_url or url
+        )

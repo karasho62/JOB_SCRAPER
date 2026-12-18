@@ -21,6 +21,7 @@ from app.sources.connectors.base import (
     SourceBlockedError,
     clean_text,
     detect_waf_or_block,
+    extract_active_pagination_page,
     extract_main_description,
     format_json_ld_location,
     format_json_ld_salary,
@@ -270,11 +271,15 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             )
 
         has_more = False
-        if cards:
+        active_page = extract_active_pagination_page(soup)
+        if cards and not (active_page is not None and active_page < page):
             next_link = soup.select_one("a[rel='next'][href]")
             if next_link is not None:
-                has_more = True
-            else:
+                next_qs = parse_qs(urlsplit(str(next_link.get("href") or "")).query)
+                next_pages = next_qs.get("page")
+                if not next_pages or any(p.isdigit() and int(p) > page for p in next_pages):
+                    has_more = True
+            if not has_more:
                 target_next = str(page + 1)
                 for a in soup.select(".pagination a[href], nav.pagination a[href], a[href*='page=']"):
                     qs = parse_qs(urlsplit(str(a.get("href") or "")).query)
@@ -320,16 +325,18 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
         raw_html: str,
         *,
         card: Mapping[str, Any],
+        source_url: str | None = None,
     ) -> JobDetailData:
         soup = BeautifulSoup(raw_html, "html.parser")
         fallback_id = str(card.get("source_job_id") or "").strip()
         fallback_url = str(
             card.get("source_url") or card.get("canonical_job_url") or ""
         ).strip()
+        resolved_url = str(source_url or fallback_url).strip()
         fallback_title = clean_text(card.get("title")) or ""
 
         posting = select_detail_posting(
-            soup, card=card, source_url=fallback_url,
+            soup, card=card, source_url=resolved_url, url_pattern=_JOB_ID_RE,
         )
         ld = posting or {}
 
@@ -413,8 +420,8 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
         ld_salary = format_json_ld_salary(ld.get("baseSalary")) if ld else None
 
         return self.build_agency_detail(
-            source_job_id=fallback_id or _extract_ambition_job_id(fallback_url, title),
-            source_url=fallback_url,
+            source_job_id=fallback_id or _extract_ambition_job_id(resolved_url, title),
+            source_url=resolved_url,
             title=title,
             description=description,
             location=location or ld_location or clean_text(card.get("location")),
@@ -449,5 +456,6 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             browser_runner=browser_runner,
             wait_selector="h1.job-title, h1, div.job-description",
         )
-        enriched_card = {**dict(card), "source_url": final_url or url}
-        return await run_worker_io(self.parse_detail_html, raw_html, card=enriched_card)
+        return await run_worker_io(
+            self.parse_detail_html, raw_html, card=card, source_url=final_url or url
+        )

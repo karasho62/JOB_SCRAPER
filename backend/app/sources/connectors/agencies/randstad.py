@@ -18,6 +18,7 @@ from app.sources.connectors.base import (
     ListingPageResult,
     SourceBlockedError,
     clean_text,
+    extract_active_pagination_page,
     extract_main_description,
     normalize_url,
     parse_json_ld_to_detail,
@@ -114,12 +115,17 @@ def _extract_total_count(soup: BeautifulSoup) -> int | None:
 
 
 def _has_next_page(soup: BeautifulSoup, *, page: int, total_count: int | None, card_count: int) -> bool:
+    active_page = extract_active_pagination_page(soup)
+    if active_page is not None and active_page < page:
+        return False
     for anchor in soup.select('a[href*="/page-"], a[rel="next"]'):
         href = str(anchor.get("href") or "")
         match = _PAGE_NUM_RE.search(href)
-        if match and int(match.group(1)) > page:
-            return True
-        if anchor.get("rel") and "next" in anchor.get("rel", []):
+        if match:
+            if int(match.group(1)) > page:
+                return True
+            continue
+        if anchor.get("rel") and "next" in anchor.get("rel", []) and href and not href.startswith("#"):
             return True
     if total_count is not None and card_count > 0:
         return (page * PAGE_SIZE_HINT) < total_count
