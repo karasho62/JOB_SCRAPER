@@ -113,6 +113,55 @@ RATE_LIMIT_RETRY_DELAYS_SECONDS = (2.0, 5.0, 10.0)
 DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS = 300.0
 WEB_SEARCH_CUSTOM_RESPONSE_TIMEOUT_SECONDS = 300.0
 DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS = 4096
+MAX_OUTPUT_TOKEN_BUDGET = 65536
+_PROMPT_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PROMPT_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def sanitize_prompt_text(
+    value: Any,
+    *,
+    max_chars: int | None = None,
+    default: str = "",
+    preserve_whitespace: bool = False,
+) -> str:
+    """Strip NUL, non-whitespace C0/DEL controls, and lone surrogates from LLM text."""
+    if value is None or isinstance(value, bool):
+        return default
+    cleaned = _PROMPT_SURROGATE_RE.sub("", _PROMPT_CONTROL_CHARS_RE.sub("", str(value)))
+    if not preserve_whitespace:
+        cleaned = cleaned.strip()
+    if not cleaned or not cleaned.strip():
+        return default
+    if max_chars is not None and max_chars >= 0 and len(cleaned) > max_chars:
+        truncated = cleaned[:max_chars]
+        return truncated if preserve_whitespace else truncated.rstrip()
+    return cleaned
+
+
+def _sanitize_messages_for_transport(
+    messages: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for msg in messages:
+        copied = dict(msg)
+        content = copied.get("content")
+        if isinstance(content, str):
+            copied["content"] = sanitize_prompt_text(content, preserve_whitespace=True)
+        elif isinstance(content, list):
+            new_blocks: list[Any] = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "text":
+                    block_copy = dict(block)
+                    block_copy["text"] = sanitize_prompt_text(
+                        block_copy.get("text"), preserve_whitespace=True
+                    )
+                    new_blocks.append(block_copy)
+                else:
+                    new_blocks.append(block)
+            copied["content"] = new_blocks
+        sanitized.append(copied)
+    return sanitized
 
 
 class LLMUpstreamError(RuntimeError):
@@ -316,12 +365,12 @@ def _resolve_positive_timeout(value: Any, default: float) -> float:
 
 def _resolve_positive_token_budget(value: Any, default: int) -> int:
     if value is None:
-        return default
+        return min(default, MAX_OUTPUT_TOKEN_BUDGET)
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("max_tokens must be a positive integer")
     if value <= 0:
         raise ValueError("max_tokens must be a positive integer")
-    return value
+    return min(value, MAX_OUTPUT_TOKEN_BUDGET)
 
 
 def _raise_upstream_error(provider_name: str, exc: Exception) -> None:
@@ -1545,10 +1594,11 @@ class GatewayLLMClient(LLMClient):
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        input_payload: Any = prompt
+        safe_prompt = sanitize_prompt_text(prompt, preserve_whitespace=True)
+        input_payload: Any = safe_prompt
         if image_payload is not None or extra_image_urls:
             content_blocks: list[dict[str, Any]] = [
-                {"type": "input_text", "text": prompt}
+                {"type": "input_text", "text": safe_prompt}
             ]
             if image_payload is not None:
                 content_blocks.append(
@@ -1699,7 +1749,7 @@ class GatewayLLMClient(LLMClient):
                         retryable=True,
                     )
 
-            prepared_messages = [dict(m) for m in messages]
+            prepared_messages = _sanitize_messages_for_transport(messages)
             if (image_payload is not None or explicit_image_urls) and prepared_messages:
                 last = prepared_messages[-1]
                 existing_content = last.get("content")
@@ -2386,6 +2436,7 @@ __all__ = [
     "DEFAULT_ANTHROPIC_HEADERS",
     "DEFAULT_ANTHROPIC_MODEL",
     "DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS",
+    "MAX_OUTPUT_TOKEN_BUDGET",
     "DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS",
     "DEFAULT_GEMINI_MODEL",
     "DEFAULT_ZHIPU_MODEL",
@@ -2419,4 +2470,5 @@ __all__ = [
     "resolve_gateway_model_config",
     "run_structured_output",
     "safe_llm_error_message",
+    "sanitize_prompt_text",
 ]

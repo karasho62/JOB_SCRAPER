@@ -19,7 +19,7 @@ from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 
-from app.ai.gateway import GatewayLLMClient, run_structured_output
+from app.ai.gateway import GatewayLLMClient, run_structured_output, sanitize_prompt_text
 from app.ai.llm_client import LLMUpstreamError, resolve_current_llm_runtime
 from app.ai.schemas import (
     SENIORITY_DEFAULT_EXPERIENCE_BOUNDS,
@@ -189,6 +189,11 @@ Respond with JSON only (no markdown, no extra keys):
 class JobInsightExtractor:
     """Unified extractor that returns the complete current Job insight."""
 
+    _TITLE_CONTEXT_LIMIT = 500
+    _ROLE_MODE_LIMIT = 100
+    _ROLE_GUIDANCE_LIMIT = 1000
+    _CANDIDATE_TEXT_LIMIT = 500
+    _CANDIDATE_LIST_LIMIT = 200
     _DESCRIPTION_CONTEXT_LIMIT = 3200
     _DESCRIPTION_PREFIX_CHARS = 1200
     _DESCRIPTION_TAIL_CHARS = 600
@@ -256,28 +261,35 @@ class JobInsightExtractor:
             "__SUPPRESSED_REVIEW_TERMS__": self._format_candidates(
                 skill_taxonomy_candidates.get("suppressed_review_terms", [])
             ),
-            "__ROLE_MODE__": str(
-                skill_taxonomy_candidates.get("role_mode") or "technical_heavy"
+            "__ROLE_MODE__": sanitize_prompt_text(
+                skill_taxonomy_candidates.get("role_mode"),
+                max_chars=self._ROLE_MODE_LIMIT,
+                default="technical_heavy",
             ),
-            "__ROLE_MODE_GUIDANCE__": str(
-                skill_taxonomy_candidates.get("role_mode_guidance")
-                or "No additional role-specific guidance."
+            "__ROLE_MODE_GUIDANCE__": sanitize_prompt_text(
+                skill_taxonomy_candidates.get("role_mode_guidance"),
+                max_chars=self._ROLE_GUIDANCE_LIMIT,
+                default="No additional role-specific guidance.",
             ),
-            "__TITLE__": title,
+            "__TITLE__": sanitize_prompt_text(
+                title,
+                max_chars=self._TITLE_CONTEXT_LIMIT,
+                default="Untitled role",
+            ),
             "__DESCRIPTION__": self._build_description_context(description),
             "__RELATED_JOBS_CANDIDATES__": self._format_related_jobs_candidates(
                 related_jobs_candidates or []
             ),
         }
 
-        prompt = INSIGHT_PROMPT
-        for key, value in replacements.items():
-            prompt = prompt.replace(key, str(value))
-
-        return prompt
+        placeholder_re = re.compile("|".join(re.escape(key) for key in replacements))
+        return placeholder_re.sub(
+            lambda match: replacements[match.group(0)],
+            INSIGHT_PROMPT,
+        )
 
     def _build_description_context(self, description: str) -> str:
-        text = str(description or "").strip()
+        text = sanitize_prompt_text(description, default="")
         if not text:
             return "No description"
         if len(text) <= self._DESCRIPTION_CONTEXT_LIMIT:
@@ -875,11 +887,18 @@ class JobInsightExtractor:
             seen_ids.add(job_id)
 
     def _format_candidates(self, values: Any) -> str:
-        if not isinstance(values, list):
+        if not isinstance(values, (list, tuple)) or not values:
             return "- None"
-        if not values:
-            return "- None"
-        return "\n".join(f"- {value!s}" for value in values if str(value).strip())
+        lines: list[str] = []
+        for value in values:
+            cleaned = sanitize_prompt_text(
+                value, max_chars=self._CANDIDATE_TEXT_LIMIT
+            )
+            if cleaned:
+                lines.append(f"- {cleaned}")
+                if len(lines) >= self._CANDIDATE_LIST_LIMIT:
+                    break
+        return "\n".join(lines) or "- None"
 
     def _format_related_jobs_candidates(self, values: Any) -> str:
         if not isinstance(values, list) or not values:
@@ -895,7 +914,15 @@ class JobInsightExtractor:
                 field_value = value[field]
                 if field_value is None or field_value == "" or field_value == []:
                     continue
-                compact[field] = field_value
+                if isinstance(field_value, str):
+                    cleaned = sanitize_prompt_text(
+                        field_value, max_chars=self._CANDIDATE_TEXT_LIMIT
+                    )
+                    if not cleaned:
+                        continue
+                    compact[field] = cleaned
+                else:
+                    compact[field] = field_value
             if compact:
                 lines.append(
                     f"- {json.dumps(compact, default=str, sort_keys=True, separators=(',', ':'))}"
