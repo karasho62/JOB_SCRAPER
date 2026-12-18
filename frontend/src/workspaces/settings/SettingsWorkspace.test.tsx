@@ -654,4 +654,65 @@ describe('SettingsWorkspace', () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it('surfaces inline alerts on LLM Save error, Test Connection error, and Lead Policy toggle failure', async () => {
+    const user = userEvent.setup();
+
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url,
+        'http://localhost',
+      );
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.pathname === '/api/settings/ai' && method === 'GET') {
+        return jsonResponse(makeSampleAiSettings(false));
+      }
+      if (url.pathname === '/api/capabilities') {
+        return jsonResponse({ sources: {}, web_search_available: true });
+      }
+      if (url.pathname === '/api/settings/ai' && method === 'PUT') {
+        const payload = init?.body
+          ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+          : {};
+        if ('auto_promote_high_confidence_leads' in payload) {
+          return jsonResponse({ detail: 'Policy write rejected' }, 503);
+        }
+        return jsonResponse({ detail: 'Failed to persist LLM profile' }, 500);
+      }
+      if (url.pathname === '/api/settings/ai/test' && method === 'POST') {
+        return jsonResponse({ detail: 'Provider authentication failed' }, 502);
+      }
+      return jsonResponse({}, 404);
+    });
+
+    renderSettingsWorkspace({ initialSection: 'llm' });
+
+    const jobsForm = await screen.findByRole('form', {
+      name: /Jobs AI Profile Configuration/i,
+    });
+    await user.click(within(jobsForm).getByRole('button', { name: 'Save' }));
+    const saveAlert = await within(jobsForm).findByRole('alert');
+    expect(saveAlert).toHaveTextContent('Failed to persist LLM profile');
+    expect(
+      within(jobsForm).getByRole('button', { name: 'Save' }),
+    ).toBeEnabled();
+
+    await user.click(
+      within(jobsForm).getByRole('button', { name: 'Test Connection' }),
+    );
+    await waitFor(() => {
+      expect(within(jobsForm).getAllByRole('alert')).toHaveLength(2);
+    });
+    expect(jobsForm).toHaveTextContent('Provider authentication failed');
+
+    await user.click(screen.getByRole('tab', { name: /Lead Inbox Policy/i }));
+    const toggle = await screen.findByRole('switch', {
+      name: /Auto-Promote High-Confidence Leads/i,
+    });
+    await user.click(toggle);
+    const leadAlert = await screen.findByRole('alert');
+    expect(leadAlert).toHaveTextContent('Policy write rejected');
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+  });
 });

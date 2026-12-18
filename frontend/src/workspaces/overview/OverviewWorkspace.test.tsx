@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
@@ -467,5 +467,92 @@ describe('OverviewWorkspace', () => {
     const topSkillsHeading = screen.getByRole('heading', { name: 'Top Skills' });
     const topSkillsArticle = topSkillsHeading.closest('article');
     expect(topSkillsArticle?.className).toContain('min-w-0');
+  });
+
+  it('retries only errored Overview queries with Retrying state and recovers cleanly', async () => {
+    const user = userEvent.setup();
+    let statsCalls = 0;
+    let skillsCalls = 0;
+    let resolveStatsRetry!: (response: Response) => void;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const rawUrl = typeof input === 'string' ? input : input.toString();
+      const url = new URL(rawUrl, 'http://localhost');
+
+      if (url.pathname === '/api/stats/overview') {
+        statsCalls += 1;
+        if (statsCalls === 1) {
+          return jsonResponse(
+            { detail: 'Overview stats store unavailable' },
+            503,
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          resolveStatsRetry = resolve;
+        });
+      }
+      if (url.pathname === '/api/ai/overview') {
+        return jsonResponse({ failed_jobs: 0, pending_jobs: 12 });
+      }
+      if (url.pathname === '/api/stats/skills') {
+        skillsCalls += 1;
+        return jsonResponse({
+          processed_total: 100,
+          matched_job_total: 88,
+          match_coverage: 88,
+          skills: [],
+        });
+      }
+      if (url.pathname === '/api/jobs/search/facets') {
+        return jsonResponse({ sources: [], countries: [] });
+      }
+      if (url.pathname === '/api/crawl-jobs/tasks') {
+        return jsonResponse({ items: [], total: 0 });
+      }
+      if (url.pathname === '/api/leads') {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          page: 1,
+          page_size: 5,
+          counts_by_status: { pending_review: 0 },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <OverviewWorkspace />
+      </QueryClientProvider>,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Overview stats store unavailable/i);
+    expect(skillsCalls).toBe(1);
+
+    const retryBtn = within(alert).getByRole('button', { name: 'Retry' });
+    await user.click(retryBtn);
+
+    await waitFor(() => expect(statsCalls).toBe(2));
+    expect(skillsCalls).toBe(1);
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+
+    await act(async () => {
+      resolveStatsRetry(
+        jsonResponse({
+          total_jobs: 2450,
+          enriched_jobs: 2100,
+          pending_enrichment: 350,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByText('2,450')).toBeInTheDocument();
   });
 });

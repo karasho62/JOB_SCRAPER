@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAppQueryClient } from '@/api/openapiClient';
 import type { CrawlTaskListItem } from './types';
 import { useCrawlRunInspector } from './useCrawlRunInspector';
+import { previewDeadline, useDeadline } from './useDeadline';
 
 function row(status: string, sequence?: number, id = 'a') {
   return {
@@ -152,5 +153,61 @@ describe('crawl run inspector', () => {
     await advance();
     expect(log).toHaveBeenCalledTimes(3);
     expect(result.current.eventsQuery.data?.total).toBe(1);
+  });
+});
+
+describe('previewDeadline and useDeadline', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-18T12:00:00Z'));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('parses deadlines fail-closed and cleans up timers and focus listeners on unmount', () => {
+    expect(previewDeadline(null)).toBe(Infinity);
+    expect(previewDeadline(undefined)).toBe(Infinity);
+    expect(previewDeadline('not-a-timestamp')).toBe(-Infinity);
+    const futureIso = '2026-12-18T12:00:05Z';
+    expect(previewDeadline(futureIso)).toBe(Date.parse(futureIso));
+
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    const clearSpy = vi.spyOn(window, 'clearTimeout');
+
+    const { result, unmount } = renderHook(
+      ({ deadline }) => useDeadline(deadline),
+      { initialProps: { deadline: Date.now() + 5_000 } },
+    );
+
+    expect(result.current.expired).toBe(false);
+    expect(addSpy).toHaveBeenCalledWith('focus', expect.any(Function));
+
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(result.current.expired).toBe(true);
+    expect(result.current.hasExpired()).toBe(true);
+
+    unmount();
+    expect(clearSpy).toHaveBeenCalled();
+    expect(removeSpy).toHaveBeenCalledWith('focus', expect.any(Function));
+  });
+
+  it('re-evaluates expiration immediately when a background tab regains window focus', () => {
+    const start = Date.now();
+    const { result } = renderHook(() => useDeadline(start + 10_000));
+    expect(result.current.expired).toBe(false);
+
+    vi.setSystemTime(start + 12_000);
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    expect(result.current.expired).toBe(true);
   });
 });

@@ -161,6 +161,14 @@ export function OverviewWorkspace({
     manualCrawlQuery.error ||
     pendingLeadsQuery.error;
 
+  const isRetryingPrimary =
+    (statsQuery.isFetching && Boolean(statsQuery.error)) ||
+    (skillsQuery.isFetching && Boolean(skillsQuery.error)) ||
+    (facetsQuery.isFetching && Boolean(facetsQuery.error)) ||
+    (aiQuery.isFetching && Boolean(aiQuery.error)) ||
+    (manualCrawlQuery.isFetching && Boolean(manualCrawlQuery.error)) ||
+    (pendingLeadsQuery.isFetching && Boolean(pendingLeadsQuery.error));
+
   const activeJobsCount = statsQuery.data?.total_jobs;
   const enrichedJobsCount = statsQuery.data?.enriched_jobs;
   const pendingAiCount =
@@ -168,12 +176,12 @@ export function OverviewWorkspace({
   const skillMatchRate = skillsQuery.data?.match_coverage;
 
   const handleRetryAll = () => {
-    void statsQuery.refetch();
-    void aiQuery.refetch();
-    void skillsQuery.refetch();
-    void facetsQuery.refetch();
-    void manualCrawlQuery.refetch();
-    void pendingLeadsQuery.refetch();
+    if (statsQuery.error) void statsQuery.refetch();
+    if (aiQuery.error) void aiQuery.refetch();
+    if (skillsQuery.error) void skillsQuery.refetch();
+    if (facetsQuery.error) void facetsQuery.refetch();
+    if (manualCrawlQuery.error) void manualCrawlQuery.refetch();
+    if (pendingLeadsQuery.error) void pendingLeadsQuery.refetch();
   };
 
   return (
@@ -201,9 +209,14 @@ export function OverviewWorkspace({
             />
             <span>{extractOverviewErrorMessage(primaryLoadError)}</span>
           </div>
-          <Button size="sm" variant="secondary" onClick={handleRetryAll}>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={isRetryingPrimary}
+            onClick={handleRetryAll}
+          >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Retry
+            {isRetryingPrimary ? 'Retrying...' : 'Retry'}
           </Button>
         </div>
       )}
