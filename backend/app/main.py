@@ -48,13 +48,15 @@ def synchronize_source_classifications_on_startup() -> dict[str, object]:
     startup_db = SessionLocal()
     try:
         adapters = build_source_classification_adapters()
-        results = synchronize_source_classification_adapters(
-            startup_db,
-            (
-                adapter
-                for source_site, adapter in adapters.items()
-                if source_site != "offertoday"
-            ),
+        results: dict[str, object] = dict(
+            synchronize_source_classification_adapters(
+                startup_db,
+                (
+                    adapter
+                    for source_site, adapter in adapters.items()
+                    if source_site != "offertoday"
+                ),
+            )
         )
         try:
             offertoday_adapter = adapters["offertoday"]
@@ -69,7 +71,11 @@ def synchronize_source_classifications_on_startup() -> dict[str, object]:
                 )
             taxonomy = OfferTodayTaxonomyResolver(
                 startup_db,
-                adapter=offertoday_adapter,
+                adapter=(
+                    offertoday_adapter
+                    if isinstance(offertoday_adapter, OfferTodaySourceClassificationAdapter)
+                    else None
+                ),
             ).refresh_or_last_verified(
                 refresh=True,
                 allow_bundled_seed_fallback=True,

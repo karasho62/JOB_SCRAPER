@@ -16,7 +16,12 @@ from sqlalchemy import (
     Text,
     text,
 )
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING, Optional
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.company import Company
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -49,7 +54,11 @@ class CompanyIndustry(Base):
     name_zh_hk = Column(String(160), nullable=False)
     sort_order = Column(Integer, nullable=False, index=True)
 
-    parent = relationship("CompanyIndustry", remote_side=[code], backref="children")
+    parent: Mapped[Optional["CompanyIndustry"]] = relationship(
+        "CompanyIndustry",
+        remote_side=[code],
+        backref="children",
+    )
 
     def __repr__(self) -> str:
         return f"<CompanyIndustry(code={self.code!r}, level={self.level})>"
@@ -104,11 +113,11 @@ class CanonicalEmployer(Base):
         onupdate=utc_now,
     )
 
-    primary_industry = relationship(
+    primary_industry: Mapped[Optional["CompanyIndustry"]] = relationship(
         "CompanyIndustry",
         foreign_keys=[primary_industry_code],
     )
-    companies = relationship("Company", back_populates="canonical_employer")
+    companies: Mapped[list["Company"]] = relationship("Company", back_populates="canonical_employer")
 
     def __repr__(self) -> str:
         return (

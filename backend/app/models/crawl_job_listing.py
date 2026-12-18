@@ -4,7 +4,12 @@ import uuid
 
 from sqlalchemy import Column, DateTime, Index, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING, Optional
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.crawl_job import CrawlJob
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -69,7 +74,7 @@ class CrawlJobListing(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
-    crawl_job = relationship(
+    crawl_job: Mapped[Optional["CrawlJob"]] = relationship(
         "CrawlJob",
         primaryjoin="foreign(CrawlJobListing.crawl_job_id) == CrawlJob.id",
         viewonly=True,

@@ -13,7 +13,7 @@ from sqlalchemy import (
     Uuid,
     text,
 )
-from sqlalchemy.orm import deferred, relationship
+from sqlalchemy.orm import Mapped, deferred, relationship
 
 from app.database import Base
 from app.utils.time import utc_now_naive
@@ -72,7 +72,7 @@ class EnrichmentRun(Base):
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
-    items = relationship(
+    items: Mapped[list["EnrichmentRunItem"]] = relationship(
         "EnrichmentRunItem",
         back_populates="run",
         cascade="all, delete-orphan",
@@ -141,4 +141,4 @@ class EnrichmentRunItem(Base):
     completed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
-    run = relationship("EnrichmentRun", back_populates="items")
+    run: Mapped["EnrichmentRun"] = relationship("EnrichmentRun", back_populates="items")

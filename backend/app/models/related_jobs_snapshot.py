@@ -10,7 +10,7 @@ from sqlalchemy import (
     UUID,
     UniqueConstraint,
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Mapped, relationship
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -33,7 +33,7 @@ class JobRelatedJobsSnapshot(Base):
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
     )
 
-    items = relationship(
+    items: Mapped[list["JobRelatedJobsSnapshotItem"]] = relationship(
         "JobRelatedJobsSnapshotItem",
         back_populates="snapshot",
         cascade="all, delete-orphan",
@@ -67,7 +67,7 @@ class JobRelatedJobsSnapshotItem(Base):
     position = Column(Integer, nullable=False)
     reason = Column(Text, nullable=False)
 
-    snapshot = relationship("JobRelatedJobsSnapshot", back_populates="items")
+    snapshot: Mapped["JobRelatedJobsSnapshot"] = relationship("JobRelatedJobsSnapshot", back_populates="items")
 
 
 __all__ = ["JobRelatedJobsSnapshot", "JobRelatedJobsSnapshotItem"]

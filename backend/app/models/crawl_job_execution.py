@@ -4,7 +4,12 @@ import uuid
 
 from sqlalchemy import Column, DateTime, Float, ForeignKey, Index, Integer, JSON, String
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.crawl_job import CrawlJob
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -54,4 +59,4 @@ class CrawlJobExecution(Base):
         onupdate=utc_now,
     )
 
-    crawl_job = relationship("CrawlJob", back_populates="executions")
+    crawl_job: Mapped["CrawlJob"] = relationship("CrawlJob", back_populates="executions")

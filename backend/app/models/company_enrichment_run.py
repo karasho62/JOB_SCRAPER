@@ -15,7 +15,7 @@ from sqlalchemy import (
     false,
     text,
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Mapped, relationship
 
 from app.database import Base
 from app.utils.time import utc_now_naive
@@ -60,7 +60,7 @@ class CompanyEnrichmentRun(Base):
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
-    items = relationship(
+    items: Mapped[list["CompanyEnrichmentRunItem"]] = relationship(
         "CompanyEnrichmentRunItem",
         back_populates="run",
         cascade="all, delete-orphan",
@@ -125,4 +125,4 @@ class CompanyEnrichmentRunItem(Base):
     completed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utc_now_naive, nullable=False, index=True)
 
-    run = relationship("CompanyEnrichmentRun", back_populates="items")
+    run: Mapped["CompanyEnrichmentRun"] = relationship("CompanyEnrichmentRun", back_populates="items")

@@ -4,7 +4,12 @@ import uuid
 
 from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, JSON, String
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.job import Job
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -41,7 +46,7 @@ class ManualJobEvidence(Base):
         onupdate=utc_now,
     )
 
-    job = relationship("Job", back_populates="manual_evidence")
+    job: Mapped["Job"] = relationship("Job", back_populates="manual_evidence")
 
 
 class ManualJobMutationReceipt(Base):
