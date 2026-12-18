@@ -1299,6 +1299,74 @@ def test_migrations_offline_sql_and_0004_backfill_fixes():
     engine.dispose()
 
 
+def test_migrate_db_sets_and_resets_pg_lock_timeout_and_times_out_advisory_lock(
+    monkeypatch, capsys
+):
+    import pytest
+    from types import SimpleNamespace
+    from scripts import migrate_db
+
+    executed: list[str] = []
+
+    class _FakeScalar:
+        def __init__(self, val):
+            self._val = val
+
+        def scalar(self):
+            return self._val
+
+        def all(self):
+            return self._val
+
+    class _FakePgConn:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def __init__(self, *, lock_acquired: bool = True):
+            self._lock_acquired = lock_acquired
+            self._in_tx = False
+
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            executed.append(sql)
+            if "pg_try_advisory_lock" in sql:
+                return _FakeScalar(self._lock_acquired)
+            if "pg_stat_activity" in sql:
+                return _FakeScalar([(4242, "active", "ALTER TABLE jobs ...")])
+            return _FakeScalar(None)
+
+        def commit(self):
+            self._in_tx = False
+
+        def rollback(self):
+            self._in_tx = False
+
+        def in_transaction(self):
+            return self._in_tx
+
+    conn = _FakePgConn(lock_acquired=True)
+    migrate_db._acquire_advisory_lock(conn, timeout_seconds=0.1)
+    migrate_db._configure_lock_timeout(conn, 25000)
+    migrate_db._reset_lock_timeout(conn)
+    migrate_db._release_advisory_lock(conn)
+
+    assert any("pg_try_advisory_lock" in sql for sql in executed)
+    assert "SET lock_timeout = '25000'" in executed
+    assert "RESET lock_timeout" in executed
+    assert any("pg_advisory_unlock" in sql for sql in executed)
+
+    blocked_conn = _FakePgConn(lock_acquired=False)
+    with pytest.raises(migrate_db.DatabaseMigrationError, match="pid=4242"):
+        migrate_db._acquire_advisory_lock(blocked_conn, timeout_seconds=0.0)
+
+    monkeypatch.setattr(
+        migrate_db,
+        "migrate_database",
+        lambda **kwargs: (_ for _ in ()).throw(migrate_db.DatabaseMigrationError("lock busy")),
+    )
+    assert migrate_db.main([]) == 1
+    assert "ERROR: Database migration failed: lock busy" in capsys.readouterr().err
+
+
 def test_serve_prefect_flows_registers_all_seven_and_translates_docker_hosts(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://admin:pw@postgres-db:5432/jobsdb")
     monkeypatch.setenv("MEILISEARCH_URL", "http://meilisearch:7700")

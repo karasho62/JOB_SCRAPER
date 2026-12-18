@@ -26,6 +26,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 WANTEDLY_BASE_URL = "https://www.wantedly.com"
@@ -186,6 +190,24 @@ def parse_wantedly_listing_html(
                 if isinstance(desc_obj, Mapping) and desc_obj.get("plainBody"):
                     description = str(desc_obj["plainBody"]).strip() or description
 
+                raw_hiring_tokens = extract_raw_employment_tokens(post.get("hiringTypes"))
+                occupation_name = clean_text(post.get("occupationName"))
+                raw_card_data: dict[str, Any] = {
+                    "occupation_name": occupation_name,
+                    "total_entries_count": post.get("totalEntriesCount"),
+                    "total_bookmarks_count": post.get("totalBookmarksCount"),
+                }
+                if raw_hiring_tokens:
+                    raw_card_data["employment_types"] = raw_hiring_tokens
+                cls_paths = merge_classification_paths(
+                    "wantedly",
+                    base_id=classification_id,
+                    base_name=classification_name,
+                    extra=[(None, occupation_name)] if occupation_name else (),
+                )
+                if cls_paths:
+                    raw_card_data["source_classifications"] = cls_paths
+
                 cards.append(
                     ListingCard(
                         source_job_id=pid,
@@ -199,11 +221,7 @@ def parse_wantedly_listing_html(
                         source_classification_id=classification_id,
                         source_classification_name=classification_name,
                         work_arrangement=_extract_wantedly_work_arrangement(post),
-                        raw_data={
-                            "occupation_name": clean_text(post.get("occupationName")),
-                            "total_entries_count": post.get("totalEntriesCount"),
-                            "total_bookmarks_count": post.get("totalBookmarksCount"),
-                        },
+                        raw_data=raw_card_data,
                         has_full_detail=False,
                     )
                 )
@@ -316,6 +334,9 @@ def parse_wantedly_detail_html(
     apollo_title: str | None = None
     apollo_company: str | None = None
     apollo_desc: str | None = None
+    apollo_hiring_types: Any = None
+    apollo_occupation: str | None = None
+    apollo_work_arrangement: str | None = None
     next_data = extract_next_data(raw_html)
     if next_data is not None:
         gql = (
@@ -341,6 +362,9 @@ def parse_wantedly_detail_html(
                 desc_obj = matched_post.get("detailDescription")
                 if isinstance(desc_obj, Mapping) and desc_obj.get("plainBody"):
                     apollo_desc = str(desc_obj["plainBody"]).strip()
+                apollo_hiring_types = matched_post.get("hiringTypes")
+                apollo_occupation = clean_text(matched_post.get("occupationName"))
+                apollo_work_arrangement = _extract_wantedly_work_arrangement(matched_post)
 
     _, graph_by_id = _extract_wantedly_json_ld(raw_html)
     if posting is not None:
@@ -370,6 +394,31 @@ def parse_wantedly_detail_html(
             d for d in (apollo_desc, detail.description, card_desc) if d
         ]
         resolved_desc = max(desc_candidates, key=len) if desc_candidates else None
+        resolved_emp = (
+            _format_wantedly_hiring_types(apollo_hiring_types)
+            or detail.employment_type
+            or clean_text(card.get("employment_type"))
+        )
+        raw_data = {**dict(card), **detail.raw_data}
+        if apollo_occupation:
+            raw_data["occupation_name"] = apollo_occupation
+        emp_tokens = extract_raw_employment_tokens(
+            apollo_hiring_types,
+            posting.get("employmentType"),
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            raw_data["employment_types"] = emp_tokens
+        cls_paths = merge_classification_paths(
+            "wantedly",
+            base_id=clean_text(card.get("source_classification_id")),
+            base_name=clean_text(card.get("source_classification_name")),
+            existing=card.get("source_classifications"),
+            extra=[(None, apollo_occupation)] if apollo_occupation else (),
+        )
+        if cls_paths:
+            raw_data["source_classifications"] = cls_paths
         return JobDetailData(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
@@ -378,16 +427,20 @@ def parse_wantedly_detail_html(
             company_name=resolved_company,
             location=detail.location or clean_text(card.get("location")) or "Hong Kong",
             salary_range=detail.salary_range or clean_text(card.get("salary_range")),
-            employment_type=detail.employment_type or clean_text(card.get("employment_type")),
+            employment_type=resolved_emp,
             posted_date=detail.posted_date or clean_text(card.get("posted_date")),
             source_classification_id=clean_text(card.get("source_classification_id")),
             source_classification_name=clean_text(card.get("source_classification_name")),
-            work_arrangement=detail.work_arrangement or clean_text(card.get("work_arrangement")),
+            work_arrangement=(
+                detail.work_arrangement
+                or apollo_work_arrangement
+                or clean_text(card.get("work_arrangement"))
+            ),
             source_industry_label=(
                 detail.source_industry_label
                 or clean_text(card.get("source_industry_label"))
             ),
-            raw_data={**dict(card), **detail.raw_data},
+            raw_data=raw_data,
         )
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
@@ -402,6 +455,25 @@ def parse_wantedly_detail_html(
         raise ValueError("wantedly detail page is missing job content")
     title = apollo_title or h1_title or fallback_title
     description = extracted_desc or (str(card.get("description") or "").strip() or None)
+    raw_data = dict(card)
+    if apollo_occupation:
+        raw_data["occupation_name"] = apollo_occupation
+    emp_tokens = extract_raw_employment_tokens(
+        apollo_hiring_types,
+        card.get("employment_types"),
+        card.get("employment_type"),
+    )
+    if emp_tokens:
+        raw_data["employment_types"] = emp_tokens
+    cls_paths = merge_classification_paths(
+        "wantedly",
+        base_id=clean_text(card.get("source_classification_id")),
+        base_name=clean_text(card.get("source_classification_name")),
+        existing=card.get("source_classifications"),
+        extra=[(None, apollo_occupation)] if apollo_occupation else (),
+    )
+    if cls_paths:
+        raw_data["source_classifications"] = cls_paths
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
@@ -410,13 +482,16 @@ def parse_wantedly_detail_html(
         company_name=apollo_company or clean_text(card.get("company_name")),
         location=clean_text(card.get("location")) or "Hong Kong",
         salary_range=clean_text(card.get("salary_range")),
-        employment_type=clean_text(card.get("employment_type")),
+        employment_type=(
+            _format_wantedly_hiring_types(apollo_hiring_types)
+            or clean_text(card.get("employment_type"))
+        ),
         posted_date=clean_text(card.get("posted_date")),
         source_classification_id=clean_text(card.get("source_classification_id")),
         source_classification_name=clean_text(card.get("source_classification_name")),
-        work_arrangement=clean_text(card.get("work_arrangement")),
+        work_arrangement=apollo_work_arrangement or clean_text(card.get("work_arrangement")),
         source_industry_label=clean_text(card.get("source_industry_label")),
-        raw_data=dict(card),
+        raw_data=raw_data,
     )
 
 

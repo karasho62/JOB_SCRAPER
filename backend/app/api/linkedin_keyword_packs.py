@@ -63,7 +63,17 @@ def list_linkedin_keyword_packs(
     )
 
 
-@router.get("/csv")
+@router.get(
+    "/csv",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {
+                "text/csv": {"schema": {"type": "string", "format": "binary"}}
+            }
+        }
+    },
+)
 def export_linkedin_keyword_packs_csv(db: Session = DB_SESSION) -> Response:
     return Response(
         content=LinkedInKeywordCatalog(db).export_csv(),

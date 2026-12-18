@@ -30,6 +30,12 @@ from app.sources.connectors.base import (
     raise_for_browser_status,
     stable_slug_id,
 )
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    format_employment_type_value,
+    merge_classification_paths,
+    validate_detail_html_and_description,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 AMBITION_BASE_URL = "https://www.ambition.com.hk"
@@ -401,11 +407,18 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
                     break
 
         desc_node = soup.select_one("div.job-description, .job-description")
-        description = (
+        dom_desc = (
             html_to_text(str(desc_node))
             if desc_node is not None
             else html_to_text(str(ld.get("description") or ""))
-        ) or extract_main_description(soup) or clean_text(card.get("description"))
+        ) or extract_main_description(soup)
+        description = dom_desc or clean_text(card.get("description"))
+        validate_detail_html_and_description(
+            source_site=self.source_site,
+            soup=soup,
+            has_structured_detail=bool(dom_desc),
+            description=description,
+        )
 
         if not discipline_slug and discipline_label:
             discipline_slug = _DISCIPLINE_BY_LABEL.get(discipline_label.lower())
@@ -415,6 +428,28 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             or clean_text(card.get("source_classification_name"))
             or clean_text(card.get("agency_sector"))
         )
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (discipline_slug, discipline_slug, discipline_label),
+            (
+                clean_text(card.get("source_classification_id")),
+                None,
+                clean_text(card.get("source_classification_name")) or clean_text(card.get("agency_sector")),
+            ),
+        )
+        emp_tokens = extract_raw_employment_tokens(
+            employment_type,
+            ld.get("employmentType"),
+            card.get("employment_type"),
+        )
+        resolved_emp_type = format_employment_type_value(
+            employment_type or ld.get("employmentType") or card.get("employment_type")
+        )
+        extra_raw: dict[str, Any] = {}
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
 
         ld_location = format_json_ld_location(ld.get("jobLocation")) if ld else None
         ld_salary = format_json_ld_salary(ld.get("baseSalary")) if ld else None
@@ -426,9 +461,7 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             description=description,
             location=location or ld_location or clean_text(card.get("location")),
             salary_range=salary_range or ld_salary or clean_text(card.get("salary_range")),
-            employment_type=employment_type
-            or clean_text(ld.get("employmentType"))
-            or clean_text(card.get("employment_type")),
+            employment_type=resolved_emp_type,
             posted_date=posted_date
             or clean_text(ld.get("datePosted"))
             or clean_text(card.get("posted_date")),
@@ -438,6 +471,7 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             job_ref=job_ref or clean_text(card.get("job_ref")),
             consultant_name=consultant_name or clean_text(card.get("consultant_name")),
             consultant_email=consultant_email or clean_text(card.get("consultant_email")),
+            extra_raw=extra_raw or None,
         )
 
     async def fetch_job_detail(

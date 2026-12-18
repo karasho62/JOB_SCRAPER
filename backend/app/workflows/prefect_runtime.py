@@ -126,7 +126,7 @@ class PrefectOrchestrator:
     def _client(self) -> httpx.Client:
         if self._http_client is not None:
             return self._http_client
-        return httpx.Client(timeout=self.timeout_seconds)
+        return httpx.Client(timeout=self.timeout_seconds, trust_env=False)
 
     def _close_if_owned(self, client: httpx.Client) -> None:
         if self._http_client is None:

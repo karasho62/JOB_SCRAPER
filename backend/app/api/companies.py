@@ -266,12 +266,39 @@ class CompanyEnrichmentRunSchema(BaseModel):
     created_at: str | None = None
 
 
+class CompanyEnrichmentRunEmptyResponse(BaseModel):
+    """Response when no eligible companies remain for a new run."""
+
+    status: Literal["empty"] = "empty"
+    run: None = None
+
+
+class CompanyEnrichmentRunItemSchema(BaseModel):
+    """Serialized item row for a company enrichment run."""
+
+    id: str
+    run_id: str
+    company_id: str
+    canonical_employer_id: str | None = None
+    position: int
+    status: str
+    error_message: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class CompanyEnrichmentRunItemsResponse(BaseModel):
+    """Item list response for a company enrichment run."""
+
+    items: list[CompanyEnrichmentRunItemSchema]
+
+
 class CompanyEnrichmentResult(BaseModel):
     """Minimal response for company enrichment actions."""
 
     model_config = ConfigDict(from_attributes=True)
 
-    company_id: UUID
+    company_id: UUID | str
     ai_description: str
 
 
@@ -415,7 +442,10 @@ def _ensure_company_batch_mode_supported(
         )
 
 
-@router.post("/enrichment-runs")
+@router.post(
+    "/enrichment-runs",
+    response_model=CompanyEnrichmentRunSchema | CompanyEnrichmentRunEmptyResponse,
+)
 def create_company_enrichment_run(
     request: CompanyEnrichmentRunRequest | None = Body(default=None),
     db: Session = Depends(get_db),
@@ -458,7 +488,10 @@ def create_company_enrichment_run(
     return _serialize_run(run, db)
 
 
-@router.post("/enrichment-runs/{run_id}/retry-failed")
+@router.post(
+    "/enrichment-runs/{run_id}/retry-failed",
+    response_model=CompanyEnrichmentRunSchema,
+)
 def retry_failed_company_enrichment_run(
     run_id: str,
     db: Session = Depends(get_db),
@@ -493,7 +526,10 @@ def retry_failed_company_enrichment_run(
     return _serialize_run(run, db)
 
 
-@router.get("/enrichment-runs/current")
+@router.get(
+    "/enrichment-runs/current",
+    response_model=CompanyEnrichmentRunSchema | None,
+)
 def get_current_company_enrichment_run(db: Session = Depends(get_db)):
     """Return the active company enrichment run or latest terminal run."""
     read = CompanyEnrichmentRunService(db).get_current_run_with_company_identity()
@@ -503,7 +539,10 @@ def get_current_company_enrichment_run(db: Session = Depends(get_db)):
     return _serialize_run(run, current_company_id=str(company_id) if company_id is not None else None)
 
 
-@router.get("/enrichment-runs/{run_id}")
+@router.get(
+    "/enrichment-runs/{run_id}",
+    response_model=CompanyEnrichmentRunSchema,
+)
 def get_company_enrichment_run(run_id: str, db: Session = Depends(get_db)):
     """Get a specific company enrichment run."""
     read = CompanyEnrichmentRunService(db).get_run_with_company_identity(run_id)
@@ -513,7 +552,10 @@ def get_company_enrichment_run(run_id: str, db: Session = Depends(get_db)):
     return _serialize_run(run, current_company_id=str(company_id) if company_id is not None else None)
 
 
-@router.get("/enrichment-runs/{run_id}/items")
+@router.get(
+    "/enrichment-runs/{run_id}/items",
+    response_model=CompanyEnrichmentRunItemsResponse,
+)
 def get_company_enrichment_run_items(
     run_id: str,
     company_ids: list[UUID] | None = Query(None, min_length=1, max_length=100),
@@ -788,7 +830,7 @@ def create_company(company: CompanyCreateSchema, db: Session = Depends(get_db)):
         raise
 
 
-@router.post("/{company_id}/enrich-description")
+@router.post("/{company_id}/enrich-description", response_model=CompanyEnrichmentResult)
 async def enrich_company_description(
     company_id: UUID,
     force: bool = Query(False),

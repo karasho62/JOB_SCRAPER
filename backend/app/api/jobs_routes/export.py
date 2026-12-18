@@ -228,7 +228,20 @@ def _export_lexical_scope(request: JobSearchRequestSchema, db: Session) -> Respo
     return _export_retrieval_scope(request, db)
 
 
-@router.post("/search/export")
+@router.post(
+    "/search/export",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "CSV export of matching jobs",
+            "content": {
+                "text/csv": {
+                    "schema": {"type": "string", "format": "binary"}
+                }
+            },
+        }
+    },
+)
 async def export_jobs_search_scope(
     request: JobSearchRequestSchema,
     db: Session = Depends(get_db),

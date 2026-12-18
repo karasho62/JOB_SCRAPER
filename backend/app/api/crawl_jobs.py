@@ -6,7 +6,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -92,6 +92,36 @@ class ResumeCrawlJobRequest(BaseModel):
     strategy: ResumeStrategy | None = None
 
 
+class ListingBatchSummaryV1(BaseModel):
+    crawl_job_id: str
+    source_site: str
+    status: str
+    category_ids: list[str | int] = Field(default_factory=list)
+    queued_at: str | None = None
+    completed_at: str | None = None
+    listings_staged: int = Field(ge=0)
+    detail_pending: int = Field(ge=0)
+    detail_running: int = Field(ge=0)
+    detail_completed: int = Field(ge=0)
+    detail_failed: int = Field(ge=0)
+    detail_manual_action_required: int = Field(ge=0)
+    detail_terminal_unavailable: int = Field(ge=0)
+    detail_identity_conflict: int = Field(ge=0)
+
+
+class ListingBatchListResponseV1(BaseModel):
+    batches: list[ListingBatchSummaryV1]
+
+
+class BrowserProfileResetResponseV1(BaseModel):
+    status: Literal["reset"] = "reset"
+    crawl_job_id: str
+    profile_scope: str
+    liveness: str
+    removed_lock_markers: list[str]
+    recreated: bool
+
+
 def _resolve_crawl_mode_filter(crawl_mode: str | None) -> str | None:
     if crawl_mode is None:
         return None
@@ -144,7 +174,7 @@ def _raise_action_http_error(exc: Exception) -> None:
     raise exc
 
 
-@router.get("/listing-batches")
+@router.get("/listing-batches", response_model=ListingBatchListResponseV1)
 def list_listing_batches(
     source_site: str | None = None,
     category_id: str | None = None,
@@ -335,7 +365,10 @@ def dismiss_failed_attention(
         _raise_action_http_error(exc)
 
 
-@router.post("/{crawl_job_id}/reset-browser-profile")
+@router.post(
+    "/{crawl_job_id}/reset-browser-profile",
+    response_model=BrowserProfileResetResponseV1,
+)
 def reset_browser_profile(
     crawl_job_id: UUID,
     db: Session = Depends(get_db),

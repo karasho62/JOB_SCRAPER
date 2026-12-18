@@ -26,6 +26,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 JUMP_BASE_URL = "https://jump.mingpao.com"
@@ -121,20 +125,34 @@ def parse_jump_mingpao_listing_html(
 
     # 1. Structured JSON-LD JobPosting items if embedded on listing page.
     for posting in extract_json_ld_job_postings(soup):
-        url = clean_text(posting.get("url")) or ""
-        title = clean_text(posting.get("title")) or ""
-        if not title:
+        try:
+            url = clean_text(posting.get("url")) or ""
+            title = clean_text(posting.get("title")) or ""
+            if not title:
+                continue
+            job_id = extract_jump_job_id(url) if url else stable_slug_id("jump_mingpao", title)
+            if job_id in seen_ids:
+                continue
+            detail = parse_json_ld_to_detail(
+                posting,
+                fallback_id=job_id,
+                fallback_url=normalize_url(url, base_url) if url else JUMP_SEARCH_URL,
+                fallback_title=title,
+            )
+            seen_ids.add(job_id)
+        except (ValueError, TypeError, AttributeError):
             continue
-        job_id = extract_jump_job_id(url) if url else stable_slug_id("jump_mingpao", title)
-        if job_id in seen_ids:
-            continue
-        seen_ids.add(job_id)
-        detail = parse_json_ld_to_detail(
-            posting,
-            fallback_id=job_id,
-            fallback_url=normalize_url(url, base_url) if url else JUMP_SEARCH_URL,
-            fallback_title=title,
+        raw_ld_data = dict(detail.raw_data)
+        emp_tokens = extract_raw_employment_tokens(
+            posting.get("employmentType"), detail.employment_type
         )
+        if emp_tokens:
+            raw_ld_data["employment_types"] = emp_tokens
+        cls_paths = merge_classification_paths(
+            "jump_mingpao", base_id=classification_id, base_name=classification_name
+        )
+        if cls_paths:
+            raw_ld_data["source_classifications"] = cls_paths
         cards.append(
             ListingCard(
                 source_job_id=detail.source_job_id,
@@ -149,7 +167,7 @@ def parse_jump_mingpao_listing_html(
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
                 source_industry_label=detail.source_industry_label,
-                raw_data=detail.raw_data,
+                raw_data=raw_ld_data,
                 has_full_detail=bool(detail.description),
             )
         )
@@ -196,6 +214,16 @@ def parse_jump_mingpao_listing_html(
             if date_match:
                 posted_date = date_match.group(0)
 
+        raw_emp = clean_text(emp_el.get_text(" ", strip=True)) if emp_el is not None else None
+        emp_tokens = extract_raw_employment_tokens(raw_emp)
+        raw_card_data: dict[str, Any] = {"href": href}
+        if emp_tokens:
+            raw_card_data["employment_types"] = emp_tokens
+        cls_paths = merge_classification_paths(
+            "jump_mingpao", base_id=classification_id, base_name=classification_name
+        )
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
         cards.append(
             ListingCard(
                 source_job_id=job_id,
@@ -212,15 +240,11 @@ def parse_jump_mingpao_listing_html(
                     else "Hong Kong"
                 ),
                 salary_range=salary_range,
-                employment_type=(
-                    clean_text(emp_el.get_text(" ", strip=True))
-                    if emp_el is not None
-                    else None
-                ),
+                employment_type=raw_emp,
                 posted_date=posted_date,
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
-                raw_data={"href": href},
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -309,6 +333,25 @@ def parse_jump_mingpao_detail_html(
             fallback_url=source_url,
             fallback_title=fallback_title,
         )
+        raw_data = {**dict(card), **detail.raw_data}
+        emp_tokens = extract_raw_employment_tokens(
+            posting.get("employmentType"),
+            detail.employment_type,
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            raw_data["employment_types"] = emp_tokens
+        occ_cat = clean_text(posting.get("occupationalCategory"))
+        cls_paths = merge_classification_paths(
+            "jump_mingpao",
+            base_id=clean_text(card.get("source_classification_id")),
+            base_name=clean_text(card.get("source_classification_name")),
+            existing=card.get("source_classifications"),
+            extra=[(None, occ_cat)] if occ_cat else (),
+        )
+        if cls_paths:
+            raw_data["source_classifications"] = cls_paths
         return JobDetailData(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
@@ -325,7 +368,7 @@ def parse_jump_mingpao_detail_html(
             source_industry_label=(
                 detail.source_industry_label or clean_text(card.get("source_industry_label"))
             ),
-            raw_data={**dict(card), **detail.raw_data},
+            raw_data=raw_data,
         )
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
@@ -353,6 +396,7 @@ def parse_jump_mingpao_detail_html(
     meta_sal: str | None = None
     meta_date: str | None = None
     meta_emp: str | None = None
+    meta_functions: str | None = None
     meta_box = soup.select_one(".col-xs-9.txt_12px")
     if meta_box is not None:
         meta_text = clean_text(meta_box.get_text(" ", strip=True)) or ""
@@ -360,7 +404,14 @@ def parse_jump_mingpao_detail_html(
         m_loc = re.search(r"Location:\s*([^\n]+?)(?=\s+(?:Website|Post Date|Functions|Types|Education|Salary):|$)", meta_text)
         m_sal = re.search(r"Salary:\s*([^\n]+?)(?=\s+(?:Location|Website|Post Date|Functions|Types|Education):|$)", meta_text)
         m_emp = re.search(r"Types:\s*([^\n]+?)(?=\s+(?:Education|Salary|Location|Website|Post Date|Functions):|$)", meta_text)
-        for attr_name, match in (("date", m_date), ("loc", m_loc), ("sal", m_sal), ("emp", m_emp)):
+        m_func = re.search(r"Functions:\s*([^\n]+?)(?=\s+(?:Types|Education|Salary|Location|Website|Post Date):|$)", meta_text)
+        for attr_name, match in (
+            ("date", m_date),
+            ("loc", m_loc),
+            ("sal", m_sal),
+            ("emp", m_emp),
+            ("func", m_func),
+        ):
             val = clean_text(match.group(1)) if match else None
             if val and val not in {"-", "N/A", "n/a"}:
                 if attr_name == "date":
@@ -371,6 +422,8 @@ def parse_jump_mingpao_detail_html(
                     meta_sal = val
                 elif attr_name == "emp":
                     meta_emp = val
+                elif attr_name == "func":
+                    meta_functions = val
 
     description = extract_main_description(
         soup,
@@ -401,6 +454,37 @@ def parse_jump_mingpao_detail_html(
             if parts:
                 description = "\n\n".join(parts)
 
+    resolved_emp = (
+        meta_emp
+        or (clean_text(emp_el.get_text(" ", strip=True)) if emp_el is not None else None)
+        or clean_text(card.get("employment_type"))
+    )
+    raw_data = dict(card)
+    emp_tokens = extract_raw_employment_tokens(
+        meta_emp,
+        clean_text(emp_el.get_text(" ", strip=True)) if emp_el is not None else None,
+        card.get("employment_types"),
+        card.get("employment_type"),
+    )
+    if emp_tokens:
+        raw_data["employment_types"] = emp_tokens
+    extra_fn_paths: list[tuple[str | None, str | None]] = []
+    if meta_functions:
+        raw_data["functions_raw"] = meta_functions
+        for part in re.split(r"\s*[,、]\s*", meta_functions):
+            cleaned_part = clean_text(part)
+            if cleaned_part:
+                extra_fn_paths.append((None, cleaned_part))
+    cls_paths = merge_classification_paths(
+        "jump_mingpao",
+        base_id=clean_text(card.get("source_classification_id")),
+        base_name=clean_text(card.get("source_classification_name")),
+        existing=card.get("source_classifications"),
+        extra=extra_fn_paths,
+    )
+    if cls_paths:
+        raw_data["source_classifications"] = cls_paths
+
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
@@ -422,11 +506,7 @@ def parse_jump_mingpao_detail_html(
             or (clean_text(sal_el.get_text(" ", strip=True)) if sal_el is not None else None)
             or clean_text(card.get("salary_range"))
         ),
-        employment_type=(
-            meta_emp
-            or (clean_text(emp_el.get_text(" ", strip=True)) if emp_el is not None else None)
-            or clean_text(card.get("employment_type"))
-        ),
+        employment_type=resolved_emp,
         posted_date=(
             meta_date
             or (clean_text(date_el.get_text(" ", strip=True)) if date_el is not None else None)
@@ -436,7 +516,7 @@ def parse_jump_mingpao_detail_html(
         source_classification_name=clean_text(card.get("source_classification_name")),
         work_arrangement=clean_text(card.get("work_arrangement")),
         source_industry_label=clean_text(card.get("source_industry_label")),
-        raw_data=dict(card),
+        raw_data=raw_data,
     )
 
 

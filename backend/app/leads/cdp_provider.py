@@ -556,7 +556,7 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
             try:
                 raw_cards = await page.evaluate(_EXTRACT_VISIBLE_CARDS_JS)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to extract LinkedIn DOM cards on %s: %s", surface, exc)
+                logger.warning("Failed to extract LinkedIn DOM cards on %s: %s", surface, type(exc).__name__)
                 raw_cards = []
             if not isinstance(raw_cards, list):
                 raw_cards = []
@@ -819,7 +819,7 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
                 except Exception as exc:  # noqa: BLE001
                     raise LinkedInSocialBrowserUnavailableError(
                         "cdp_unreachable",
-                        f"Could not connect to isolated LinkedIn Social browser over CDP: {exc}",
+                        f"Could not connect to isolated LinkedIn Social browser over CDP ({type(exc).__name__})",
                     ) from exc
 
                 try:

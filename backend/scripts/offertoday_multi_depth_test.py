@@ -15,7 +15,6 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import time
 
@@ -138,14 +137,13 @@ class MultiDepthTestRunner:
     async def run_all(self):
         """Run all depth tests across all categories."""
         print("=" * 90)
-        print(f"OFFERTODAY MULTI-DEPTH VERIFICATION TEST")
+        print("OFFERTODAY MULTI-DEPTH VERIFICATION TEST")
         print(f"Categories: {len(CATEGORIES)}  |  Depths: {self.depths}")
         print(f"Total test cases: {len(CATEGORIES) * len(self.depths)}")
         print("=" * 90)
 
         await self.load_category_names()
 
-        total_tests = len(CATEGORIES) * len(self.depths)
         completed = 0
 
         for depth in self.depths:
@@ -312,7 +310,6 @@ class MultiDepthTestRunner:
         print(f"  Avg IDs per category at depth30: {total_all_ids/len(CATEGORIES):.0f}")
         print(f"  Monotonic transitions         : {monotonicity_ok}/{monotonicity_ok + monotonicity_fail}")
 
-        overall_pass = True
         overall_status = "[PASS] ALL TESTS PASSED"
         print(f"\n  OVERALL: {overall_status}")
         print()

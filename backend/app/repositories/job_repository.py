@@ -187,11 +187,19 @@ class JobRepository:
         Returns:
             Set of existing job_ids
         """
-        results = db.query(Job.job_id).filter(
-            Job.job_id.in_(job_ids),
-            Job.is_deleted.is_(False),
-        ).all()
-        return {row.job_id for row in results}
+        unique_ids = list(dict.fromkeys(job_ids))
+        if not unique_ids:
+            return set()
+        existing_ids: set[str] = set()
+        for offset in range(0, len(unique_ids), 500):
+            chunk = unique_ids[offset : offset + 500]
+            results = (
+                db.query(Job.job_id)
+                .filter(Job.job_id.in_(chunk), Job.is_deleted.is_(False))
+                .all()
+            )
+            existing_ids.update(row.job_id for row in results)
+        return existing_ids
 
     def get_job_by_job_id(self, db: Session, job_id: str) -> Optional[Job]:
         """

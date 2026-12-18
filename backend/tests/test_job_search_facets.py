@@ -1379,3 +1379,225 @@ def test_raw_source_classification_codes_resolve_in_facets_filters_search_and_de
         reset_table_existence_cache()
         db.close()
         engine.dispose()
+
+
+def test_issue61_level_only_enriched_jobs_participate_in_experience_year_search(monkeypatch):
+    from app.search.meilisearch_service import _experience_filter_expression
+
+    db, engine = _facet_session()
+    try:
+        company = Company(
+            company_id="co-exp-61",
+            source_site="jobsdb",
+            source_company_id="co-exp-61",
+            name="ExpCo",
+        )
+        db.add(company)
+        db.flush()
+        db.add_all(
+            [
+                Job(
+                    job_id="lead-level-null-bounds",
+                    source_site="jobsdb",
+                    source_job_id="lead-level-null-bounds",
+                    company=company,
+                    title="SAP Project Management Lead",
+                    experience_level="lead_level",
+                    experience_min_years=None,
+                    experience_max_years=None,
+                ),
+                Job(
+                    job_id="senior-level-null-bounds",
+                    source_site="jobsdb",
+                    source_job_id="senior-level-null-bounds",
+                    company=company,
+                    title="Senior Engineer",
+                    experience_level="senior_level",
+                    experience_min_years=None,
+                    experience_max_years=None,
+                ),
+                Job(
+                    job_id="mid-level-null-bounds",
+                    source_site="jobsdb",
+                    source_job_id="mid-level-null-bounds",
+                    company=company,
+                    title="Mid Engineer",
+                    experience_level="mid_level",
+                    experience_min_years=None,
+                    experience_max_years=None,
+                ),
+                Job(
+                    job_id="entry-level-null-bounds",
+                    source_site="jobsdb",
+                    source_job_id="entry-level-null-bounds",
+                    company=company,
+                    title="Entry Analyst",
+                    experience_level="entry_level",
+                    experience_min_years=None,
+                    experience_max_years=None,
+                ),
+                Job(
+                    job_id="not-specified-null-bounds",
+                    source_site="jobsdb",
+                    source_job_id="not-specified-null-bounds",
+                    company=company,
+                    title="Unspecified Role",
+                    experience_level="not_specified",
+                    experience_min_years=None,
+                    experience_max_years=None,
+                ),
+                Job(
+                    job_id="unknown-null-bounds",
+                    source_site="jobsdb",
+                    source_job_id="unknown-null-bounds",
+                    company=company,
+                    title="Unenriched Role",
+                    experience_level=None,
+                    experience_min_years=None,
+                    experience_max_years=None,
+                ),
+                Job(
+                    job_id="explicit-override-bounds",
+                    source_site="jobsdb",
+                    source_job_id="explicit-override-bounds",
+                    company=company,
+                    title="Explicit 2-4 Lead",
+                    experience_level="lead_level",
+                    experience_min_years=2,
+                    experience_max_years=4,
+                ),
+            ]
+        )
+        db.commit()
+
+        monkeypatch.setattr(
+            jobs_api,
+            "_build_export_rows",
+            lambda query: [job.job_id for job, _company in query.all()],
+        )
+
+        cases = [
+            ((0, 1), {"entry-level-null-bounds", "not-specified-null-bounds"}),
+            ((3, 4), {"mid-level-null-bounds", "explicit-override-bounds"}),
+            ((5, 6), {"senior-level-null-bounds", "mid-level-null-bounds"}),
+            ((7, 10), {"lead-level-null-bounds", "senior-level-null-bounds"}),
+            ((7, None), {"lead-level-null-bounds", "senior-level-null-bounds"}),
+            (
+                (0, 20),
+                {
+                    "lead-level-null-bounds",
+                    "senior-level-null-bounds",
+                    "mid-level-null-bounds",
+                    "entry-level-null-bounds",
+                    "not-specified-null-bounds",
+                    "explicit-override-bounds",
+                },
+            ),
+        ]
+
+        for (years_from, years_to), expected_ids in cases:
+            scope = JobSearchScopeSchema(
+                layers=[
+                    JobSearchLayerSchema(
+                        client_id="root",
+                        structured_filters=JobSearchFiltersSchema(
+                            experience_years_from=years_from,
+                            experience_years_to=years_to,
+                        ),
+                    )
+                ]
+            )
+            for retrieval_mode in ("lexical", "semantic", "hybrid"):
+                request = JobSearchRequestSchema(
+                    scope=scope,
+                    retrieval_mode=retrieval_mode,
+                    include_facets=False,
+                )
+                service = retrieval_service_module.RetrievalService(db)
+                result = service.search(request)
+                assert {job.job_id for job in result.jobs} == expected_ids
+                assert set(service._collect_export_rows(request)) == expected_ids
+
+        meili_expr = _experience_filter_expression(7, 10)
+        assert '"lead_level"' in meili_expr
+        assert '"senior_level"' in meili_expr
+        assert '"mid_level"' not in meili_expr
+        assert '"not_specified"' not in meili_expr
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_get_filter_options_passes_country_context_for_sg_location_hierarchy():
+    db, engine = _facet_session()
+    try:
+        company = Company(
+            company_id="co-loc-sg",
+            source_site="jobstreet_sg",
+            source_company_id="co-loc-sg",
+            name="SG Co",
+        )
+        db.add(company)
+        db.flush()
+        db.add_all(
+            [
+                Job(
+                    job_id="sg-admiralty",
+                    source_site="jobstreet_sg",
+                    source_job_id="sg-admiralty",
+                    country_code="SG",
+                    company=company,
+                    title="SG Admiralty Role",
+                    location="Admiralty",
+                ),
+                Job(
+                    job_id="sg-city-hall",
+                    source_site="jobstreet_sg",
+                    source_job_id="sg-city-hall",
+                    country_code="SG",
+                    company=company,
+                    title="SG City Hall Role",
+                    location="City Hall",
+                ),
+                Job(
+                    job_id="sg-jurong-east",
+                    source_site="jobstreet_sg",
+                    source_job_id="sg-jurong-east",
+                    country_code="SG",
+                    company=company,
+                    title="SG Jurong Role",
+                    location="Jurong East",
+                ),
+                Job(
+                    job_id="hk-central-western",
+                    source_site="jobsdb",
+                    source_job_id="hk-central-western",
+                    country_code="HK",
+                    company=company,
+                    title="HK Central Role",
+                    location="Central and Western District",
+                ),
+            ]
+        )
+        db.commit()
+
+        app = FastAPI()
+        app.include_router(jobs_api.router, prefix="/api")
+        app.dependency_overrides[get_db] = lambda: db
+        with TestClient(app) as client:
+            res = client.get(
+                "/api/jobs/filters",
+                params={"include_source_classifications": "false"},
+            )
+            assert res.status_code == 200
+            by_region = {
+                item["region"]: set(item["districts"])
+                for item in res.json()["location_hierarchy"]
+            }
+            assert "Admiralty" in by_region["North"]
+            assert "City Hall" in by_region["Central"]
+            assert "Jurong East" in by_region["West"]
+            assert "Central and Western District" in by_region["Hong Kong Island"]
+    finally:
+        db.close()
+        engine.dispose()

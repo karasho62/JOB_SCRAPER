@@ -18,6 +18,7 @@ BACKUP_ROOT="${NAS_BACKUP_ROOT:-$HOME/backups}"
 PG_CONTAINER="${NAS_PG_CONTAINER:-postgres-db}"
 PG_USER="${NAS_PG_USER:-admin}"
 PG_DB="${NAS_PG_DB:-jobsdb}"
+DUMP_LOCK_WAIT_MS="${NAS_PG_DUMP_LOCK_WAIT_MS:-30000}"
 
 usage() {
   cat <<'EOF'
@@ -88,6 +89,11 @@ if [[ ! "$KEEP" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+if [[ ! "$DUMP_LOCK_WAIT_MS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: NAS_PG_DUMP_LOCK_WAIT_MS must be a positive integer (got '$DUMP_LOCK_WAIT_MS')" >&2
+  exit 2
+fi
+
 BACKUP_ROOT="$(nas_canonical_path "$BACKUP_ROOT")"
 BUCKET_DIR="${BACKUP_ROOT}/${BUCKET}"
 mkdir -p "$BUCKET_DIR"
@@ -124,7 +130,7 @@ fi
 TMP_FILE="${BUCKET_DIR}/.${FINAL_NAME}.tmp.$$"
 
 echo "[backup] Starting compressed dump of '${PG_DB}' (bucket=${BUCKET}, keep=${KEEP})..."
-docker exec "$PG_CONTAINER" pg_dump -U "$PG_USER" -d "$PG_DB" -Fc -Z 6 > "$TMP_FILE"
+docker exec "$PG_CONTAINER" pg_dump --lock-wait-timeout="$DUMP_LOCK_WAIT_MS" -U "$PG_USER" -d "$PG_DB" -Fc -Z 6 > "$TMP_FILE"
 
 if [[ ! -s "$TMP_FILE" ]]; then
   echo "ERROR: Dump file is empty; keeping previous backups untouched" >&2

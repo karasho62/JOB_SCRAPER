@@ -16,6 +16,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api import crawl_control as crawl_control_api
 from app.api import crawl_jobs as crawl_jobs_api
+from app.api import progress as progress_api
 from app.api import router as production_api_router
 from app.crawl_control import task_control_board_service as task_control_board_service_api
 from app.database import get_db
@@ -1359,3 +1360,118 @@ def test_automation_api_lists_current_rows_and_later_update_wins(
     )
     assert later.status_code == 200
     assert later.json()["snapshot"]["configuration"]["name"] == "JobsDB listing"
+
+
+def test_crawl_jobs_and_progress_openapi_schemas_are_explicitly_typed():
+    app = FastAPI()
+    app.include_router(production_api_router)
+    app.include_router(progress_api.router, prefix="/api")
+    openapi = app.openapi()
+    paths = openapi["paths"]
+
+    listing_batches_schema = paths["/api/crawl-jobs/listing-batches"]["get"][
+        "responses"
+    ]["200"]["content"]["application/json"]["schema"]
+    assert listing_batches_schema["$ref"].endswith("/ListingBatchListResponseV1")
+
+    reset_profile_schema = paths[
+        "/api/crawl-jobs/{crawl_job_id}/reset-browser-profile"
+    ]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+    assert reset_profile_schema["$ref"].endswith(
+        "/BrowserProfileResetResponseV1"
+    )
+
+    progress_schema = paths["/api/scrape/progress"]["get"]["responses"]["200"][
+        "content"
+    ]["application/json"]["schema"]
+    assert progress_schema["$ref"].endswith("/ScrapeProgressResponseV1")
+
+    stream_content = paths["/api/scrape/progress/stream"]["get"]["responses"][
+        "200"
+    ]["content"]
+    assert "application/json" not in stream_content
+    assert stream_content["text/event-stream"]["schema"] == {"type": "string"}
+
+    scoped_prefixes = (
+        "/api/crawl-scopes",
+        "/api/automations",
+        "/api/dispatch-plans",
+        "/api/task-control-board",
+        "/api/crawl-jobs",
+        "/api/scrape",
+    )
+    for path, methods in paths.items():
+        if not path.startswith(scoped_prefixes):
+            continue
+        for method, operation in methods.items():
+            if not isinstance(operation, dict):
+                continue
+            for status_code, response_spec in operation.get("responses", {}).items():
+                if not status_code.startswith("2"):
+                    continue
+                for media_type, media_spec in response_spec.get("content", {}).items():
+                    if media_type == "application/json":
+                        assert media_spec.get("schema") != {}, (
+                            f"Untyped empty OpenAPI schema on {method.upper()} {path} [{status_code}]"
+                        )
+
+
+def test_scrape_progress_endpoint_preserves_full_snapshot_shape(monkeypatch):
+    app = FastAPI()
+    app.include_router(progress_api.router, prefix="/api")
+    client = TestClient(app)
+    crawl_job_id = str(uuid4())
+    dispatch_plan_id = str(uuid4())
+    sample_snapshot = {
+        "crawl_job_id": crawl_job_id,
+        "persisted_status": "running",
+        "latest_event_sequence": 4,
+        "status": "running",
+        "operator_state": "live",
+        "metric_scope": "listing_run",
+        "phase": 1,
+        "source_site": "jobsdb",
+        "crawl_mode": "headless",
+        "crawl_phase": "listing",
+        "jobs_scraped": 12,
+        "jobs_saved": 7,
+        "elapsed_seconds": 42,
+        "dispatch_plan_id": dispatch_plan_id,
+        "dispatch_plan_fingerprint": "a" * 64,
+        "automation_id": None,
+        "authored_scope": None,
+        "resolved_scope": None,
+        "readiness": None,
+        "authority": {
+            "authority_kind": "removed_dispatch_plan",
+            "dispatch_plan_id": dispatch_plan_id,
+            "dispatch_plan_fingerprint": "a" * 64,
+            "plan_state": "removed",
+            "automation_id": None,
+            "authored_scope": None,
+            "resolved_scope": None,
+            "readiness": None,
+            "removal_reason": "historical_listing_deduplication",
+        },
+        "listing_workload": None,
+        "detail_snapshot": None,
+        "recovery_attempt": None,
+    }
+    payload = {
+        "active": {crawl_job_id: sample_snapshot},
+        "all": {crawl_job_id: sample_snapshot},
+        "backlog": {},
+        "has_active": True,
+        "has_backlog": False,
+    }
+    monkeypatch.setattr(progress_api, "_collect_progress_payload", lambda: payload)
+
+    response = client.get("/api/scrape/progress")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["has_active"] is True
+    assert body["has_backlog"] is False
+    assert body["backlog"] == {}
+    assert body["active"][crawl_job_id]["operator_state"] == "live"
+    assert body["active"][crawl_job_id]["jobs_scraped"] == 12
+    assert body["all"][crawl_job_id]["authority"]["plan_state"] == "removed"

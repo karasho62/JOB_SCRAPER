@@ -9,9 +9,10 @@ Supports:
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, ClassVar, Literal, TypeVar
 
 import httpx
@@ -21,7 +22,10 @@ from app.ai.gateway import (
     DEFAULT_ANTHROPIC_MODEL,
     DEFAULT_GEMINI_MODEL,
     LLMCapabilityError,
+    LLMResponseShapeError,
     LLMUpstreamError,
+    RETRY_DELAYS_SECONDS,
+    _call_with_retry,
     _extract_json_payload,
     _strip_markdown_code_fence,
 )
@@ -33,6 +37,81 @@ DEFAULT_GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 DEFAULT_ANTHROPIC_API_BASE = "https://api.anthropic.com"
 ANTHROPIC_API_VERSION = "2023-06-01"
 ANTHROPIC_PROMPT_CACHING_BETA = "prompt-caching-2024-07-31"
+_RETRYABLE_BATCH_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def _safe_non_negative_int(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _extract_response_retry_after(resp: httpx.Response) -> float | None:
+    raw_value = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+    if raw_value is None:
+        return None
+    try:
+        parsed = float(str(raw_value).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return max(0.5, min(30.0, parsed))
+
+
+def _decode_json_object(
+    resp: httpx.Response,
+    *,
+    provider_name: str,
+    action: str,
+) -> dict[str, Any]:
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise LLMResponseShapeError(
+            provider_name=provider_name,
+            detail=f"{provider_name} {action} returned invalid JSON",
+            raw_response=resp.text,
+        ) from exc
+    if not isinstance(data, dict):
+        raise LLMResponseShapeError(
+            provider_name=provider_name,
+            detail=f"{provider_name} {action} response was not a JSON object",
+            raw_response=resp.text,
+        )
+    return data
+
+
+async def _send_batch_request(
+    *,
+    provider_name: str,
+    action: str,
+    request_fn: Callable[[], Awaitable[httpx.Response]],
+) -> httpx.Response:
+    async def _attempt() -> httpx.Response:
+        resp = await request_fn()
+        if resp.status_code >= 400:
+            error = LLMUpstreamError(
+                f"{provider_name} {action} failed with status {resp.status_code}",
+                provider_name=provider_name,
+                retryable=resp.status_code in _RETRYABLE_BATCH_STATUS_CODES,
+                status_code=resp.status_code,
+                abort_run=resp.status_code in {401, 403},
+            )
+            if resp.status_code == 429:
+                retry_after = _extract_response_retry_after(resp)
+                if retry_after is not None:
+                    error.retry_after_seconds = retry_after  # type: ignore[attr-defined]
+            raise error
+        return resp
+
+    return await _call_with_retry(
+        provider_name,
+        _attempt,
+        retry_delays=RETRY_DELAYS_SECONDS,
+    )
 
 
 class BatchRequestItem(BaseModel):
@@ -261,28 +340,28 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
         batch_label = display_name or f"job-scraper-batch-{uuid.uuid4().hex[:8]}"
 
         async with self._client() as client:
-            upload_resp = await client.post(
-                f"{self.api_base}/upload/v1beta/files",
-                params={"key": self.api_key},
-                headers={
-                    "Content-Type": "application/jsonl",
-                    "X-Goog-Upload-Protocol": "raw",
-                    "X-Goog-Upload-Command": "upload, finalize",
-                },
-                content=jsonl_body.encode("utf-8"),
+            upload_resp = await _send_batch_request(
+                provider_name="gemini",
+                action="batch file upload",
+                request_fn=lambda: client.post(
+                    f"{self.api_base}/upload/v1beta/files",
+                    params={"key": self.api_key},
+                    headers={
+                        "Content-Type": "application/jsonl",
+                        "X-Goog-Upload-Protocol": "raw",
+                        "X-Goog-Upload-Command": "upload, finalize",
+                    },
+                    content=jsonl_body.encode("utf-8"),
+                ),
             )
-            if upload_resp.status_code >= 400:
-                raise LLMUpstreamError(
-                    f"gemini batch file upload failed with status {upload_resp.status_code}",
-                    provider_name="gemini",
-                    retryable=upload_resp.status_code in {429, 500, 502, 503, 504},
-                    status_code=upload_resp.status_code,
-                    abort_run=upload_resp.status_code in {401, 403},
-                )
-            upload_data = upload_resp.json()
-            file_info = upload_data.get("file") if isinstance(upload_data, dict) else None
+            upload_data = _decode_json_object(
+                upload_resp,
+                provider_name="gemini",
+                action="batch file upload",
+            )
+            file_info = upload_data.get("file")
             file_name = (
-                (file_info or {}).get("name")
+                file_info.get("name")
                 if isinstance(file_info, dict)
                 else upload_data.get("name")
             )
@@ -293,25 +372,25 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                     retryable=False,
                 )
 
-            submit_resp = await client.post(
-                f"{self.api_base}/v1beta/models/{self.model}:batchGenerateContent",
-                params={"key": self.api_key},
-                json={
-                    "batch": {
-                        "display_name": batch_label,
-                        "input_config": {"file_name": file_name},
-                    }
-                },
+            submit_resp = await _send_batch_request(
+                provider_name="gemini",
+                action="batch submission",
+                request_fn=lambda: client.post(
+                    f"{self.api_base}/v1beta/models/{self.model}:batchGenerateContent",
+                    params={"key": self.api_key},
+                    json={
+                        "batch": {
+                            "display_name": batch_label,
+                            "input_config": {"file_name": file_name},
+                        }
+                    },
+                ),
             )
-            if submit_resp.status_code >= 400:
-                raise LLMUpstreamError(
-                    f"gemini batch submission failed with status {submit_resp.status_code}",
-                    provider_name="gemini",
-                    retryable=submit_resp.status_code in {429, 500, 502, 503, 504},
-                    status_code=submit_resp.status_code,
-                    abort_run=submit_resp.status_code in {401, 403},
-                )
-            data = submit_resp.json()
+            data = _decode_json_object(
+                submit_resp,
+                provider_name="gemini",
+                action="batch submission",
+            )
 
         batch_id = str(data.get("name") or "")
         if not batch_id:
@@ -331,19 +410,19 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
     async def poll_batch(self, provider_batch_id: str) -> BatchPollStatus:
         resource = provider_batch_id.lstrip("/")
         async with self._client() as client:
-            resp = await client.get(
-                f"{self.api_base}/v1beta/{resource}",
-                params={"key": self.api_key},
+            resp = await _send_batch_request(
+                provider_name="gemini",
+                action="batch poll",
+                request_fn=lambda: client.get(
+                    f"{self.api_base}/v1beta/{resource}",
+                    params={"key": self.api_key},
+                ),
             )
-            if resp.status_code >= 400:
-                raise LLMUpstreamError(
-                    f"gemini batch poll failed with status {resp.status_code}",
-                    provider_name="gemini",
-                    retryable=resp.status_code in {429, 500, 502, 503, 504},
-                    status_code=resp.status_code,
-                    abort_run=resp.status_code in {401, 403},
-                )
-            data = resp.json()
+            data = _decode_json_object(
+                resp,
+                provider_name="gemini",
+                action="batch poll",
+            )
 
         metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
         raw_state = str(metadata.get("state") or data.get("state") or "").strip()
@@ -372,9 +451,9 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
             provider="gemini",
             provider_batch_id=provider_batch_id,
             status=normalized_status,
-            completed_count=int(stats.get("successfulRequestCount") or 0),
-            failed_count=int(stats.get("failedRequestCount") or 0),
-            total_count=int(stats.get("requestCount") or 0),
+            completed_count=_safe_non_negative_int(stats.get("successfulRequestCount")),
+            failed_count=_safe_non_negative_int(stats.get("failedRequestCount")),
+            total_count=_safe_non_negative_int(stats.get("requestCount")),
             results_uri=str(results_uri) if results_uri else None,
             raw_metadata=data,
         )
@@ -425,13 +504,18 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                 )
                 continue
 
-            response_obj = entry.get("response") or {}
-            candidates = response_obj.get("candidates") or []
-            parts = (
-                candidates[0].get("content", {}).get("parts", [])
-                if candidates and isinstance(candidates[0], dict)
-                else []
+            raw_response = entry.get("response")
+            response_obj = raw_response if isinstance(raw_response, dict) else {}
+            raw_candidates = response_obj.get("candidates")
+            candidates = raw_candidates if isinstance(raw_candidates, list) else []
+            first_candidate = (
+                candidates[0] if candidates and isinstance(candidates[0], dict) else {}
             )
+            content_obj = first_candidate.get("content")
+            raw_parts = (
+                content_obj.get("parts") if isinstance(content_obj, dict) else None
+            )
+            parts = raw_parts if isinstance(raw_parts, list) else []
             text = "\n".join(
                 str(part.get("text") or "")
                 for part in parts
@@ -467,18 +551,14 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
 
         file_resource = resolved_uri.lstrip("/")
         async with self._client() as client:
-            resp = await client.get(
-                f"{self.api_base}/download/v1beta/{file_resource}:download",
-                params={"alt": "media", "key": self.api_key},
+            resp = await _send_batch_request(
+                provider_name="gemini",
+                action="batch results download",
+                request_fn=lambda: client.get(
+                    f"{self.api_base}/download/v1beta/{file_resource}:download",
+                    params={"alt": "media", "key": self.api_key},
+                ),
             )
-            if resp.status_code >= 400:
-                raise LLMUpstreamError(
-                    f"gemini batch results download failed with status {resp.status_code}",
-                    provider_name="gemini",
-                    retryable=resp.status_code in {429, 500, 502, 503, 504},
-                    status_code=resp.status_code,
-                    abort_run=resp.status_code in {401, 403},
-                )
             jsonl_text = resp.text
         return self.parse_jsonl_results(jsonl_text, output_type=output_type)
 
@@ -567,20 +647,20 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
             items, shared_system_prompt=shared_system_prompt
         )
         async with self._client() as client:
-            resp = await client.post(
-                f"{self.api_base}/v1/messages/batches",
-                headers=self._headers(),
-                json=payload,
+            resp = await _send_batch_request(
+                provider_name="anthropic",
+                action="batch submission",
+                request_fn=lambda: client.post(
+                    f"{self.api_base}/v1/messages/batches",
+                    headers=self._headers(),
+                    json=payload,
+                ),
             )
-            if resp.status_code >= 400:
-                raise LLMUpstreamError(
-                    f"anthropic batch submission failed with status {resp.status_code}",
-                    provider_name="anthropic",
-                    retryable=resp.status_code in {429, 500, 502, 503, 504},
-                    status_code=resp.status_code,
-                    abort_run=resp.status_code in {401, 403},
-                )
-            data = resp.json()
+            data = _decode_json_object(
+                resp,
+                provider_name="anthropic",
+                action="batch submission",
+            )
 
         batch_id = str(data.get("id") or "")
         if not batch_id:
@@ -601,30 +681,30 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
 
     async def poll_batch(self, provider_batch_id: str) -> BatchPollStatus:
         async with self._client() as client:
-            resp = await client.get(
-                f"{self.api_base}/v1/messages/batches/{provider_batch_id}",
-                headers=self._headers(),
+            resp = await _send_batch_request(
+                provider_name="anthropic",
+                action="batch poll",
+                request_fn=lambda: client.get(
+                    f"{self.api_base}/v1/messages/batches/{provider_batch_id}",
+                    headers=self._headers(),
+                ),
             )
-            if resp.status_code >= 400:
-                raise LLMUpstreamError(
-                    f"anthropic batch poll failed with status {resp.status_code}",
-                    provider_name="anthropic",
-                    retryable=resp.status_code in {429, 500, 502, 503, 504},
-                    status_code=resp.status_code,
-                    abort_run=resp.status_code in {401, 403},
-                )
-            data = resp.json()
+            data = _decode_json_object(
+                resp,
+                provider_name="anthropic",
+                action="batch poll",
+            )
 
         counts = (
             data.get("request_counts")
             if isinstance(data.get("request_counts"), dict)
             else {}
         )
-        succeeded = int(counts.get("succeeded") or 0)
-        errored = int(counts.get("errored") or 0)
-        canceled = int(counts.get("canceled") or 0)
-        expired = int(counts.get("expired") or 0)
-        processing = int(counts.get("processing") or 0)
+        succeeded = _safe_non_negative_int(counts.get("succeeded"))
+        errored = _safe_non_negative_int(counts.get("errored"))
+        canceled = _safe_non_negative_int(counts.get("canceled"))
+        expired = _safe_non_negative_int(counts.get("expired"))
+        processing = _safe_non_negative_int(counts.get("processing"))
         total = succeeded + errored + canceled + expired + processing
 
         proc_status = str(data.get("processing_status") or "in_progress")
@@ -683,7 +763,8 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                 )
                 continue
             custom_id = str(entry.get("custom_id") or "")
-            result_block = entry.get("result") or {}
+            raw_result_block = entry.get("result")
+            result_block = raw_result_block if isinstance(raw_result_block, dict) else {}
             result_type = str(result_block.get("type") or "")
 
             if result_type != "succeeded":
@@ -708,14 +789,27 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                 )
                 continue
 
-            message = result_block.get("message") or {}
-            content_blocks = message.get("content") or []
+            raw_message = result_block.get("message")
+            message = raw_message if isinstance(raw_message, dict) else {}
+            raw_content = message.get("content")
+            content_blocks = raw_content if isinstance(raw_content, list) else []
             text = "\n".join(
                 str(block.get("text") or "")
                 for block in content_blocks
                 if isinstance(block, dict) and block.get("type") == "text"
             ).strip()
             usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+            if not text:
+                results.append(
+                    BatchItemResult(
+                        custom_id=custom_id,
+                        ok=False,
+                        error_message="Anthropic batch item returned empty content",
+                        cache_read_input_tokens=usage.get("cache_read_input_tokens"),
+                        cache_creation_input_tokens=usage.get("cache_creation_input_tokens"),
+                    )
+                )
+                continue
             results.append(
                 self.settle_item_text(
                     custom_id,
@@ -736,15 +830,11 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
     ) -> list[BatchItemResult]:
         url = results_uri or f"{self.api_base}/v1/messages/batches/{provider_batch_id}/results"
         async with self._client() as client:
-            resp = await client.get(url, headers=self._headers())
-            if resp.status_code >= 400:
-                raise LLMUpstreamError(
-                    f"anthropic batch results download failed with status {resp.status_code}",
-                    provider_name="anthropic",
-                    retryable=resp.status_code in {429, 500, 502, 503, 504},
-                    status_code=resp.status_code,
-                    abort_run=resp.status_code in {401, 403},
-                )
+            resp = await _send_batch_request(
+                provider_name="anthropic",
+                action="batch results download",
+                request_fn=lambda: client.get(url, headers=self._headers()),
+            )
             jsonl_text = resp.text
         return self.parse_jsonl_results(jsonl_text, output_type=output_type)
 

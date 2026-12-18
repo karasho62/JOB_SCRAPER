@@ -24,6 +24,10 @@ from app.sources.connectors.base import (
     require_job_rows,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 EFINANCIALCAREERS_SEARCH_URL = (
@@ -215,19 +219,39 @@ def parse_efinancialcareers_search_payload(
             or clean_text(item.get("fullCompanyName"))
             or clean_text(item.get("clientBrandName"))
         )
-        employment_parts = [
-            clean_text(item.get("employmentType")),
-            clean_text(item.get("positionType")),
-        ]
-        employment_type = (
-            ", ".join(dict.fromkeys(p for p in employment_parts if p)) or None
+        employment_labels = extract_raw_employment_tokens(
+            item.get("employmentType"),
+            item.get("positionType"),
         )
+        employment_type = ", ".join(employment_labels) or None
         work_arrangement = clean_text(item.get("workArrangementType"))
         description = html_to_text(
             str(item.get("description") or item.get("summary") or "")
         )
         sectors = item.get("sectors") if isinstance(item.get("sectors"), list) else []
         industry_label = _format_efc_sectors(sectors)
+        extra_paths = [
+            (str(sec).strip(), str(sec).strip().split("/")[-1].replace("_", " ").title())
+            for sec in sectors
+            if str(sec or "").strip()
+        ]
+        cls_paths = merge_classification_paths(
+            "efinancialcareers",
+            base_id=classification_id,
+            base_name=classification_name,
+            extra=extra_paths,
+        )
+        raw_card_data: dict[str, Any] = {
+            "efc_internal_id": clean_text(item.get("id")),
+            "efc_job_id": clean_text(item.get("jobId")),
+            "client_brand_id": clean_text(item.get("clientBrandId")),
+            "sectors": list(sectors),
+            "expiration_date": clean_text(item.get("expirationDate")),
+        }
+        if employment_labels:
+            raw_card_data["employment_types"] = employment_labels
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
 
         cards.append(
             ListingCard(
@@ -244,13 +268,7 @@ def parse_efinancialcareers_search_payload(
                 source_classification_name=classification_name,
                 work_arrangement=work_arrangement,
                 source_industry_label=industry_label,
-                raw_data={
-                    "efc_internal_id": clean_text(item.get("id")),
-                    "efc_job_id": clean_text(item.get("jobId")),
-                    "client_brand_id": clean_text(item.get("clientBrandId")),
-                    "sectors": list(sectors),
-                    "expiration_date": clean_text(item.get("expirationDate")),
-                },
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -316,6 +334,25 @@ def parse_efinancialcareers_detail_html(
         resolved_title = fallback_title or cleaned_jsonld_title or (
             "" if is_efc_maintenance_or_banner_title(detail.title) else detail.title
         )
+        raw_data = {**dict(card), **detail.raw_data}
+        emp_tokens = extract_raw_employment_tokens(
+            posting.get("employmentType"),
+            detail.employment_type,
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            raw_data["employment_types"] = emp_tokens
+        occ_cat = clean_text(posting.get("occupationalCategory"))
+        cls_paths = merge_classification_paths(
+            "efinancialcareers",
+            base_id=clean_text(card.get("source_classification_id")),
+            base_name=clean_text(card.get("source_classification_name")),
+            existing=card.get("source_classifications"),
+            extra=[(None, occ_cat)] if occ_cat else (),
+        )
+        if cls_paths:
+            raw_data["source_classifications"] = cls_paths
         return JobDetailData(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
@@ -332,7 +369,7 @@ def parse_efinancialcareers_detail_html(
             source_industry_label=(
                 detail.source_industry_label or clean_text(card.get("source_industry_label"))
             ),
-            raw_data={**dict(card), **detail.raw_data},
+            raw_data=raw_data,
         )
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
@@ -345,6 +382,21 @@ def parse_efinancialcareers_detail_html(
             ".description-content",
         ),
     ) or html_to_text(card.get("description"))
+    raw_data = dict(card)
+    emp_tokens = extract_raw_employment_tokens(
+        card.get("employment_types"),
+        card.get("employment_type"),
+    )
+    if emp_tokens:
+        raw_data["employment_types"] = emp_tokens
+    cls_paths = merge_classification_paths(
+        "efinancialcareers",
+        base_id=clean_text(card.get("source_classification_id")),
+        base_name=clean_text(card.get("source_classification_name")),
+        existing=card.get("source_classifications"),
+    )
+    if cls_paths:
+        raw_data["source_classifications"] = cls_paths
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
@@ -359,7 +411,7 @@ def parse_efinancialcareers_detail_html(
         source_classification_name=clean_text(card.get("source_classification_name")),
         work_arrangement=clean_text(card.get("work_arrangement")),
         source_industry_label=clean_text(card.get("source_industry_label")),
-        raw_data=dict(card),
+        raw_data=raw_data,
     )
 
 

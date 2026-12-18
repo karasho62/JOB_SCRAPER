@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
 
 from app.api.jobs import JobSearchResponse, _csv_export_response, _summarize_layer, _validate_scope_expressions
@@ -26,7 +26,20 @@ def _search_jobs_internal(request: JobSearchRequestSchema, db: Session):
     )
 
 
-@router.post("/search/export")
+@router.post(
+    "/search/export",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "CSV export of matching jobs",
+            "content": {
+                "text/csv": {
+                    "schema": {"type": "string", "format": "binary"}
+                }
+            },
+        }
+    },
+)
 async def export_jobs_internal(
     request: JobSearchRequestSchema,
     db: Session = Depends(get_db),

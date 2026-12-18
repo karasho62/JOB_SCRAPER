@@ -43,6 +43,7 @@ class RecommendationClient:
                 base_url=self.base_url,
                 timeout=self.timeout_s,
                 transport=self.transport,
+                trust_env=False,
             ) as client:
                 response = await client.get(
                     "/api/internal/recommendations/jobs",
@@ -64,4 +65,13 @@ class RecommendationClient:
                 }
             raise RecommendationClientResponseError(status_code=response.status_code, detail=detail)
 
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise RecommendationClientResponseError(
+                status_code=502,
+                detail={
+                    "code": "recommendation_api_invalid_response",
+                    "message": "Recommendation API returned an invalid JSON response",
+                },
+            ) from exc

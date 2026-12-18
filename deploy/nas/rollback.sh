@@ -86,6 +86,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Canonicalize caller paths BEFORE changing directory to REPO_DIR
+if [[ ! "$HEALTH_WAIT_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: NAS_DEPLOY_HEALTH_WAIT_SECONDS must be a positive integer (got '$HEALTH_WAIT_SECONDS')" >&2
+  exit 2
+fi
+
 BACKUP_ROOT="$(nas_canonical_path "$BACKUP_ROOT")"
 if [[ -n "$RESTORE_DB" ]]; then
   RESTORE_DB="$(nas_canonical_path "$RESTORE_DB")"
