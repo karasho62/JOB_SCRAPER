@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -407,6 +407,54 @@ class StickySessionProxyProvider:
         )
 
 
+def _redact_pool_request_url(raw_url: str) -> str:
+    parsed = urlsplit(str(raw_url))
+    redacted_netloc = (
+        f"***@{parsed.netloc.rsplit('@', 1)[-1]}"
+        if "@" in parsed.netloc
+        else parsed.netloc
+    )
+    query_items = [
+        (key, redact_proxy_url(val) if key == "proxy" else val)
+        for key, val in parse_qsl(parsed.query, keep_blank_values=True)
+    ]
+    return urlunsplit((
+        parsed.scheme,
+        redacted_netloc,
+        parsed.path,
+        urlencode(query_items),
+        "",
+    ))
+
+
+def _sanitize_httpx_error(exc: httpx.HTTPError) -> httpx.HTTPError:
+    req = getattr(exc, "_request", None)
+    if req is None:
+        return exc
+    raw_url = str(req.url)
+    safe_url = _redact_pool_request_url(raw_url)
+    if safe_url == raw_url:
+        return exc
+    safe_req = httpx.Request(req.method, safe_url)
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        safe_resp = httpx.Response(
+            status_code=exc.response.status_code,
+            headers=exc.response.headers,
+            content=exc.response.content,
+            request=safe_req,
+        )
+        try:
+            safe_resp.raise_for_status()
+        except httpx.HTTPStatusError as redacted_exc:
+            return redacted_exc
+    exc.request = safe_req
+    exc.args = tuple(
+        arg.replace(raw_url, safe_url) if isinstance(arg, str) else arg
+        for arg in exc.args
+    )
+    return exc
+
+
 class ProxyPoolApiProvider:
     MAX_CACHED_RAW_PROXIES = 1024
 
@@ -432,7 +480,7 @@ class ProxyPoolApiProvider:
 
     async def acquire_lease(self) -> ProxyLease:
         response = await self._request("GET", self.get_path)
-        response.raise_for_status()
+        self._raise_for_status_redacted(response)
         payload = self._parse_response_payload(response)
         proxy_url = _normalize_proxy_url(payload["proxy_url"])
         raw_proxy = str(payload.get("raw_proxy") or payload["proxy_url"])
@@ -464,25 +512,36 @@ class ProxyPoolApiProvider:
             return
         proxy_value = self._raw_proxies_by_lease_id.pop(lease.lease_id, None) or lease.proxy_url
         response = await self._request("GET", self.delete_path, params={"proxy": proxy_value})
-        response.raise_for_status()
+        self._raise_for_status_redacted(response)
+
+    @staticmethod
+    def _raise_for_status_redacted(response: httpx.Response) -> None:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise _sanitize_httpx_error(exc) from exc.__cause__
 
     async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        if self.client is not None:
-            return await self.client.request(
-                method,
-                urljoin(f"{self.api_base_url}/", path.lstrip("/")),
-                headers=self.request_headers,
-                **kwargs,
-            )
+        target_url = urljoin(f"{self.api_base_url}/", path.lstrip("/"))
+        kwargs.setdefault("timeout", self.timeout_s)
+        try:
+            if self.client is not None:
+                return await self.client.request(
+                    method,
+                    target_url,
+                    headers=self.request_headers,
+                    **kwargs,
+                )
 
-        async with httpx.AsyncClient(trust_env=False) as client:
-            return await client.request(
-                method,
-                urljoin(f"{self.api_base_url}/", path.lstrip("/")),
-                headers=self.request_headers,
-                timeout=self.timeout_s,
-                **kwargs,
-            )
+            async with httpx.AsyncClient(trust_env=False) as client:
+                return await client.request(
+                    method,
+                    target_url,
+                    headers=self.request_headers,
+                    **kwargs,
+                )
+        except httpx.HTTPError as exc:
+            raise _sanitize_httpx_error(exc) from exc.__cause__
 
     def _parse_response_payload(self, response: httpx.Response) -> dict[str, Any]:
         content_type = str(response.headers.get("content-type") or "").lower()

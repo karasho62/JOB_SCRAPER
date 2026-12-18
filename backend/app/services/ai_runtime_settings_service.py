@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -24,6 +25,7 @@ from app.utils.time import utc_now
 
 RUNTIME_SCOPES = ("jobs", "companies")
 PROFILE_TEST_STATUSES = ("untested", "passed", "failed")
+_URL_DISALLOWED_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\s]")
 CUSTOM_API_FORMAT_VALUES = {
     str(option["value"]) for option in CUSTOM_API_FORMAT_OPTIONS
 }
@@ -1020,6 +1022,14 @@ class AIRuntimeSettingsService:
                 f"{scope} profile is missing required settings: {', '.join(missing)}",
                 code="profile_missing_settings",
             )
+        for url_field in ("anthropic_base_url", "custom_base_url"):
+            raw_url = effective_map.get(url_field)
+            if raw_url and not self._is_valid_url(raw_url):
+                raise ProfileRuntimeNotReadyError(
+                    scope,
+                    f"{scope} profile has an invalid {url_field}",
+                    code="profile_invalid_url",
+                )
         if (
             provider == "custom"
             and effective.custom_api_format not in CUSTOM_API_FORMAT_VALUES
@@ -1113,8 +1123,29 @@ class AIRuntimeSettingsService:
 
     @staticmethod
     def _is_valid_url(value: str) -> bool:
-        parsed = urlparse(value)
-        return bool(parsed.scheme and parsed.netloc)
+        if not isinstance(value, str):
+            return False
+        cleaned = value.strip()
+        if not cleaned or _URL_DISALLOWED_CHARS_RE.search(cleaned):
+            return False
+        try:
+            parsed = urlparse(cleaned)
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return False
+        if not parsed.netloc or not parsed.hostname:
+            return False
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
+            return False
+        if port is not None and not (1 <= port <= 65535):
+            return False
+        return True
 
     @staticmethod
     def _ensure_valid_scope(scope: str) -> None:
