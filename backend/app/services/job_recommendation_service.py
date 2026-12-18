@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from meilisearch.errors import MeilisearchError
@@ -17,6 +19,7 @@ from app.search.meilisearch_service import (
     MeilisearchSyncService,
     _is_sqlite_session,
     get_meilisearch_service,
+    sanitize_finite_vector,
 )
 from app.utils.sql_patterns import escape_like_literal
 from app.utils.time import posted_date_sort_key
@@ -116,13 +119,26 @@ def _lexical_similarity_score(source_job: Job, candidate_job: Job) -> float:
     return max(0.05, min(0.99, round(combined, 4)))
 
 
-def _cosine_similarity(lhs: list[float], rhs: list[float]) -> float:
-    numerator = sum(left * right for left, right in zip(lhs, rhs))
-    lhs_magnitude = sum(value * value for value in lhs) ** 0.5
-    rhs_magnitude = sum(value * value for value in rhs) ** 0.5
-    if lhs_magnitude == 0 or rhs_magnitude == 0:
+def _cosine_similarity(lhs: list[float] | None, rhs: list[float] | None) -> float:
+    clean_lhs = sanitize_finite_vector(lhs)
+    clean_rhs = sanitize_finite_vector(rhs)
+    if clean_lhs is None or clean_rhs is None or len(clean_lhs) != len(clean_rhs):
         return 0.0
-    return numerator / (lhs_magnitude * rhs_magnitude)
+    numerator = sum(left * right for left, right in zip(clean_lhs, clean_rhs))
+    lhs_magnitude = sum(value * value for value in clean_lhs) ** 0.5
+    rhs_magnitude = sum(value * value for value in clean_rhs) ** 0.5
+    if (
+        lhs_magnitude == 0
+        or rhs_magnitude == 0
+        or not math.isfinite(numerator)
+        or not math.isfinite(lhs_magnitude)
+        or not math.isfinite(rhs_magnitude)
+    ):
+        return 0.0
+    score = numerator / (lhs_magnitude * rhs_magnitude)
+    if not math.isfinite(score):
+        return 0.0
+    return max(-1.0, min(1.0, score))
 
 
 def _freshness_score(posted_date) -> float:
@@ -144,6 +160,16 @@ def _skill_overlap_score(source_skills: set[str], candidate_skills: set[str]) ->
     if not source_skills or not candidate_skills:
         return 0.0
     return len(source_skills & candidate_skills) / len(source_skills)
+
+
+def _safe_finite_score(value: Any) -> float:
+    if value is None:
+        return 0.0
+    try:
+        score = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return score if math.isfinite(score) else 0.0
 
 
 def _combined_score(
@@ -213,10 +239,11 @@ def _narrow_candidates_for_ranking(
 
     prelim_ranked: list[tuple[float, float, float, Job, Company | None]] = []
     for job, company, semantic_score in candidate_rows:
+        safe_semantic = _safe_finite_score(semantic_score)
         freshness_score = _freshness_score(getattr(job, "posted_date", None))
-        prelim_score = _combined_score(semantic_score, 0.0, freshness_score)
+        prelim_score = _combined_score(safe_semantic, 0.0, freshness_score)
         prelim_ranked.append(
-            (prelim_score, semantic_score, freshness_score, job, company)
+            (prelim_score, safe_semantic, freshness_score, job, company)
         )
     prelim_ranked.sort(key=_recommendation_sort_key, reverse=True)
 
@@ -361,18 +388,19 @@ class JobRecommendationService:
 
         ranked: list[tuple[float, float, float, Job, Company | None]] = []
         for job, company, semantic_score in narrowed_candidates:
+            safe_semantic = _safe_finite_score(semantic_score)
             candidate_skills = _normalized_governed_skill_names(skill_states[job.id])
             skill_overlap_score = _skill_overlap_score(source_skills, candidate_skills)
             freshness_score = _freshness_score(getattr(job, "posted_date", None))
             combined_score = _combined_score(
-                semantic_score,
+                safe_semantic,
                 skill_overlap_score,
                 freshness_score,
             )
             ranked.append(
                 (
                     combined_score,
-                    semantic_score,
+                    safe_semantic,
                     freshness_score,
                     job,
                     company,

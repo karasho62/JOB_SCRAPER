@@ -8,6 +8,37 @@ from app.models.schedule import ScrapeSchedule, ScheduleExecution
 from app.utils.time import utc_now
 
 
+_UPDATABLE_EXECUTION_FIELDS = frozenset(
+    {
+        "schedule_id",
+        "crawl_job_id",
+        "status",
+        "started_at",
+        "completed_at",
+        "duration_seconds",
+        "jobs_scraped",
+        "jobs_saved",
+        "error_message",
+        "request_payload_snapshot",
+        "automation_id_snapshot",
+        "automation_snapshot",
+        "dispatch_plan_id",
+        "dispatch_plan_fingerprint",
+        "phase1_completed",
+        "phase2_completed",
+        "phase3_completed",
+        "phase4_completed",
+        "phase5_completed",
+        "ids_collected",
+        "jobs_classified",
+        "phase1_duration",
+        "phase2_duration",
+        "phase3_duration",
+        "phase4_duration",
+    }
+)
+
+
 class ScheduleRepository:
     """Repository operations shared by current Automation services."""
 
@@ -85,20 +116,42 @@ class ScheduleRepository:
         return execution
 
     def update_execution(
-        self, db: Session, execution_id: UUID, update_data: dict
+        self,
+        db: Session,
+        execution_id: UUID,
+        update_data: dict,
+        *,
+        auto_commit: bool = True,
     ) -> Optional[ScheduleExecution]:
         """Update an execution record."""
-        execution = db.query(ScheduleExecution).filter(
-            ScheduleExecution.id == execution_id
-        ).first()
-        
+        unknown_fields = sorted(set(update_data) - _UPDATABLE_EXECUTION_FIELDS)
+        if unknown_fields:
+            raise ValueError(
+                "Unsupported ScheduleExecution update field(s): "
+                + ", ".join(unknown_fields)
+            )
+
+        execution = (
+            db.query(ScheduleExecution)
+            .filter(ScheduleExecution.id == execution_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
         if not execution:
             return None
 
-        for key, value in update_data.items():
-            if hasattr(execution, key):
+        try:
+            for key, value in update_data.items():
                 setattr(execution, key, value)
 
-        db.commit()
-        db.refresh(execution)
-        return execution
+            if auto_commit:
+                db.commit()
+                db.refresh(execution)
+            else:
+                db.flush()
+            return execution
+        except Exception:
+            if auto_commit and db.in_transaction():
+                db.rollback()
+            raise

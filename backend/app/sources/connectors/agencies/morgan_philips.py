@@ -32,6 +32,12 @@ from app.sources.connectors.base import (
     normalize_url,
     stable_slug_id,
 )
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    format_employment_type_value,
+    merge_classification_paths,
+    validate_detail_html_and_description,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 MORGAN_PHILIPS_JOBS_BASE_URL = "https://jobs2.morganphilips.com"
@@ -299,13 +305,17 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
             or fallback_title
         )
 
-        description = (
-            _unescape_html_to_text(str(ld.get("description") or ""))
-            or extract_main_description(
-                soup,
-                selectors=(".job-description", ".jobDescription", ".offer-description"),
-            )
-            or clean_text(card.get("description"))
+        ld_desc = _unescape_html_to_text(str(ld.get("description") or ""))
+        dom_desc = ld_desc or extract_main_description(
+            soup,
+            selectors=(".job-description", ".jobDescription", ".offer-description"),
+        )
+        description = dom_desc or clean_text(card.get("description"))
+        validate_detail_html_and_description(
+            source_site=self.source_site,
+            soup=soup,
+            has_structured_detail=bool(dom_desc),
+            description=description,
         )
 
         ref_node = soup.select_one(".job-ad-reference")
@@ -348,17 +358,37 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
         ld_location = format_json_ld_location(ld.get("jobLocation")) if ld else None
         ld_salary = format_json_ld_salary(ld.get("baseSalary")) if ld else None
         emp_type = ld.get("employmentType")
-        if isinstance(emp_type, list):
-            ld_emp = ", ".join(str(x).strip() for x in emp_type if str(x).strip()) or None
-        else:
-            ld_emp = clean_text(emp_type)
+        ld_emp = format_employment_type_value(emp_type)
+        emp_tokens = extract_raw_employment_tokens(
+            emp_type,
+            card.get("employment_type"),
+        )
 
         cls_id = clean_text(card.get("source_classification_id"))
+        occ_cat = ld.get("occupationalCategory")
+        occ_labels = occ_cat if isinstance(occ_cat, list) else ([occ_cat] if occ_cat else [])
         cls_label = (
             clean_text(card.get("source_classification_name"))
             or clean_text(card.get("agency_sector"))
-            or clean_text(ld.get("occupationalCategory"))
+            or (clean_text(occ_labels[0]) if occ_labels else None)
         )
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (
+                cls_id,
+                None,
+                clean_text(card.get("source_classification_name")) or clean_text(card.get("agency_sector")),
+            ),
+            *((None, None, clean_text(cat_val)) for cat_val in occ_labels),
+        )
+        extra_raw: dict[str, Any] = {
+            "consultant_phone": consultant_phone,
+            "legacy_brand": "Hudson HK",
+        }
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
 
         return self.build_agency_detail(
             source_job_id=fallback_id or _extract_morgan_philips_job_id(resolved_url, title),
@@ -376,10 +406,7 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
             job_ref=job_ref or clean_text(card.get("job_ref")),
             consultant_name=consultant_name or clean_text(card.get("consultant_name")),
             consultant_email=consultant_email or clean_text(card.get("consultant_email")),
-            extra_raw={
-                "consultant_phone": consultant_phone,
-                "legacy_brand": "Hudson HK",
-            },
+            extra_raw=extra_raw,
         )
 
     async def fetch_job_detail(

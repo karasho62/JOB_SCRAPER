@@ -21,6 +21,10 @@ from app.sources.connectors.base import (
     detect_waf_or_block,
     html_to_text,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 
 MOOVUP_API_BASE = "https://api.moovup.com/v2"
 MOOVUP_ANON_URL = f"{MOOVUP_API_BASE}/create-anonymous"
@@ -128,9 +132,17 @@ _EMPLOYMENT_DISPLAY: dict[str, str] = {
 
 
 def _format_moovup_salary(job: Mapping[str, Any]) -> str | None:
+    def _to_float(raw: Any) -> float | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
     def _fmt_range(lo: Any, hi: Any, unit: str) -> str | None:
-        lo_val = float(lo) if lo is not None else None
-        hi_val = float(hi) if hi is not None else None
+        lo_val = _to_float(lo)
+        hi_val = _to_float(hi)
         if lo_val is not None and lo_val <= 0:
             lo_val = None
         if hi_val is not None and hi_val <= 0:
@@ -244,6 +256,26 @@ def parse_moovup_search_payload(
         company = item.get("company") if isinstance(item.get("company"), Mapping) else {}
         source_url = _build_moovup_job_url(job_id, item.get("slug"))
 
+        raw_emp = clean_text(item.get("employment"))
+        emp_tokens = extract_raw_employment_tokens(item.get("employment"))
+        raw_card_data: dict[str, Any] = {
+            "moovup_id": job_id,
+            "employment_raw": raw_emp,
+            "from_monthly_rate": item.get("from_monthly_rate"),
+            "to_monthly_rate": item.get("to_monthly_rate"),
+            "from_hourly_rate": item.get("from_hourly_rate"),
+            "to_hourly_rate": item.get("to_hourly_rate"),
+        }
+        if emp_tokens:
+            raw_card_data["employment_types"] = emp_tokens
+        cls_paths = merge_classification_paths(
+            "moovup",
+            base_id=classification_id,
+            base_name=classification_name,
+        )
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
+
         cards.append(
             ListingCard(
                 source_job_id=job_id,
@@ -255,14 +287,7 @@ def parse_moovup_search_payload(
                 employment_type=_format_moovup_employment(item.get("employment")),
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
-                raw_data={
-                    "moovup_id": job_id,
-                    "employment_raw": clean_text(item.get("employment")),
-                    "from_monthly_rate": item.get("from_monthly_rate"),
-                    "to_monthly_rate": item.get("to_monthly_rate"),
-                    "from_hourly_rate": item.get("from_hourly_rate"),
-                    "to_hourly_rate": item.get("to_hourly_rate"),
-                },
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -344,6 +369,39 @@ def parse_moovup_detail_payload(
     if about:
         desc_parts.append(f"About Company:\n{about}")
 
+    raw_emp = clean_text(item.get("employment"))
+    emp_tokens = extract_raw_employment_tokens(
+        raw_emp,
+        card.get("employment_types"),
+        card.get("employment_type"),
+    )
+    extra_job_type_paths: list[tuple[str | None, str | None]] = []
+    for jt in job_types:
+        if not isinstance(jt, Mapping):
+            continue
+        jt_code = clean_text(jt.get("short_code"))
+        jt_name = clean_text(jt.get("name")) or clean_text(jt.get("category"))
+        if jt_code or jt_name:
+            extra_job_type_paths.append((jt_code, jt_name))
+    cls_paths = merge_classification_paths(
+        "moovup",
+        base_id=clean_text(card.get("source_classification_id")),
+        base_name=clean_text(card.get("source_classification_name")),
+        existing=card.get("source_classifications"),
+        extra=extra_job_type_paths,
+    )
+    raw_detail_data: dict[str, Any] = {
+        **dict(card),
+        "source_company_id": clean_text(company.get("_id")),
+        "job_types": [dict(jt) for jt in job_types if isinstance(jt, Mapping)],
+    }
+    if raw_emp:
+        raw_detail_data["employment_raw"] = raw_emp
+    if emp_tokens:
+        raw_detail_data["employment_types"] = emp_tokens
+    if cls_paths:
+        raw_detail_data["source_classifications"] = cls_paths
+
     return JobDetailData(
         source_job_id=job_id,
         source_url=resolved_url,
@@ -360,13 +418,7 @@ def parse_moovup_detail_payload(
         source_classification_id=clean_text(card.get("source_classification_id")),
         source_classification_name=clean_text(card.get("source_classification_name")),
         source_industry_label=industry_label,
-        raw_data={
-            **dict(card),
-            "source_company_id": clean_text(company.get("_id")),
-            "job_types": [
-                dict(jt) for jt in job_types if isinstance(jt, Mapping)
-            ],
-        },
+        raw_data=raw_detail_data,
     )
 
 

@@ -448,3 +448,54 @@ def test_list_browser_processes_falls_back_to_ps_when_psutil_incomplete(monkeypa
     pids_by_pid = {proc["pid"]: proc for proc in procs}
     assert set(pids_by_pid) == {100, 200}
     assert "--user-data-dir=/tmp/jobsdb-profile" in pids_by_pid[200]["command_line"]
+
+
+def test_helper_loopback_cdp_probes_bypass_proxy_env(monkeypatch) -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    opened_paths: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            opened_paths.append(f"GET {self.path}")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1/dev"}).encode())
+
+        def do_PUT(self):  # noqa: N802
+            opened_paths.append(f"PUT {self.path}")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *_args):
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:1")
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+
+        session = SimpleNamespace(debug_port=port)
+        assert helper_module.probe_live_browser_session(session) is True
+        assert (
+            helper_module._open_url_in_live_browser_session(
+                session,
+                "https://www.linkedin.com/feed/",
+            )
+            is True
+        )
+        assert any(path == "GET /json/version" for path in opened_paths)
+        assert any(path.startswith("PUT /json/new?") for path in opened_paths)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)

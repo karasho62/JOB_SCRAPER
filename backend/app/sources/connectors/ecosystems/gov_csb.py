@@ -18,6 +18,10 @@ from app.sources.connectors.base import (
     html_to_text,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 
 CSB_FEED_EN_URL = (
     "https://www.csb.gov.hk/datagovhk/gov-vacancies/gov-job-vacancies-en.json"
@@ -292,6 +296,8 @@ def parse_csb_feed(
     seen_ids: set[str] = set()
 
     for vac in vacancies:
+        if not isinstance(vac, Mapping):
+            continue
         is_cs = _is_civil_service(vac)
         if normalized_cat == "civil_service" and not is_cs:
             continue
@@ -335,6 +341,39 @@ def parse_csb_feed(
             else resolved_cls_name
         )
 
+        emp_labels = extract_raw_employment_tokens(
+            employment_type,
+            vac.get("appterm"),
+        )
+        cls_paths = merge_classification_paths(
+            "gov_csb",
+            base_id=resolved_cls_id,
+            base_name=resolved_cls_name,
+            extra=[(item_cls_id, item_cls_name)],
+        )
+        raw_card_data: dict[str, Any] = {
+            "jobid": raw_job_id,
+            "iscs": vac.get("iscs"),
+            "division": clean_text(vac.get("division")),
+            "depturl": clean_text(vac.get("depturl")),
+            "onlineformurl": clean_text(vac.get("onlineformurl")),
+            "enddate": clean_text(vac.get("enddate")),
+            "enqtel": clean_text(vac.get("enqtel")),
+            "enqaddr": clean_text(vac.get("enqaddr")),
+            "academic": vac.get("academic"),
+            "expfrom": vac.get("expfrom"),
+            "expto": vac.get("expto"),
+            "minpaym": vac.get("minpaym"),
+            "minpayh": vac.get("minpayh"),
+            "minpayd": vac.get("minpayd"),
+            "feed_timestamp": feed_meta.get("timestamp"),
+            "feed_language": feed_meta.get("language"),
+        }
+        if emp_labels:
+            raw_card_data["employment_types"] = emp_labels
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
+
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -349,24 +388,7 @@ def parse_csb_feed(
                 source_classification_id=item_cls_id,
                 source_classification_name=item_cls_name,
                 source_industry_label="Government / Public Sector",
-                raw_data={
-                    "jobid": raw_job_id,
-                    "iscs": vac.get("iscs"),
-                    "division": clean_text(vac.get("division")),
-                    "depturl": clean_text(vac.get("depturl")),
-                    "onlineformurl": clean_text(vac.get("onlineformurl")),
-                    "enddate": clean_text(vac.get("enddate")),
-                    "enqtel": clean_text(vac.get("enqtel")),
-                    "enqaddr": clean_text(vac.get("enqaddr")),
-                    "academic": vac.get("academic"),
-                    "expfrom": vac.get("expfrom"),
-                    "expto": vac.get("expto"),
-                    "minpaym": vac.get("minpaym"),
-                    "minpayh": vac.get("minpayh"),
-                    "minpayd": vac.get("minpayd"),
-                    "feed_timestamp": feed_meta.get("timestamp"),
-                    "feed_language": feed_meta.get("language"),
-                },
+                raw_data=raw_card_data,
                 has_full_detail=True,
             )
         )

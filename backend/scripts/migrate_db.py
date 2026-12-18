@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from alembic.config import Config
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 INITIAL_REVISION = "0001_initial"
 ALEMBIC_VERSION_TABLE = "alembic_version"
 MIGRATION_LOCK_KEY = 72639451028411732
+DEFAULT_LOCK_TIMEOUT_MS = 30_000
+DEFAULT_ADVISORY_LOCK_TIMEOUT_S = 30.0
 ALEMBIC_INI_PATH = BACKEND_ROOT / "alembic.ini"
 _SAFE_PG_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -145,10 +148,81 @@ def _format_table_mismatch(expected_tables: set[str], actual_tables: set[str]) -
     return "; ".join(details)
 
 
-def _acquire_advisory_lock(connection: Connection) -> None:
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError as exc:
+        raise DatabaseMigrationError(f"{name} must be a positive integer (got {raw!r})") from exc
+    if parsed <= 0:
+        raise DatabaseMigrationError(f"{name} must be positive (got {parsed})")
+    return parsed
+
+
+def _configure_lock_timeout(connection: Connection, lock_timeout_ms: int) -> None:
     if connection.dialect.name == "postgresql":
-        connection.execute(text(f"SELECT pg_advisory_lock({MIGRATION_LOCK_KEY})"))
+        connection.execute(text(f"SET lock_timeout = '{int(lock_timeout_ms)}'"))
         connection.commit()
+
+
+def _reset_lock_timeout(connection: Connection) -> None:
+    if connection.dialect.name != "postgresql":
+        return
+    try:
+        if connection.in_transaction():
+            connection.rollback()
+        connection.execute(text("RESET lock_timeout"))
+        connection.commit()
+    except SQLAlchemyError as exc:
+        logger.warning("Failed to reset PostgreSQL lock_timeout: %s", exc)
+
+
+def _describe_advisory_lock_holder(connection: Connection) -> str:
+    try:
+        rows = connection.execute(
+            text(
+                "SELECT a.pid, a.state, left(coalesce(a.query, ''), 120) "
+                "FROM pg_locks l "
+                "JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE l.locktype = 'advisory' AND l.granted "
+                "AND ((l.classid::bigint << 32) | (l.objid::bigint & 4294967295)) = :lock_key"
+            ),
+            {"lock_key": MIGRATION_LOCK_KEY},
+        ).all()
+        if not rows:
+            return "holder not visible in pg_stat_activity"
+        return "; ".join(f"pid={pid} state={state} query={q!r}" for pid, state, q in rows)
+    except SQLAlchemyError:
+        return "holder diagnostics unavailable"
+
+
+def _acquire_advisory_lock(
+    connection: Connection,
+    *,
+    timeout_seconds: float = DEFAULT_ADVISORY_LOCK_TIMEOUT_S,
+) -> None:
+    if connection.dialect.name != "postgresql":
+        return
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        acquired = bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_lock(:lock_key)"),
+                {"lock_key": MIGRATION_LOCK_KEY},
+            ).scalar()
+        )
+        connection.commit()
+        if acquired:
+            return
+        if time.monotonic() >= deadline:
+            holder = _describe_advisory_lock_holder(connection)
+            raise DatabaseMigrationError(
+                f"Timed out waiting {timeout_seconds:.1f}s for PostgreSQL migration "
+                f"advisory lock {MIGRATION_LOCK_KEY} ({holder})."
+            )
+        time.sleep(0.25)
 
 
 def _release_advisory_lock(connection: Connection) -> None:
@@ -245,9 +319,18 @@ def migrate_database(
             active_engine = engine
 
     try:
+        lock_timeout_ms = _parse_positive_int_env(
+            "MIGRATION_LOCK_TIMEOUT_MS", DEFAULT_LOCK_TIMEOUT_MS
+        )
+        advisory_timeout_s = float(
+            _parse_positive_int_env(
+                "MIGRATION_ADVISORY_LOCK_TIMEOUT_S", int(DEFAULT_ADVISORY_LOCK_TIMEOUT_S)
+            )
+        )
         ensure_prefect_database(active_engine)
         with active_engine.connect() as connection:
-            _acquire_advisory_lock(connection)
+            _acquire_advisory_lock(connection, timeout_seconds=advisory_timeout_s)
+            _configure_lock_timeout(connection, lock_timeout_ms)
             try:
                 all_tables = set(inspect(connection).get_table_names())
                 has_version_table = ALEMBIC_VERSION_TABLE in all_tables
@@ -298,6 +381,7 @@ def migrate_database(
                     "re-run with --force-stamp if this database is known-good."
                 )
             finally:
+                _reset_lock_timeout(connection)
                 _release_advisory_lock(connection)
     finally:
         if owns_engine:
@@ -333,12 +417,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    action = migrate_database(
-        database_url=args.database_url,
-        stamp_legacy_if_matching=not args.no_stamp_legacy,
-        force_stamp=args.force_stamp,
-        target_revision=args.revision,
-    )
+    try:
+        action = migrate_database(
+            database_url=args.database_url,
+            stamp_legacy_if_matching=not args.no_stamp_legacy,
+            force_stamp=args.force_stamp,
+            target_revision=args.revision,
+        )
+    except (DatabaseMigrationError, SQLAlchemyError) as exc:
+        print(f"ERROR: Database migration failed: {exc}", file=sys.stderr)
+        return 1
     print(f"Database migration completed ({action} -> {args.revision}).")
     return 0
 

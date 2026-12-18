@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
-from sqlalchemy import exists, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, exists, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app.models.current_taxonomy import (
     CurrentTaxonomyAliasRecord,
@@ -90,10 +90,53 @@ class SkillRepository:
         db: Session,
         category: str,
     ) -> list[CurrentSkillSearchResult]:
+        cat_rows = db.execute(
+            select(
+                CurrentTaxonomyNodeRecord.code,
+                CurrentTaxonomyNodeRecord.labels,
+            ).where(
+                CurrentTaxonomyNodeRecord.taxonomy == "skill",
+                CurrentTaxonomyNodeRecord.level == "category",
+                CurrentTaxonomyNodeRecord.is_active.is_(True),
+            )
+        ).all()
+        matching_category_codes = [
+            code
+            for code, labels in cat_rows
+            if _label(dict(labels)) == category
+        ]
+        if not matching_category_codes:
+            return []
+
+        skill_node = aliased(CurrentTaxonomyNodeRecord)
+        tech_node = aliased(CurrentTaxonomyNodeRecord)
+        rows = db.execute(
+            select(skill_node.code, skill_node.labels)
+            .join(
+                tech_node,
+                and_(
+                    tech_node.taxonomy == "skill",
+                    tech_node.level == "technology",
+                    tech_node.is_active.is_(True),
+                    tech_node.code == skill_node.parent_code,
+                ),
+            )
+            .where(
+                skill_node.taxonomy == "skill",
+                skill_node.level == "skill",
+                skill_node.is_active.is_(True),
+                skill_node.is_assignable.is_(True),
+                tech_node.parent_code.in_(matching_category_codes),
+            )
+            .order_by(skill_node.sort_order, skill_node.code)
+        ).all()
         return [
-            skill
-            for skill in self.search_skills(db, "", limit=10_000)
-            if skill.category_name == category
+            CurrentSkillSearchResult(
+                id=code,
+                name=_label(dict(labels)),
+                category_name=category,
+            )
+            for code, labels in rows
         ]
 
     def get_visible_categories(self, db: Session) -> list[str]:

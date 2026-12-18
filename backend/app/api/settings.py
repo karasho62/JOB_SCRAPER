@@ -259,6 +259,193 @@ class AISettingsTestRequest(BaseModel):
     profile: DraftProfilePayload
 
 
+class PersistedProviderSecretConfig(BaseModel):
+    has_api_key: bool
+    api_key_preview: str | None = None
+    api_key_unreadable: bool
+
+
+class PersistedModelProviderConfig(PersistedProviderSecretConfig):
+    model: str | None = None
+
+
+class PersistedAnthropicConfig(PersistedModelProviderConfig):
+    base_url: str | None = None
+
+
+class PersistedCustomConfig(PersistedAnthropicConfig):
+    api_format: str | None = None
+
+
+class PersistedAISettingsConfig(BaseModel):
+    llm_provider: str | None = None
+    company_llm_provider: str | None = None
+    ai_enrichment_run_concurrency: int | None = None
+    company_ai_enrichment_run_concurrency: int | None = None
+    auto_promote_high_confidence_leads: bool
+    anthropic: PersistedAnthropicConfig
+    gemini: PersistedModelProviderConfig
+    custom: PersistedCustomConfig
+    zhipu: PersistedProviderSecretConfig
+    company_anthropic: PersistedAnthropicConfig
+    company_gemini: PersistedModelProviderConfig
+    company_custom: PersistedCustomConfig
+    company_zhipu: PersistedProviderSecretConfig
+
+
+class EffectiveProviderBaseConfig(BaseModel):
+    has_api_key: bool
+
+
+class EffectiveModelProviderConfig(EffectiveProviderBaseConfig):
+    model: str | None = None
+
+
+class EffectiveAnthropicConfig(EffectiveModelProviderConfig):
+    base_url: str | None = None
+
+
+class EffectiveCustomConfig(EffectiveAnthropicConfig):
+    api_format: str | None = None
+
+
+class EffectiveCompanyProviderConfig(EffectiveProviderBaseConfig):
+    api_key_preview: str | None = None
+
+
+class EffectiveCompanyModelConfig(EffectiveCompanyProviderConfig):
+    model: str | None = None
+
+
+class EffectiveCompanyAnthropicConfig(EffectiveCompanyModelConfig):
+    base_url: str | None = None
+
+
+class EffectiveCompanyCustomConfig(EffectiveCompanyAnthropicConfig):
+    api_format: str | None = None
+
+
+class EffectiveAISettingsConfig(BaseModel):
+    llm_provider: str | None = None
+    company_llm_provider: str | None = None
+    ai_enrichment_run_concurrency: int
+    company_ai_enrichment_run_concurrency: int
+    auto_promote_high_confidence_leads: bool
+    anthropic: EffectiveAnthropicConfig
+    gemini: EffectiveModelProviderConfig
+    custom: EffectiveCustomConfig
+    zhipu: EffectiveProviderBaseConfig
+    company_anthropic: EffectiveCompanyAnthropicConfig
+    company_gemini: EffectiveCompanyModelConfig
+    company_custom: EffectiveCompanyCustomConfig
+    company_zhipu: EffectiveCompanyProviderConfig
+
+
+class RuntimeWebSearchState(BaseModel):
+    available: bool
+    reason: str | None = None
+    last_test_status: str | None = None
+    last_tested_at: str | None = None
+    last_test_error: str | None = None
+    last_test_latency_ms: int | None = None
+    last_test_fingerprint: str | None = None
+
+
+class RuntimeProfileStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    scope: str | None = None
+    provider: str | None = None
+    configured_provider: str | None = None
+    active_provider: str | None = None
+    active_model: str | None = None
+    model: str | None = None
+    model_version: str | None = None
+    is_degraded: bool | None = None
+    degradation_reason: str | None = None
+    supports_web_search: bool | None = None
+    web_search: RuntimeWebSearchState | None = None
+    requires_test: bool | None = None
+    is_ready: bool | None = None
+    ready: bool | None = None
+    last_test_status: str | None = None
+    last_tested_at: str | None = None
+    last_test_error: str | None = None
+    last_test_fingerprint: str | None = None
+    last_successful_test_fingerprint: str | None = None
+
+
+class ProviderFieldSpec(BaseModel):
+    key: str
+    label: str
+    request_key: str
+
+
+class ProviderCatalogEntry(BaseModel):
+    key: str
+    label: str
+    description: str
+    fields: list[ProviderFieldSpec]
+    secret_request_key: str | None = None
+
+
+class CustomApiFormatOption(BaseModel):
+    value: str
+    label: str
+
+
+class AIProviderCatalogResponse(BaseModel):
+    providers: list[ProviderCatalogEntry]
+    providers_by_key: dict[str, ProviderCatalogEntry]
+    custom_api_format_options: list[CustomApiFormatOption]
+
+
+class AISettingsResponse(BaseModel):
+    persisted_config: PersistedAISettingsConfig
+    effective_config: EffectiveAISettingsConfig
+    runtime_status: RuntimeProfileStatusResponse
+    company_runtime_status: RuntimeProfileStatusResponse
+    provider_catalog: AIProviderCatalogResponse
+
+
+class AIModelCheckResponse(BaseModel):
+    ok: bool
+    latency_ms: int
+    response_preview: str
+
+
+class AIWebSearchCheckBasicResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attempted: bool
+    supported: bool
+    ok: bool
+    latency_ms: int | None = None
+    error_message: str | None = None
+
+
+class AIWebSearchCheckWithOutputsResponse(AIWebSearchCheckBasicResponse):
+    output_types: list[str]
+
+
+class AISettingsJobsTestResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: bool
+    scope: str
+    configured_provider: str | None = None
+    active_provider: str | None = None
+    model: str | None = None
+    latency_ms: int
+    config_fingerprint: str | None = None
+    response_preview: str
+    model_check: AIModelCheckResponse
+
+
+class AISettingsCompaniesTestResponse(AISettingsJobsTestResponse):
+    web_search_check: AIWebSearchCheckWithOutputsResponse | AIWebSearchCheckBasicResponse
+
+
 def _format_validation_errors(exc: RuntimeSettingsValidationError) -> list[dict]:
     return [
         {
@@ -461,12 +648,12 @@ async def probe_profile_configuration(
         return probe, {"ok": False, "error_message": _safe_ai_test_error_message(exc)}
 
 
-@router.get("/ai")
+@router.get("/ai", response_model=AISettingsResponse, response_model_exclude_unset=True)
 def get_ai_settings(db: Session = DB_SESSION):
     return _build_ai_settings_response(AIRuntimeSettingsService(db))
 
 
-@router.put("/ai")
+@router.put("/ai", response_model=AISettingsResponse, response_model_exclude_unset=True)
 def update_ai_settings(
     request: AISettingsUpdateRequest,
     db: Session = DB_SESSION,
@@ -486,7 +673,10 @@ def update_ai_settings(
     return _build_ai_settings_response(service)
 
 
-@router.post("/ai/test")
+@router.post(
+    "/ai/test",
+    response_model=AISettingsCompaniesTestResponse | AISettingsJobsTestResponse,
+)
 async def test_ai_settings_profile(
     request: AISettingsTestRequest,
     db: Session = DB_SESSION,
@@ -632,6 +822,48 @@ def _build_proxy_policy_summary() -> dict:
     }
 
 
-@router.get("/proxy-policy")
+class ProxyPolicyRichSourceSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_site: str
+    mode: str
+    allowed_modes: list[str]
+    configured: bool
+    rotating_pool_forbidden: bool
+    endpoint: str | None = None
+    active_lease_count: int
+    quarantined_lease_count: int
+    quarantined_total: int
+
+
+class ProxyPolicyOfferTodayFallbackSourceSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str
+    configured: bool
+    rotating_pool_forbidden: bool
+
+
+class ProxyPolicyFallbackBasicSourceSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str
+    configured: bool
+
+
+class ProxyPolicySettingsResponse(BaseModel):
+    residential_gateway_configured: bool
+    sticky_ttl_minutes: int
+    quarantine_minutes_challenge: int
+    quarantine_minutes_network: int
+    sources: dict[
+        str,
+        ProxyPolicyRichSourceSchema
+        | ProxyPolicyOfferTodayFallbackSourceSchema
+        | ProxyPolicyFallbackBasicSourceSchema,
+    ]
+
+
+@router.get("/proxy-policy", response_model=ProxyPolicySettingsResponse)
 def get_proxy_policy_settings():
     return _build_proxy_policy_summary()

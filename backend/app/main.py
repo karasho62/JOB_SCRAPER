@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from app.api import router
 from app.api.ai import router as ai_router
@@ -204,7 +205,12 @@ app.include_router(internal_recommendations_router, prefix="/api")
 app.include_router(source_classification_router, prefix="/api")
 
 
-@app.get("/")
+class ApiRootResponse(BaseModel):
+    message: str
+    docs: str
+
+
+@app.get("/", response_model=ApiRootResponse)
 async def root():
     """Root endpoint."""
     return {

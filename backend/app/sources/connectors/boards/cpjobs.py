@@ -23,6 +23,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._evidence_helpers import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.detail_identity import select_detail_posting
 
 CPJOBS_BASE_URL = "https://www.cpjobs.com"
@@ -101,7 +105,9 @@ _ERROR_HEADING_RE = re.compile(
 _CPJOBS_ID_SUFFIX_RE = re.compile(r"-(\d+)$")
 _CPJOBS_EMPLOYMENT_TOKENS = {
     "full time",
+    "full-time",
     "part time",
+    "part-time",
     "contract",
     "temporary",
     "internship",
@@ -208,19 +214,32 @@ def parse_cpjobs_listing_html(
         # Exclude location span if duplicated inside <p>.
         badge_texts = [s for s in spans if s and s != location and s != company_name]
 
-        employment_type: str | None = None
+        employment_tokens: list[str] = []
         posted_date: str | None = None
         industry_label: str | None = None
         for token in badge_texts:
             lower = token.lower()
             if lower in _CPJOBS_EMPLOYMENT_TOKENS:
-                employment_type = token
+                if token not in employment_tokens:
+                    employment_tokens.append(token)
             elif _CPJOBS_DATE_RE.search(token):
                 posted_date = token
             elif industry_label is None:
                 industry_label = token
+        employment_type = ", ".join(employment_tokens) or None
 
         source_url = normalize_url(href, base_url)
+        raw_card_data: dict[str, Any] = {"href": href}
+        if employment_tokens:
+            raw_card_data["employment_types"] = employment_tokens
+        cls_paths = merge_classification_paths(
+            "cpjobs",
+            base_id=classification_id,
+            base_name=classification_name,
+        )
+        if cls_paths:
+            raw_card_data["source_classifications"] = cls_paths
+
         cards.append(
             ListingCard(
                 source_job_id=source_job_id,
@@ -233,7 +252,7 @@ def parse_cpjobs_listing_html(
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
                 source_industry_label=industry_label,
-                raw_data={"href": href},
+                raw_data=raw_card_data,
                 has_full_detail=False,
             )
         )
@@ -285,6 +304,25 @@ def parse_cpjobs_detail_html(
             fallback_url=source_url,
             fallback_title=fallback_title,
         )
+        raw_data = {**dict(card), **detail.raw_data}
+        emp_tokens = extract_raw_employment_tokens(
+            posting.get("employmentType"),
+            detail.employment_type,
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            raw_data["employment_types"] = emp_tokens
+        occ_cat = clean_text(posting.get("occupationalCategory"))
+        cls_paths = merge_classification_paths(
+            "cpjobs",
+            base_id=clean_text(card.get("source_classification_id")),
+            base_name=clean_text(card.get("source_classification_name")),
+            existing=card.get("source_classifications"),
+            extra=[(None, occ_cat)] if occ_cat else (),
+        )
+        if cls_paths:
+            raw_data["source_classifications"] = cls_paths
         return JobDetailData(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
@@ -301,7 +339,7 @@ def parse_cpjobs_detail_html(
             source_industry_label=(
                 detail.source_industry_label or clean_text(card.get("source_industry_label"))
             ),
-            raw_data={**dict(card), **detail.raw_data},
+            raw_data=raw_data,
         )
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
@@ -320,6 +358,21 @@ def parse_cpjobs_detail_html(
     if h1_title is None and description is None:
         raise ValueError("cpjobs detail page is missing job content")
     title = h1_title or fallback_title
+    raw_data = dict(card)
+    emp_tokens = extract_raw_employment_tokens(
+        card.get("employment_types"),
+        card.get("employment_type"),
+    )
+    if emp_tokens:
+        raw_data["employment_types"] = emp_tokens
+    cls_paths = merge_classification_paths(
+        "cpjobs",
+        base_id=clean_text(card.get("source_classification_id")),
+        base_name=clean_text(card.get("source_classification_name")),
+        existing=card.get("source_classifications"),
+    )
+    if cls_paths:
+        raw_data["source_classifications"] = cls_paths
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
@@ -334,7 +387,7 @@ def parse_cpjobs_detail_html(
         source_classification_name=clean_text(card.get("source_classification_name")),
         work_arrangement=clean_text(card.get("work_arrangement")),
         source_industry_label=clean_text(card.get("source_industry_label")),
-        raw_data=dict(card),
+        raw_data=raw_data,
     )
 
 

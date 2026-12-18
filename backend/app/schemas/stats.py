@@ -1,6 +1,15 @@
 from pydantic import BaseModel, Field
 
 
+class DashboardOverviewStatsSchema(BaseModel):
+    total_jobs: int
+    enriched_jobs: int
+    eligible_enriched_jobs: int
+    ai_eligible_jobs: int
+    ineligible_jobs: int
+    pending_enrichment: int
+
+
 class DashboardSkillItemSchema(BaseModel):
     code: str
     name: str

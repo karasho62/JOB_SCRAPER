@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -11,7 +12,19 @@ from app.source_classifications.domain import SUPPORTED_SOURCE_SITES
 router = APIRouter(prefix="/source-classifications", tags=["source-classifications"])
 
 
-@router.get("/{source_site}")
+class SourceClassificationItemSchema(BaseModel):
+    id: str
+    label: str
+    native_id: str
+    active: bool
+
+
+class SourceClassificationListResponseSchema(BaseModel):
+    source_site: str
+    classifications: list[SourceClassificationItemSchema]
+
+
+@router.get("/{source_site}", response_model=SourceClassificationListResponseSchema)
 def list_source_classifications(
     source_site: str,
     *,

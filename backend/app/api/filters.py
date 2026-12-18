@@ -3,6 +3,7 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -10,6 +11,23 @@ from app.job_intelligence.current_taxonomies import CurrentTaxonomyReader
 from app.job_intelligence.current_taxonomies.contracts import TaxonomyKind
 
 router = APIRouter(prefix="/filters", tags=["filters"])
+
+
+class SkillCategoryFilterOptionSchema(BaseModel):
+    id: str
+    name: str
+
+
+class SkillTechnologyFilterOptionSchema(BaseModel):
+    id: str
+    name: str
+    category_id: str | None = None
+
+
+class SkillFilterOptionSchema(BaseModel):
+    id: str
+    name: str
+    technology_id: str | None = None
 
 
 def _label(labels: dict[str, str]) -> str:
@@ -26,7 +44,7 @@ def _nodes(db: Session, taxonomy: TaxonomyKind, level: str):
     ]
 
 
-@router.get("/skill-categories")
+@router.get("/skill-categories", response_model=list[SkillCategoryFilterOptionSchema])
 def get_skill_categories(db: Session = Depends(get_db)):
     """Get all skill categories (Level 1)."""
     return [
@@ -35,7 +53,7 @@ def get_skill_categories(db: Session = Depends(get_db)):
     ]
 
 
-@router.get("/skill-technologies")
+@router.get("/skill-technologies", response_model=list[SkillTechnologyFilterOptionSchema])
 def get_skill_technologies(
     category_id: Optional[str] = Query(None), db: Session = Depends(get_db)
 ):
@@ -51,7 +69,7 @@ def get_skill_technologies(
     ]
 
 
-@router.get("/skills")
+@router.get("/skills", response_model=list[SkillFilterOptionSchema])
 def get_skills(
     technology_id: Optional[str] = Query(None), db: Session = Depends(get_db)
 ):

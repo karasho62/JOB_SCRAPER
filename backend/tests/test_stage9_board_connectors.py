@@ -1823,3 +1823,169 @@ async def test_jobspy_normalizes_requests_transport_errors_and_redacts_proxy_cre
                 await connector.fetch_listing_page(client, {"native_id": "it_tech"}, page=1)
         assert "secret" not in str(exc_info.value)
         assert "10.0.0.1" not in str(exc_info.value)
+
+
+def test_board_connectors_preserve_classification_paths_employment_labels_and_partial_resilience() -> None:
+    import json
+
+    # 1. cpjobs: multi-badge Source Employment Label order + occupationalCategory path
+    cp_html = """<!doctype html><html><body>
+      <a href="/hk/en/job/python-lead-9911">
+        <h3>Python Lead</h3>
+        <p>Alpha Tech</p><p>Central</p>
+        <span>Information Technology</span>
+        <span>Full-time</span>
+        <span>Contract</span>
+      </a>
+    </body></html>"""
+    cp_page = parse_cpjobs_listing_html(
+        cp_html,
+        page=1,
+        classification_id="cpjobs:it",
+        classification_name="Information Technology",
+    )
+    assert cp_page.cards[0].employment_type == "Full-time, Contract"
+    cp_detail = parse_cpjobs_detail_html(
+        """<script type="application/ld+json">{
+            "@type":"JobPosting","title":"Python Lead",
+            "url":"https://www.cpjobs.com/hk/en/job/python-lead-9911",
+            "occupationalCategory":"Software Engineering",
+            "description":"<p>Own Python systems.</p>"
+        }</script>""",
+        source_url=cp_page.cards[0].source_url,
+        fallback_card=cp_page.cards[0].to_listing_payload(),
+    )
+    cp_canonical = build_generic_canonical_job("cpjobs", cp_detail.to_parsed_job())
+    cp_ev = cp_canonical.source_attribute_evidence or {}
+    assert [e["raw_label"] for e in cp_ev["employment_labels"]] == ["Full-time", "Contract"]
+    assert [n["label"] for p in cp_ev["classification_paths"] for n in p["nodes"]] == [
+        "Information Technology",
+        "Software Engineering",
+    ]
+    assert all(p["source_declared_primary"] is False for p in cp_ev["classification_paths"])
+
+    # 2. efinancialcareers: list employmentType isn't stringified + sectors retained as paths
+    efc_page = parse_efinancialcareers_search_payload(
+        {
+            "data": [
+                {
+                    "jobId": "24999999",
+                    "detailsPageUrl": "/jobs-HK-Role.id24999999",
+                    "title": "Quant Engineer",
+                    "employmentType": ["FULL_TIME", "PERMANENT"],
+                    "positionType": "Contract",
+                    "sectors": ["INFORMATION_TECHNOLOGY/FINTECH", "BANKING/QUANT"],
+                }
+            ],
+            "meta": {"currentPage": 1, "pageCount": 1},
+        },
+        classification_id="efinancialcareers:it",
+        classification_name="IT",
+    )
+    assert efc_page.cards[0].employment_type == "FULL_TIME, PERMANENT, Contract"
+    efc_detail = parse_efinancialcareers_detail_html(
+        "<html><body><h1>Quant Engineer</h1><div class='job-description'>C++ systems.</div></body></html>",
+        source_url=efc_page.cards[0].source_url,
+        fallback_card=efc_page.cards[0].to_listing_payload(),
+    )
+    efc_ev = build_generic_canonical_job("efinancialcareers", efc_detail.to_parsed_job()).source_attribute_evidence or {}
+    assert [e["raw_label"] for e in efc_ev["employment_labels"]] == ["FULL_TIME", "PERMANENT", "Contract"]
+    assert len(efc_ev["classification_paths"]) == 3
+
+    # 3. jump_mingpao: Functions + Types parsed & malformed JSON-LD/HTML items don't abort valid cards
+    jump_listing = parse_jump_mingpao_listing_html(
+        """<html><body>
+          <script type="application/ld+json">[
+            {"@type":"JobPosting","title":"","url":"https://jump.mingpao.com/job/detail/Jobs/j-bad"},
+            {"@type":"JobPosting","title":"Valid LD","url":"https://jump.mingpao.com/job/detail/Jobs/j-101","baseSalary":{"@type":"MonetaryAmount","value":{"minValue":"NaN"}},"description":"Good role."}
+          ]</script>
+          <div class="job-item"><span>Malformed card missing anchor</span></div>
+          <div class="job-item"><a href="/job/detail/Jobs/j-102">Backup HTML Role</a></div>
+        </body></html>""",
+        classification_id="jump_mingpao:it",
+        classification_name="IT",
+    )
+    assert [c.source_job_id for c in jump_listing.cards] == ["j-101", "j-102"]
+
+    jump_detail = parse_jump_mingpao_detail_html(
+        """<html><body>
+          <div class="margin1em0"><h1 class="cn_wrap">Acme Co</h1><div class="color_position"><h1>Analyst</h1></div></div>
+          <div class="col-xs-9 txt_12px">Post Date: 2026-12-10 Functions: IT / Software, Engineering Types: Full-time, Permanent Location: Central</div>
+          <div class="job-description">Analyze data pipelines.</div>
+        </body></html>""",
+        source_url="https://jump.mingpao.com/job/detail/Jobs/j-102",
+        fallback_card={"source_job_id": "j-102", "title": "Analyst", "source_classification_id": "jump_mingpao:all", "source_classification_name": "All"},
+    )
+    jump_ev = build_generic_canonical_job("jump_mingpao", jump_detail.to_parsed_job()).source_attribute_evidence or {}
+    assert [e["raw_label"] for e in jump_ev["employment_labels"]] == ["Full-time", "Permanent"]
+    assert [n["label"] for p in jump_ev["classification_paths"] for n in p["nodes"]] == [
+        "All",
+        "IT / Software",
+        "Engineering",
+    ]
+
+    # 4. moovup: non-numeric salary doesn't crash + raw "fulltime" + job_types paths preserved
+    mv_page = parse_moovup_search_payload(
+        {
+            "data": {
+                "job_search": {
+                    "total": 2,
+                    "result": [
+                        {"_id": "mv-bad-sal", "job_name": "Barista", "from_monthly_rate": "Negotiable", "employment": "fulltime"},
+                        {"_id": "mv-good", "job_name": "Chef", "from_monthly_rate": 22000, "employment": "parttime"},
+                    ],
+                }
+            }
+        },
+        classification_id="moovup:all",
+        classification_name="All",
+    )
+    assert [c.source_job_id for c in mv_page.cards] == ["mv-bad-sal", "mv-good"]
+    assert mv_page.cards[0].salary_range is None
+    mv_detail = parse_moovup_detail_payload(
+        {
+            "data": {
+                "get_jobs": [
+                    {
+                        "_id": "mv-bad-sal",
+                        "job_name": "Barista",
+                        "job_description": "<p>Make coffee.</p>",
+                        "employment": "fulltime",
+                        "job_types": [{"short_code": "fb_barista", "name": "Barista", "category": "F&B"}],
+                    }
+                ]
+            }
+        },
+        fallback_card=mv_page.cards[0].to_listing_payload(),
+    )
+    mv_ev = build_generic_canonical_job("moovup", mv_detail.to_parsed_job()).source_attribute_evidence or {}
+    assert mv_ev["employment_labels"][0]["raw_label"] == "fulltime"
+    assert mv_ev["employment_labels"][0]["mapped_type_code"] == "full_time"
+    assert [n["native_id"] for p in mv_ev["classification_paths"] for n in p["nodes"]] == ["all", "fb_barista"]
+
+    # 5. wantedly: detail Apollo hiringTypes + occupationName preserved even on direct detail crawl
+    w_next = {
+        "props": {
+            "pageProps": {
+                "__apollo": {
+                    "graphqlGatewayInitialState": {
+                        "JobPost:555": {
+                            "id": "555",
+                            "title": "Backend Engineer",
+                            "occupationName": "Engineering",
+                            "hiringTypes": [{"key": "mid_career"}, {"key": "freelance"}],
+                            "detailDescription": {"plainBody": "Build scalable services."},
+                        }
+                    }
+                }
+            }
+        }
+    }
+    w_detail = parse_wantedly_detail_html(
+        f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(w_next)}</script>',
+        source_url="https://www.wantedly.com/projects/555",
+        fallback_card={"source_job_id": "555", "source_classification_id": "wantedly:all_hk", "source_classification_name": "All"},
+    )
+    w_ev = build_generic_canonical_job("wantedly", w_detail.to_parsed_job()).source_attribute_evidence or {}
+    assert [e["raw_label"] for e in w_ev["employment_labels"]] == ["mid_career", "freelance"]
+    assert [n["label"] for p in w_ev["classification_paths"] for n in p["nodes"]] == ["All", "Engineering"]

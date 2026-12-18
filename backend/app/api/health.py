@@ -4,14 +4,30 @@ from contextlib import ExitStack
 import copy
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter
+from pydantic import BaseModel, ConfigDict
 
 from app.ai import llm_client as _llm_client_module
 from app.ai.llm_client import get_llm_status
 
 router = APIRouter(tags=["health"])
+
+
+class HealthHealthyResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["healthy"] = "healthy"
+    service: str
+
+
+class HealthDegradedResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["degraded"] = "degraded"
+    service: str
+    issues: list[str]
 
 _HEALTH_CACHE_TTL_SECONDS = 15.0
 _health_cache_lock = threading.Lock()
@@ -46,7 +62,7 @@ def _health_cache_key() -> tuple[Any, ...]:
     return (get_llm_status, _llm_state_fingerprint())
 
 
-@router.get("/health")
+@router.get("/health", response_model=HealthHealthyResponse | HealthDegradedResponse)
 def health_check():
     """Health check endpoint for container orchestration."""
     global _health_cache_entry

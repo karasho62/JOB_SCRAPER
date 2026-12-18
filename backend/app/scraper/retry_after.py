@@ -16,7 +16,10 @@ def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> fl
         return None
     if raw.isascii() and raw.isdecimal():
         # float avoids constructing an unbounded integer on a bad header.
-        return float(raw)
+        try:
+            return float(raw)
+        except (ValueError, OverflowError):
+            return float("inf")
     try:
         date = parsedate_to_datetime(raw)
         if not date.tzinfo:
@@ -78,8 +81,15 @@ class RetryWindow:
         return deadline.isoformat()
 
     def restore_deadline(self, value: str | None) -> None:
-        if value:
-            self.defer((datetime.fromisoformat(value) - datetime.now(UTC)).total_seconds())
+        if not value:
+            return
+        try:
+            parsed = datetime.fromisoformat(str(value).strip())
+        except (TypeError, ValueError, OverflowError):
+            return
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        self.defer((parsed - datetime.now(UTC)).total_seconds())
 
     def observe(self, value: str | None) -> None:
         seconds = retry_after_seconds(value)
