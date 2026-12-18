@@ -1209,7 +1209,12 @@ def _calibration_ranked_variants(
         for event in _read_jsonl(artifact_dir / "observations.jsonl")
         if event.get("event_type") == "research.run_summary"
     ]
-    selection = summaries[0].get("selection") if len(summaries) == 1 else None
+    first_summary = summaries[0] if len(summaries) == 1 else None
+    selection = (
+        first_summary.get("selection")
+        if isinstance(first_summary, dict)
+        else None
+    )
     ranked_payloads = (
         selection.get("ranked_variants") if isinstance(selection, dict) else None
     )
@@ -1245,7 +1250,7 @@ def _freeze_candidate_command(
         calibration_artifact, calibration_manifest = _find_parent_calibration_artifact(
             pilot_artifact, pilot_manifest
         )
-        endpoint = pilot_summary.get("endpoint")
+        endpoint = str(pilot_summary.get("endpoint") or "")
         rcd_type = pilot_summary.get("rcd_type")
         candidate = build_census_candidate(
             selected_endpoint=endpoint,
@@ -1973,11 +1978,12 @@ def _calibration_page_counts(
             and isinstance(event.get("payload"), dict)
         ]
     logical_pages = {
-        (payload.get("condition_id"), payload.get("page"))
+        (payload.get("condition_id"), page_val)
         for payload in page_payloads
         if isinstance(payload.get("condition_id"), str)
-        and type(payload.get("page")) is int
-        and payload.get("page") > 0
+        and isinstance((page_val := payload.get("page")), int)
+        and not isinstance(page_val, bool)
+        and page_val > 0
     }
     return len(logical_pages), len(page_payloads)
 
@@ -2270,9 +2276,9 @@ def _census_condition_summaries(
         outcome_evidence = tuple(
             (
                 conditions[index],
-                payload.get("pages_observed"),
-                payload.get("stop_reason"),
-                payload.get("is_complete"),
+                event_payload.get("pages_observed"),
+                event_payload.get("stop_reason"),
+                event_payload.get("is_complete"),
             )
             for index, event in enumerate(
                 event
@@ -2281,7 +2287,7 @@ def _census_condition_summaries(
                 in {"research.condition_completed", "research.condition_incomplete"}
             )
             if index < len(conditions)
-            and isinstance((payload := event.get("payload")), dict)
+            and isinstance((event_payload := event.get("payload")), dict)
         )
     return [
         {
@@ -2381,11 +2387,12 @@ def _analyze_census(
         events_before_summary=events_before_summary,
     )
     logical_pages = {
-        (payload.get("condition_id"), payload.get("page"))
+        (payload.get("condition_id"), page_val)
         for payload in page_payloads
         if isinstance(payload.get("condition_id"), str)
-        and type(payload.get("page")) is int
-        and payload.get("page") > 0
+        and isinstance((page_val := payload.get("page")), int)
+        and not isinstance(page_val, bool)
+        and page_val > 0
     }
     detail_attempt_count = sum(
         event.get("event_type") == "research.detail_attempt"
@@ -2398,12 +2405,12 @@ def _analyze_census(
     )
     conservation_difference = _census_conservation_difference(report)
     expected_conditions = tuple(conditions)
-    condition_event_payloads = [
-        event.get("payload")
+    condition_event_payloads: list[dict[str, Any]] = [
+        event_payload
         for event in events_before_summary
         if event.get("event_type")
         in {"research.condition_completed", "research.condition_incomplete"}
-        and isinstance(event.get("payload"), dict)
+        and isinstance((event_payload := event.get("payload")), dict)
     ]
     if result is not None:
         outcomes = tuple(result.condition_outcomes)
@@ -2735,30 +2742,37 @@ def _best_effort_finalize_unexpected_failure(
         and census_candidate_evidence is not None
         and census_reconciliation is not None
     ):
-        summary_builder = (
-            _build_fixed_repeat_summary
-            if experiment == "fixed-condition-repeat"
-            else _build_census_summary
-        )
-        summary = summary_builder(
-            **(
-                {"repeat_index": fixed_repeat_index}
-                if experiment == "fixed-condition-repeat"
-                else {}
-            ),
-            status="failed",
-            start_snapshot=start_snapshot,
-            start_inventory=start_inventory,
-            end_snapshot=end_snapshot,
-            end_inventory=end_inventory,
-            result=None,
-            conditions=census_conditions,
-            events_before_summary=current_events,
-            failure_reason=error_message,
-            request_budget=request_budget,
-            candidate_evidence=census_candidate_evidence,
-            reconciliation=census_reconciliation,
-        )
+        if experiment == "fixed-condition-repeat":
+            summary = _build_fixed_repeat_summary(
+                repeat_index=int(fixed_repeat_index or 0),
+                status="failed",
+                start_snapshot=start_snapshot,
+                start_inventory=start_inventory,
+                end_snapshot=end_snapshot,
+                end_inventory=end_inventory,
+                result=None,
+                conditions=census_conditions,
+                events_before_summary=current_events,
+                failure_reason=error_message,
+                request_budget=request_budget,
+                candidate_evidence=census_candidate_evidence,
+                reconciliation=census_reconciliation,
+            )
+        else:
+            summary = _build_census_summary(
+                status="failed",
+                start_snapshot=start_snapshot,
+                start_inventory=start_inventory,
+                end_snapshot=end_snapshot,
+                end_inventory=end_inventory,
+                result=None,
+                conditions=census_conditions,
+                events_before_summary=current_events,
+                failure_reason=error_message,
+                request_budget=request_budget,
+                candidate_evidence=census_candidate_evidence,
+                reconciliation=census_reconciliation,
+            )
     elif (
         experiment == "category-pilot"
         and pilot_variant is not None
@@ -3751,7 +3765,7 @@ def _freeze_discovery_policy_command(
                 raise ValueError(
                     "partition probe does not descend from the supplied endpoint probe"
                 )
-            if probe_execution.plan.endpoint_contract_id != endpoint_contract_id:
+            if getattr(probe_execution.plan, "endpoint_contract_id", None) != endpoint_contract_id:
                 raise ValueError(
                     "partition probe endpoint does not match the comparison policy"
                 )
@@ -4228,7 +4242,7 @@ def _dual_cohort_probe_command(
                 partition.partition_id: index
                 for index, partition in enumerate(OFFERTODAY_PARTITION_CATALOG)
             }
-            plan = ResultPartitionProbePlanV2(
+            plan: ResultPartitionProbePlanV2 | SupplementalCohortProbePlanV1 = ResultPartitionProbePlanV2(
                 endpoint_contract_id=args.endpoint_contract_id,
                 partition_ids=tuple(sorted(explicit_ids, key=order.__getitem__)),
             )
@@ -4291,6 +4305,7 @@ def _dual_cohort_probe_command(
         )
         staging_sink = ResearchNoopListingStagingSink()
         service = service_factory()
+        execution: ResultPartitionProbeExecutionV2 | SupplementalCohortProbeExecutionV1
         if isinstance(plan, ResultPartitionProbePlanV2):
             raw_execution = asyncio.run(
                 service.run_result_partition_probe_v2(
@@ -4565,8 +4580,8 @@ def _phase_d_condition_conservation_difference(result) -> int:
 
 
 def _dual_cohort_condition_conservation_difference(result) -> int:
-    observed_ids = set()
-    identified_ids = set()
+    observed_ids: set[str] = set()
+    identified_ids: set[str] = set()
     for observation in result.observations:
         evidence = observation.cursor_evidence
         if evidence is None:
@@ -5108,11 +5123,12 @@ def _dual_cohort_phase_d_live_command(
                 )
             )
         )
-        parent_hash = (
-            scope.result_policy_artifact_hash
-            if partial
-            else candidate_evidence.manifest_hash
-        )
+        if partial and scope is not None:
+            parent_hash = scope.result_policy_artifact_hash
+        elif candidate_evidence is not None:
+            parent_hash = candidate_evidence.manifest_hash
+        else:  # pragma: no cover
+            raise AssertionError("missing partial scope or candidate evidence")
         observation_service.create_run(
             ResearchMetadata(
                 run_id=run_id,
@@ -5142,20 +5158,24 @@ def _dual_cohort_phase_d_live_command(
             )
         )
         service = service_factory()
-        if partial:
+        service_method: Any
+        service_kwargs: dict[str, Any]
+        if partial and scope is not None:
             service_method = (
                 service.run_result_partial_census_v3
                 if census_command
                 else service.run_result_partial_fixed_repeat_v3
             )
             service_kwargs = {"scope": scope}
-        else:
+        elif candidate_evidence is not None:
             service_method = (
                 service.run_dual_cohort_census_v3
                 if census_command
                 else service.run_dual_cohort_fixed_repeat_v3
             )
             service_kwargs = {"candidate": candidate_evidence.candidate}
+        else:  # pragma: no cover
+            raise AssertionError("missing partial scope or candidate evidence")
         started_at = time.perf_counter()
         execution = asyncio.run(
             service_method(
@@ -5218,15 +5238,20 @@ def _dual_cohort_phase_d_live_command(
         raw_result_runs = (
             execution.results if partial else execution.result_results
         )
+        active_endpoint_contract_id = (
+            scope.result_policy.endpoint_contract_id
+            if (partial and scope is not None)
+            else (
+                candidate_evidence.candidate.endpoint_contract_id
+                if candidate_evidence is not None
+                else ""
+            )
+        )
         result_conditions = tuple(
             ResultPartitionConditionEvidenceV2.from_condition(
                 phase_d_condition_from_listing_result_contract(
                     result,
-                    endpoint_contract_id=(
-                        scope.result_policy.endpoint_contract_id
-                        if partial
-                        else candidate_evidence.candidate.endpoint_contract_id
-                    ),
+                    endpoint_contract_id=active_endpoint_contract_id,
                     endpoint="search",
                     rcd_type=None,
                     conservation_difference=(
@@ -5244,8 +5269,9 @@ def _dual_cohort_phase_d_live_command(
         )
         if staging_difference:
             failure_reason = failure_reason or "staging_conservation_difference"
-        if partial:
-            run = ResultPartialPhaseDRunV3(
+        run: ResultPartialPhaseDRunV3 | DualCohortPhaseDRunV3
+        if partial and scope is not None:
+            partial_run = ResultPartialPhaseDRunV3(
                 experiment=experiment,
                 run_id=run_id,
                 run_index=args.run_index,
@@ -5257,12 +5283,13 @@ def _dual_cohort_phase_d_live_command(
                 product=product,
                 failure_reason=failure_reason,
             )
+            run = partial_run
             payload = result_partial_phase_d_artifact_payload_v3(
-                run=run,
+                run=partial_run,
                 scope=scope,
                 baseline=baseline,
             )
-        else:
+        elif candidate_evidence is not None:
             supplemental_condition = (
                 None
                 if execution.supplemental_result is None
@@ -5286,7 +5313,7 @@ def _dual_cohort_phase_d_live_command(
                     ),
                 )
             )
-            run = DualCohortPhaseDRunV3(
+            dual_run = DualCohortPhaseDRunV3(
                 experiment=experiment,
                 run_id=run_id,
                 run_index=args.run_index,
@@ -5300,19 +5327,23 @@ def _dual_cohort_phase_d_live_command(
                 product=product,
                 failure_reason=failure_reason,
             )
+            run = dual_run
             payload = dual_cohort_phase_d_run_artifact_payload_v3(
-                run=run,
+                run=dual_run,
                 candidate=candidate_evidence.candidate,
                 baseline=baseline,
             )
+        else:  # pragma: no cover
+            raise AssertionError("missing partial scope or candidate evidence")
 
-        def rebuild_payload(active_run):
-            if partial:
+        def rebuild_payload(active_run: Any) -> dict[str, Any]:
+            if partial and scope is not None:
                 return result_partial_phase_d_artifact_payload_v3(
                     run=active_run,
                     scope=scope,
                     baseline=baseline,
                 )
+            assert candidate_evidence is not None
             return dual_cohort_phase_d_run_artifact_payload_v3(
                 run=active_run,
                 candidate=candidate_evidence.candidate,
@@ -5344,7 +5375,7 @@ def _dual_cohort_phase_d_live_command(
                 and product.accepted
                 and (
                     payload["accepted"]
-                    or (partial and run.partial_research_complete)
+                    or (isinstance(run, ResultPartialPhaseDRunV3) and run.partial_research_complete)
                 )
             )
 
@@ -5425,7 +5456,9 @@ def _dual_cohort_phase_d_live_command(
             "accepted": payload["accepted"],
             "downstream_eligible": payload["downstream_eligible"],
             "partial_research_complete": (
-                run.partial_research_complete if partial else None
+                run.partial_research_complete
+                if isinstance(run, ResultPartialPhaseDRunV3)
+                else None
             ),
             "failure_reason": failure_reason,
             "logical_listing_requests": run.logical_requests,
@@ -5968,7 +6001,7 @@ def main(
     )
     pilot_staging_sink = None
     census_result = None
-    census_conditions = ()
+    census_conditions: tuple[Any, ...] = ()
     if is_census_family and candidate_evidence is not None:
         all_candidate_conditions = build_pilot_conditions(
             candidate_evidence.candidate.endpoint,
@@ -6119,6 +6152,7 @@ def main(
             start_snapshot.data_hash == end_snapshot.data_hash
             and start_inventory.data_hash == end_inventory.data_hash
         )
+        failure_reason: str | None = None
         if original_error is not None:
             failure_reason = _unexpected_error_message(
                 original_error,

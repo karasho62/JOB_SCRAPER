@@ -158,7 +158,7 @@ def main(
                     listings=staged,
                     jobs=published,
                 )
-                events = [
+                events: list[dict[str, Any]] = [
                     {
                         "sequence_no": 1,
                         "event_type": "research.baseline",
@@ -171,7 +171,7 @@ def main(
                         },
                     }
                 ]
-                metadata = {
+                metadata: dict[str, Any] = {
                     "experiment": "foundation-baseline",
                     "data_hash": snapshot.data_hash,
                 }
@@ -207,7 +207,7 @@ def main(
                         jobs=published,
                     )
                     next_sequence_no = max(
-                        (event["sequence_no"] for event in events),
+                        (int(event["sequence_no"]) for event in events),
                         default=0,
                     ) + 1
                     events.append(

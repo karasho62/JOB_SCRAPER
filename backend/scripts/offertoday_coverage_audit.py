@@ -22,7 +22,7 @@ import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(levelname)s: %(message)s")
 logger = logging.getLogger("offertoday-audit")
@@ -176,7 +176,7 @@ def _summarize_listing_result(
     planned_tasks: int,
     planned_families: list[str],
 ) -> CoverageAuditResult:
-    terminal_observations_by_page = {}
+    terminal_observations_by_page: dict[tuple[str, int], Any] = {}
     for observation in listing_result.observations:
         page_key = (observation.condition_id, observation.page)
         previous = terminal_observations_by_page.get(page_key)
@@ -252,6 +252,7 @@ async def run_offertoday_coverage_audit(
     if target_unique_job_ids < 1:
         raise ValueError("target_unique_job_ids must be >= 1")
 
+    endpoint: Literal["search", "browse"]
     if listing_url in {None, OFFERTODAY_LISTING_SEARCH_URL}:
         endpoint = "search"
     elif listing_url == OFFERTODAY_LISTING_BROWSE_URL:

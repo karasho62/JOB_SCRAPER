@@ -6,6 +6,7 @@ import asyncio
 import logging
 import sys
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
@@ -101,7 +102,7 @@ async def main() -> int:
         logger.error("No OfferToday browser profile path is configured.")
         return 1
 
-    launch_kwargs: dict[str, object] = {"headless": False}
+    launch_kwargs: dict[str, Any] = {"headless": False}
     if settings.offertoday_headed_browser_executable_path:
         launch_kwargs["executable_path"] = settings.offertoday_headed_browser_executable_path
     else:

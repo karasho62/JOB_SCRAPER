@@ -49,7 +49,7 @@ class TestResult:
         self.pages_processed = 0
         self.job_ids_collected = 0
         self.unique_ids_collected = 0
-        self.error = None
+        self.error: str | None = None
         self.duration_sec = 0.0
 
     def to_dict(self):
