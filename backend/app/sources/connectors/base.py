@@ -726,3 +726,13 @@ class BaseSourceConnector(ABC):
                 "blocked_url": exc.blocked_url,
                 "reason": str(exc),
             }
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            if status_code in {404, 410}:
+                return {
+                    "status": "unavailable",
+                    "source_site": self.source_site,
+                    "http_status": status_code,
+                    "reason": str(exc),
+                }
+            raise

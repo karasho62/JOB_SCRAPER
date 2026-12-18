@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import html as html_lib
 import json
+import logging
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -63,6 +64,7 @@ MORGAN_PHILIPS_HK_FUNCTIONS: tuple[tuple[str, str], ...] = (
 )
 
 _FUNCTION_BY_SLUG: dict[str, str] = dict(MORGAN_PHILIPS_HK_FUNCTIONS)
+logger = logging.getLogger(__name__)
 _JOB_ID_RE = re.compile(r"-(\d{4,})/?$")
 _POSTED_RE = re.compile(r"Posted\s+on\s*:\s*(\d{2})/(\d{2})/(\d{4})", re.I)
 _REF_RE = re.compile(r"Reference\s*:\s*([A-Za-z0-9_-]+)", re.I)
@@ -263,12 +265,28 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
         if page_num > 1:
             params["page"] = str(page_num)
 
-        raw_html, _ = await self.get_html(
-            client,
-            MORGAN_PHILIPS_HK_LISTING_URL,
-            params=params or None,
-            browser_runner=browser_runner,
-        )
+        try:
+            raw_html, _ = await self.get_html(
+                client,
+                MORGAN_PHILIPS_HK_LISTING_URL,
+                params=params or None,
+                browser_runner=browser_runner,
+            )
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            if status_code in {404, 410} and "jf" in params:
+                logger.warning(
+                    "Skipping retired Morgan Philips function filter jf=%s status=%s",
+                    params["jf"],
+                    status_code,
+                )
+                return ListingPageResult(
+                    cards=[],
+                    has_more=False,
+                    next_page=None,
+                    total_count=0,
+                )
+            raise
         return await run_worker_io(
             self.parse_listing_html,
             raw_html,
