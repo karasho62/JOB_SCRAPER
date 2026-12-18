@@ -590,7 +590,7 @@ def reconcile_page_rows(
         tuple[str, str, OfferTodayEncryptedJobIdSource]
     ] = set()
     if not page_issues and not page_conflicts:
-        for parsed_row, analysis in zip(parsed_rows, row_analyses):
+        for parsed_row, analysis in zip(parsed_rows, row_analyses, strict=False):
             identity = analysis.identity
             if identity is None:
                 continue

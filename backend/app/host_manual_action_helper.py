@@ -17,7 +17,7 @@ import socket
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, cast
 from http.client import HTTPException as HTTPClientException
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -1580,7 +1580,7 @@ class HostManualActionHelperServer:
                 access_log=False,
             )
         )
-        setattr(self.server, "install_signal_handlers", lambda: None)
+        cast(Any, self.server).install_signal_handlers = lambda: None
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 
     def start(self) -> None:

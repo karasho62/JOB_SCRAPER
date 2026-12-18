@@ -700,7 +700,7 @@ async def test_enrichment_run_aborts_immediately_on_403_circuit_breaker(
 
         with factory() as db:
             run_svc = EnrichmentRunService(db)
-            setattr(run_svc, "_resolve_run_concurrency", lambda: 1)
+            cast(Any, run_svc)._resolve_run_concurrency = lambda: 1
             with pytest.raises(LLMUpstreamError) as exc_info:
                 await run_svc.execute_run(run_id, enrichment_service=ai_service)
 
@@ -775,7 +775,7 @@ async def test_company_enrichment_run_aborts_immediately_on_403_circuit_breaker(
 
         with factory() as db:
             run_svc = CompanyEnrichmentRunService(db)
-            setattr(run_svc, "_resolve_run_concurrency", lambda: 1)
+            cast(Any, run_svc)._resolve_run_concurrency = lambda: 1
             failed_run = await run_svc.execute_run(
                 run_id, enrichment_service=company_service
             )

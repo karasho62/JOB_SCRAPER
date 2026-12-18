@@ -492,6 +492,7 @@ def test_company_run_item_reads_and_execution_tie_break_by_item_id(company_run_d
         items,
         ["company-item-z", "company-item-a", "company-item-m"],
         [1, 2, 0],
+        strict=False,
     ):
         item.id = item_id
         item.position = position

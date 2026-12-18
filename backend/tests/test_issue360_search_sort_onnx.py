@@ -1314,7 +1314,7 @@ def test_reindex_all_reset_clears_docs_before_enabling_embedders_and_defers_on_u
             embedding_backend="none",
         )
         service._client = cast(Any, _FakeClient())
-        setattr(service, "_index", _FakeIndex())
+        cast(Any, service)._index = _FakeIndex()
 
         # 1. reset_index=True MUST clear documents BEFORE calling update_settings
         service.reindex_all(db, batch_size=10, reset_index=True, wait=True)
@@ -1369,7 +1369,7 @@ def test_sorted_hybrid_uses_threshold_and_sorted_semantic_sorts_topk_pool_nulls_
                 "estimatedTotalHits": 3,
             }
 
-        setattr(service, "search_documents", fake_search_documents)
+        cast(Any, service).search_documents = fake_search_documents
 
         # 1. Sorted hybrid passes semantic_ratio=0.35 + ranking_score_threshold=0.72
         res_hybrid = service.search_scope(

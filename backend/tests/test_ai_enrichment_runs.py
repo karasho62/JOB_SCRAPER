@@ -724,7 +724,7 @@ def test_run_item_reads_and_exclusion_membership_tie_break_by_item_id(
     )
     items = list(run.items)
     item_ids = ["item-z", "item-a", "item-m"]
-    for item, item_id, position in zip(items, item_ids, [1, 2, 0]):
+    for item, item_id, position in zip(items, item_ids, [1, 2, 0], strict=False):
         item.id = item_id
         item.position = position
         item.status = "excluded"
@@ -777,7 +777,7 @@ def test_pending_execution_and_latest_running_title_use_item_id_tie_break(
     )
     items = list(run.items)
     item_ids = ["item-z", "item-a", "item-m"]
-    for item, item_id in zip(items, item_ids):
+    for item, item_id in zip(items, item_ids, strict=False):
         item.id = item_id
         item.position = 0
     db.flush()

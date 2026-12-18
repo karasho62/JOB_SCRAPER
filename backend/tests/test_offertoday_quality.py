@@ -27,7 +27,7 @@ async def test_offertoday_cancellation_gate_runs_immediately_before_fetch() -> N
 
     runtime = OfferTodayBrowserRuntime(cancellation_token=cast(Any, _CancelledToken()))
     runtime._page = cast(Any, page)
-    setattr(runtime, "_read_csrf_token", _no_csrf_token)
+    cast(Any, runtime)._read_csrf_token = _no_csrf_token
 
     with pytest.raises(CrawlCancellationRequested):
         await runtime._fetch_json_response(

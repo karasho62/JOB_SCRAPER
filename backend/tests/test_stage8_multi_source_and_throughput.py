@@ -1248,14 +1248,14 @@ def test_prefect_sync_browser_worker_concurrency_limit_patch_and_create() -> Non
             return None
 
     orch = PrefectOrchestrator(enabled=True, api_url="http://prefect.local/api")
-    setattr(orch, "_client", lambda: _FakeClient(patch_status=204))
+    cast(Any, orch)._client = lambda: _FakeClient(patch_status=204)
     assert orch.sync_browser_worker_concurrency_limit(9) is True
     assert calls[-1][0] == "PATCH"
     assert BROWSER_WORKERS_CONCURRENCY_LIMIT_NAME in calls[-1][1]
     assert calls[-1][2] == {"limit": 9, "active": True}
 
     calls.clear()
-    setattr(orch, "_client", lambda: _FakeClient(patch_status=404, post_status=201))
+    cast(Any, orch)._client = lambda: _FakeClient(patch_status=404, post_status=201)
     assert orch.sync_browser_worker_concurrency_limit(12) is True
     assert [c[0] for c in calls] == ["PATCH", "POST"]
     assert calls[1][2] == {

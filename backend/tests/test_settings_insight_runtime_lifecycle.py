@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import replace
 from threading import Event, get_ident
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -293,7 +294,7 @@ async def test_actual_sync_sdk_wait_keeps_settings_available_and_publishes_atomi
             await release.wait()
             if status != 200:
                 err = RuntimeError("Owned failure")
-                setattr(err, "status_code", status)
+                cast(Any, err).status_code = status
                 raise err
             output = {
                 "summary": summary,

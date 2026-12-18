@@ -3023,7 +3023,7 @@ class MeilisearchSyncService:
         if queries:
             multi_res = self._client.multi_search(queries)
             results = multi_res.get("results") or []
-            for group_dims, res in zip(active_groups, results):
+            for group_dims, res in zip(active_groups, results, strict=False):
                 facet_dist = res.get("facetDistribution") or {}
                 for dim_name, facet_attr in group_dims:
                     dist = facet_dist.get(facet_attr) or {}

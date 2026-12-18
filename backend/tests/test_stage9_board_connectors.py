@@ -1816,8 +1816,8 @@ async def test_jobspy_normalizes_requests_transport_errors_and_redacts_proxy_cre
         ),
     ):
 
-        def failing_scrape(**_kwargs: Any) -> list[dict[str, Any]]:
-            raise raw_exc
+        def failing_scrape(exc: Exception = raw_exc, **_kwargs: Any) -> list[dict[str, Any]]:
+            raise exc
 
         connector = IndeedHKConnector(scrape_fn=failing_scrape)
         async with httpx.AsyncClient() as client:
