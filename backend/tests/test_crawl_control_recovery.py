@@ -764,3 +764,89 @@ def test_server_delay_blocks_early_resume_without_calling_prefect(control, monke
             assert row.resume_context is None
         else:
             assert actions["resume_manual_action"].reason_code is None
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "cancelling_orphaned",
+        "running_orphaned",
+        "cancelling_fresh",
+        "cancelling_healthy_worker",
+        "cancelling_crash_rejected",
+        "cancelling_terminal",
+    ],
+)
+def test_cancelling_reconciler_recovers_orphaned_cancelling_flow_after_worker_restart(
+    control, scenario
+):
+    key = _job(control, "cancelling")
+    with control.factory.begin() as db:
+        job = db.get(CrawlJob, key)
+        if scenario in ("cancelling_fresh", "cancelling_terminal"):
+            job.updated_at = utc_now() - timedelta(seconds=5)
+        db.add(
+            CrawlJobListing(
+                crawl_job_id=key,
+                source_site="jobsdb",
+                source_job_id="stuck-cancel-1",
+                source_url="https://example.test/stuck-cancel-1",
+                listing_payload={},
+                last_detail_crawl_job_id=key,
+                detail_status="running",
+            )
+        )
+
+    def reply(request):
+        if request.method == "GET":
+            if scenario == "cancelling_terminal":
+                return httpx.Response(200, json={"id": "flow-1", "state_type": "CANCELLED"})
+            state_type = "RUNNING" if scenario == "running_orphaned" else "CANCELLING"
+            return httpx.Response(
+                200,
+                json={
+                    "id": "flow-1",
+                    "state_type": state_type,
+                    "work_pool_name": "crawler",
+                    "start_time": "2026-09-01T12:00:00Z",
+                },
+            )
+        if request.url.path.endswith("/workers/filter"):
+            if scenario == "cancelling_healthy_worker":
+                return httpx.Response(
+                    200,
+                    json=[{"name": "crawler-old", "status": "ONLINE", "created": "2026-09-01T11:55:00Z"}],
+                )
+            return httpx.Response(
+                200,
+                json=[{"name": "crawler-new", "status": "ONLINE", "created": "2026-09-01T12:05:00Z"}],
+            )
+        assert request.url.path.endswith("/set_state")
+        body = json.loads(request.content)
+        assert body["state"]["type"] == "CRASHED" and not body["force"]
+        if scenario == "cancelling_crash_rejected":
+            return httpx.Response(200, json={"status": "REJECT"})
+        return _accepted("CRASHED")
+
+    control.reply = reply
+    should_settle = scenario in ("cancelling_orphaned", "running_orphaned", "cancelling_terminal")
+    with control.factory() as db:
+        settled = control.service.reconcile_terminal_cancelling_jobs(db)
+        assert settled == int(should_settle)
+        refreshed = db.get(CrawlJob, key)
+        listing = db.query(CrawlJobListing).one()
+        if should_settle:
+            assert refreshed.status == "cancelled"
+            assert listing.detail_status == "pending"
+            assert control.released == [str(key)]
+            assert [
+                e.event_type
+                for e in db.query(CrawlJobEvent).order_by(CrawlJobEvent.sequence_no).all()
+            ] == ["crawl.cancelled", "crawl.detail_cancelled_recovered"]
+        else:
+            assert refreshed.status == "cancelling"
+            assert listing.detail_status == "running"
+            assert control.released == []
+            assert db.query(CrawlJobEvent).count() == 0
+        if scenario == "cancelling_fresh":
+            assert [r.method for r in control.calls] == ["GET"]
