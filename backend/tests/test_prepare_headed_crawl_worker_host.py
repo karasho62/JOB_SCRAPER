@@ -178,5 +178,8 @@ def test_main_formats_runtime_error_without_traceback(
     assert "ERROR: install python3.12-venv" in captured.err
 
 
-def test_headed_host_packages_include_filelock() -> None:
-    assert any(pkg.startswith("filelock") for pkg in host_prep.HEADED_HOST_PACKAGES)
+def test_headed_host_packages_include_runtime_dependencies() -> None:
+    for required_prefix in ("filelock", "meilisearch", "requests"):
+        assert any(
+            pkg.startswith(required_prefix) for pkg in host_prep.HEADED_HOST_PACKAGES
+        ), f"Missing {required_prefix} in HEADED_HOST_PACKAGES"
