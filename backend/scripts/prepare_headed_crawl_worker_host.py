@@ -44,6 +44,7 @@ MANUAL_ACTION_PROFILE_DIRS: tuple[str, ...] = (
     "ctgoodjobs-browser-profile",
     "offertoday-browser-profile",
     "linkedin-browser-profile",
+    "linkedin-social-browser-profile",
 )
 _DOCKER_DATABASE_HOSTS = frozenset({"postgres-db"})
 _HOST_DATABASE_OVERRIDE_ENV = "MANUAL_ACTION_HELPER_DATABASE_URL"

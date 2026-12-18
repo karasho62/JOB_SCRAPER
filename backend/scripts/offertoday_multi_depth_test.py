@@ -73,7 +73,7 @@ class MultiDepthTestRunner:
         self.depths = [5, 10] if quick else TEST_DEPTHS
         self.category_names: dict[int, str] = {}
         self.all_results: list[TestResult] = []
-        self.session = httpx.AsyncClient(timeout=120.0)
+        self.session = httpx.AsyncClient(timeout=120.0, trust_env=False)
 
     async def load_category_names(self):
         """Fetch category names from the API."""
@@ -320,6 +320,9 @@ class MultiDepthTestRunner:
 async def main():
     quick = "--quick" in sys.argv
     runner = MultiDepthTestRunner(quick=quick)
-    await runner.run_all()
-    exit_code = runner.generate_report()
+    try:
+        await runner.run_all()
+        exit_code = runner.generate_report()
+    finally:
+        await runner.session.aclose()
     sys.exit(exit_code)

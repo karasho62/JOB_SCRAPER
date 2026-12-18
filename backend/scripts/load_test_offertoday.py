@@ -24,7 +24,7 @@ CATEGORIES = [
 
 async def trigger_crawl(cat_id: int) -> dict:
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=60.0, trust_env=False) as client:
             resp = await client.post(
                 f"{API_BASE}/crawl-jobs",
                 json={
@@ -56,7 +56,7 @@ async def trigger_crawl(cat_id: int) -> dict:
                     }
 
             # Check status after timeout
-            async with httpx.AsyncClient(timeout=10.0) as c2:
+            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as c2:
                 r3 = await c2.get(f"{API_BASE}/crawl-jobs/{job_id}")
                 sd2 = r3.json()
                 return {
@@ -76,7 +76,7 @@ async def run_load_test():
     print("=" * 80)
 
     # Get category names
-    async with httpx.AsyncClient(timeout=10.0) as c:
+    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as c:
         r = await c.get(f"{API_BASE}/categories?source_site=offertoday")
         all_cats = {ct["id"]: ct["name"] for ct in r.json().get("categories", [])}
 
