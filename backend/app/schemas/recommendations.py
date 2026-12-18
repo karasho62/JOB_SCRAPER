@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from typing import Optional
+import math
+from typing import Any, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.job import (
     EmploymentTypeSchema,
@@ -35,6 +36,24 @@ class JobRecommendationSchema(BaseModel):
     freshness_score: Optional[float] = None
     combined_score: Optional[float] = None
     reason: Optional[str] = None
+
+    @field_validator(
+        "semantic_score",
+        "skill_overlap_score",
+        "freshness_score",
+        "combined_score",
+        mode="before",
+    )
+    @classmethod
+    def validate_finite_optional_score(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("Score must be a finite number, not a boolean")
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("Score must be finite")
+        return parsed
 
     @model_validator(mode="after")
     def keep_governed_data_aligned_with_availability(self):

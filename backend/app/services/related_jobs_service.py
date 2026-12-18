@@ -54,6 +54,20 @@ class RelatedJobsService:
             raise ValueError(
                 f"Related Jobs snapshot supports at most {self.MAX_RESULTS} items"
             )
+        normalized_selections: list[tuple[UUID, str]] = []
+        seen_targets: set[UUID] = set()
+        for selection in selections:
+            target_job_id = UUID(str(selection.get("job_id") or ""))
+            if target_job_id == source_job_id:
+                raise ValueError("Related Jobs snapshot cannot reference source job")
+            if target_job_id in seen_targets:
+                raise ValueError("Related Jobs snapshot cannot contain duplicate target jobs")
+            reason = str(selection.get("reason") or "").strip()
+            if not reason:
+                raise ValueError("Related Jobs snapshot reason is required")
+            seen_targets.add(target_job_id)
+            normalized_selections.append((target_job_id, reason))
+
         snapshot = self.db.get(JobRelatedJobsSnapshot, source_job_id)
         now = utc_now()
         if snapshot is None:
@@ -79,11 +93,7 @@ class RelatedJobsService:
             )
             self.db.flush()
 
-        for position, selection in enumerate(selections):
-            target_job_id = UUID(str(selection.get("job_id") or ""))
-            reason = str(selection.get("reason") or "").strip()
-            if not reason:
-                raise ValueError("Related Jobs snapshot reason is required")
+        for position, (target_job_id, reason) in enumerate(normalized_selections):
             self.db.add(
                 JobRelatedJobsSnapshotItem(
                     source_job_id=cast(Any, source_job_id),
@@ -95,6 +105,10 @@ class RelatedJobsService:
         self.db.flush()
 
     def recommend_for_job(self, job_id: UUID, *, limit: int = 5) -> dict[str, Any]:
+        if isinstance(limit, bool):
+            raise ValueError("limit must be an integer")
+        if limit <= 0:
+            return {"result_source": "similarity", "recommendations": []}
         source_job = aliased(Job)
         has_social = SocialPostJobEvidence.__tablename__ in runtime_table_names(self.db)
         stmt = (
