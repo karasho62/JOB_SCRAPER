@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import json
+import math
 from typing import Any
 
 import httpx
@@ -62,17 +63,19 @@ ADECCO_HK_DISCIPLINES: tuple[tuple[str, str], ...] = (
 _DISCIPLINE_BY_ID: dict[str, str] = dict(ADECCO_HK_DISCIPLINES)
 
 
+def _parse_positive_salary_float(raw: Any) -> float:
+    if raw is None or raw == "" or isinstance(raw, (bool, Mapping, list, tuple)):
+        return 0.0
+    try:
+        parsed = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return parsed if math.isfinite(parsed) and parsed > 0 else 0.0
+
+
 def _format_adecco_salary(record: Mapping[str, Any]) -> str | None:
-    raw_min = record.get("minsalary") or record.get("minSalary") or 0
-    raw_max = record.get("maxsalary") or record.get("maxSalary") or 0
-    try:
-        min_val = float(raw_min) if raw_min not in (None, "") else 0.0
-    except (TypeError, ValueError):
-        min_val = 0.0
-    try:
-        max_val = float(raw_max) if raw_max not in (None, "") else 0.0
-    except (TypeError, ValueError):
-        max_val = 0.0
+    min_val = _parse_positive_salary_float(record.get("minsalary") or record.get("minSalary"))
+    max_val = _parse_positive_salary_float(record.get("maxsalary") or record.get("maxSalary"))
 
     if min_val <= 0 and max_val <= 0:
         return None
@@ -271,7 +274,9 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         raw_total = pagination.get("total")
         total_count = (
             int(raw_total)
-            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+            if isinstance(raw_total, (int, float))
+            and not isinstance(raw_total, bool)
+            and math.isfinite(float(raw_total))
             else None
         )
         raw_next_range = pagination.get("nextRange")
@@ -283,7 +288,11 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             has_more = False
         elif total_count is not None:
             has_more = (offset + len(jobs)) < total_count
-        elif isinstance(raw_next_range, (int, float)) and not isinstance(raw_next_range, bool):
+        elif (
+            isinstance(raw_next_range, (int, float))
+            and not isinstance(raw_next_range, bool)
+            and math.isfinite(float(raw_next_range))
+        ):
             has_more = int(raw_next_range) > offset and len(jobs) >= ADECCO_PAGE_SIZE
         else:
             has_more = len(jobs) >= ADECCO_PAGE_SIZE

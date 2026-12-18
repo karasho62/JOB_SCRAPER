@@ -179,7 +179,10 @@ def parse_wellfound_listing_html(
             if not isinstance(value, Mapping):
                 continue
             if str(key).startswith("StartupResult:"):
-                for ref_obj in value.get("highlightedJobListings") or []:
+                highlighted = value.get("highlightedJobListings")
+                if not isinstance(highlighted, list):
+                    continue
+                for ref_obj in highlighted:
                     if isinstance(ref_obj, Mapping) and isinstance(ref_obj.get("__ref"), str):
                         ref = ref_obj["__ref"]
                         startup_by_job_ref[ref] = value

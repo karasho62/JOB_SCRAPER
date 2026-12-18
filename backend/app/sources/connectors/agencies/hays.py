@@ -142,15 +142,34 @@ def _normalize_hays_location(raw: str | None) -> str:
     return cleaned
 
 
+def _parse_int_part(raw: Any) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _format_hays_date(raw_date: Any, fallback: str | None = None) -> str | None:
     if fallback:
         return clean_text(fallback)
     if isinstance(raw_date, Mapping):
-        year = raw_date.get("year")
-        month = raw_date.get("month")
-        day = raw_date.get("day")
-        if year and month and day:
-            return f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+        year = _parse_int_part(raw_date.get("year"))
+        month = _parse_int_part(raw_date.get("month"))
+        day = _parse_int_part(raw_date.get("day"))
+        if (
+            year is not None
+            and month is not None
+            and day is not None
+            and 1 <= year <= 9999
+            and 1 <= month <= 12
+            and 1 <= day <= 31
+        ):
+            return f"{year:04d}-{month:02d}-{day:02d}"
+        return None
+    if isinstance(raw_date, (bool, list, tuple, set)):
+        return None
     return clean_text(raw_date)
 
 
@@ -472,8 +491,16 @@ class HaysHKConnector(RecruitmentAgencyConnector):
                 cards.append(card)
 
         next_token = clean_text(result.get("nextPageToken"))
-        total_raw = result.get("resultCount") or result.get("pageableCount")
-        total_count = int(total_raw) if isinstance(total_raw, (int, float)) else None
+        total_raw = result.get("resultCount")
+        if total_raw is None:
+            total_raw = result.get("pageableCount")
+        total_count = (
+            int(total_raw)
+            if not isinstance(total_raw, bool)
+            and isinstance(total_raw, (int, float))
+            and math.isfinite(float(total_raw))
+            else None
+        )
         has_more = bool(next_token) and len(cards) > 0
         return (
             ListingPageResult(
