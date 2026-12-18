@@ -816,28 +816,28 @@ def expand_catalog_scope(
             "SOURCE_CLASSIFICATION_UNKNOWN", "Exact/Subtree scope requires classifications"
         )
     for classification_id in classification_ids:
-        node = by_classification.get(str(classification_id))
-        if node is None:
+        target_node = by_classification.get(str(classification_id))
+        if target_node is None:
             raise CatalogValidationError(
                 "SOURCE_CLASSIFICATION_UNKNOWN",
                 f"Unknown Source Classification {classification_id!r}",
             )
         if mode == "exact":
-            if not node.supports_exact or not node.queryable:
+            if not target_node.supports_exact or not target_node.queryable:
                 raise CatalogValidationError(
                     "SOURCE_CLASSIFICATION_NOT_EXECUTABLE",
                     f"Source Classification {classification_id!r} has no exact query",
-                    node_key=node.node_key,
+                    node_key=target_node.node_key,
                 )
-            include(node)
+            include(target_node)
         elif mode == "subtree":
-            if not node.supports_subtree:
+            if not target_node.supports_subtree:
                 raise CatalogValidationError(
                     "SOURCE_CLASSIFICATION_NOT_EXECUTABLE",
                     f"Source Classification {classification_id!r} does not support subtree scope",
-                    node_key=node.node_key,
+                    node_key=target_node.node_key,
                 )
-            include_subtree(node)
+            include_subtree(target_node)
         else:
             raise CatalogValidationError("CATALOG_SCOPE_MODE_INVALID", f"Unknown scope mode {mode!r}")
     return tuple(selected)

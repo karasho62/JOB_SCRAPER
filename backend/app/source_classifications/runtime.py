@@ -63,7 +63,7 @@ def load_source_scope_query_plan(
             for value in classification_ids:
                 raw_value = str(value).strip()
                 row = roots_by_id.get(raw_value) or roots_by_native_id.get(raw_value)
-                if row is None:
+                if row is None or not row.classification_id:
                     raise ValueError(
                         "Selected Source classification is unknown, inactive, or not top-level"
                     )

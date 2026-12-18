@@ -1258,7 +1258,10 @@ class ApifyCookielessPostsProvider(PostDiscoveryProvider):
                         continue
                     seen_urns.add(activity_urn)
 
-                    author = item.get("author") if isinstance(item.get("author"), dict) else {}
+                    raw_author = item.get("author")
+                    author: dict[str, Any] = (
+                        raw_author if isinstance(raw_author, dict) else {}
+                    )
                     author_name = (
                         author.get("name")
                         or item.get("authorName")
