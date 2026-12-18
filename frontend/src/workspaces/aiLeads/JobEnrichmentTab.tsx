@@ -576,7 +576,11 @@ export function JobEnrichmentTab({
         </div>
 
         {notice && (
-          <p className="text-xs text-ink-secondary" role="status">
+          <p
+            className="text-xs text-ink-secondary"
+            role="status"
+            aria-live="polite"
+          >
             {notice}
           </p>
         )}

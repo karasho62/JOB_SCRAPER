@@ -1072,6 +1072,7 @@ export function LeadInboxTab() {
           {collectionNotice && (
             <div
               role="status"
+              aria-live="polite"
               className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-success/40 bg-status-success/10 px-3 py-2 text-xs text-status-success"
             >
               <span className="inline-flex items-center gap-1.5">

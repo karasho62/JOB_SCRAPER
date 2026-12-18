@@ -638,6 +638,7 @@ export function CrawlRunsPanel({
       {actionFeedback && (
         <div
           role="status"
+          aria-live="polite"
           className="flex items-center gap-2 rounded-md border border-status-success/35 bg-status-success/10 px-3 py-2 text-xs text-status-success"
         >
           <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -932,6 +933,7 @@ export function CrawlRunsPanel({
               {submissionUnconfirmed && (
                 <div
                   role="status"
+                  aria-live="polite"
                   className="flex items-start gap-2 rounded-md border border-status-warning/35 bg-status-warning/10 p-3 text-sm text-ink-primary"
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-warning" aria-hidden="true" />
@@ -974,7 +976,11 @@ export function CrawlRunsPanel({
               )}
 
               {!retryReady && retryAfter && (
-                <p role="status" className="break-words text-xs text-status-warning">
+                <p
+                  role="status"
+                  aria-live="polite"
+                  className="break-words text-xs text-status-warning"
+                >
                   The source requested a pause until{' '}
                   <time dateTime={retryAfter} className="font-semibold">
                     {new Date(deadline).toLocaleString(undefined, { timeZoneName: 'short' })}

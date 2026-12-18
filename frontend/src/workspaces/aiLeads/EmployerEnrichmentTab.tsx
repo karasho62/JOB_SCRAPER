@@ -280,7 +280,11 @@ export function EmployerEnrichmentTab({
           </Button>
 
           {notice && (
-            <span className="text-xs text-ink-secondary" role="status">
+            <span
+              className="text-xs text-ink-secondary"
+              role="status"
+              aria-live="polite"
+            >
               {notice}
             </span>
           )}

@@ -122,6 +122,7 @@ export function JobsWorkspace() {
   const [savedPreview, setSavedPreview] = React.useState(false);
   const lastOption = React.useRef<HTMLElement | null>(null);
   const filterButton = React.useRef<HTMLButtonElement | null>(null);
+  const lastDrawerTriggerRef = React.useRef<HTMLElement | null>(null);
   const [selectedJobId, setSelectedJobId] = React.useState<string | null>(
     routeSearch.job_id ?? null,
   );
@@ -445,11 +446,19 @@ export function JobsWorkspace() {
   );
 
   const handleOpenAddDrawer = () => {
+    lastDrawerTriggerRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     setEditingJob(null);
     syncRouteSearch(appliedFilters, { drawer: 'add' });
   };
 
   const handleOpenEditDrawer = (job: JobDetailRecord) => {
+    lastDrawerTriggerRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     setEditingJob(job);
   };
 
@@ -1080,6 +1089,13 @@ export function JobsWorkspace() {
         employmentTypeOptions={filterMetaQuery.data?.employment_types}
         onOpenChange={handleDrawerOpenChange}
         onSaved={handleManualJobSaved}
+        onCloseAutoFocus={(event) => {
+          if (lastDrawerTriggerRef.current?.isConnected) {
+            event.preventDefault();
+            lastDrawerTriggerRef.current.focus({ preventScroll: true });
+          }
+          lastDrawerTriggerRef.current = null;
+        }}
       />
     </div>
   );

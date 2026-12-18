@@ -155,6 +155,7 @@ export interface JobIntakeSheetProps {
   employmentTypeOptions?: EmploymentTypeOption[];
   onOpenChange: (open: boolean) => void;
   onSaved: (job: JobDetailRecord) => void;
+  onCloseAutoFocus?: (event: Event) => void;
 }
 
 export function JobIntakeSheet({
@@ -164,8 +165,19 @@ export function JobIntakeSheet({
   employmentTypeOptions,
   onOpenChange,
   onSaved,
+  onCloseAutoFocus,
 }: JobIntakeSheetProps) {
-  const formKey = `${mode}:${editingJob?.id ?? 'new'}:${open ? 'open' : 'closed'}`;
+  const [prevOpen, setPrevOpen] = React.useState(open);
+  const [openCycle, setOpenCycle] = React.useState(open ? 1 : 0);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) {
+      setOpenCycle((prev) => prev + 1);
+    }
+  }
+
+  // Only advance the reset key on open transitions so closing keeps Sheet mounted for focus restoration.
+  const formKey = `${mode}:${editingJob?.id ?? 'new'}:${openCycle}`;
 
   return (
     <JobIntakeSheetBody
@@ -176,6 +188,7 @@ export function JobIntakeSheet({
       employmentTypeOptions={employmentTypeOptions}
       onOpenChange={onOpenChange}
       onSaved={onSaved}
+      onCloseAutoFocus={onCloseAutoFocus}
     />
   );
 }
@@ -187,6 +200,7 @@ function JobIntakeSheetBody({
   employmentTypeOptions,
   onOpenChange,
   onSaved,
+  onCloseAutoFocus,
 }: JobIntakeSheetProps) {
   const initialDraft = React.useMemo(
     () => buildInitialDraft(mode === 'edit' ? editingJob : null),
@@ -408,6 +422,7 @@ function JobIntakeSheetBody({
       <SheetContent
         side="right"
         className="flex flex-col overflow-hidden sm:max-w-xl"
+        onCloseAutoFocus={onCloseAutoFocus}
       >
         <SheetHeader>
           <div className="flex items-center gap-2">

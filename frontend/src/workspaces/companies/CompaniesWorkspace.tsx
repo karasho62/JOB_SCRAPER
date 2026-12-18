@@ -288,6 +288,7 @@ export function CompaniesWorkspace({
   const enrichSingleMutation = useEnrichSingleCompanyMutation();
   const updateClassificationMutation =
     useUpdateCompanyClassificationMutation(industryCatalog);
+  const lastEmployerTriggerRef = React.useRef<HTMLElement | null>(null);
 
   const normalizedEmployers = React.useMemo(
     () =>
@@ -364,6 +365,10 @@ export function CompaniesWorkspace({
   );
 
   const handleOpenEmployer = (employer: CanonicalEmployerView) => {
+    lastEmployerTriggerRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     updateClassificationMutation.reset();
     enrichSingleMutation.reset();
     prevRouteCompanyIdRef.current = employer.primaryCompanyId;
@@ -632,7 +637,11 @@ export function CompaniesWorkspace({
           )}
 
           {emptyRunNotice && !runIsActive && (
-            <span className="text-xs text-ink-secondary">
+            <span
+              role="status"
+              aria-live="polite"
+              className="text-xs text-ink-secondary"
+            >
               All companies already have descriptions.
             </span>
           )}
@@ -1383,6 +1392,13 @@ export function CompaniesWorkspace({
         employer={selectedEmployer}
         open={Boolean(selectedEmployerKey && selectedEmployer)}
         onOpenChange={handleSheetOpenChange}
+        onCloseAutoFocus={(event) => {
+          if (lastEmployerTriggerRef.current?.isConnected) {
+            event.preventDefault();
+            lastEmployerTriggerRef.current.focus({ preventScroll: true });
+          }
+          lastEmployerTriggerRef.current = null;
+        }}
         industryCatalog={industryCatalog}
         onViewJobs={handleViewJobs}
         buildJobsHref={buildJobsHref}
