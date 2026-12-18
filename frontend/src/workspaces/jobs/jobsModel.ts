@@ -16,6 +16,8 @@ import type { CompanyIndustryGroup } from '@/workspaces/companies/types';
 import type {
   AlternateSourceItem,
   BackendSourceSite,
+  BaseJobSearchFilters,
+  BaseJobSearchRequest,
   CountryCode,
   EffectiveCurrency,
   ExtendedFilterOptionsResponse,
@@ -299,28 +301,18 @@ export function parseStrictOptionalNonNegativeInt(raw: string): {
   return { valid: true, value: parsed };
 }
 
-export interface JobSearchRequestPayload {
+export type JobSearchRequestPayload = Omit<BaseJobSearchRequest, 'scope'> & {
   scope: {
-    layers: Array<{
-      client_id: string;
-      text_expression: string;
-      structured_filters: Record<string, unknown>;
-    }>;
+    layers: NonNullable<BaseJobSearchRequest['scope']['layers']>;
   };
-  retrieval_mode: RetrievalMode;
-  sort_by: JobsSortBy;
-  page: number;
-  page_size: number;
-  include_facets: boolean;
-  fold_duplicates: boolean;
-}
+};
 
 export function buildJobSearchRequest(
   filters: JobsFilterState,
   page: number,
   pageSize: number,
 ): JobSearchRequestPayload {
-  const structuredFilters: Record<string, unknown> = {};
+  const structuredFilters: BaseJobSearchFilters = {};
 
   if (filters.country !== 'ALL') {
     structuredFilters.country_code = filters.country;
@@ -342,9 +334,11 @@ export function buildJobSearchRequest(
       (BACKEND_SOURCE_SITES.has(filters.sources[0] as BackendSourceSite) ||
         SOURCE_SLUG_PATTERN.test(filters.sources[0]))
     ) {
-      structuredFilters.source_site = filters.sources[0];
+      structuredFilters.source_site =
+        filters.sources[0] as BaseJobSearchFilters['source_site'];
     } else {
-      structuredFilters.source_sites = filters.sources;
+      structuredFilters.source_sites =
+        filters.sources as BaseJobSearchFilters['source_sites'];
     }
   }
   if (filters.skillIds.length > 0) {

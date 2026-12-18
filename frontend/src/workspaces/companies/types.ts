@@ -1,12 +1,17 @@
 import type { components } from '@/api/generated/schema';
+import type { OpenApiRequestBody, OpenApiResponse } from '@/api/openapiClient';
 
 export type CompanyProductDto = components['schemas']['CompanyProductSchema'];
 export type CompanyIndustryNodeDto =
   components['schemas']['CompanyIndustryNodeSchema'];
-export type CompanyIndustryTreeResponse =
-  components['schemas']['CompanyIndustryTreeResponse'];
-export type CompanyClassificationUpdateRequest =
-  components['schemas']['CompanyClassificationUpdateSchema'];
+export type CompanyIndustryTreeResponse = OpenApiResponse<
+  '/api/companies/industries',
+  'get'
+>;
+export type CompanyClassificationUpdateRequest = OpenApiRequestBody<
+  '/api/companies/{company_id}/classification',
+  'patch'
+>;
 
 export type EmployerKind = 'direct' | 'agency';
 export type CompanyStatusFilter = 'all' | 'ready' | 'pending';
@@ -112,51 +117,43 @@ export interface CanonicalEmployerView {
   updatedAt: string;
 }
 
-export type CompanyEnrichmentRunSchemaDto =
-  components['schemas']['CompanyEnrichmentRunSchema'];
+export type CompanyEnrichmentRunSchemaDto = OpenApiResponse<
+  '/api/companies/enrichment-runs/{run_id}/retry-failed',
+  'post'
+>;
 export type CompanyEnrichmentRunEmptyDto =
   components['schemas']['CompanyEnrichmentRunEmptyResponse'];
-export type CompanyEnrichmentResultDto =
-  components['schemas']['CompanyEnrichmentResult'];
+export type CompanyEnrichmentResultDto = OpenApiResponse<
+  '/api/companies/{company_id}/enrich-description',
+  'post'
+>;
 
 export interface CompanyEnrichmentRun
   extends Omit<CompanyEnrichmentRunSchemaDto, 'execution_mode'> {
   execution_mode?: CompanyEnrichmentRunSchemaDto['execution_mode'];
 }
 
-export interface CompanyEnrichmentStartResult
-  extends Partial<CompanyEnrichmentRunSchemaDto> {
-  status: string;
+export type CompanyEnrichmentStartResult = OpenApiResponse<
+  '/api/companies/enrichment-runs',
+  'post'
+> & {
   run?: CompanyEnrichmentRun | null;
-}
+};
 
 export type CompanyEnrichmentDescriptionResult = CompanyEnrichmentResultDto & {
   ai_description_updated_at?: string | null;
 };
 
-export interface CompanyClassificationPayload {
-  employer_kind?: EmployerKind;
-  primary_industry_code?: string | null;
-}
+export type CompanyClassificationPayload = CompanyClassificationUpdateRequest;
 
-export interface CompanyClassificationResponse {
-  id?: string;
-  canonical_employer_id?: string | null;
-  canonical_employer_name?: string | null;
-  employer_kind?: EmployerKind | string | null;
-  primary_industry_code?: string | null;
-  primary_industry_label?: string | null;
-  primary_industry_label_zh_hk?: string | null;
+export interface CompanyClassificationResponse
+  extends Partial<
+    OpenApiResponse<'/api/companies/{company_id}/classification', 'patch'>
+  > {
   industry_l1_code?: string | null;
   industry_l1_label?: string | null;
   industry_l2_code?: string | null;
   industry_l2_label?: string | null;
-  industry_override_by_operator?: boolean | null;
-  employer_kind_override_by_operator?: boolean | null;
-  grouped_sources?: string[] | null;
-  countries?: string[] | null;
-  job_count?: number | null;
-  updated_at?: string | null;
 }
 
 export interface CompaniesDirectoryQueryParams {

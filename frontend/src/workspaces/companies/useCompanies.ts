@@ -11,8 +11,12 @@ import {
   ApiRequestError,
   HEAVY_API_TIMEOUT_MS,
   apiFetchJson,
-  apiFetchJsonResponse,
 } from '@/api/client';
+import {
+  apiFetchTyped,
+  apiFetchTypedResponse,
+  type OpenApiResponse,
+} from '@/api/openapiClient';
 import {
   DEFAULT_INDUSTRY_CATALOG,
   normalizeIndustryCatalog,
@@ -182,28 +186,21 @@ async function fetchCompaniesList(
   params: CompaniesDirectoryQueryParams,
   signal?: AbortSignal,
 ): Promise<CompaniesListResponse> {
-  const searchParams = new URLSearchParams();
-  searchParams.set('status', params.status);
-  searchParams.set('page', String(params.page));
-  searchParams.set('page_size', String(params.pageSize));
-  if (params.q.trim()) {
-    searchParams.set('q', params.q.trim());
-  }
-  if (params.employerKind !== 'all') {
-    searchParams.set('employer_kind', params.employerKind);
-  }
-  if (params.country !== 'all') {
-    searchParams.set('country_code', params.country);
-  }
   const industryFilter = params.industryL2 || params.industryL1;
-  if (industryFilter) {
-    searchParams.set('industry_code', industryFilter);
-  }
-
-  const { data, requestId } = (await apiFetchJsonResponse(
-    apiPath(`/companies?${searchParams.toString()}`),
-    { signal },
-  )) as { data: unknown; requestId?: string | null };
+  const { data, requestId } = await apiFetchTypedResponse('/api/companies', {
+    query: {
+      status: params.status,
+      page: params.page,
+      page_size: params.pageSize,
+      ...(params.q.trim() ? { q: params.q.trim() } : {}),
+      ...(params.employerKind !== 'all'
+        ? { employer_kind: params.employerKind }
+        : {}),
+      ...(params.country !== 'all' ? { country_code: params.country } : {}),
+      ...(industryFilter ? { industry_code: industryFilter } : {}),
+    },
+    signal,
+  });
 
   return decodeCompaniesListResponse(
     data,
@@ -216,23 +213,20 @@ async function fetchCompanyDetail(
   companyId: string,
   signal?: AbortSignal,
 ): Promise<RawCompanyRecord> {
-  return (await apiFetchJson(
-    apiPath(`/companies/${encodeURIComponent(companyId)}`),
-    { signal },
-  )) as RawCompanyRecord;
+  return await apiFetchTyped('/api/companies/{company_id}', {
+    pathParams: { company_id: companyId },
+    signal,
+  });
 }
 
 async function fetchCompanyIndustries(
   signal?: AbortSignal,
 ): Promise<CompanyIndustryGroup[]> {
   try {
-    const payload: unknown = await apiFetchJson(
-      apiPath('/companies/industries'),
-      {
-        signal,
-        headers: { Accept: 'application/json' },
-      },
-    );
+    const payload = await apiFetchTyped('/api/companies/industries', {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
     return normalizeIndustryCatalog(payload);
   } catch (error) {
     if (
@@ -318,7 +312,10 @@ export function useStartCompanyEnrichmentMutation() {
     mutationFn: async (
       requestedLimit = 50,
     ): Promise<CompanyEnrichmentStartResult> => {
-      return (await apiFetchJson(apiPath('/companies/enrichment-runs'), {
+      // Wire body omits server-defaulted execution_mode per CompaniesWorkspace contract.
+      return await apiFetchJson<
+        OpenApiResponse<'/api/companies/enrichment-runs', 'post'>
+      >(apiPath('/companies/enrichment-runs'), {
         method: 'POST',
         timeoutMs: HEAVY_API_TIMEOUT_MS,
         headers: { 'Content-Type': 'application/json' },
@@ -328,13 +325,18 @@ export function useStartCompanyEnrichmentMutation() {
           web_search_enabled: false,
           regenerate_confirmed: false,
         }),
-      })) as CompanyEnrichmentStartResult;
+      });
     },
     onSuccess: (result) => {
-      if (result && result.id && result.status !== 'empty') {
+      if (
+        result &&
+        'id' in result &&
+        typeof result.id === 'string' &&
+        result.status !== 'empty'
+      ) {
         queryClient.setQueryData<CompanyEnrichmentRun>(
           companiesKeys.currentRun(),
-          result as CompanyEnrichmentRun,
+          result,
         );
       } else {
         void queryClient.invalidateQueries({
@@ -350,15 +352,14 @@ export function useRetryFailedCompanyEnrichmentMutation() {
 
   return useMutation({
     mutationFn: async (runId: string): Promise<CompanyEnrichmentRun> => {
-      return (await apiFetchJson(
-        apiPath(
-          `/companies/enrichment-runs/${encodeURIComponent(runId)}/retry-failed`,
-        ),
+      return await apiFetchTyped(
+        '/api/companies/enrichment-runs/{run_id}/retry-failed',
         {
-          method: 'POST',
+          method: 'post',
+          pathParams: { run_id: runId },
           timeoutMs: HEAVY_API_TIMEOUT_MS,
         },
-      )) as CompanyEnrichmentRun;
+      );
     },
     onSuccess: (run) => {
       if (run?.id) {
@@ -382,13 +383,15 @@ export function useEnrichSingleCompanyMutation() {
       companyId: string;
       force?: boolean;
     }): Promise<CompanyEnrichmentDescriptionResult> => {
-      const suffix = force ? '?force=true' : '';
-      return (await apiFetchJson(
-        apiPath(
-          `/companies/${encodeURIComponent(companyId)}/enrich-description${suffix}`,
-        ),
-        { method: 'POST', timeoutMs: 60000 },
-      )) as CompanyEnrichmentDescriptionResult;
+      return await apiFetchTyped(
+        '/api/companies/{company_id}/enrich-description',
+        {
+          method: 'post',
+          pathParams: { company_id: companyId },
+          ...(force ? { query: { force: true } } : {}),
+          timeoutMs: 60000,
+        },
+      );
     },
     onSuccess: (result, variables) => {
       const updatedAt =
@@ -447,16 +450,14 @@ export function useUpdateCompanyClassificationMutation(
       if (payload.primary_industry_code !== undefined) {
         requestBody.primary_industry_code = payload.primary_industry_code;
       }
-      return (await apiFetchJson(
-        apiPath(
-          `/companies/${encodeURIComponent(employer.primaryCompanyId)}/classification`,
-        ),
+      return await apiFetchTyped(
+        '/api/companies/{company_id}/classification',
         {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(requestBody),
+          method: 'patch',
+          pathParams: { company_id: employer.primaryCompanyId },
+          body: requestBody,
         },
-      )) as CompanyClassificationResponse | null;
+      );
     },
     onSuccess: (serverResponse, { employer, payload }) => {
       const kindWasUpdated = payload.employer_kind !== undefined;
