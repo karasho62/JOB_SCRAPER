@@ -30,6 +30,8 @@ from app.utils.salary_currency import (
         ("HK$15,000 bi-weekly", "biweekly"),
         ("HK$15,000 fortnightly", "biweekly"),
         ("S$4,000 per fortnight", "biweekly"),
+        ("雙週薪 HK$15,000", "biweekly"),
+        ("兩週薪 HK$15,000", "biweekly"),
     ],
 )
 def test_detect_salary_period_weekly_and_biweekly(label: str, expected: str) -> None:
@@ -41,6 +43,7 @@ def test_detect_salary_period_weekly_and_biweekly(label: str, expected: str) -> 
     [
         ("HK$8,000 per week", "weekly"),
         ("HK$15,000 fortnightly", "biweekly"),
+        ("雙週薪 HK$15,000", "biweekly"),
     ],
 )
 def test_weekly_and_biweekly_salaries_do_not_project_as_monthly(
@@ -63,6 +66,7 @@ def test_resolve_original_job_url_strips_and_validates_raw_and_prefixed_jobsdb()
     assert build_job_url("jobsdb", "jobsdb:123456") == "https://hk.jobsdb.com/job/123456"
     assert build_job_url("jobsdb", "  jobsdb:123456  ") == "https://hk.jobsdb.com/job/123456"
     assert build_job_url("jobsdb", "jobsdb:") is None
+    assert build_job_url("jobsdb", "123456\r\nX-Injected: 1") is None
     assert (
         resolve_original_job_url(
             job_id="123456",

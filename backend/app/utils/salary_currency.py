@@ -79,7 +79,7 @@ _PERIOD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\bper\s+(?:week|wk)\b"
             r"|/\s*(?:week|wk)\b"
             r"|(?<!bi-)(?<!bi\s)(?<!semi-)(?<!semi\s)\bweekly\b"
-            r"|[週周]薪|每[週周]|/\s*[週周]"
+            r"|(?<![雙兩])[週周]薪|(?<![雙兩])每[週周]|/\s*(?<![雙兩])[週周]"
             r")",
             re.IGNORECASE,
         ),

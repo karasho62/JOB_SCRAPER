@@ -22,11 +22,15 @@ def build_job_url(source_site: str | None, job_id: str | None) -> str | None:
     )
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _clean_http_url(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     candidate = value.strip()
-    if not candidate or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate):
+    if not candidate or _has_control_chars(candidate):
         return None
     if candidate.startswith(("http://", "https://")):
         return candidate
@@ -66,7 +70,7 @@ def resolve_original_job_url(
         if cleaned_job_id.lower().startswith(prefix)
         else cleaned_job_id
     )
-    if not identity:
+    if not identity or _has_control_chars(identity):
         return None
     base_url = _SOURCE_JOB_BASE_URLS.get(source)
     if base_url is None:
