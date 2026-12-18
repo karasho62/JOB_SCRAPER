@@ -963,7 +963,10 @@ def _extract_responses_text_from_json(payload: str) -> str | None:
                 if text_parts:
                     return "\n".join(text_parts)
 
-    response = data.get("response") if isinstance(data.get("response"), dict) else {}
+    raw_response_block = data.get("response")
+    response: dict[str, Any] = (
+        raw_response_block if isinstance(raw_response_block, dict) else {}
+    )
     output = response.get("output") or data.get("output") or []
     if not isinstance(output, list):
         output = []
@@ -1665,10 +1668,9 @@ class GatewayLLMClient(LLMClient):
                 raw_response=raw_response,
             )
 
-        response_envelope = (
-            payload.get("response")
-            if isinstance(payload.get("response"), dict)
-            else {}
+        raw_envelope = payload.get("response")
+        response_envelope: dict[str, Any] = (
+            raw_envelope if isinstance(raw_envelope, dict) else {}
         )
         output = response_envelope.get("output") or payload.get("output") or []
         if not isinstance(output, list):

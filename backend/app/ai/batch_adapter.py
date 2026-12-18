@@ -424,27 +424,31 @@ class GeminiBatchAdapter(BatchEnrichmentAdapter):
                 action="batch poll",
             )
 
-        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+        raw_metadata = data.get("metadata")
+        metadata: dict[str, Any] = (
+            raw_metadata if isinstance(raw_metadata, dict) else {}
+        )
         raw_state = str(metadata.get("state") or data.get("state") or "").strip()
         normalized_status = self._STATE_MAP.get(raw_state, "in_progress")
         if data.get("done") is True and normalized_status == "in_progress":
             normalized_status = "failed" if data.get("error") else "completed"
 
-        stats = (
-            metadata.get("batchStats")
-            if isinstance(metadata.get("batchStats"), dict)
-            else {}
+        raw_stats = metadata.get("batchStats")
+        stats: dict[str, Any] = raw_stats if isinstance(raw_stats, dict) else {}
+        raw_response = data.get("response")
+        response_block: dict[str, Any] = (
+            raw_response if isinstance(raw_response, dict) else {}
         )
-        response_block = (
-            data.get("response") if isinstance(data.get("response"), dict) else {}
+        raw_dest = data.get("dest")
+        dest_block: dict[str, Any] = raw_dest if isinstance(raw_dest, dict) else {}
+        raw_output = metadata.get("output")
+        output_block: dict[str, Any] = (
+            raw_output if isinstance(raw_output, dict) else {}
         )
-        dest_block = data.get("dest") if isinstance(data.get("dest"), dict) else {}
         results_uri = (
             response_block.get("responsesFile")
             or dest_block.get("fileName")
-            or metadata.get("output", {}).get("responsesFile")
-            if isinstance(metadata.get("output"), dict)
-            else (response_block.get("responsesFile") or dest_block.get("fileName"))
+            or output_block.get("responsesFile")
         )
 
         return BatchPollStatus(
@@ -695,11 +699,8 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                 action="batch poll",
             )
 
-        counts = (
-            data.get("request_counts")
-            if isinstance(data.get("request_counts"), dict)
-            else {}
-        )
+        raw_counts = data.get("request_counts")
+        counts: dict[str, Any] = raw_counts if isinstance(raw_counts, dict) else {}
         succeeded = _safe_non_negative_int(counts.get("succeeded"))
         errored = _safe_non_negative_int(counts.get("errored"))
         canceled = _safe_non_negative_int(counts.get("canceled"))
@@ -798,7 +799,8 @@ class AnthropicBatchAdapter(BatchEnrichmentAdapter):
                 for block in content_blocks
                 if isinstance(block, dict) and block.get("type") == "text"
             ).strip()
-            usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+            raw_usage = message.get("usage")
+            usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
             if not text:
                 results.append(
                     BatchItemResult(

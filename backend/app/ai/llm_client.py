@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from functools import wraps
 from threading import RLock
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 from app.ai.gateway import (
     AUTH_CIRCUIT_BREAKER_THRESHOLD,
@@ -171,7 +171,7 @@ def _sync_metadata_state(scope: str, metadata: Any) -> None:
     _last_successful_test_fingerprints[scope] = metadata.last_successful_test_fingerprint
 
 
-def _mark_degraded(scope: str, provider_name: str, reason: str, code: str) -> None:
+def _mark_degraded(scope: str, provider_name: str, reason: str, code: str) -> NoReturn:
     _provider_names[scope] = provider_name
     _active_models[scope] = None
     _degraded_states[scope] = True
