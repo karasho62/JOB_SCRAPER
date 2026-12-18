@@ -97,10 +97,10 @@ class LiveBrowserRegistry:
         try:
             raw_payload = json.loads(self._storage_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            logger.exception("Failed to load live browser registry state from %s", self._storage_path)
             if strict:
                 raise
             self._sessions = {}
-            logger.exception("Failed to load live browser registry state from %s", self._storage_path)
             return
 
         session_rows: list[dict[str, Any]]
@@ -214,7 +214,17 @@ class LiveBrowserRegistry:
         for session in self.list_sessions():
             key = normalize_browser_profile_path(session.browser_profile_path)
             state = (session.debug_port, session.launched_at, session.last_seen_at, session.status)
-            observations.append((key, state, reachability_probe(session)))
+            try:
+                reachable = bool(reachability_probe(session))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Live browser reachability probe failed for profile=%s port=%s: %s",
+                    session.browser_profile_path,
+                    session.debug_port,
+                    exc,
+                )
+                reachable = False
+            observations.append((key, state, reachable))
         with self._edit():
             for key, state, reachable in observations:
                 current = self._sessions.get(key)
@@ -222,9 +232,16 @@ class LiveBrowserRegistry:
                     current.debug_port, current.launched_at, current.last_seen_at, current.status
                 ):
                     continue
+                previous_status = current.status
                 current.status = "live" if reachable else "stale"
                 if reachable:
                     current.last_seen_at = _utcnow()
+                elif previous_status == "live":
+                    logger.info(
+                        "Marked unreachable live browser session stale: profile=%s port=%s",
+                        current.browser_profile_path,
+                        current.debug_port,
+                    )
             total = len(self._sessions)
             live = sum(session.status == "live" for session in self._sessions.values())
             return {"total_sessions": total, "live_sessions": live, "stale_sessions": total - live}

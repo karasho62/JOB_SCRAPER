@@ -983,6 +983,184 @@ class CrawlJobDispatchService:
 
         return _still_idle
 
+    def _stale_manual_action_candidates(
+        self,
+        db: Session,
+        *,
+        cutoff: datetime,
+    ) -> list[tuple[Any, str | None]]:
+        """Read aged manual_action_required jobs outside row locks."""
+        if not release_implicit_read(db):
+            return []
+        normalized_cutoff = self._normalize_utc(cutoff)
+        assert normalized_cutoff is not None
+        query = select(
+            CrawlJob.id,
+            CrawlJob.prefect_flow_run_id,
+            CrawlJob.updated_at,
+            CrawlJob.created_at,
+            CrawlJob.queued_at,
+        ).where(CrawlJob.status == "manual_action_required")
+        try:
+            with db.begin():
+                rows = db.execute(query).all()
+                candidate_ids: list[tuple[Any, str | None]] = []
+                for row in rows:
+                    reference = (
+                        self._normalize_utc(row.updated_at)
+                        or self._normalize_utc(row.created_at)
+                        or self._normalize_utc(row.queued_at)
+                    )
+                    if reference is not None and reference <= normalized_cutoff:
+                        candidate_ids.append((row.id, row.prefect_flow_run_id))
+                if not candidate_ids:
+                    return []
+                active = self.execution_repository.live_worker_jobs(
+                    db, [job_id for job_id, _ in candidate_ids]
+                )
+                return [
+                    (job_id, flow_run_id)
+                    for job_id, flow_run_id in candidate_ids
+                    if job_id not in active
+                ]
+        except Exception:  # noqa: BLE001
+            logger.debug("Unable to read stale manual_action_required candidates", exc_info=True)
+            return []
+
+    def reconcile_stale_manual_action_jobs(
+        self,
+        db: Session,
+        *,
+        max_age: timedelta | None = None,
+    ) -> int:
+        """Expire abandoned manual_action_required jobs older than max_age."""
+        stale_hours = int(getattr(settings, "crawl_manual_action_stale_hours", 24) or 0)
+        effective_max_age = (
+            max_age if max_age is not None else timedelta(hours=max(stale_hours, 0))
+        )
+        if effective_max_age <= timedelta(0):
+            return 0
+
+        now = utc_now()
+        cutoff = now - effective_max_age
+        age_hours = max(int(effective_max_age.total_seconds() // 3600), 1)
+        reason = f"Manual action timed out after {age_hours}h without operator recovery."
+
+        settled = 0
+        for job_id, flow_run_id in self._stale_manual_action_candidates(db, cutoff=cutoff):
+            if flow_run_id and getattr(self.prefect_orchestrator, "enabled", False):
+                try:
+                    self.prefect_orchestrator.cancel_flow_run(
+                        flow_run_id,
+                        message=reason,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Best-effort Prefect cancel skipped for stale manual_action_required crawl_job_id=%s flow_run_id=%s: %s",
+                        job_id,
+                        flow_run_id,
+                        exc,
+                    )
+            try:
+                crawl_job = self.crawl_job_repository.get_crawl_job_by_id_for_update(
+                    db, job_id
+                )
+                if (
+                    crawl_job is None
+                    or crawl_job.status != "manual_action_required"
+                    or self._is_recently_updated(
+                        crawl_job,
+                        now=now,
+                        grace_seconds=effective_max_age.total_seconds(),
+                    )
+                    or self.execution_repository.live_worker_jobs(db, [job_id])
+                ):
+                    db.rollback()
+                    continue
+
+                timestamp = utc_now()
+                recovered_records = self.cancellation_service.release_running_detail_rows(
+                    db,
+                    crawl_job_id=crawl_job.id,
+                    dispatch_plan_id=getattr(crawl_job, "dispatch_plan_id", None),
+                    timestamp=timestamp,
+                    outcome="orphaned_retryable",
+                )
+                active_executions = (
+                    db.query(CrawlJobExecution)
+                    .filter(
+                        CrawlJobExecution.crawl_job_id == crawl_job.id,
+                        CrawlJobExecution.status.in_(list(ACTIVE_EXECUTION_STATUSES)),
+                    )
+                    .with_for_update()
+                    .all()
+                )
+                for execution in active_executions:
+                    self.execution_repository.mark_exit(
+                        execution,
+                        status="stale",
+                        exit_code=None,
+                    )
+
+                crawl_phase = resolve_crawl_phase(
+                    (crawl_job.request_payload or {}).get("crawl_phase")
+                )
+                crawl_job.status = "failed"
+                crawl_job.completed_at = timestamp
+                crawl_job.error_message = reason
+                self.crawl_job_repository.append_event(
+                    db,
+                    crawl_job_id=crawl_job.id,
+                    event_type="crawl.failed",
+                    payload={
+                        "crawl_job_id": str(crawl_job.id),
+                        "source_site": crawl_job.source_site,
+                        "crawl_phase": crawl_phase,
+                        "status": "failed",
+                        "reason": reason,
+                        "manual_action_expired": True,
+                        "stale_age_hours": age_hours,
+                        "released_detail_rows": len(recovered_records),
+                    },
+                    emitted_by="prefect-control-plane",
+                    auto_commit=False,
+                )
+                self.crawl_job_repository._sync_linked_schedule_execution(
+                    db,
+                    crawl_job=crawl_job,
+                    event_type="crawl.failed",
+                    payload={"status": "failed", "reason": reason},
+                )
+                db.commit()
+                try:
+                    from app.scraper.browser_worker_budget import (
+                        get_browser_worker_budget_coordinator,
+                    )
+
+                    get_browser_worker_budget_coordinator().release_all_for_crawl_job_sync(
+                        str(job_id)
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "Best-effort browser budget cleanup skipped on stale manual action reconcile crawl_job_id=%s",
+                        job_id,
+                    )
+                logger.warning(
+                    "Settled stale manual_action_required crawl_job_id=%s source=%s age_hours=%s",
+                    job_id,
+                    crawl_job.source_site,
+                    age_hours,
+                )
+                settled += 1
+            except Exception:  # noqa: BLE001
+                db.rollback()
+                logger.warning(
+                    "Stale manual_action_required reconciliation skipped crawl_job_id=%s",
+                    job_id,
+                    exc_info=True,
+                )
+        return settled
+
     def reconcile_orphaned_active_jobs(self, db: Session) -> int:
         """Settle active CrawlJobs whose Prefect run is terminal or orphaned.
 
@@ -990,9 +1168,9 @@ class CrawlJobDispatchService:
         ``FOR UPDATE`` lock so healthy running jobs are never locked across
         network calls.
         """
+        settled = self.reconcile_stale_manual_action_jobs(db)
         if not getattr(self.prefect_orchestrator, "enabled", False):
-            return 0
-        settled = 0
+            return settled
         for job_id, flow_run_id, _is_stale in self._recovery_candidates(db, cancelling=False):
             if not flow_run_id:
                 continue

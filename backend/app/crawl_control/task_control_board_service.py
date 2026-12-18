@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import desc, func, inspect as sa_inspect, select
@@ -1182,11 +1182,30 @@ class TaskControlBoardProjectionService:
             kind = "manual_action"
             priority = 10
             code = issue.code if issue and issue.code else "MANUAL_ACTION_REQUIRED"
-            title = "Manual action required"
-            summary = (
+            stale_hours = max(
+                int(getattr(settings, "crawl_manual_action_stale_hours", 24) or 0),
+                0,
+            )
+            age_delta = (
+                utc_now() - AutomationService._aware_utc(run.updated_at)
+                if run.updated_at is not None
+                else timedelta(0)
+            )
+            is_stale = stale_hours > 0 and age_delta >= timedelta(hours=stale_hours)
+            title = (
+                f"Stale manual action required (>{stale_hours}h)"
+                if is_stale
+                else "Manual action required"
+            )
+            base_summary = (
                 issue.summary
                 if issue
                 else "Complete the supported manual action before resuming."
+            )
+            summary = (
+                f"{base_summary} Pending for >{stale_hours}h; resume or cancel to clear."
+                if is_stale
+                else base_summary
             )
             primary = action_by_kind["resume_manual_action"]
         elif run.status == "cancelling":
@@ -1228,6 +1247,13 @@ class TaskControlBoardProjectionService:
             secondary_actions=(
                 action_by_kind["view_task"],
                 action_by_kind["view_logs"],
+                *(
+                    (action_by_kind["cancel"],)
+                    if kind == "manual_action"
+                    and "cancel" in action_by_kind
+                    and action_by_kind["cancel"].enabled
+                    else ()
+                ),
                 *(
                     (
                         BoardActionV1(
