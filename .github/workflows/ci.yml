@@ -26,9 +26,9 @@ jobs:
             uv pip install --python .venv/bin/python -r requirements-dev.txt
           fi
       - name: Ruff check
-        run: .venv/bin/python -m ruff check app tests scripts
+        run: .venv/bin/python -m ruff check app tests scripts ../research alembic/env.py
       - name: Mypy type check
-        run: .venv/bin/python -m mypy app scripts
+        run: .venv/bin/python -m mypy --explicit-package-bases app scripts tests ../research alembic/env.py
       - name: Pytest collection & unit suite
         # Unit tier must run with zero silent external-service skips (-rs surfaces any skip reason).
         run: .venv/bin/python -m pytest -q -m "not integration and not e2e" -rs tests
