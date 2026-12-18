@@ -69,3 +69,9 @@ jobs:
           MEILISEARCH_MASTER_KEY=ci-dummy-meili-key-16chars \
           APP_SECRET_KEY=ci-dummy-app-secret-key \
             docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet
+      - name: Validate NAS Caddyfile syntax
+        run: |
+          docker run --rm \
+            -v "$PWD/deploy/nas/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$PWD/deploy/nas/auth.caddy.example:/etc/caddy/auth.caddy:ro" \
+            caddy:2-alpine caddy validate --config /etc/caddy/Caddyfile
