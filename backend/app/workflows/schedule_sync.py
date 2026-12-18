@@ -9,6 +9,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import CroniterBadCronError, CroniterBadDateError, croniter
+import httpx
 
 from app.models.schedule import ScrapeSchedule
 from app.workflows.prefect_runtime import (
@@ -79,6 +80,30 @@ def build_schedule_deployment_name(automation_id: UUID | str) -> str:
     return f"crawl-schedule-{automation_id}"
 
 
+def _patch_schedule_deployment(
+    client: httpx.Client,
+    api_url: str,
+    deployment_id: str,
+    automation_id: UUID | str,
+    schedule_payload: dict[str, Any],
+    active: bool,
+) -> None:
+    patch_resp = client.patch(
+        f"{api_url}/deployments/{deployment_id}",
+        json={
+            "paused": not active,
+            "parameters": {"automation_id": str(automation_id)},
+            "schedules": [
+                {
+                    "schedule": schedule_payload,
+                    "active": active,
+                }
+            ],
+        },
+    )
+    patch_resp.raise_for_status()
+
+
 def sync_schedule_deployment(
     automation: ScrapeSchedule,
     *,
@@ -134,20 +159,14 @@ def sync_schedule_deployment(
             return summary
 
         if deployment.get("name") == deployment_slug:
-            patch_resp = client.patch(
-                f"{runtime.api_url}/deployments/{deployment_id}",
-                json={
-                    "paused": not active,
-                    "parameters": {"automation_id": str(automation.id)},
-                    "schedules": [
-                        {
-                            "schedule": schedule_payload,
-                            "active": active,
-                        }
-                    ],
-                },
+            _patch_schedule_deployment(
+                client,
+                runtime.api_url,
+                str(deployment_id),
+                automation.id,
+                schedule_payload,
+                active,
             )
-            patch_resp.raise_for_status()
             summary["synced"] = True
             return summary
 
@@ -185,6 +204,29 @@ def sync_schedule_deployment(
             f"{runtime.api_url}/deployments/",
             json=create_payload,
         )
+        if create_resp.status_code == 409:
+            retry_lookup = client.get(
+                f"{runtime.api_url}/deployments/name/{target_name}"
+            )
+            if retry_lookup.status_code == 404:
+                summary["reason"] = "deployment_id_missing"
+                return summary
+            retry_lookup.raise_for_status()
+            existing = retry_lookup.json()
+            existing_id = existing.get("id") if isinstance(existing, dict) else None
+            if not existing_id:
+                summary["reason"] = "deployment_id_missing"
+                return summary
+            _patch_schedule_deployment(
+                client,
+                runtime.api_url,
+                str(existing_id),
+                automation.id,
+                schedule_payload,
+                active,
+            )
+            summary["synced"] = True
+            return summary
         create_resp.raise_for_status()
         summary["synced"] = True
         return summary
@@ -223,6 +265,8 @@ def remove_schedule_deployment(
         if not deployment_id:
             return False
         delete_resp = client.delete(f"{runtime.api_url}/deployments/{deployment_id}")
+        if delete_resp.status_code == 404:
+            return True
         delete_resp.raise_for_status()
         return True
     except _PREFECT_CLIENT_ERRORS as exc:
