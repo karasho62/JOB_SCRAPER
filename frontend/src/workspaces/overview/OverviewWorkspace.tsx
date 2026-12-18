@@ -177,7 +177,7 @@ export function OverviewWorkspace({
           Overview
         </h1>
         <p className="text-sm text-ink-secondary">
-          Market demand, source coverage, and actionable pipeline alerts across
+          Published corpus coverage, skill prevalence, and actionable pipeline alerts across
           Hong Kong and Singapore.
         </p>
       </header>
@@ -264,7 +264,7 @@ export function OverviewWorkspace({
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className="rounded-xl border border-border-subtle bg-surface-1 p-5">
           <div className="text-xs font-medium text-ink-secondary">
-            Active Jobs
+            Published Jobs
           </div>
           <div className="mt-2 text-3xl font-bold tabular-nums text-ink-primary">
             {activeJobsCount !== undefined

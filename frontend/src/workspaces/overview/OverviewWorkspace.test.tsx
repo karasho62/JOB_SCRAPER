@@ -171,6 +171,8 @@ describe('OverviewWorkspace', () => {
     );
 
     expect(await screen.findByText('1,420')).toBeInTheDocument();
+    expect(screen.getByText('Published Jobs')).toBeInTheDocument();
+    expect(screen.queryByText('Active Jobs')).not.toBeInTheDocument();
     expect(screen.getByText('1,180')).toBeInTheDocument();
     expect(screen.getByText('150')).toBeInTheDocument();
     expect(screen.getByText('88%')).toBeInTheDocument();

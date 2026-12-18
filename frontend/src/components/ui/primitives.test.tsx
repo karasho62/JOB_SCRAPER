@@ -122,7 +122,9 @@ describe('shadcn/ui primitives', () => {
     expect(screen.getByText('Panel B')).toBeInTheDocument();
 
     expect(screen.queryByText('req-12345')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Technical Details' }));
+    const techTrigger = screen.getByRole('button', { name: 'Technical Details' });
+    expect(techTrigger).toHaveClass('focus-visible:ring-2');
+    await user.click(techTrigger);
     expect(screen.getByText('req-12345')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Open Drawer' }));
@@ -131,6 +133,8 @@ describe('shadcn/ui primitives', () => {
     expect(screen.queryByText('Add Job Drawer')).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Open Modal' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveClass('max-h-[90vh]', 'overflow-y-auto', 'focus-visible:ring-2');
     expect(screen.getByText('Confirm Action')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Close' }));
     expect(screen.queryByText('Confirm Action')).not.toBeInTheDocument();

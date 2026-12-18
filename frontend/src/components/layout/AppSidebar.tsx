@@ -67,25 +67,46 @@ export function AppSidebar({
   className,
 }: AppSidebarProps) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const toggleButtonRef = React.useRef<HTMLButtonElement | null>(null);
+  const closeButtonRef = React.useRef<HTMLButtonElement | null>(null);
+  const restoreFocusOnCloseRef = React.useRef(false);
 
   const activeItemLabel =
     ALL_NAV_ITEMS.find((item) => isWorkspaceActive(activePath, item.to))
       ?.label ?? 'Overview';
 
+  const closeMobileDrawer = React.useCallback((restoreFocus: boolean) => {
+    restoreFocusOnCloseRef.current = restoreFocus;
+    setMobileOpen(false);
+  }, []);
+
   React.useEffect(() => {
+    restoreFocusOnCloseRef.current = false;
     setMobileOpen(false);
   }, [activePath]);
+
+  React.useEffect(() => {
+    if (mobileOpen) {
+      closeButtonRef.current?.focus({ preventScroll: true });
+      return undefined;
+    }
+    if (restoreFocusOnCloseRef.current) {
+      restoreFocusOnCloseRef.current = false;
+      toggleButtonRef.current?.focus({ preventScroll: true });
+    }
+    return undefined;
+  }, [mobileOpen]);
 
   React.useEffect(() => {
     if (!mobileOpen) return undefined;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setMobileOpen(false);
+        closeMobileDrawer(true);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [mobileOpen]);
+  }, [closeMobileDrawer, mobileOpen]);
 
   const handleLinkClick = (
     event: React.MouseEvent<HTMLAnchorElement>,
@@ -101,7 +122,7 @@ export function AppSidebar({
     ) {
       return;
     }
-    setMobileOpen(false);
+    closeMobileDrawer(false);
     if (onNavigate) {
       event.preventDefault();
       onNavigate(to);
@@ -142,11 +163,19 @@ export function AppSidebar({
     <>
       <div className="flex shrink-0 items-center justify-between border-b border-border-subtle bg-surface-1 px-4 py-2.5 md:hidden">
         <button
+          ref={toggleButtonRef}
           type="button"
           aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
           aria-expanded={mobileOpen}
           aria-controls="app-sidebar-nav"
-          onClick={() => setMobileOpen((prev) => !prev)}
+          onClick={() => {
+            if (mobileOpen) {
+              closeMobileDrawer(true);
+            } else {
+              restoreFocusOnCloseRef.current = false;
+              setMobileOpen(true);
+            }
+          }}
           className="inline-flex items-center gap-2 rounded-md border border-border-subtle bg-surface-0 px-2.5 py-1.5 text-sm font-medium text-ink-primary hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand"
         >
           {mobileOpen ? (
@@ -165,12 +194,15 @@ export function AppSidebar({
         <div
           className="fixed inset-0 z-40 bg-black/60 md:hidden"
           aria-hidden="true"
-          onClick={() => setMobileOpen(false)}
+          onClick={() => closeMobileDrawer(true)}
         />
       )}
 
       <aside
         id="app-sidebar-nav"
+        role={mobileOpen ? 'dialog' : undefined}
+        aria-modal={mobileOpen ? true : undefined}
+        aria-label={mobileOpen ? 'Navigation menu' : undefined}
         className={cn(
           'h-screen w-[220px] shrink-0 flex-col border-r border-border-subtle bg-surface-1 text-ink-primary select-none',
           mobileOpen
@@ -193,10 +225,11 @@ export function AppSidebar({
               </div>
             </div>
             <button
+              ref={closeButtonRef}
               type="button"
               aria-label="Close navigation drawer"
-              onClick={() => setMobileOpen(false)}
-              className="rounded p-1 text-ink-muted hover:bg-surface-2 hover:text-ink-primary md:hidden"
+              onClick={() => closeMobileDrawer(true)}
+              className="rounded p-1 text-ink-muted hover:bg-surface-2 hover:text-ink-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand md:hidden"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>

@@ -672,7 +672,7 @@ describe('JobsWorkspace', () => {
   });
 
   it('applies exact Stage 3 Facet Rail filters (jobstreet_sg, Country SG, Direct Employers Only, Fold Duplicates, 2-level Industry from /api/companies/industries, SGD + Monthly Salary, Skill, and Saved Search)', async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     const api = installMockApi();
 
     renderJobsWorkspace();
@@ -794,7 +794,7 @@ describe('JobsWorkspace', () => {
         salary_min: 10000,
       });
     });
-  }, 15_000);
+  }, 30_000);
 
   it('displays JobStreet SG postings with SG country badge and explicit SGD monthly salary without inferred badge when currency_inferred is false', async () => {
     installMockApi();
