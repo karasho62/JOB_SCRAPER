@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 from functools import lru_cache
 from pathlib import Path
+import re
 
 
 BACKEND_ROOT = Path(__file__).parents[1]
@@ -43,8 +44,13 @@ DIRECT_JOB_CONSTRUCTORS = {
 
 
 @lru_cache(maxsize=None)
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+@lru_cache(maxsize=None)
 def _parse_ast(path: Path) -> ast.Module:
-    return ast.parse(path.read_text(encoding="utf-8"))
+    return ast.parse(_read_text(path))
 
 
 def _function(path: Path, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
@@ -69,17 +75,20 @@ def _attribute_call_lines(
     )
 
 
-def _source_files() -> list[Path]:
-    return sorted((BACKEND_ROOT / "app").rglob("*.py")) + sorted(
+@lru_cache(maxsize=1)
+def _source_files() -> tuple[tuple[str, Path], ...]:
+    files = sorted((BACKEND_ROOT / "app").rglob("*.py")) + sorted(
         (BACKEND_ROOT / "scripts").glob("*.py")
     )
+    return tuple((path.relative_to(BACKEND_ROOT).as_posix(), path) for path in files)
 
 
-@lru_cache(maxsize=1)
-def _parsed_source_files() -> tuple[tuple[str, ast.Module], ...]:
+def _parsed_source_files(required_pattern: str) -> tuple[tuple[str, ast.Module], ...]:
+    regex = re.compile(required_pattern)
     return tuple(
-        (path.relative_to(BACKEND_ROOT).as_posix(), _parse_ast(path))
-        for path in _source_files()
+        (relative_path, _parse_ast(path))
+        for relative_path, path in _source_files()
+        if regex.search(_read_text(path))
     )
 
 
@@ -124,7 +133,7 @@ def test_offertoday_repair_projects_in_the_same_unit_of_work_as_job_upsert():
 
 def test_authoritative_source_writer_inventory_requires_module_projection():
     actual_writers: set[tuple[str, str, str]] = set()
-    for relative_path, tree in _parsed_source_files():
+    for relative_path, tree in _parsed_source_files("upsert_source_job"):
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -151,7 +160,7 @@ def test_authoritative_source_writer_inventory_requires_module_projection():
 
 def test_direct_job_constructor_inventory_has_no_collected_writer_bypass():
     actual_constructors: set[tuple[str, str]] = set()
-    for relative_path, tree in _parsed_source_files():
+    for relative_path, tree in _parsed_source_files(r"\bJob\s*\("):
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue

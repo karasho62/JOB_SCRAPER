@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -19,13 +23,25 @@ WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "deploy-nas.yml"
 EXECUTABLE_SCRIPTS = ("backup.sh", "smoke.sh", "deploy.sh", "rollback.sh")
 ALL_SHELL_FILES = ("_common.sh", *EXECUTABLE_SCRIPTS)
 
+_SHARED_ROOT: Path | None = None
+_SHARED_FAKE_BIN: Path | None = None
+_SHARED_GIT_TEMPLATE: tuple[Path, Path] | None = None
+
+
+def _get_shared_root() -> Path:
+    global _SHARED_ROOT
+    if _SHARED_ROOT is None:
+        _SHARED_ROOT = Path(tempfile.mkdtemp(prefix="nas_ops_test_shared_"))
+        atexit.register(shutil.rmtree, _SHARED_ROOT, True)
+    return _SHARED_ROOT
+
 
 def _write_executable(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
     path.chmod(0o755)
 
 
-def _init_git_pair(tmp_path: Path, branch: str = "feat/platform-upgrade-2026") -> tuple[Path, Path]:
+def _build_git_pair(tmp_path: Path, branch: str = "feat/platform-upgrade-2026") -> tuple[Path, Path]:
     """Create a bare origin repo and a NAS clone containing deploy/nas scripts."""
     origin = tmp_path / "origin.git"
     nas_repo = tmp_path / "nas_repo"
@@ -63,26 +79,51 @@ def _init_git_pair(tmp_path: Path, branch: str = "feat/platform-upgrade-2026") -
     return origin, nas_repo
 
 
-def _make_fake_bin(
-    tmp_path: Path,
-    *,
-    restore_ok: bool = True,
-    active_crawl: int = 0,
-    manual_action: int = 0,
-    active_prefect: bool = False,
-    active_social: int = 0,
-    bad_port: bool = False,
-    call_log: Path | None = None,
-) -> Path:
-    """Create stubbed docker, curl, and ss executables on PATH."""
-    bin_dir = tmp_path / "fake_bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
+def _init_git_pair(tmp_path: Path, branch: str = "feat/platform-upgrade-2026") -> tuple[Path, Path]:
+    """Return an isolated bare origin + NAS clone, cloned once per test process."""
+    global _SHARED_GIT_TEMPLATE
+    if branch != "feat/platform-upgrade-2026":
+        return _build_git_pair(tmp_path, branch=branch)
+    if _SHARED_GIT_TEMPLATE is None:
+        tmpl_dir = _get_shared_root() / "git_template"
+        tmpl_dir.mkdir(parents=True, exist_ok=True)
+        _SHARED_GIT_TEMPLATE = _build_git_pair(tmpl_dir, branch=branch)
+    tmpl_origin, tmpl_nas = _SHARED_GIT_TEMPLATE
+    origin = tmp_path / "origin.git"
+    nas_repo = tmp_path / "nas_repo"
+    shutil.copytree(tmpl_origin, origin)
+    shutil.copytree(tmpl_nas, nas_repo)
+    git_cfg = nas_repo / ".git" / "config"
+    git_cfg.write_text(
+        git_cfg.read_text(encoding="utf-8").replace(str(tmpl_origin), str(origin)),
+        encoding="utf-8",
+    )
+    return origin, nas_repo
 
-    restore_rc = "0" if restore_ok else "1"
-    log_line = f'printf "%s\\n" "$*" >> "{call_log}"' if call_log is not None else ":"
-    docker_stub = f"""#!/usr/bin/env bash
+
+def _ensure_shared_fake_bin() -> Path:
+    """Create shared stub executables once per process to avoid repeated macOS first-exec scans."""
+    global _SHARED_FAKE_BIN
+    if _SHARED_FAKE_BIN is not None:
+        return _SHARED_FAKE_BIN
+
+    shared_dir = _get_shared_root() / "shared_fake_bin"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+
+    docker_stub = """#!/usr/bin/env bash
 set -e
-{log_line}
+FAKE_RESTORE_RC="0"
+FAKE_ACTIVE_CRAWL="0"
+FAKE_MANUAL_ACTION="0"
+FAKE_ACTIVE_SOCIAL="0"
+FAKE_CALL_LOG=""
+if [[ -n "${NAS_FAKE_BIN_ENV:-}" && -f "$NAS_FAKE_BIN_ENV" ]]; then
+  # shellcheck disable=SC1090
+  source "$NAS_FAKE_BIN_ENV"
+fi
+if [[ -n "$FAKE_CALL_LOG" ]]; then
+  printf "%s\\n" "$*" >> "$FAKE_CALL_LOG"
+fi
 cmd="$1"
 shift || true
 case "$cmd" in
@@ -94,32 +135,32 @@ case "$cmd" in
       pg_isready) exit 0 ;;
       pg_dump) printf 'PGDMP_FAKE_ARCHIVE_%s\\n' "$$" ;;
       pg_restore)
-        if [[ "${{1:-}}" == "-l" ]]; then
+        if [[ "${1:-}" == "-l" ]]; then
           cat >/dev/null
-          exit {restore_rc}
+          exit "$FAKE_RESTORE_RC"
         fi
         cat >/dev/null
-        exit "${{RESTORE_RC:-0}}"
+        exit "${RESTORE_RC:-0}"
         ;;
       psql)
-        query="${{!#}}"
+        query="${!#}"
         if [[ "$query" == *"alembic_version"* ]]; then
-          echo "${{REVISION:-0012_crawl_perf_indexes}}"
+          echo "${REVISION:-0012_crawl_perf_indexes}"
         elif [[ "$query" == *"social_capture_runs"* ]]; then
-          if [[ -n "${{GUARD_QUERY:-}}" ]]; then printf '%s' "$query" > "$GUARD_QUERY"; fi
-          count_file="${{GUARD_COUNT_FILE:-.guard_calls}}"
+          if [[ -n "${GUARD_QUERY:-}" ]]; then printf '%s' "$query" > "$GUARD_QUERY"; fi
+          count_file="${GUARD_COUNT_FILE:-.guard_calls}"
           calls=0
           if [[ -f "$count_file" ]]; then calls="$(cat "$count_file")"; fi
           calls=$((calls + 1))
           printf '%s' "$calls" > "$count_file"
-          if [[ -e .became_busy ]] || [[ -n "${{BUSY_ON_CALL:-}}" && "$calls" -ge "${{BUSY_ON_CALL}}" ]]; then
+          if [[ -e .became_busy ]] || [[ -n "${BUSY_ON_CALL:-}" && "$calls" -ge "${BUSY_ON_CALL}" ]]; then
             echo "0|0|1|0|0|0"
           else
-            echo "${{DB_COUNTS-{active_crawl}|{manual_action}|0|0|{active_social}|0}}"
+            echo "${DB_COUNTS-${FAKE_ACTIVE_CRAWL}|${FAKE_MANUAL_ACTION}|0|0|${FAKE_ACTIVE_SOCIAL}|0}"
           fi
-          exit "${{CHECK_RC:-0}}"
+          exit "${CHECK_RC:-0}"
         elif [[ "$query" == *"ALTER DATABASE"* ]]; then
-          exit "${{SWAP_RC:-0}}"
+          exit "${SWAP_RC:-0}"
         else
           echo "OK"
         fi
@@ -131,7 +172,7 @@ case "$cmd" in
         ;;
       caddy) exit 0 ;;
       sh)
-        if [[ -n "${{RUNTIME_WRITE_RC:-}}" ]]; then exit "$RUNTIME_WRITE_RC"; fi
+        if [[ -n "${RUNTIME_WRITE_RC:-}" ]]; then exit "$RUNTIME_WRITE_RC"; fi
         exit 0
         ;;
     esac
@@ -159,10 +200,10 @@ case "$cmd" in
       if [[ "$arg" == "build" ]]; then
         [[ -n "$project_dir" && "$project_dir" != "$PWD" && -f "$project_dir/app.txt" ]]
         [[ ! -e "$project_dir/.env" && ! -e "$project_dir/deploy/nas/auth.caddy" ]]
-        if [[ "${{LATE_JOB:-}}" == yes ]]; then touch .became_busy; fi
-        if [[ "${{DIRTY_BUILD:-}}" == yes ]]; then echo local-change > app.txt; fi
-        if [[ -n "${{BUILD_RC:-}}" ]]; then exit "$BUILD_RC"; fi
-        if [[ -n "${{BUILD_EVIDENCE:-}}" ]]; then
+        if [[ "${LATE_JOB:-}" == yes ]]; then touch .became_busy; fi
+        if [[ "${DIRTY_BUILD:-}" == yes ]]; then echo local-change > app.txt; fi
+        if [[ -n "${BUILD_RC:-}" ]]; then exit "$BUILD_RC"; fi
+        if [[ -n "${BUILD_EVIDENCE:-}" ]]; then
           printf '%s|%s|%s' "$(cat app.txt)" "$(cat "$project_dir/app.txt")" "$project_dir" > "$BUILD_EVIDENCE"
         fi
       fi
@@ -171,11 +212,11 @@ case "$cmd" in
 import json
 from pathlib import Path
 env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines() if "=" in line)
-print(json.dumps(dict(services={{
+print(json.dumps(dict(services={
     "postgres-db": dict(environment=env),
     "meilisearch": dict(environment=dict(MEILI_MASTER_KEY=env.get("MEILISEARCH_MASTER_KEY"))),
     "backend-api": dict(environment=env),
-}})))
+})))
 STUB
         exit 0
       fi
@@ -189,11 +230,15 @@ STUB
 esac
 exit 0
 """
-    _write_executable(bin_dir / "docker", docker_stub)
+    _write_executable(shared_dir / "docker", docker_stub)
 
-    prefect_runs = '[{"id":"run-1","name":"crawl-test","state_type":"RUNNING"}]' if active_prefect else "[]"
-    curl_stub = f"""#!/usr/bin/env bash
+    curl_stub = """#!/usr/bin/env bash
 set -e
+FAKE_PREFECT_RUNS='[]'
+if [[ -n "${NAS_FAKE_BIN_ENV:-}" && -f "$NAS_FAKE_BIN_ENV" ]]; then
+  # shellcheck disable=SC1090
+  source "$NAS_FAKE_BIN_ENV"
+fi
 args="$*"
 url=""
 for a in "$@"; do
@@ -203,13 +248,13 @@ if [[ "$args" == *"-D -"* && "$url" == *":8080/"* ]]; then
   printf 'HTTP/1.1 401 Unauthorized\\r\\n'
   printf 'Www-Authenticate: Basic realm="restricted"\\r\\n'
   printf 'X-Content-Type-Options: nosniff\\r\\n'
-  if [[ -n "${{GATEWAY_LEAK_SERVER:-}}" ]]; then
+  if [[ -n "${GATEWAY_LEAK_SERVER:-}" ]]; then
     printf 'Server: Caddy\\r\\n'
   fi
   printf '\\r\\n'
   exit 0
 fi
-if [[ "$args" == *"%{{http_code}}"* ]]; then
+if [[ "$args" == *"%{http_code}"* ]]; then
   if [[ "$url" == *":8080/"* || "$url" == *":8080/api/"* || "$url" == *":8080/_gateway/"* ]]; then
     if [[ "$args" == *"-K -"* ]]; then
       cat >/dev/null
@@ -227,56 +272,95 @@ if [[ "$args" == *"%{{http_code}}"* ]]; then
   exit 0
 fi
 if [[ "$url" == *":7700/health"* ]]; then
-  printf '{{"status":"available"}}'
+  printf '{"status":"available"}'
 elif [[ "$url" == *":4200/api/health"* ]]; then
   printf 'true'
 elif [[ "$url" == *":4200/api/work_pools/filter"* ]]; then
-  printf '[{{"name":"default","status":"READY"}},{{"name":"crawler","status":"READY"}}]'
+  printf '[{"name":"default","status":"READY"},{"name":"crawler","status":"READY"}]'
 elif [[ "$url" == *":4200/api/deployments/filter"* ]]; then
-  if [[ -n "${{PREFECT_DEPLOYMENTS_PAYLOAD:-}}" ]]; then
+  if [[ -n "${PREFECT_DEPLOYMENTS_PAYLOAD:-}" ]]; then
     printf '%s' "$PREFECT_DEPLOYMENTS_PAYLOAD"
   else
-    printf '[{{"name":"crawl-dispatch"}},{{"name":"scheduled-automation-dispatch"}},{{"name":"job-enrichment"}},{{"name":"canonical-employer-enrichment"}},{{"name":"poll-batch-enrichment-runs"}},{{"name":"linkedin-jobs-crawl"}},{{"name":"linkedin-posts-triage"}},{{"name":"linkedin-social-capture"}}]'
+    printf '[{"name":"crawl-dispatch"},{"name":"scheduled-automation-dispatch"},{"name":"job-enrichment"},{"name":"canonical-employer-enrichment"},{"name":"poll-batch-enrichment-runs"},{"name":"linkedin-jobs-crawl"},{"name":"linkedin-posts-triage"},{"name":"linkedin-social-capture"}]'
   fi
 elif [[ "$url" == *":4200/api/flow_runs/filter"* ]]; then
-  if [[ -n "${{PREFECT_RC:-}}" ]]; then exit "$PREFECT_RC"; fi
-  if [[ -n "${{PREFECT_PAYLOAD:-}}" ]]; then printf '%s' "$PREFECT_PAYLOAD"; else printf '{prefect_runs}'; fi
+  if [[ -n "${PREFECT_RC:-}" ]]; then exit "$PREFECT_RC"; fi
+  if [[ -n "${PREFECT_PAYLOAD:-}" ]]; then printf '%s' "$PREFECT_PAYLOAD"; else printf '%s' "$FAKE_PREFECT_RUNS"; fi
 elif [[ "$url" == *":8000/api/ai/overview"* ]]; then
-  if [[ -n "${{AI_OVERVIEW_PAYLOAD:-}}" ]]; then
+  if [[ -n "${AI_OVERVIEW_PAYLOAD:-}" ]]; then
     printf '%s' "$AI_OVERVIEW_PAYLOAD"
   else
-    printf '{{"total_jobs":10,"enriched_jobs":8,"eligible_enriched_jobs":8,"ai_eligible_jobs":10,"ineligible_jobs":0,"pending_jobs":2,"manual_pending_jobs":0,"needs_job_description":0,"running_runs":0,"active_runs":0,"failed_jobs":1,"failed_items":1,"last_completed_run":null}}'
+    printf '{"total_jobs":10,"enriched_jobs":8,"eligible_enriched_jobs":8,"ai_eligible_jobs":10,"ineligible_jobs":0,"pending_jobs":2,"manual_pending_jobs":0,"needs_job_description":0,"running_runs":0,"active_runs":0,"failed_jobs":1,"failed_items":1,"last_completed_run":null}'
   fi
 elif [[ "$url" == *":8000/health"* ]]; then
-  if [[ -n "${{HEALTH_PAYLOAD:-}}" ]]; then
+  if [[ -n "${HEALTH_PAYLOAD:-}" ]]; then
     printf '%s' "$HEALTH_PAYLOAD"
   else
-    printf '{{"status":"healthy","service":"backend-api"}}'
+    printf '{"status":"healthy","service":"backend-api"}'
   fi
 else
-  printf '{{}}'
+  printf '{}'
 fi
 """
-    _write_executable(bin_dir / "curl", curl_stub)
+    _write_executable(shared_dir / "curl", curl_stub)
 
-    bind_host = "0.0.0.0" if bad_port else "127.0.0.1"
-    ss_stub = f"""#!/usr/bin/env bash
-cat <<'EOF'
+    ss_stub = """#!/usr/bin/env bash
+FAKE_BIND_HOST="127.0.0.1"
+if [[ -n "${NAS_FAKE_BIN_ENV:-}" && -f "$NAS_FAKE_BIN_ENV" ]]; then
+  # shellcheck disable=SC1090
+  source "$NAS_FAKE_BIN_ENV"
+fi
+cat <<EOF
 State  Recv-Q Send-Q Local Address:Port Peer Address:Port
 LISTEN 0      4096   127.0.0.1:5433     0.0.0.0:*
 LISTEN 0      4096   127.0.0.1:7700     0.0.0.0:*
 LISTEN 0      4096   127.0.0.1:4200     0.0.0.0:*
 LISTEN 0      4096   127.0.0.1:8000     0.0.0.0:*
-LISTEN 0      4096   {bind_host}:8080     0.0.0.0:*
+LISTEN 0      4096   ${FAKE_BIND_HOST}:8080     0.0.0.0:*
 EOF
 """
-    _write_executable(bin_dir / "ss", ss_stub)
+    _write_executable(shared_dir / "ss", ss_stub)
+    os.symlink(sys.executable, shared_dir / "python3")
+
+    _SHARED_FAKE_BIN = shared_dir
+    return shared_dir
+
+
+def _make_fake_bin(
+    tmp_path: Path,
+    *,
+    restore_ok: bool = True,
+    active_crawl: int = 0,
+    manual_action: int = 0,
+    active_prefect: bool = False,
+    active_social: int = 0,
+    bad_port: bool = False,
+    call_log: Path | None = None,
+) -> Path:
+    """Create per-test stub config directory backed by shared docker/curl/ss executables."""
+    _ensure_shared_fake_bin()
+    bin_dir = tmp_path / "fake_bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    prefect_runs = '[{"id":"run-1","name":"crawl-test","state_type":"RUNNING"}]' if active_prefect else "[]"
+    cfg_lines = [
+        f"FAKE_RESTORE_RC={'0' if restore_ok else '1'}",
+        f"FAKE_ACTIVE_CRAWL={active_crawl}",
+        f"FAKE_MANUAL_ACTION={manual_action}",
+        f"FAKE_ACTIVE_SOCIAL={active_social}",
+        f"FAKE_PREFECT_RUNS={shlex.quote(prefect_runs)}",
+        f"FAKE_BIND_HOST={'0.0.0.0' if bad_port else '127.0.0.1'}",
+        f"FAKE_CALL_LOG={shlex.quote(str(call_log)) if call_log is not None else ''}",
+    ]
+    (bin_dir / ".fake_env").write_text("\n".join(cfg_lines) + "\n", encoding="utf-8")
     return bin_dir
 
 
 def _env_with_bin(bin_dir: Path) -> dict[str, str]:
+    shared_dir = _ensure_shared_fake_bin()
     env = os.environ.copy()
-    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    env["PATH"] = f"{bin_dir}:{shared_dir}:{env.get('PATH', '')}"
+    env["NAS_FAKE_BIN_ENV"] = str(bin_dir / ".fake_env")
     return env
 
 

@@ -282,7 +282,7 @@ def test_automation_best_effort_reconcile_and_scheduled_flow_and_registry_log_fa
 
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        res = crawl_flows.scheduled_automation_dispatch_flow(
+        res = crawl_flows.scheduled_automation_dispatch_flow.fn(
             str(automation.id),
             session_factory=lambda: _DummyDb(),
         )
