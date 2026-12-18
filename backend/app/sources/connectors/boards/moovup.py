@@ -131,7 +131,13 @@ def _format_moovup_salary(job: Mapping[str, Any]) -> str | None:
     def _fmt_range(lo: Any, hi: Any, unit: str) -> str | None:
         lo_val = float(lo) if lo is not None else None
         hi_val = float(hi) if hi is not None else None
+        if lo_val is not None and lo_val <= 0:
+            lo_val = None
+        if hi_val is not None and hi_val <= 0:
+            hi_val = None
         if lo_val is None and hi_val is None:
+            return None
+        if lo_val is not None and hi_val is not None and lo_val > hi_val:
             return None
         if lo_val is not None and hi_val is not None and lo_val != hi_val:
             return f"HKD {int(round(lo_val)):,} - {int(round(hi_val)):,} {unit}"

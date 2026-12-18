@@ -1332,3 +1332,192 @@ async def test_moovup_different_workers_do_not_share_anonymous_session_state():
         for worker in (first, second, first, second):
             assert not (await connector.fetch_listing_page(worker, {}, page=1)).cards
     assert calls == ["first", "second"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Issue #391 Regressions: Board Identity, Pagination & Salary Bounds
+# ---------------------------------------------------------------------------
+
+
+async def test_wantedly_authoritative_empty_search_observed_page_redirect_and_detail_identity() -> None:
+    # Authoritative empty searchedJobPosts must NOT fall back to footer anchors or unrelated JobPost:*
+    empty_next_data = {
+        "props": {
+            "pageProps": {
+                "__apollo": {
+                    "graphqlGatewayInitialState": {
+                        "ROOT_QUERY": {
+                            "projectIndexPageJobPostIndex": {
+                                'searchedJobPostsUsingOffset({"input":{"pageNumber":1,"pageSize":10}})': {
+                                    "totalCount": 0,
+                                    "jobPosts": [],
+                                }
+                            }
+                        },
+                        'JobPost:{"id":"999"}': {"id": "999", "title": "Recommended Footer Job"},
+                    }
+                }
+            }
+        }
+    }
+    empty_html = (
+        f'<html><body><script id="__NEXT_DATA__" type="application/json">{json.dumps(empty_next_data)}</script>'
+        f'<a href="/projects/888">Related Project Link</a></body></html>'
+    )
+    empty_res = parse_wantedly_listing_html(empty_html, page=1)
+    assert empty_res.cards == []
+    assert empty_res.has_more is False
+
+    # Stale pageNumber=1 when page=2 was requested -> ValueError
+    with pytest.raises(ValueError, match="returned page 1 when page 2 was requested"):
+        parse_wantedly_listing_html(empty_html, page=2)
+
+    # Server redirect from ?page=2 back to /projects (no page=2) returns empty cleanly
+    connector = WantedlyHKConnector()
+
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        if "page=2" in str(request.url):
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.wantedly.com/projects?new=true"},
+            )
+        return httpx.Response(200, text=empty_html)
+
+    async with _mock_client(redirect_handler) as client:
+        p2 = await connector.fetch_listing_page(client, {"native_id": "all_hk"}, page=2)
+    assert p2.cards == []
+    assert p2.has_more is False
+
+    # Detail Apollo matches requested fallback_id instead of grabbing an unrelated recommended JobPost:*
+    detail_next_data = {
+        "props": {
+            "pageProps": {
+                "__apollo": {
+                    "graphqlGatewayInitialState": {
+                        'JobPost:{"id":"111"}': {"id": "111", "title": "Recommended Other Job"},
+                        'JobPost:{"id":"222"}': {
+                            "id": "222",
+                            "title": "Requested Backend Engineer",
+                            "detailDescription": {"plainBody": "Build scalable APIs in HK."},
+                        },
+                    }
+                }
+            }
+        }
+    }
+    detail_html = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(detail_next_data)}</script>'
+    detail = parse_wantedly_detail_html(
+        detail_html,
+        source_url="https://www.wantedly.com/projects/222",
+        fallback_card={"source_job_id": "222", "title": "Requested Backend Engineer"},
+    )
+    assert detail.title == "Requested Backend Engineer"
+    assert "scalable APIs" in (detail.description or "")
+
+    # Error/404 page without job content raises ValueError
+    with pytest.raises(ValueError, match="missing job content"):
+        parse_wantedly_detail_html(
+            "<html><body><h1>404 Not Found</h1></body></html>",
+            source_url="https://www.wantedly.com/projects/222",
+            fallback_card={"source_job_id": "222", "title": "Fallback"},
+        )
+
+
+async def test_cpjobs_absolute_links_disabled_next_redirect_and_error_detail() -> None:
+    listing_html = """<!doctype html><html><body>
+      <a href="https://www.cpjobs.com/hk/en/job/absolute-role-5551234">
+        <h3>Platform Engineer</h3>
+        <p>Cloud Co</p>
+        <p><span>Central</span></p>
+      </a>
+      <a rel="next" aria-disabled="true" href="/hk/en/jobs?page=2">Next</a>
+      <a href="/hk/en/jobs?page=20">20</a>
+    </body></html>"""
+    parsed = parse_cpjobs_listing_html(listing_html, page=1)
+    assert len(parsed.cards) == 1
+    assert parsed.cards[0].source_job_id == "5551234"
+    assert parsed.has_more is False
+
+    clamped_html = """<!doctype html><html><body>
+      <a href="/hk/en/job/role-1"><h3>Role</h3></a>
+      <ul class="pagination"><li class="active"><span>1</span></li></ul>
+    </body></html>"""
+    with pytest.raises(ValueError, match="returned page 1 when page 2 was requested"):
+        parse_cpjobs_listing_html(clamped_html, page=2)
+
+    connector = CPJobsConnector()
+
+    def redirect_handler(req: httpx.Request) -> httpx.Response:
+        if "page=2" in str(req.url):
+            return httpx.Response(
+                302,
+                headers={"Location": "https://www.cpjobs.com/hk/en/jobs"},
+            )
+        return httpx.Response(200, text=listing_html)
+
+    async with _mock_client(redirect_handler) as client:
+        p2 = await connector.fetch_listing_page(client, {"native_id": "all_hk"}, page=2)
+    assert p2.cards == []
+    assert p2.has_more is False
+
+    with pytest.raises(ValueError, match="missing job content"):
+        parse_cpjobs_detail_html(
+            "<html><body><h1>Scheduled Maintenance</h1></body></html>",
+            source_url="https://www.cpjobs.com/hk/en/job/role-5551234",
+            fallback_card={"source_job_id": "5551234", "title": "Platform Engineer"},
+        )
+
+
+def test_jump_mingpao_full_salary_range_and_disabled_next_guard() -> None:
+    html = """<!doctype html><html><body>
+      <div class="job-item">
+        <a href="/job/detail/Jobs/2/IT26001/dev">Backend Developer</a>
+        <span>Salary: $28,000 - $38,000 per month</span>
+      </div>
+      <ul class="pagination">
+        <li class="next disabled"><a class="next" aria-disabled="true" href="#">Next</a></li>
+      </ul>
+    </body></html>"""
+    parsed = parse_jump_mingpao_listing_html(html, page=1)
+    assert len(parsed.cards) == 1
+    assert parsed.cards[0].salary_range == "$28,000 - $38,000 per month"
+    assert parsed.has_more is False
+
+
+def test_board_salary_formatters_drop_zero_inverted_and_negotiable_sentinels() -> None:
+    jm_zero = parse_jobmarket_hk_search_payload(
+        {"data": [{"_id": "jm1", "jobTitle": "Ops", "salaryFrom": 0, "salaryTo": 0}]}
+    )
+    assert jm_zero.cards[0].salary_range is None
+
+    jm_half = parse_jobmarket_hk_search_payload(
+        {"data": [{"_id": "jm2", "jobTitle": "Ops", "salaryFrom": 35000, "salaryTo": 0, "salaryType": "M"}]}
+    )
+    assert jm_half.cards[0].salary_range == "HKD 35,000 per month"
+
+    jm_inv = parse_jobmarket_hk_search_payload(
+        {"data": [{"_id": "jm3", "jobTitle": "Ops", "salaryFrom": 50000, "salaryTo": 30000}]}
+    )
+    assert jm_inv.cards[0].salary_range is None
+
+    mv_zero = parse_moovup_search_payload(
+        {"data": {"job_search": {"total": 1, "result": [{"_id": "mv1", "job_name": "Clerk", "from_monthly_rate": 0, "to_monthly_rate": 0}]}}}
+    )
+    assert mv_zero.cards[0].salary_range is None
+
+    mv_half = parse_moovup_search_payload(
+        {"data": {"job_search": {"total": 1, "result": [{"_id": "mv2", "job_name": "Clerk", "from_monthly_rate": 18000, "to_monthly_rate": 0}]}}}
+    )
+    assert mv_half.cards[0].salary_range == "HKD 18,000 per month"
+
+    efc_zero = parse_efinancialcareers_search_payload(
+        {"data": [{"jobId": "101", "detailsPageUrl": "/j.id101", "title": "Quant", "minSalary": 0, "maxSalary": 0, "salaryCurrency": "HKD"}], "meta": {"currentPage": 1, "pageCount": 1}}
+    )
+    assert efc_zero.cards[0].salary_range is None
+
+    recruit_neg = parse_recruit_hk_detail_html(
+        '<script type="application/ld+json">{"@type":"JobPosting","title":"Analyst","baseSalary":{"@type":"MonetaryAmount","currency":"HKD","value":{"value":"Negotiable","unitText":"MONTH"}}}</script>',
+        source_url="https://www.recruit.com.hk/job-detail/co/analyst/L123",
+        fallback_card={"source_job_id": "L123", "title": "Analyst"},
+    )
+    assert recruit_neg.salary_range is None

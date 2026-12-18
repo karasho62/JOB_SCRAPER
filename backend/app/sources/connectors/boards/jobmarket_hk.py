@@ -135,7 +135,13 @@ def _format_jobmarket_salary(item: Mapping[str, Any]) -> str | None:
         max_v = int(float(sal_to)) if sal_to not in (None, "") else None
     except (TypeError, ValueError):
         max_v = None
+    if min_v is not None and min_v <= 0:
+        min_v = None
+    if max_v is not None and max_v <= 0:
+        max_v = None
     if min_v is None and max_v is None:
+        return None
+    if min_v is not None and max_v is not None and min_v > max_v:
         return None
 
     raw_type = str(item.get("salaryType") or "").strip().lower()
