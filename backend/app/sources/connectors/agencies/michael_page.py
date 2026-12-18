@@ -142,7 +142,11 @@ def _has_next_page(soup: BeautifulSoup, *, page: int, total_count: int | None, c
             if int(match.group(1)) >= expected_next_param:
                 return True
             continue
-        if anchor.get("rel") and "next" in anchor.get("rel", []) and href and not href.startswith("#"):
+        rel = anchor.get("rel")
+        has_next_rel = (isinstance(rel, list) and "next" in rel) or (
+            isinstance(rel, str) and "next" in rel.split()
+        )
+        if has_next_rel and href and not href.startswith("#"):
             return True
     if total_count is not None and card_count > 0:
         return (page * PAGE_SIZE_HINT) < total_count
@@ -227,20 +231,17 @@ class MichaelPageHKConnector(RecruitmentAgencyConnector):
                 continue
             seen_ids.add(source_job_id)
 
+            loc_node = tile.select_one(".job-location")
             location = clean_text(
-                tile.select_one(".job-location").get_text(" ", strip=True)
-                if tile.select_one(".job-location")
-                else None
+                loc_node.get_text(" ", strip=True) if loc_node is not None else None
             )
+            emp_node = tile.select_one(".job-contract-type")
             employment_type = clean_text(
-                tile.select_one(".job-contract-type").get_text(" ", strip=True)
-                if tile.select_one(".job-contract-type")
-                else None
+                emp_node.get_text(" ", strip=True) if emp_node is not None else None
             )
+            sal_node = tile.select_one(".job-salary")
             salary_range = clean_text(
-                tile.select_one(".job-salary").get_text(" ", strip=True)
-                if tile.select_one(".job-salary")
-                else None
+                sal_node.get_text(" ", strip=True) if sal_node is not None else None
             )
 
             summary_parts: list[str] = []

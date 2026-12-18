@@ -100,18 +100,22 @@ def parse_listing_page_response(
                 retry_reason=None,
                 stop_reason="endpoint_contract_violation",
                 response_url=current_url,
-                cursor_evidence=_v2_page_evidence(
-                    policy=active_request_policy,
-                    condition=condition,
-                    page=page,
-                    attempt=attempt,
-                    browser_context_hash=browser_context_hash,
-                    cursor_input=cursor,
-                    cursor_output=None,
-                    response_page_size=None,
-                    previously_seen_job_ids=v2_seen_job_ids,
-                    awaiting_empty_confirmation=awaiting_empty_confirmation,
-                    contract_error=exc.reason,
+                cursor_evidence=(
+                    _v2_page_evidence(
+                        policy=active_request_policy,
+                        condition=condition,
+                        page=page,
+                        attempt=attempt,
+                        browser_context_hash=browser_context_hash,
+                        cursor_input=cursor,
+                        cursor_output=None,
+                        response_page_size=None,
+                        previously_seen_job_ids=v2_seen_job_ids,
+                        awaiting_empty_confirmation=awaiting_empty_confirmation,
+                        contract_error=exc.reason,
+                    )
+                    if active_request_policy is not None
+                    else None
                 ),
             )
             return ParsedListingPage(
@@ -260,9 +264,10 @@ def parse_listing_page_response(
         raw_data = response.get("data")
         if not isinstance(raw_data, Mapping):  # pragma: no cover
             raise AssertionError("success listing response requires data")
-        raw_rows = raw_data.get("resultList")
-        if not isinstance(raw_rows, list):  # pragma: no cover
+        raw_rows_value = raw_data.get("resultList")
+        if not isinstance(raw_rows_value, list):  # pragma: no cover
             raise AssertionError("success listing response requires resultList")
+        raw_rows = raw_rows_value
         raw_has_more = raw_data.get("hasMore")
         has_more = raw_has_more if isinstance(raw_has_more, bool) else None
         raw_total = raw_data.get("total")

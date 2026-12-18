@@ -142,11 +142,13 @@ def parse_wantedly_listing_html(
             .get("graphqlGatewayInitialState")
         )
         if isinstance(gql, Mapping):
-            root_query = gql.get("ROOT_QUERY") if isinstance(gql.get("ROOT_QUERY"), Mapping) else {}
-            index_node = (
-                root_query.get("projectIndexPageJobPostIndex")
-                if isinstance(root_query.get("projectIndexPageJobPostIndex"), Mapping)
-                else {}
+            raw_root_query = gql.get("ROOT_QUERY")
+            root_query: Mapping[str, Any] = (
+                raw_root_query if isinstance(raw_root_query, Mapping) else {}
+            )
+            raw_index_node = root_query.get("projectIndexPageJobPostIndex")
+            index_node: Mapping[str, Any] = (
+                raw_index_node if isinstance(raw_index_node, Mapping) else {}
             )
 
             ordered_posts: list[Mapping[str, Any]] = []

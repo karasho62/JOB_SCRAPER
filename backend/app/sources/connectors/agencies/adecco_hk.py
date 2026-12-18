@@ -264,7 +264,10 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
                 )
             )
 
-        pagination = data.get("pagination") if isinstance(data.get("pagination"), Mapping) else {}
+        raw_pagination = data.get("pagination")
+        pagination: Mapping[str, Any] = (
+            raw_pagination if isinstance(raw_pagination, Mapping) else {}
+        )
         raw_total = pagination.get("total")
         total_count = (
             int(raw_total)
@@ -368,7 +371,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             raise ValueError("Adecco returned an invalid job detail")
         if fallback_id and fallback_id not in (job_id, reference):
             raise ValueError("Adecco detail returned a different job ID")
-        source_job_id = fallback_id or job_id or reference
+        source_job_id = str(fallback_id or job_id or reference)
         raw_url = clean_text(data.get("jobDescriptionUrl") or data.get("jobUrl"))
         source_url = normalize_url(raw_url, ADECCO_BASE_URL) if raw_url else fallback_url
         description = (

@@ -81,7 +81,7 @@ def _order_evidence(
     if len(by_id) != len(state.outcomes) or not by_id.keys() <= order.keys():
         raise ValueError("Unexpected OfferToday condition outcomes")
     state.outcomes = []
-    ordered = {}
+    ordered: dict[str, None] = {}
     for condition_id in order:
         before = len(ordered)
         ids = ids_by_condition.get(condition_id, {})

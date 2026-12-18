@@ -142,29 +142,39 @@ def _read_pager(soup: BeautifulSoup) -> _RecruitPager:
     current = pager.find(class_=re.compile(r"^CurrentPage$", re.I))
     text = current.get_text(strip=True) if current else ""
     active_page = int(text) if text.isdecimal() else None
-    actions = {}
+    actions: dict[int | None, tuple[str, str]] = {}
     for anchor in pager.find_all("a", href=_POSTBACK_RE):
+        classes = anchor.get("class")
+        has_disabled_class = (
+            isinstance(classes, list) and "disabled" in classes
+        ) or (
+            isinstance(classes, str) and "disabled" in classes.split()
+        )
         if (
             anchor.has_attr("disabled")
             or str(anchor.get("aria-disabled") or "").lower() == "true"
-            or "disabled" in anchor.get("class", [])
+            or has_disabled_class
         ):
             continue
         match = _POSTBACK_RE.search(str(anchor["href"]))
         if not match:
             continue
+        groups = match.groups()
+        if len(groups) != 2:
+            continue
+        action_pair = (str(groups[0]), str(groups[1]))
         text = anchor.get_text(strip=True)
         if text.isdecimal():
-            actions[int(text)] = match.groups()
+            actions[int(text)] = action_pair
         if "next-page" in str(anchor.get("class") or "").lower():
-            actions[None] = match.groups()
+            actions[None] = action_pair
     if not actions:
         return _RecruitPager({}, {}, active_page)
     if not form:
         raise ValueError("RecruitHK pagination is missing its form")
     data: dict[str, str] = {}
     for inp in form.find_all("input"):
-        name = inp.get("name")
+        name = clean_text(inp.get("name"))
         if not name:
             continue
         inp_type = str(inp.get("type") or "").lower()
@@ -210,7 +220,7 @@ def parse_recruit_hk_listing_html(
         title = clean_text(title_link.get_text(" ", strip=True))
         if not href or not title:
             continue
-        source_job_id = extract_recruit_job_id(href, row_id=row.get("id"))
+        source_job_id = extract_recruit_job_id(href, row_id=clean_text(row.get("id")))
         if source_job_id in seen_ids:
             continue
         seen_ids.add(source_job_id)

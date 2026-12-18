@@ -242,7 +242,8 @@ def parse_efinancialcareers_search_payload(
 ) -> ListingPageResult:
     """Parse JSON from eFinancialCareers /v1/efc/jobs/search into a ListingPageResult."""
     items = require_job_rows(payload, "data", "efinancialcareers")
-    meta = payload.get("meta") if isinstance(payload.get("meta"), Mapping) else {}
+    raw_meta = payload.get("meta")
+    meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
 
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
@@ -277,7 +278,8 @@ def parse_efinancialcareers_search_payload(
         description = html_to_text(
             str(item.get("description") or item.get("summary") or "")
         )
-        sectors = item.get("sectors") if isinstance(item.get("sectors"), list) else []
+        raw_sectors = item.get("sectors")
+        sectors: list[Any] = raw_sectors if isinstance(raw_sectors, list) else []
         industry_label = _format_efc_sectors(sectors)
         extra_paths = _extract_efc_sector_pairs(sectors)
         cls_paths = merge_classification_paths(

@@ -415,7 +415,8 @@ def normalize_seek_apollo_job_v7(
             cls_item["subclassification"] = sub_cat
         classifications_payload.append(cls_item)
 
-    cjs = job.get("cjs") if isinstance(job.get("cjs"), dict) else {}
+    raw_cjs = job.get("cjs")
+    cjs: dict[str, Any] = raw_cjs if isinstance(raw_cjs, dict) else {}
     work_types: list[str] = []
     for wt in cjs.get("workTypes") or []:
         wt_name = _first_prefixed_str(wt, "name")
@@ -432,8 +433,10 @@ def normalize_seek_apollo_job_v7(
         if isinstance(text, str) and text.strip():
             arrangements_data.append({"label": {"text": text.strip()}})
 
-    cjs_salary = cjs.get("salary") if isinstance(cjs.get("salary"), dict) else {}
-    public_salary = job.get("salary") if isinstance(job.get("salary"), dict) else {}
+    raw_cjs_salary = cjs.get("salary")
+    cjs_salary: dict[str, Any] = raw_cjs_salary if isinstance(raw_cjs_salary, dict) else {}
+    raw_public_salary = job.get("salary")
+    public_salary: dict[str, Any] = raw_public_salary if isinstance(raw_public_salary, dict) else {}
     salary_label = str(cjs_salary.get("displayValue") or "").strip() or None
     if salary_label is None and not bool(cjs_salary.get("hideSalary")):
         s_min = public_salary.get("min")
@@ -447,16 +450,19 @@ def normalize_seek_apollo_job_v7(
             else:
                 salary_label = f"${int(s_min):,} – ${int(s_max):,}{suffix}"
 
-    product = cjs.get("product") if isinstance(cjs.get("product"), dict) else {}
+    raw_product = cjs.get("product")
+    product: dict[str, Any] = raw_product if isinstance(raw_product, dict) else {}
     bullets = [
         str(b).strip()
         for b in (product.get("bullets") or [])
         if isinstance(b, str) and b.strip()
     ]
-    branding_raw = product.get("branding") if isinstance(product.get("branding"), dict) else {}
+    raw_branding = product.get("branding")
+    branding_raw: dict[str, Any] = raw_branding if isinstance(raw_branding, dict) else {}
     logo_url = str(branding_raw.get("companyLogoURL") or "").strip() or None
 
-    listed_at = job.get("listedAt") if isinstance(job.get("listedAt"), dict) else {}
+    raw_listed_at = job.get("listedAt")
+    listed_at: dict[str, Any] = raw_listed_at if isinstance(raw_listed_at, dict) else {}
     listing_date = str(listed_at.get("dateTimeUtc") or "").strip() or None
     listing_date_display = _first_prefixed_str(listed_at, "label")
 
@@ -551,7 +557,8 @@ def _match_apollo_search_entry(
         jobs = results.get("jobs")
         if not isinstance(jobs, list):
             continue
-        pagination = results.get("pagination") if isinstance(results.get("pagination"), dict) else {}
+        raw_pagination = results.get("pagination")
+        pagination: dict[str, Any] = raw_pagination if isinstance(raw_pagination, dict) else {}
         entry_page = pagination.get("page")
         entry_job_ids: set[str] = set()
         for item in jobs:

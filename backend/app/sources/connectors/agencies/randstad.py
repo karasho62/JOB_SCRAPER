@@ -130,7 +130,11 @@ def _has_next_page(soup: BeautifulSoup, *, page: int, total_count: int | None, c
             if int(match.group(1)) > page:
                 return True
             continue
-        if anchor.get("rel") and "next" in anchor.get("rel", []) and href and not href.startswith("#"):
+        rel = anchor.get("rel")
+        has_next_rel = (isinstance(rel, list) and "next" in rel) or (
+            isinstance(rel, str) and "next" in rel.split()
+        )
+        if has_next_rel and href and not href.startswith("#"):
             return True
     if total_count is not None and card_count > 0:
         return (page * PAGE_SIZE_HINT) < total_count

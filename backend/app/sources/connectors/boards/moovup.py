@@ -253,7 +253,8 @@ def parse_moovup_search_payload(
             continue
         seen_ids.add(job_id)
 
-        company = item.get("company") if isinstance(item.get("company"), Mapping) else {}
+        raw_company = item.get("company")
+        company: Mapping[str, Any] = raw_company if isinstance(raw_company, Mapping) else {}
         source_url = _build_moovup_job_url(job_id, item.get("slug"))
 
         raw_emp = clean_text(item.get("employment"))
@@ -342,16 +343,18 @@ def parse_moovup_detail_payload(
         or str(card.get("source_url") or "").strip()
         or _build_moovup_job_url(job_id, item.get("slug"))
     )
-    company = item.get("company") if isinstance(item.get("company"), Mapping) else {}
-    job_types = item.get("job_types") if isinstance(item.get("job_types"), list) else []
+    raw_company = item.get("company")
+    company: Mapping[str, Any] = raw_company if isinstance(raw_company, Mapping) else {}
+    raw_job_types = item.get("job_types")
+    job_types: list[Any] = raw_job_types if isinstance(raw_job_types, list) else []
     categories = list(
         dict.fromkeys(
-            clean_text(jt.get("category"))
+            cat
             for jt in job_types
-            if isinstance(jt, Mapping) and clean_text(jt.get("category"))
+            if isinstance(jt, Mapping) and (cat := clean_text(jt.get("category")))
         )
     )
-    industry_label = ", ".join(c for c in categories if c) or clean_text(
+    industry_label = ", ".join(categories) or clean_text(
         card.get("source_industry_label")
     )
 
@@ -359,7 +362,8 @@ def parse_moovup_detail_payload(
     main_desc = html_to_text(str(item.get("job_description") or ""))
     if main_desc:
         desc_parts.append(main_desc)
-    allowances = item.get("allowances") if isinstance(item.get("allowances"), list) else []
+    raw_allowances = item.get("allowances")
+    allowances: list[Any] = raw_allowances if isinstance(raw_allowances, list) else []
     allowance_lines = [
         f"{clean_text(a.get('name'))}: {clean_text(a.get('description'))}"
         if clean_text(a.get("description"))

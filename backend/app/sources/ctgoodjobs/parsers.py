@@ -615,10 +615,9 @@ def parse_detail_page(
         or _first_salary_value(basic_info.get("salaries"))
         or _job_posting_salary_value(job_posting)
     )
-    experience = (
-        job_content.get("experience")
-        if isinstance(job_content.get("experience"), dict)
-        else {}
+    raw_experience = job_content.get("experience")
+    experience: dict[str, Any] = (
+        raw_experience if isinstance(raw_experience, dict) else {}
     )
     experience_min_years = (
         experience.get("from") if isinstance(experience.get("from"), int) else None

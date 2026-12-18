@@ -424,14 +424,14 @@ def parse_hkstp_careers_detail(
     date_meta = soup.find("meta", attrs={"itemprop": "datePosted"})
     date_prop = soup.select_one("[data-careersite-propertyid='date']")
     posted_date = (
-        _parse_sf_date_to_iso(date_meta.get("content") if date_meta else None)
+        _parse_sf_date_to_iso(clean_text(date_meta.get("content")) if date_meta else None)
         or _parse_sf_date_to_iso(date_prop.get_text(" ", strip=True) if date_prop else None)
         or clean_text(card_map.get("posted_date"))
     )
 
     valid_through_meta = soup.find("meta", attrs={"itemprop": "validThrough"})
     valid_through = (
-        _parse_sf_date_to_iso(valid_through_meta.get("content"))
+        _parse_sf_date_to_iso(clean_text(valid_through_meta.get("content")))
         if valid_through_meta
         else None
     )

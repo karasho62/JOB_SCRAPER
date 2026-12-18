@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlencode
 from weakref import WeakKeyDictionary
 
@@ -735,7 +735,7 @@ async def fetch_linkedin_jobs_via_jobspy(
             raise RuntimeError(
                 "python-jobspy is not installed; install python-jobspy>=1.1.75"
             ) from exc
-        scrape_fn = default_scrape_jobs
+        scrape_fn = cast(Callable[..., Any], default_scrape_jobs)
 
     runtime = _resolve_linkedin_proxy_runtime(proxy_runtime)
     lease = await runtime.acquire_lease()
@@ -817,8 +817,9 @@ def _normalize_jobspy_result(
             workplace_type = "Remote"
 
         posted_raw = row.get("date_posted")
+        isoformat_fn = getattr(posted_raw, "isoformat", None)
         posted_date = jobspy_text(
-            posted_raw.isoformat() if hasattr(posted_raw, "isoformat") else posted_raw
+            isoformat_fn() if posted_raw is not None and callable(isoformat_fn) else posted_raw
         )
         canonical_url = f"{LINKEDIN_JOB_VIEW_BASE_URL}/{source_job_id}"
 
