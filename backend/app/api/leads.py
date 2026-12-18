@@ -7,6 +7,7 @@ from typing import Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from app.api.query_limits import query_page_offset
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, tuple_
 from sqlalchemy.orm import Session, sessionmaker
@@ -1009,6 +1010,7 @@ def list_leads(
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = DB_SESSION,
 ) -> LeadListResponseSchema:
+    offset = query_page_offset(page, page_size)
     base_query = (
         db.query(SocialHiringLead, SocialHiringPost, CanonicalEmployer)
         .join(SocialHiringPost, SocialHiringPost.id == SocialHiringLead.post_id)
@@ -1033,7 +1035,7 @@ def list_leads(
             SocialHiringLead.role_index.asc(),
             SocialHiringLead.id.asc(),
         )
-        .offset((page - 1) * page_size)
+        .offset(offset)
         .limit(page_size)
         .all()
     )

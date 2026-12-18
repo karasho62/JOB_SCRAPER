@@ -4,6 +4,7 @@ from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from app.api.query_limits import POSTGRESQL_MAX_LIMIT
 from sqlalchemy.orm import Session
 
 from app.crawl_control.automation_contracts import (
@@ -152,7 +153,7 @@ def preview_crawl_scope(
 def list_automations(
     source_site: str | None = None,
     lifecycle_state: AutomationLifecycleState | None = None,
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=POSTGRESQL_MAX_LIMIT),
     limit: int = Query(default=100, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> AutomationListResponseV1:
