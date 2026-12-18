@@ -144,7 +144,7 @@ class RequestMonitoringMiddleware:
             if name.lower() == REQUEST_ID_HEADER.lower().encode("latin-1"):
                 request_id = value.decode("latin-1").strip()
                 if request_id:
-                    return request_id
+                    return str(request_id)
                 break
         return create_request_id()
 
