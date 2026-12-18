@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runtimeGuards';
 
 async function installJobsOverviewMobileMockApi(page) {
   let failNextExport = true;
@@ -698,16 +698,25 @@ test.describe('Jobs Filtering/Export, Overview Drill-Downs & Mobile 375x812 E2E'
     await page.goto('/#/overview');
     await page.getByRole('button', { name: /Singapore \(SG\)/i }).click();
     await expect(page).toHaveURL(/#\/jobs\?.*country=SG/);
+    await expect(
+      page.getByRole('listbox', { name: 'Job postings' }),
+    ).toBeVisible();
 
     await page.goto('/#/overview');
     await page.getByRole('button', { name: /JobsDB 2/i }).click();
     await expect(page).toHaveURL(/#\/jobs\?.*source_site=jobsdb/);
+    await expect(
+      page.getByRole('listbox', { name: 'Job postings' }),
+    ).toBeVisible();
 
     await page.goto('/#/overview');
     await page
       .getByRole('button', { name: /3 failed AI enrichment jobs/i })
       .click();
     await expect(page).toHaveURL(/#\/ai-leads\?.*tab=jobs/);
+    await expect(
+      page.getByRole('tab', { name: /Job AI Enrichment/i }),
+    ).toBeVisible();
 
     // 2. Mobile 375x812 responsiveness, Skip to main content, compact Filters sheet & focus trap
     await page.setViewportSize({ width: 375, height: 812 });

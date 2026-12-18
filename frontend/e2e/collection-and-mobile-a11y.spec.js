@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runtimeGuards';
 
 const HOST_HELPER_ORIGIN = 'http://127.0.0.1:47652';
 
@@ -503,6 +503,14 @@ async function installCollectionAndMobileMockApi(page) {
             },
           },
           latest_event_sequence: 1,
+        });
+      }
+
+      if (pathname === '/api/crawl-jobs/run-manual-1/events' && method === 'GET') {
+        return fulfillJson({
+          crawl_job_id: 'run-manual-1',
+          events: [],
+          latest_sequence: 1,
         });
       }
 

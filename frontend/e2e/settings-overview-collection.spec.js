@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './runtimeGuards';
 
 async function installWave8gMockApi(page, options = {}) {
   let remainingSettingsFailures = options.failSettingsGetCount ?? 0;
@@ -416,6 +416,32 @@ async function installWave8gMockApi(page, options = {}) {
         return fulfillJson({ providers: [], browser_ready: false });
       }
 
+      if (pathname === '/api/leads/providers' && method === 'GET') {
+        return fulfillJson({ providers: [] });
+      }
+
+      if (pathname === '/api/leads/browser-session' && method === 'GET') {
+        return fulfillJson({
+          active: false,
+          status: 'idle',
+          connected: false,
+          profile_dir: '',
+        });
+      }
+
+      if (pathname === '/api/leads/capture-config' && method === 'GET') {
+        return fulfillJson({
+          configured: false,
+          enabled: false,
+          sources: [],
+          watchlists: [],
+        });
+      }
+
+      if (pathname === '/api/leads/capture-runs' && method === 'GET') {
+        return fulfillJson({ runs: [] });
+      }
+
       if (pathname === '/api/ai/pending/filter-options' && method === 'GET') {
         return fulfillJson({ sources: [] });
       }
@@ -549,16 +575,17 @@ async function installWave8gMockApi(page, options = {}) {
         });
       }
 
-      if (pathname === '/api/source-classifications' && method === 'GET') {
+      const clsSiteMatch = pathname.match(/^\/api\/source-classifications\/([^/]+)$/);
+      if (clsSiteMatch && method === 'GET') {
+        const sourceSite = decodeURIComponent(clsSiteMatch[1]);
         return fulfillJson({
-          source_site: url.searchParams.get('source_site') || 'offertoday',
-          items: [
+          source_site: sourceSite,
+          classifications: [
             {
-              id: 'offertoday:it',
-              classification_id: 'offertoday:it',
+              id: `${sourceSite}:it`,
               label: 'Information Technology',
-              path: 'Information Technology',
-              source_site: 'offertoday',
+              native_id: 'it',
+              active: true,
             },
           ],
         });
