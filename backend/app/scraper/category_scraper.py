@@ -651,7 +651,7 @@ class CategoryListScraper:
         proxy_runtime = self._resolve_proxy_runtime()
         if proxy_runtime.enabled:
             return _ProxiedHttpxListingClient(proxy_runtime=proxy_runtime)
-        return httpx.AsyncClient(timeout=30.0)
+        return httpx.AsyncClient(timeout=30.0, trust_env=False)
 
     async def fetch_page(
         self,

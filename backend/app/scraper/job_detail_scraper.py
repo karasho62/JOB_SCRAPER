@@ -108,7 +108,7 @@ class JobDetailScraper:
                     **proxy_runtime.build_httpx_client_kwargs(lease),
                 )
             else:
-                client = httpx.AsyncClient(timeout=30.0)
+                client = httpx.AsyncClient(timeout=30.0, trust_env=False)
         else:
             lease = getattr(client, "_proxy_lease", None)
 
@@ -240,7 +240,7 @@ class JobDetailScraper:
                         active_client._proxy_lease = lease  # type: ignore[attr-defined]
                         active_lease_id = lease_id
                 elif active_client is None:
-                    active_client = httpx.AsyncClient(timeout=30.0)
+                    active_client = httpx.AsyncClient(timeout=30.0, trust_env=False)
 
                 detail = await self.fetch_job_detail(job_id, active_client)
 

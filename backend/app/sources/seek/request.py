@@ -142,7 +142,7 @@ async def fetch_seek_listing_page(
         config, accept="application/json, text/plain, */*"
     )
     should_close = client is None
-    active_client = client or httpx.AsyncClient(timeout=timeout)
+    active_client = client or httpx.AsyncClient(timeout=timeout, trust_env=False)
     try:
         response = await active_client.get(
             config.listing_api_url,
@@ -172,7 +172,7 @@ async def fetch_seek_detail_html(
         accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     )
     should_close = client is None
-    active_client = client or httpx.AsyncClient(timeout=timeout)
+    active_client = client or httpx.AsyncClient(timeout=timeout, trust_env=False)
     try:
         response = await active_client.get(url, headers=headers)
         raise_if_seek_access_blocked(response, site_config=config, stage="detail")
