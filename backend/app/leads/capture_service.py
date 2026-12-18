@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+from contextlib import aclosing
 from itertools import batched
 from datetime import UTC, datetime
 import logging
@@ -15,7 +16,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.ai.gateway import safe_llm_error_message
+from app.ai.gateway import LLMProfileNotReadyError, safe_llm_error_message
+from app.services.ai_runtime_settings_service import ProfileRuntimeNotReadyError
 from app.leads.cdp_provider import (
     CaptureExecutionStats,
     LinkedInCdpBrowserPostsProvider,
@@ -113,6 +115,24 @@ def _local_day_start_utc(timezone_name: str, now: datetime | None = None) -> dat
     local_now = reference.astimezone(tz)
     local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
     return local_start.astimezone(UTC)
+
+
+def _is_fatal_triage_error(exc: Exception) -> bool:
+    """Return True for non-retryable AI runtime/auth failures that should abort the triage loop."""
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (ProfileRuntimeNotReadyError, LLMProfileNotReadyError)):
+            return True
+        if getattr(current, "abort_run", False):
+            return True
+        if getattr(current, "status_code", None) in {401, 403}:
+            return True
+        if type(current).__name__ in {"AuthenticationError", "PermissionDeniedError"}:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class SocialCaptureService:
@@ -750,34 +770,70 @@ class SocialCaptureService:
 
         total_leads_created = 0
         total_auto_promoted = 0
+        triage_successes = 0
         triage_failures = 0
+        fatal_triage_reason: str | None = None
         last_triage_error: str | None = None
 
-        async for post_id in target_ids():
-            urn = urn_by_post_id.get(post_id)
-            override_images = transient_images.get(urn) if urn else None
-            try:
-                outcome = await triage_service.triage_post(
-                    post_id,
-                    override_vision_image_urls=override_images,
-                )
-                total_leads_created += int(outcome.get("leads_created") or 0)
-                total_auto_promoted += int(outcome.get("auto_promoted_count") or 0)
-            except Exception as exc:  # noqa: BLE001
-                await run_sync_step(self.db.rollback)
-                triage_failures += 1
-                last_triage_error = safe_llm_error_message(exc)
-                logger.warning(
-                    "Triage failed for SocialHiringPost %s inside capture run %s: %s",
-                    post_id,
-                    run_id,
-                    type(exc).__name__,
-                )
+        async with aclosing(target_ids()) as post_targets:
+            async for post_id in post_targets:
+                urn = urn_by_post_id.get(post_id)
+                override_images = transient_images.get(urn) if urn else None
+                try:
+                    outcome = await triage_service.triage_post(
+                        post_id,
+                        override_vision_image_urls=override_images,
+                    )
+                    if outcome.get("status") != "not_found":
+                        triage_successes += 1
+                    total_leads_created += int(outcome.get("leads_created") or 0)
+                    total_auto_promoted += int(outcome.get("auto_promoted_count") or 0)
+                except Exception as exc:  # noqa: BLE001
+                    await run_sync_step(self.db.rollback)
+                    triage_failures += 1
+                    last_triage_error = safe_llm_error_message(exc)
+                    logger.warning(
+                        "Triage failed for SocialHiringPost %s inside capture run %s: %s",
+                        post_id,
+                        run_id,
+                        type(exc).__name__,
+                    )
+                    if _is_fatal_triage_error(exc):
+                        fatal_triage_reason = type(exc).__name__
+                        logger.warning(
+                            "Aborting remaining triage in capture run %s due to fatal error %s",
+                            run_id,
+                            fatal_triage_reason,
+                        )
+                        break
+
+        if fatal_triage_reason is not None:
+            final_status = "failed"
+            stop_reason: str | None = fatal_triage_reason
+            error_message: str | None = (
+                f"AI triage aborted after {triage_failures} failure(s): {last_triage_error}"
+            )
+        elif triage_failures > 0 and triage_successes == 0:
+            final_status = "failed"
+            stop_reason = "triage_failed"
+            error_message = (
+                f"{triage_failures} post(s) failed AI triage: {last_triage_error}"
+            )
+        elif triage_failures > 0:
+            final_status = "completed"
+            stop_reason = "partial_triage_failures"
+            error_message = (
+                f"{triage_failures} post(s) failed AI triage: {last_triage_error}"
+            )
+        else:
+            final_status = "completed"
+            stop_reason = None
+            error_message = None
 
         return await run_sync_step(
-            self._finish_capture, run_id, "completed",
-            error=f"{triage_failures} post(s) failed AI triage: {last_triage_error}"
-            if triage_failures else None,
+            self._finish_capture, run_id, final_status,
+            reason=stop_reason,
+            error=error_message,
             queries_executed=int(stats.queries_executed),
             cards_scanned=int(stats.cards_scanned),
             skipped_promoted=int(stats.skipped_promoted),
