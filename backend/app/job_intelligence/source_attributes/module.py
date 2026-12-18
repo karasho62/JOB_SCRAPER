@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Any, Literal, cast, overload
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, select
@@ -204,7 +204,7 @@ class SourceJobAttributes:
 
         if projection is None:
             projection = JobSourceAttributeProjection(
-                job_id=job_id,
+                job_id=cast(Any, job_id),
                 source_site=evidence.source_site,
                 evidence_hash=evidence_hash,
             )
@@ -215,8 +215,8 @@ class SourceJobAttributes:
 
         for path_evidence in evidence.classification_paths:
             path = JobSourceClassificationPath(
-                id=uuid4(),
-                job_id=job_id,
+                id=cast(Any, uuid4()),
+                job_id=cast(Any, job_id),
                 source_site=evidence.source_site,
                 source_order=path_evidence.source_order,
                 path_fingerprint=normalized_content_hash(
@@ -227,18 +227,21 @@ class SourceJobAttributes:
                 provenance=path_evidence.provenance.to_payload(),
                 captured_at=path_evidence.provenance.captured_at,
             )
-            path.nodes = [
-                JobSourceClassificationPathNode(
-                    id=uuid4(),
-                    source_site=evidence.source_site,
-                    source_position=node.source_position,
-                    native_depth=node.native_depth,
-                    source_classification_id=node.source_classification_id,
-                    native_id=node.native_id,
-                    label=node.label,
-                )
-                for node in path_evidence.nodes
-            ]
+            path.nodes = cast(
+                Any,
+                [
+                    JobSourceClassificationPathNode(
+                        id=cast(Any, uuid4()),
+                        source_site=evidence.source_site,
+                        source_position=node.source_position,
+                        native_depth=node.native_depth,
+                        source_classification_id=node.source_classification_id,
+                        native_id=node.native_id,
+                        label=node.label,
+                    )
+                    for node in path_evidence.nodes
+                ],
+            )
             self.db.add(path)
 
         evidence_by_type: dict[str, list[UUID]] = defaultdict(list)
@@ -246,8 +249,8 @@ class SourceJobAttributes:
         for label_evidence in evidence.employment_labels:
             label_id = uuid4()
             label = JobSourceEmploymentLabel(
-                id=label_id,
-                job_id=job_id,
+                id=cast(Any, label_id),
+                job_id=cast(Any, job_id),
                 source_site=evidence.source_site,
                 source_order=label_evidence.source_order,
                 raw_code=label_evidence.raw_code,
@@ -268,7 +271,7 @@ class SourceJobAttributes:
         for type_code, evidence_ids in evidence_by_type.items():
             self.db.add(
                 JobEmploymentType(
-                    job_id=job_id,
+                    job_id=cast(Any, job_id),
                     employment_type_code=type_code,
                     evidence_label_ids=[str(item) for item in evidence_ids],
                     provenance=provenance_by_type[type_code],
@@ -310,27 +313,27 @@ class SourceJobAttributes:
         )
         return SourceJobAttributesView(
             job_id=job_id,
-            source_site=projection.source_site,
-            evidence_hash=projection.evidence_hash,
+            source_site=str(projection.source_site or ""),
+            evidence_hash=str(projection.evidence_hash or ""),
             source_classification_paths=tuple(self._path_view(path) for path in paths),
             employment_types=tuple(
                 EmploymentTypeView(
-                    code=item.code,
-                    label=item.label,
-                    sort_order=item.sort_order,
+                    code=str(item.code or ""),
+                    label=str(item.label or ""),
+                    sort_order=int(item.sort_order or 0),
                 )
                 for item in employment_types
             ),
             source_employment_labels=tuple(
                 SourceEmploymentLabelView(
-                    id=label.id,
-                    source_order=label.source_order,
+                    id=cast(UUID, label.id),
+                    source_order=int(label.source_order or 0),
                     raw_code=label.raw_code,
                     raw_label=label.raw_label,
                     normalized_lookup_key=label.normalized_lookup_key,
                     mapped_type_code=label.mapped_type_code,
                     mapping_id=label.mapping_id,
-                    provenance=label.provenance,
+                    provenance=dict(label.provenance or {}),
                 )
                 for label in labels
             ),
@@ -412,20 +415,21 @@ class SourceJobAttributes:
         self,
         path: JobSourceClassificationPath,
     ) -> SourceClassificationPathView:
+        path_nodes = cast(list[JobSourceClassificationPathNode], path.nodes or ())
         return SourceClassificationPathView(
-            id=path.id,
-            source_order=path.source_order,
+            id=cast(UUID, path.id),
+            source_order=int(path.source_order or 0),
             nodes=tuple(
                 SourceClassificationNodeView(
-                    source_position=node.source_position,
-                    native_depth=node.native_depth,
-                    source_classification_id=node.source_classification_id,
-                    native_id=node.native_id,
-                    label=node.label,
+                    source_position=int(node.source_position or 0),
+                    native_depth=int(node.native_depth or 0),
+                    source_classification_id=str(node.source_classification_id or ""),
+                    native_id=str(node.native_id or ""),
+                    label=str(node.label or ""),
                 )
-                for node in path.nodes
+                for node in path_nodes
             ),
-            is_primary=path.is_primary,
+            is_primary=bool(path.is_primary),
             primary_basis=path.primary_basis,
-            provenance=path.provenance,
+            provenance=dict(path.provenance or {}),
         )

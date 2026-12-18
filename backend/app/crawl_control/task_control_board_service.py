@@ -113,6 +113,7 @@ def _plan_content_from_record(plan) -> DispatchPlanContentV1:
 def _pages_requested(crawl_job, normalized: Mapping[str, Any]) -> int:
     metrics = crawl_job.metrics if isinstance(crawl_job.metrics, dict) else {}
     state = sa_inspect(crawl_job, raiseerr=False)
+    persisted_runs: Any
     if state is not None and state.detached and "crawl_runs" in state.unloaded:
         persisted_runs = ()
     else:
@@ -420,6 +421,7 @@ def _manual_action_guidance(
     if source_site not in SUPPORTED_SOURCE_SITES:
         return None
     instructions_value = raw.get("instructions")
+    instructions: tuple[str, ...]
     if isinstance(instructions_value, str):
         instructions = (instructions_value[:500],)
     elif isinstance(instructions_value, (list, tuple)):
@@ -460,6 +462,7 @@ def _manual_action_guidance(
         profile_path = str(raw.get("browser_profile_path") or "").strip()
         if profile_path:
             browser_channel = str(raw.get("browser_channel") or "").strip() or None
+            candidate_roots: tuple[str | None, ...]
             if source_site == "offertoday":
                 candidate_roots = tuple(
                     dict.fromkeys(
@@ -580,7 +583,9 @@ def _run_actions(
         and resolved_manual.resume_supported
     )
     server_wait = bool(
-        resume_enabled and resolved_manual.retry_after_utc
+        resume_enabled
+        and resolved_manual is not None
+        and resolved_manual.retry_after_utc is not None
         and resolved_manual.retry_after_utc > utc_now()
     )
     return (

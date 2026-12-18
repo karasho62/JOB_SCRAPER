@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import exists, false, select
@@ -87,12 +87,12 @@ class CurrentTaxonomyReader:
             taxonomy=taxonomy,
             nodes=tuple(
                 CurrentTaxonomyNodeView(
-                    code=row.code,
+                    code=str(row.code or ""),
                     parent_code=row.parent_code,
-                    level=row.level,
-                    labels=dict(row.labels),
-                    order=row.sort_order,
-                    is_assignable=row.is_assignable,
+                    level=str(row.level or ""),
+                    labels=dict(row.labels or {}),
+                    order=int(row.sort_order or 0),
+                    is_assignable=bool(row.is_assignable),
                 )
                 for row in rows
             ),
@@ -161,15 +161,19 @@ class CurrentTaxonomyReader:
         for mention in mention_rows:
             if mention.candidate_id is None:
                 continue
-            candidate_mentions[mention.job_id].append(
+            candidate_mentions[cast(UUID, mention.job_id)].append(
                 CurrentSkillCandidateMentionView(
-                    id=mention.id,
-                    raw_name=mention.raw_name,
-                    normalized_key=mention.normalized_key,
-                    candidate_id=mention.candidate_id,
-                    source=mention.source,
-                    confidence=mention.confidence,
-                    provenance=dict(mention.provenance),
+                    id=cast(UUID, mention.id),
+                    raw_name=str(mention.raw_name or ""),
+                    normalized_key=str(mention.normalized_key or ""),
+                    candidate_id=cast(UUID, mention.candidate_id),
+                    source=str(mention.source or ""),
+                    confidence=(
+                        float(mention.confidence)
+                        if mention.confidence is not None
+                        else None
+                    ),
+                    provenance=dict(mention.provenance or {}),
                 )
             )
         return {
@@ -203,13 +207,17 @@ class CurrentTaxonomyReader:
         for row in rows:
             if not row.is_assignable:
                 continue
+            row_code = str(row.code or "")
             cursor: CurrentTaxonomyNodeRecord | None = row
             visited: set[str] = set()
-            while cursor is not None and cursor.code not in visited:
-                if cursor.code in requested:
-                    resolved.append(row.code)
+            while cursor is not None:
+                cursor_code = str(cursor.code or "")
+                if cursor_code in visited:
                     break
-                visited.add(cursor.code)
+                if cursor_code in requested:
+                    resolved.append(row_code)
+                    break
+                visited.add(cursor_code)
                 cursor = by_code.get(cursor.parent_code) if cursor.parent_code else None
         return tuple(resolved)
 

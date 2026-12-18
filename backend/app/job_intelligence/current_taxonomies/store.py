@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
@@ -103,11 +105,11 @@ class CurrentTaxonomyStore:
         )
         self.db.add_all(
             CurrentJobSkillAssignment(
-                job_id=command.job_id,
+                job_id=cast(Any, command.job_id),
                 skill_code=row.skill_code,
                 taxonomy="skill",
                 source=row.source,
-                confidence=row.confidence,
+                confidence=cast(Any, row.confidence),
                 provenance=dict(row.provenance),
                 mention_count=row.mention_count,
                 updated_at=row.updated_at,

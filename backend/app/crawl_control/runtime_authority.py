@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
+from uuid import UUID
 
 from sqlalchemy.orm import Session
 
@@ -98,7 +99,7 @@ def load_worker_startup_input(
         )
 
     plan_service = DispatchPlanService(db)
-    authority = plan_service.load_execution_authority(crawl_job.id)
+    authority = plan_service.load_execution_authority(cast(UUID, crawl_job.id))
     assert authority is not None
     plan_service.require_worker_runtime_supported(
         authority,

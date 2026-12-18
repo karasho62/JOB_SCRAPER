@@ -159,13 +159,14 @@ class SandboxCutover:
                         )
                     raw_rows = []
                     for source_row in connection.execute(select(source_table)).mappings():
-                        if not _retain_source_row(name, source_row):
+                        row_mapping = dict(source_row)
+                        if not _retain_source_row(name, row_mapping):
                             continue
                         raw_rows.append(
                             {
                                 column.name: _coerce_source_value(
                                     column,
-                                    source_row.get(column.name),
+                                    row_mapping.get(column.name),
                                 )
                                 for column in target_table.columns
                             }
@@ -244,7 +245,7 @@ class SandboxCutover:
                     continue
                 table = self._metadata.tables[name]
                 actual_rows = [
-                    self._serialize_row(name, row)
+                    self._serialize_row(name, dict(row))
                     for row in connection.execute(select(table)).mappings()
                 ]
                 actual_rows.sort(key=_row_sort_key)

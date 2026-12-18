@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import hashlib
 import secrets
-from typing import Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy.orm import Session
@@ -70,9 +70,9 @@ class AutomationService:
         )
         self._apply_configuration(automation, configuration)
         automation.next_run_at = self._resolve_next_run_at(
-            lifecycle_state=automation.lifecycle_state,
-            cron_expression=automation.cron_expression,
-            timezone=automation.timezone,
+            lifecycle_state=str(automation.lifecycle_state or ""),
+            cron_expression=str(automation.cron_expression or ""),
+            timezone=str(automation.timezone or "UTC"),
             now=now,
         )
         try:
@@ -146,9 +146,9 @@ class AutomationService:
         automation.updated_at = now
         self._apply_configuration(automation, configuration)
         automation.next_run_at = self._resolve_next_run_at(
-            lifecycle_state=automation.lifecycle_state,
-            cron_expression=automation.cron_expression,
-            timezone=automation.timezone,
+            lifecycle_state=str(automation.lifecycle_state or ""),
+            cron_expression=str(automation.cron_expression or ""),
+            timezone=str(automation.timezone or "UTC"),
             now=now,
         )
         snapshot = self._snapshot(automation, configuration)
@@ -245,7 +245,7 @@ class AutomationService:
         self._require_current(automation)
         if automation.lifecycle_state != "archived":
             raise AutomationTransitionInvalidError(
-                current_state=automation.lifecycle_state,
+                current_state=str(automation.lifecycle_state or ""),
                 operation="delete_review",
             )
         impact = self.repository.delete_impact(self.db, automation)
@@ -284,7 +284,7 @@ class AutomationService:
         self._require_current(automation)
         if automation.lifecycle_state != "archived":
             raise AutomationTransitionInvalidError(
-                current_state=automation.lifecycle_state,
+                current_state=str(automation.lifecycle_state or ""),
                 operation="permanent_delete",
             )
         review = self.repository.get_delete_review_for_update(
@@ -295,6 +295,7 @@ class AutomationService:
             raise AutomationDeleteReviewStaleError(
                 "Automation delete review token is unknown"
             )
+        assert review.expires_at is not None
         expires_at = self._aware_utc(review.expires_at)
         if (
             review.automation_id_snapshot != automation.id
@@ -361,7 +362,7 @@ class AutomationService:
             automation.scope_review_reason = None
         else:
             raise AutomationTransitionInvalidError(
-                current_state=current_state,
+                current_state=str(current_state or ""),
                 operation=operation,
             )
 
@@ -371,8 +372,8 @@ class AutomationService:
         automation.archived_at = now if target_state == "archived" else None
         automation.next_run_at = self._resolve_next_run_at(
             lifecycle_state=target_state,
-            cron_expression=automation.cron_expression,
-            timezone=automation.timezone,
+            cron_expression=str(automation.cron_expression or ""),
+            timezone=str(automation.timezone or "UTC"),
             now=now,
         )
         automation.updated_at = now
@@ -509,7 +510,7 @@ class AutomationService:
             detail_settings = None
         else:
             listing_settings = None
-            limit = {"kind": automation.detail_limit_kind}
+            limit: dict[str, Any] = {"kind": automation.detail_limit_kind}
             if automation.detail_limit_kind == "stop_after":
                 limit["detail_run_cap"] = automation.detail_run_cap
             detail_settings = {
@@ -564,8 +565,8 @@ class AutomationService:
     ) -> AutomationProjectionV1:
         return AutomationProjectionV1(
             snapshot=snapshot,
-            created_at=AutomationService._aware_utc(automation.created_at),
-            updated_at=AutomationService._aware_utc(automation.updated_at),
+            created_at=AutomationService._aware_utc(cast(datetime, automation.created_at)),
+            updated_at=AutomationService._aware_utc(cast(datetime, automation.updated_at)),
             last_run_at=(
                 AutomationService._aware_utc(automation.last_run_at)
                 if automation.last_run_at is not None

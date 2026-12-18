@@ -56,6 +56,7 @@ def resolve_job_intelligence_state(
             or source_enrichment_input_fingerprint(job, attribute_hash)
             != saved_source_hash
         )
+    freshness: Literal["not_enriched", "current", "stale"]
     if is_stale:
         freshness = "stale"
     elif job.ai_enriched_at is not None:
@@ -63,6 +64,7 @@ def resolve_job_intelligence_state(
     else:
         freshness = "not_enriched"
 
+    eligibility: Literal["needs_job_description", "pending", "current", "stale"]
     if (is_manual or is_social_post) and not str(job.description or "").strip():
         eligibility = "needs_job_description"
     elif is_stale:

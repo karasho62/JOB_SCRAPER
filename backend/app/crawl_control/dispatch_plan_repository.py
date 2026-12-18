@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched, chain, groupby
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import insert, select, text
@@ -46,13 +47,13 @@ class DispatchPlanRepository:
         expires_at: datetime,
     ) -> CrawlDispatchPlan:
         plan = CrawlDispatchPlan(
-            id=plan_id,
+            id=cast(Any, plan_id),
             state="prepared",
             source_site=content.source_site,
             crawl_phase=content.crawl_phase,
             trigger_kind=content.trigger_kind,
-            automation_id=content.automation_id,
-            automation_id_snapshot=content.automation_id,
+            automation_id=cast(Any, content.automation_id),
+            automation_id_snapshot=cast(Any, content.automation_id),
             authored_scope=content.authored_scope.model_dump(mode="json"),
             resolved_scope=content.resolved_scope.model_dump(mode="json"),
             listing_settings=(
@@ -173,7 +174,7 @@ class DispatchPlanRepository:
         consumed_at: datetime,
     ) -> None:
         plan.state = "consumed"
-        plan.crawl_job_id = crawl_job_id
+        plan.crawl_job_id = cast(Any, crawl_job_id)
         plan.consumed_at = consumed_at
 
     def mark_expired(self, plan: CrawlDispatchPlan) -> None:
