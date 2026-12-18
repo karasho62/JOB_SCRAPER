@@ -327,15 +327,16 @@ def phase_d_artifact_events(
 ) -> list[dict[str, Any]]:
     _nonblank(created_at, "created_at")
     experiment = payload.get("experiment")
+    event_payloads: list[tuple[str, dict[str, Any]]]
     if experiment == DISCOVERY_POLICY_CANDIDATE_EXPERIMENT:
         validate_discovery_policy_candidate_artifact_payload(payload)
-        event_payloads = (("research.candidate_frozen", dict(payload)),)
+        event_payloads = [("research.candidate_frozen", dict(payload))]
     elif experiment in {
         PHASE_D_CENSUS_EXPERIMENT,
         PHASE_D_FIXED_REPEAT_EXPERIMENT,
     }:
         run, _, _, product = validate_phase_d_run_artifact_payload(payload)
-        event_payloads: list[tuple[str, dict[str, Any]]] = [
+        event_payloads = [
             (
                 "research.run_started",
                 {
@@ -421,6 +422,8 @@ def _load_phase_d_artifact(
     if not isinstance(metadata, dict):
         raise ValueError("Phase D manifest metadata must be an object")
     experiment = metadata.get("experiment")
+    if not isinstance(experiment, str):
+        raise ValueError("unsupported Phase D artifact experiment")
     try:
         file_name = _FILE_BY_EXPERIMENT[experiment]
     except (KeyError, TypeError) as exc:
@@ -477,7 +480,9 @@ def verify_phase_d_artifact(artifact_dir: Path) -> PhaseDArtifactVerification:
             raise ValueError("Phase D manifest metadata does not replay")
         expected_events = phase_d_artifact_events(
             payload,
-            created_at=(events[0].get("created_at") if events else ""),
+            created_at=(
+                str(events[0].get("created_at") or "") if events else ""
+            ),
         )
         if events != expected_events:
             raise ValueError("Phase D artifact events do not replay")

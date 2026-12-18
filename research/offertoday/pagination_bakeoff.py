@@ -5,17 +5,18 @@ import json
 import random
 import re
 from dataclasses import asdict, dataclass
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Literal, Mapping, Sequence
 
 from app.sources.offertoday.listing_contract import OfferTodayListingRequestPolicy
 from app.sources.offertoday.listing_runner import (
+    ListingPageObservation,
     ListingRunResult,
     listing_observation_to_payload,
 )
 
 
 BAKEOFF_CATEGORY_IDS = (118000, 112000, 127000)
-BAKEOFF_ENDPOINT = "search"
+BAKEOFF_ENDPOINT: Literal["search"] = "search"
 BAKEOFF_ENDPOINT_PATH = "/wapi/geek/recommend/search/list"
 BAKEOFF_RCD_TYPE = None
 BAKEOFF_MAX_LOGICAL_PAGES_PER_CONDITION = 10
@@ -33,9 +34,13 @@ BAKEOFF_MIN_JACCARD = 0.95
 @dataclass(frozen=True, slots=True)
 class PaginationBakeoffVariant:
     variant_id: str
-    pagination_mode: str
+    pagination_mode: Literal["stateless-control", "response-cursor"]
     requested_page_size: int
-    browser_lifecycle: str
+    browser_lifecycle: Literal[
+        "shared-variant-runtime",
+        "condition-local-runtime",
+        "restart-each-page",
+    ]
 
     def request_policy(self, *, repeat_index: int) -> OfferTodayListingRequestPolicy:
         return OfferTodayListingRequestPolicy(
@@ -390,7 +395,13 @@ def summarize_variant(
         observation
         for execution in selected
         for observation in execution.result.observations
+        if isinstance(observation, ListingPageObservation)
     )
+    total_raw_observations = sum(
+        len(execution.result.observations) for execution in selected
+    )
+    if len(observations) != total_raw_observations:
+        raise ValueError("pagination bake-off observations require full page observations")
     evidence = tuple(
         observation.cursor_evidence
         for observation in observations
@@ -466,7 +477,8 @@ def summarize_variant(
                 {
                     observation.cursor_evidence.response_page_size
                     for observation in execution.result.observations
-                    if observation.cursor_evidence is not None
+                    if isinstance(observation, ListingPageObservation)
+                    and observation.cursor_evidence is not None
                     and observation.cursor_evidence.response_page_size is not None
                 }
             )
@@ -478,7 +490,8 @@ def summarize_variant(
                 {
                     observation.reported_total
                     for observation in execution.result.observations
-                    if observation.reported_total is not None
+                    if isinstance(observation, ListingPageObservation)
+                    and observation.reported_total is not None
                 }
             )
             > 1
@@ -647,8 +660,11 @@ def _validated_recorded_repeat(payload: Mapping[str, Any]) -> dict[str, Any]:
         ):
             raise ValueError("pagination execution does not match frozen order")
     if payload["status"] == "failed":
+        failure_reason = payload["failure_reason"]
+        if not isinstance(failure_reason, str):
+            raise ValueError("failed bake-off payload requires string failure_reason")
         _validate_bakeoff_failure_reason(
-            payload["failure_reason"],
+            failure_reason,
             last_stop_reason=(executions[-1]["stop_reason"] if executions else None),
         )
     summaries = payload["variant_summaries"]

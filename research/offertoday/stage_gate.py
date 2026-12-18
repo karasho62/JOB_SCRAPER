@@ -701,8 +701,9 @@ def _analyze_runtime_smoke_events(
                 and clean_page_flags[0]
                 and first_page.get("stop_reason") is None
                 and _runtime_smoke_success_page_controls_are_valid(first_page)
-                and type(first_page.get("row_count")) is int
-                and first_page.get("row_count") > 0
+                and isinstance((row_count_val := first_page.get("row_count")), int)
+                and not isinstance(row_count_val, bool)
+                and row_count_val > 0
                 and first_page.get("identity_issues") == []
                 and first_page.get("identity_conflicts") == []
                 and accumulated_authority_counts[0] < detail_budget
@@ -1162,8 +1163,12 @@ def _verify_calibration_research_run(
         condition_id = payload.get("condition_id")
         page = payload.get("page")
         attempt = payload.get("attempt")
-        condition = locked_by_id.get(condition_id)
-        if condition is None or any(
+        condition = (
+            locked_by_id.get(condition_id)
+            if isinstance(condition_id, str)
+            else None
+        )
+        if not isinstance(condition_id, str) or condition is None or any(
             type(payload.get(key)) is not type(expected) or payload.get(key) != expected
             for key, expected in _calibration_condition_payload(condition).items()
         ):
@@ -1334,7 +1339,8 @@ def _verify_calibration_research_run(
                 ):
                     issues.append("run_stopped_summary_reason_mismatch")
                 if (
-                    str(stopped_reason or "").startswith(
+                    isinstance(stopped_reason, str)
+                    and stopped_reason.startswith(
                         "unexpected_listing_calibration_error:"
                     )
                     and _UNEXPECTED_CALIBRATION_ERROR_RE.fullmatch(stopped_reason)
@@ -1410,6 +1416,8 @@ def _verify_pilot_research_run(artifact_dir: Path) -> LiveRunVerification:
     if type(variant_rank) is not int or variant_rank < 1:
         issues.append("invalid_pilot_variant_rank")
     try:
+        if not isinstance(endpoint, str):
+            raise TypeError("endpoint must be a string")
         locked_conditions = build_pilot_conditions(endpoint, rcd_type)
     except (TypeError, ValueError):
         issues.append("invalid_pilot_variant_controls")
@@ -1506,8 +1514,12 @@ def _verify_pilot_research_run(artifact_dir: Path) -> LiveRunVerification:
         condition_id = payload.get("condition_id")
         page = payload.get("page")
         attempt = payload.get("attempt")
-        condition = locked_by_id.get(condition_id)
-        if condition is None or any(
+        condition = (
+            locked_by_id.get(condition_id)
+            if isinstance(condition_id, str)
+            else None
+        )
+        if not isinstance(condition_id, str) or condition is None or any(
             type(payload.get(key)) is not type(expected) or payload.get(key) != expected
             for key, expected in _calibration_condition_payload(condition).items()
         ):
@@ -1624,12 +1636,13 @@ def _verify_pilot_research_run(artifact_dir: Path) -> LiveRunVerification:
             issues.append("pilot_summary_variant_mismatch")
 
         reconciliation = summary.get("reconciliation")
-        reconciliation_valid = isinstance(reconciliation, dict)
-        if reconciliation_valid:
+        reconciliation_dict = reconciliation if isinstance(reconciliation, dict) else None
+        reconciliation_valid = reconciliation_dict is not None
+        if reconciliation_dict is not None:
             integer_fields = ("rows_seen", "rows_created", "distinct_newly_staged")
             reconciliation_valid = all(
-                type(reconciliation.get(field_name)) is int
-                and reconciliation[field_name] >= 0
+                type(reconciliation_dict.get(field_name)) is int
+                and reconciliation_dict[field_name] >= 0
                 for field_name in integer_fields
             )
             cohort_fields = (
@@ -1639,26 +1652,26 @@ def _verify_pilot_research_run(artifact_dir: Path) -> LiveRunVerification:
                 "deferred_identity_conflict_ids",
             )
             reconciliation_valid = reconciliation_valid and all(
-                isinstance(reconciliation.get(field_name), list)
+                isinstance(reconciliation_dict.get(field_name), list)
                 and all(
                     isinstance(value, str) and value
-                    for value in reconciliation[field_name]
+                    for value in reconciliation_dict[field_name]
                 )
                 for field_name in cohort_fields
             )
-        if reconciliation_valid:
-            created_ids = reconciliation["created_source_job_ids"]
+        if reconciliation_dict is not None and reconciliation_valid:
+            created_ids = reconciliation_dict["created_source_job_ids"]
             distinct_created = len(set(created_ids))
-            rows_created = reconciliation["rows_created"]
+            rows_created = reconciliation_dict["rows_created"]
             expected_ratio = (
                 0.0
                 if distinct_created == 0 and rows_created == 0
                 else None if distinct_created == 0 else rows_created / distinct_created
             )
             reconciliation_valid = (
-                reconciliation["distinct_newly_staged"] == distinct_created
-                and reconciliation.get("staging_amplification_ratio") == expected_ratio
-                and reconciliation.get("staging_amplification_within_limit")
+                reconciliation_dict["distinct_newly_staged"] == distinct_created
+                and reconciliation_dict.get("staging_amplification_ratio") == expected_ratio
+                and reconciliation_dict.get("staging_amplification_within_limit")
                 is (expected_ratio is not None and expected_ratio <= 1.01)
             )
         if not reconciliation_valid:
@@ -1679,11 +1692,12 @@ def _verify_pilot_research_run(artifact_dir: Path) -> LiveRunVerification:
                 and len(logical_keys) == condition_logical_total
                 and detail_attempt_count == 0
                 and reconciliation_valid
-                and reconciliation.get("deferred_identity_conflict_ids") == []
-                and reconciliation.get("staging_amplification_within_limit") is True
+                and reconciliation_dict is not None
+                and reconciliation_dict.get("deferred_identity_conflict_ids") == []
+                and reconciliation_dict.get("staging_amplification_within_limit") is True
                 and summary.get("conservation_difference") == 0
                 and summary.get("staged_rows_delta")
-                == reconciliation.get("rows_created")
+                == reconciliation_dict.get("rows_created")
                 and summary.get("published_jobs_unchanged") is True
                 and summary.get("companies_unchanged") is True
                 and not stopped_events
@@ -1810,6 +1824,8 @@ def _verify_census_research_run(
     endpoint = metadata.get("endpoint")
     rcd_type = metadata.get("rcd_type")
     try:
+        if not isinstance(endpoint, str):
+            raise TypeError("endpoint must be a string")
         locked_conditions = build_pilot_conditions(endpoint, rcd_type)
         if fixed_repeat:
             fixed_category_ids = (118000, 112000, 127000)
@@ -1921,8 +1937,12 @@ def _verify_census_research_run(
         condition_id = payload.get("condition_id")
         page = payload.get("page")
         attempt = payload.get("attempt")
-        condition = locked_by_id.get(condition_id)
-        if condition is None or any(
+        condition = (
+            locked_by_id.get(condition_id)
+            if isinstance(condition_id, str)
+            else None
+        )
+        if not isinstance(condition_id, str) or condition is None or any(
             type(payload.get(key)) is not type(expected) or payload.get(key) != expected
             for key, expected in _calibration_condition_payload(condition).items()
         ):
@@ -2118,12 +2138,13 @@ def _verify_census_research_run(
             issues.append("census_condition_outcome_summary_mismatch")
 
         reconciliation = summary.get("reconciliation")
-        reconciliation_valid = isinstance(reconciliation, dict)
-        if reconciliation_valid:
+        reconciliation_dict = reconciliation if isinstance(reconciliation, dict) else None
+        reconciliation_valid = reconciliation_dict is not None
+        if reconciliation_dict is not None:
             integer_fields = ("rows_seen", "rows_created", "distinct_newly_staged")
             reconciliation_valid = all(
-                type(reconciliation.get(field_name)) is int
-                and reconciliation[field_name] >= 0
+                type(reconciliation_dict.get(field_name)) is int
+                and reconciliation_dict[field_name] >= 0
                 for field_name in integer_fields
             )
             cohort_fields = (
@@ -2133,26 +2154,26 @@ def _verify_census_research_run(
                 "deferred_identity_conflict_ids",
             )
             reconciliation_valid = reconciliation_valid and all(
-                isinstance(reconciliation.get(field_name), list)
+                isinstance(reconciliation_dict.get(field_name), list)
                 and all(
                     isinstance(value, str) and value
-                    for value in reconciliation[field_name]
+                    for value in reconciliation_dict[field_name]
                 )
                 for field_name in cohort_fields
             )
-        if reconciliation_valid:
-            created_ids = reconciliation["created_source_job_ids"]
+        if reconciliation_dict is not None and reconciliation_valid:
+            created_ids = reconciliation_dict["created_source_job_ids"]
             distinct_created = len(set(created_ids))
-            rows_created = reconciliation["rows_created"]
+            rows_created = reconciliation_dict["rows_created"]
             expected_ratio = (
                 0.0
                 if distinct_created == 0 and rows_created == 0
                 else None if distinct_created == 0 else rows_created / distinct_created
             )
             reconciliation_valid = (
-                reconciliation["distinct_newly_staged"] == distinct_created
-                and reconciliation.get("staging_amplification_ratio") == expected_ratio
-                and reconciliation.get("staging_amplification_within_limit")
+                reconciliation_dict["distinct_newly_staged"] == distinct_created
+                and reconciliation_dict.get("staging_amplification_ratio") == expected_ratio
+                and reconciliation_dict.get("staging_amplification_within_limit")
                 is (expected_ratio is not None and expected_ratio <= 1.01)
             )
         if not reconciliation_valid:
@@ -2193,12 +2214,13 @@ def _verify_census_research_run(
                 and summary.get("database_conservation_difference") == 0
                 and conservation_valid
                 and reconciliation_valid
-                and reconciliation.get("deferred_identity_conflict_ids") == []
-                and reconciliation.get("staging_amplification_within_limit") is True
+                and reconciliation_dict is not None
+                and reconciliation_dict.get("deferred_identity_conflict_ids") == []
+                and reconciliation_dict.get("staging_amplification_within_limit") is True
                 and summary.get("staging_amplification_ratio")
-                == reconciliation.get("staging_amplification_ratio")
+                == reconciliation_dict.get("staging_amplification_ratio")
                 and summary.get("staged_rows_delta")
-                == reconciliation.get("rows_created")
+                == reconciliation_dict.get("rows_created")
                 and summary.get("published_jobs_unchanged") is True
                 and summary.get("companies_unchanged") is True
                 and not stopped_events
@@ -2418,16 +2440,37 @@ def _comparison_run(
     if not isinstance(artifact, str) or not artifact.strip():
         issues.append("invalid_comparison_artifact_path")
     try:
+        raw_run_id = payload.get("run_id")
+        raw_job_ids = payload.get("job_ids", ())
+        raw_listing_requests = payload.get("listing_requests")
+        raw_duration_seconds = payload.get("duration_seconds")
+        raw_accepted = payload.get("accepted")
+        raw_unresolved_gaps = payload.get("unresolved_gaps")
+        raw_identity_conflicts = payload.get("identity_conflicts")
+        raw_conservation_difference = payload.get("conservation_difference")
+        raw_unclassified_failures = payload.get("unclassified_failures")
+        if (
+            not isinstance(raw_run_id, str)
+            or not isinstance(raw_listing_requests, int)
+            or isinstance(raw_duration_seconds, bool)
+            or not isinstance(raw_duration_seconds, (int, float))
+            or not isinstance(raw_accepted, bool)
+            or not isinstance(raw_unresolved_gaps, int)
+            or not isinstance(raw_identity_conflicts, int)
+            or not isinstance(raw_conservation_difference, int)
+            or not isinstance(raw_unclassified_failures, int)
+        ):
+            raise TypeError("invalid comparison stability run fields")
         run = StabilityRun(
-            run_id=payload.get("run_id"),
-            job_ids=frozenset(payload.get("job_ids", ())),
-            listing_requests=payload.get("listing_requests"),
-            duration_seconds=payload.get("duration_seconds"),
-            accepted=payload.get("accepted"),
-            unresolved_gaps=payload.get("unresolved_gaps"),
-            identity_conflicts=payload.get("identity_conflicts"),
-            conservation_difference=payload.get("conservation_difference"),
-            unclassified_failures=payload.get("unclassified_failures"),
+            run_id=raw_run_id,
+            job_ids=frozenset(raw_job_ids),
+            listing_requests=raw_listing_requests,
+            duration_seconds=float(raw_duration_seconds),
+            accepted=raw_accepted,
+            unresolved_gaps=raw_unresolved_gaps,
+            identity_conflicts=raw_identity_conflicts,
+            conservation_difference=raw_conservation_difference,
+            unclassified_failures=raw_unclassified_failures,
         )
     except (TypeError, ValueError):
         issues.append("invalid_comparison_stability_run")
@@ -2712,40 +2755,40 @@ def verify_live_research_run(artifact_dir: Path) -> LiveRunVerification:
         "cursor-pagination-comparison-v2",
         "discovery-candidate-v2",
     }:
-        result = verify_pagination_artifact(artifact_dir)
+        pag_result = verify_pagination_artifact(artifact_dir)
         return LiveRunVerification(
-            valid=result.valid,
-            issues=result.issues,
-            experiment=result.experiment,
-            run_id=result.run_id,
+            valid=pag_result.valid,
+            issues=pag_result.issues,
+            experiment=pag_result.experiment,
+            run_id=pag_result.run_id,
         )
     if experiment in {
         "endpoint-contract-probe-v1",
         "partition-probe-v1",
         "partition-comparison-v1",
     }:
-        result = verify_phase_c_artifact(artifact_dir)
+        phase_c_result = verify_phase_c_artifact(artifact_dir)
         return LiveRunVerification(
-            valid=result.valid,
-            issues=result.issues,
-            experiment=result.experiment,
-            run_id=result.run_id,
+            valid=phase_c_result.valid,
+            issues=phase_c_result.issues,
+            experiment=phase_c_result.experiment,
+            run_id=phase_c_result.run_id,
         )
     if experiment in PHASE_D_EXPERIMENTS:
-        result = verify_phase_d_artifact(artifact_dir)
+        phase_d_result = verify_phase_d_artifact(artifact_dir)
         return LiveRunVerification(
-            valid=result.valid,
-            issues=result.issues,
-            experiment=result.experiment,
-            run_id=result.run_id,
+            valid=phase_d_result.valid,
+            issues=phase_d_result.issues,
+            experiment=phase_d_result.experiment,
+            run_id=phase_d_result.run_id,
         )
     if experiment in DUAL_COHORT_EXPERIMENTS:
-        result = verify_dual_cohort_artifact(artifact_dir)
+        dual_cohort_result = verify_dual_cohort_artifact(artifact_dir)
         return LiveRunVerification(
-            valid=result.valid,
-            issues=result.issues,
-            experiment=result.experiment,
-            run_id=result.run_id,
+            valid=dual_cohort_result.valid,
+            issues=dual_cohort_result.issues,
+            experiment=dual_cohort_result.experiment,
+            run_id=dual_cohort_result.run_id,
         )
     if experiment == "census-candidate":
         return _verify_candidate_research_run(artifact_dir)
@@ -2931,7 +2974,9 @@ def verify_live_research_run(artifact_dir: Path) -> LiveRunVerification:
                     and type(payload.get("attempt")) is int
                     and payload.get("classification") == "success"
                     and _runtime_smoke_success_row_count_is_valid(payload)
-                    and payload.get("row_count") > 0
+                    and isinstance((row_count_val := payload.get("row_count")), int)
+                    and not isinstance(row_count_val, bool)
+                    and row_count_val > 0
                     and payload.get("identity_issues") == []
                     and payload.get("identity_conflicts") == []
                     for position, payload in enumerate(page_payloads, start=1)
@@ -2983,7 +3028,8 @@ def verify_live_research_run(artifact_dir: Path) -> LiveRunVerification:
                 ):
                     issues.append("run_stopped_summary_reason_mismatch")
                 if (
-                    str(stopped_reason or "").startswith("unexpected_live_smoke_error:")
+                    isinstance(stopped_reason, str)
+                    and stopped_reason.startswith("unexpected_live_smoke_error:")
                     and _UNEXPECTED_ERROR_RE.fullmatch(stopped_reason) is None
                 ):
                     issues.append("invalid_unexpected_failure_reason")

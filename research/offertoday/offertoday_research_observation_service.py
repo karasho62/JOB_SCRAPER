@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from app.repositories.crawl_job_repository import CrawlJobRepository
@@ -48,7 +48,7 @@ class OfferTodayResearchObservationService:
             crawl_job_id=crawl_job_id,
         )
         self.crawl_job_id = crawl_job.id
-        return crawl_job.id
+        return cast(UUID, crawl_job.id)
 
     async def record_page_attempt(
         self,

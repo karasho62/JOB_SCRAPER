@@ -32,8 +32,12 @@ from app.sources.offertoday.listing_runner import (
 
 
 PARTITION_SCHEMA_VERSION = 1
-ENDPOINT_PROBE_EXPERIMENT = "endpoint-contract-probe-v1"
-PARTITION_PROBE_EXPERIMENT = "partition-probe-v1"
+ENDPOINT_PROBE_EXPERIMENT: Literal["endpoint-contract-probe-v1"] = (
+    "endpoint-contract-probe-v1"
+)
+PARTITION_PROBE_EXPERIMENT: Literal["partition-probe-v1"] = (
+    "partition-probe-v1"
+)
 PARTITION_COMPARISON_EXPERIMENT = "partition-comparison-v1"
 PHASE_C_REQUESTED_PAGE_SIZE = 10
 PHASE_C_MAX_ATTEMPTS_PER_PAGE = 3
@@ -868,7 +872,11 @@ def condition_evidence_from_listing_result(
         raise ValueError("Phase C condition execution must contain one outcome")
     outcome = result.condition_outcomes[0]
     pages: list[PhaseCPageEvidence] = []
-    observations = list(result.observations)
+    observations: list[ListingPageObservation] = []
+    for raw_observation in result.observations:
+        if not isinstance(raw_observation, ListingPageObservation):
+            raise ValueError("Phase C condition requires full page observations")
+        observations.append(raw_observation)
     for observation in observations:
         evidence = observation.cursor_evidence
         if not isinstance(evidence, OfferTodayListingPageEvidenceV2):

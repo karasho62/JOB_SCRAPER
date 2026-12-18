@@ -128,7 +128,7 @@ def build_baseline_snapshot(
     )
     identity_mapping_conflict_ids.update(identity_evidence_conflict_ids)
 
-    values = {
+    values: dict[str, Any] = {
         "staged_rows": len(listings),
         "distinct_staged_ids": len(staged_ids),
         "invalid_source_job_id_rows": len(listings) - len(valid_staged_ids),
@@ -211,7 +211,7 @@ def build_run_start_inventory(
         if (source_job_id := _canonical_nonblank(row.source_job_id)) is not None
     }
     staged_unpublished_ids = tuple(sorted(staged_ids - set(published_ids)))
-    values = {
+    values: dict[str, Any] = {
         "published_job_ids": list(published_ids),
         "staged_unpublished_job_ids": list(staged_unpublished_ids),
     }

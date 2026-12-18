@@ -578,8 +578,12 @@ def _validate_event_sequence(events: list[dict[str, Any]], issues: list[str]) ->
     if any(not isinstance(event.get("payload"), dict) for event in events):
         issues.append("invalid_event_payload")
     for event in events:
+        raw_created_at = event.get("created_at")
+        if not isinstance(raw_created_at, str):
+            issues.append("invalid_event_timestamp")
+            break
         try:
-            created_at = datetime.fromisoformat(event.get("created_at"))
+            created_at = datetime.fromisoformat(raw_created_at)
         except (TypeError, ValueError):
             issues.append("invalid_event_timestamp")
             break

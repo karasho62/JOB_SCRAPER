@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from app.sources.offertoday.detail_identity import OfferTodayDetailIdentity
 from app.sources.offertoday.listing_runner import (
+    ListingPageObservation,
     ListingRunResult,
     OfferTodayListingCondition,
 )
@@ -80,8 +81,14 @@ def freeze_detail_smoke_cohort(
 
 
 def _is_clean_bounded_listing_end(listing_result: ListingRunResult) -> bool:
-    listing_attempts = listing_result.observations
-    if not 1 <= len(listing_attempts) <= SMOKE_LISTING_REQUEST_LIMIT:
+    listing_attempts = [
+        item
+        for item in listing_result.observations
+        if isinstance(item, ListingPageObservation)
+    ]
+    if len(listing_attempts) != len(listing_result.observations) or (
+        not 1 <= len(listing_attempts) <= SMOKE_LISTING_REQUEST_LIMIT
+    ):
         return False
 
     if tuple(item.page for item in listing_attempts) != tuple(

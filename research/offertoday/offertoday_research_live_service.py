@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from app.scraper.offertoday_browser_detail_scraper import OfferTodayBrowserDetailScraper
 from app.scraper.offertoday_browser_runtime import OfferTodayBrowserRuntime
@@ -663,7 +663,7 @@ class OfferTodayResearchLiveService:
     async def _run_phase_c_probe(
         self,
         *,
-        experiment: str,
+        experiment: Literal["endpoint-contract-probe-v1", "partition-probe-v1"],
         plan: EndpointProbePlan | PartitionProbePlan,
         targets: Sequence[tuple[str, str]],
         runtime_factory,
@@ -820,16 +820,18 @@ class OfferTodayResearchLiveService:
 
                 try:
                     if variant.browser_lifecycle == "shared-variant-runtime":
-                        transport = shared_transports.get(variant.variant_id)
-                        if transport is None:
-                            transport = await shared_stack.enter_async_context(
+                        shared_transport = shared_transports.get(variant.variant_id)
+                        if shared_transport is None:
+                            entered_transport = await shared_stack.enter_async_context(
                                 _ManagedListingTransport(
                                     runtime_factory,
                                     restart_each_page=False,
                                 )
                             )
-                            shared_transports[variant.variant_id] = transport
-                        result = await run_with_transport(transport)
+                            shared_transports[variant.variant_id] = entered_transport
+                            result = await run_with_transport(entered_transport)
+                        else:
+                            result = await run_with_transport(shared_transport)
                     elif variant.browser_lifecycle == "condition-local-runtime":
                         async with _ManagedListingTransport(
                             runtime_factory,
