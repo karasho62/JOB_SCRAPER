@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import html as html_lib
 import json
+import math
 import re
 from typing import Any, TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
@@ -157,14 +158,17 @@ def _normalize_employment_type(raw: str | None) -> str | None:
 
 
 def _positive_salary_token(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, (bool, Mapping, list, tuple)):
+        return None
     text = clean_text(raw)
     if not text:
         return None
     try:
-        if float(text.replace(",", "")) <= 0:
-            return None
+        num = float(text.replace(",", ""))
     except ValueError:
-        pass
+        return text
+    if not math.isfinite(num) or num <= 0:
+        return None
     return text
 
 

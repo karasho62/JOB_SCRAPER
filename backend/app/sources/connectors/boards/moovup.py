@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 from typing import Any
 from urllib.parse import quote
 from weakref import WeakKeyDictionary
@@ -133,12 +134,13 @@ _EMPLOYMENT_DISPLAY: dict[str, str] = {
 
 def _format_moovup_salary(job: Mapping[str, Any]) -> str | None:
     def _to_float(raw: Any) -> float | None:
-        if raw is None or isinstance(raw, bool):
+        if raw is None or isinstance(raw, (bool, Mapping, list, tuple)):
             return None
         try:
-            return float(raw)
+            num = float(raw)
         except (TypeError, ValueError):
             return None
+        return num if math.isfinite(num) else None
 
     def _fmt_range(lo: Any, hi: Any, unit: str) -> str | None:
         lo_val = _to_float(lo)
@@ -296,7 +298,9 @@ def parse_moovup_search_payload(
     raw_total = job_search.get("total")
     total_count = (
         int(raw_total)
-        if not isinstance(raw_total, bool) and isinstance(raw_total, (int, float))
+        if not isinstance(raw_total, bool)
+        and isinstance(raw_total, (int, float))
+        and math.isfinite(float(raw_total))
         else None
     )
     offset = max(0, (page - 1) * page_size)
