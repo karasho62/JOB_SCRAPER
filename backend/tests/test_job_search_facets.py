@@ -1214,3 +1214,168 @@ def test_query_embedding_model_provider_initializes_once_across_threads():
 
     assert calls == 1
     assert all(result is model for result in results)
+
+
+def test_raw_source_classification_codes_resolve_in_facets_filters_search_and_detail():
+    from app.models.current_taxonomy import CURRENT_TAXONOMY_TABLES
+    from app.models.source_classification import SourceClassification
+    from app.models.source_job_attributes import SOURCE_JOB_ATTRIBUTE_TABLES
+    from app.search.classification_catalog import invalidate_classification_catalog_cache
+    from app.search.meilisearch_service import (
+        build_source_classification_facet_entries,
+        resolve_source_classification_label,
+    )
+    from app.services.job_detail_read_service import reset_table_existence_cache
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            Company.__table__,
+            Job.__table__,
+            ManualJobEvidence.__table__,
+            JobRelatedJobsSnapshot.__table__,
+            *SOURCE_JOB_ATTRIBUTE_TABLES,
+            *CURRENT_TAXONOMY_TABLES,
+            SourceClassification.__table__,
+        ],
+    )
+    db = sessionmaker(bind=engine, expire_on_commit=False)()
+    invalidate_classification_catalog_cache(engine)
+    reset_table_existence_cache()
+    try:
+        samples = (
+            ("jobmarket_hk", "11", "Information Technology"),
+            ("jobmarket_hk", "21", "Telecommunications"),
+            ("recruit_hk", "26000", "Information Technology (IT)"),
+            ("links_international", "3155", "Human Resources"),
+        )
+        jobs = []
+        for idx, (source_site, native_id, _expected_label) in enumerate(samples):
+            company = Company(
+                company_id=f"raw-cls-co-{idx}",
+                source_site=source_site,
+                source_company_id=f"raw-cls-co-{idx}",
+                name=f"Raw Classification Co {idx}",
+            )
+            db.add(company)
+            db.flush()
+            job = Job(
+                job_id=f"{source_site}:raw-{idx}",
+                source_site=source_site,
+                source_job_id=f"raw-{idx}",
+                company_id=company.id,
+                title=f"Role {native_id}",
+                description="Python role",
+            )
+            db.add(job)
+            db.flush()
+            jobs.append(job)
+            db.add(
+                JobSourceAttributeProjection(
+                    job_id=job.id,
+                    source_site=source_site,
+                    evidence_hash="a" * 64,
+                )
+            )
+
+            path = JobSourceClassificationPath(
+                job_id=job.id,
+                source_site=source_site,
+                source_order=0,
+                path_fingerprint=f"{idx + 1:064x}",
+                is_primary=False,
+                primary_basis=None,
+                provenance={},
+            )
+            db.add(path)
+            db.flush()
+            db.add(
+                JobSourceClassificationPathNode(
+                    path_id=path.id,
+                    source_site=source_site,
+                    source_position=0,
+                    native_depth=0,
+                    source_classification_id=f"{source_site}:{native_id}",
+                    native_id=native_id,
+                    label=native_id,
+                )
+            )
+            # Simulate poisoned source_classifications rows where ingest stored raw codes.
+            if idx < 2:
+                db.add(
+                    SourceClassification(
+                        source_site=source_site,
+                        classification_id=f"{source_site}:{native_id}",
+                        native_id=native_id,
+                        label=native_id,
+                        depth=0,
+                        is_top_level=True,
+                        is_active=True,
+                        query_metadata={},
+                    )
+                )
+        db.commit()
+
+        for source_site, native_id, expected_label in samples:
+            cls_id = f"{source_site}:{native_id}"
+            assert resolve_source_classification_label(cls_id, native_id, native_id) == expected_label
+            assert resolve_source_classification_label(cls_id, native_id, None) == expected_label
+
+        entries = build_source_classification_facet_entries(db)
+        by_id = {entry["id"]: entry for entry in entries}
+        for source_site, native_id, expected_label in samples:
+            cls_id = f"{source_site}:{native_id}"
+            assert by_id[cls_id]["label"] == expected_label
+            assert by_id[cls_id]["path"] == expected_label
+
+        app = FastAPI()
+        app.include_router(jobs_api.router, prefix="/api")
+        app.dependency_overrides[get_db] = lambda: db
+        with TestClient(app) as client:
+            filters_res = client.get("/api/jobs/filters")
+            assert filters_res.status_code == 200
+            filter_by_id = {
+                item["id"]: item for item in filters_res.json()["source_classifications"]
+            }
+            for source_site, native_id, expected_label in samples:
+                assert filter_by_id[f"{source_site}:{native_id}"]["label"] == expected_label
+
+            facets_res = client.post(
+                "/api/jobs/search/facets",
+                json={"scope": {"layers": []}, "retrieval_mode": "lexical"},
+            )
+            assert facets_res.status_code == 200
+            facet_by_id = {
+                item["id"]: item for item in facets_res.json()["source_classifications"]
+            }
+            for source_site, native_id, expected_label in samples:
+                assert facet_by_id[f"{source_site}:{native_id}"]["label"] == expected_label
+
+            search_res = client.post(
+                "/api/jobs/search",
+                json={
+                    "scope": {"layers": []},
+                    "retrieval_mode": "lexical",
+                    "include_facets": False,
+                },
+            )
+            assert search_res.status_code == 200
+            card_by_job_id = {item["job_id"]: item for item in search_res.json()["jobs"]}
+            for job, (source_site, native_id, expected_label) in zip(jobs, samples):
+                node = card_by_job_id[job.job_id]["source_classification_paths"][0]["nodes"][0]
+                assert node["label"] == expected_label
+
+                detail_res = client.get(f"/api/jobs/{job.id}")
+                assert detail_res.status_code == 200
+                detail_node = detail_res.json()["source_classification_paths"][0]["nodes"][0]
+                assert detail_node["label"] == expected_label
+    finally:
+        invalidate_classification_catalog_cache(engine)
+        reset_table_existence_cache()
+        db.close()
+        engine.dispose()

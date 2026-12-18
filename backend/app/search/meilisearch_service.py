@@ -49,6 +49,9 @@ from app.search.classification_catalog import (
     get_cached_source_classification_catalog_rows,
     resolve_engine_cache_key,
 )
+from app.search.source_classification_labels import (
+    resolve_source_classification_label,
+)
 
 if TYPE_CHECKING:
     from app.schemas.job_search import (
@@ -3458,29 +3461,6 @@ def schedule_post_commit_job_sync(db: Session, job_id: UUID) -> None:
 def schedule_post_commit_company_sync(db: Session, company_id: UUID) -> None:
     """Queue a Company UUID to re-sync its jobs to Meilisearch once committed."""
     _schedule_search_sync(db, _POST_COMMIT_COMPANY_IDS_KEY, company_id)
-
-
-def resolve_source_classification_label(
-    classification_id: str,
-    node_label: str | None,
-    registry_label: str | None,
-) -> str:
-    """Resolve raw numeric/slug source classification labels using registry metadata."""
-    cleaned = str(node_label or "").strip()
-    native_id = (
-        classification_id.split(":", 1)[1].strip()
-        if ":" in classification_id
-        else classification_id.strip()
-    )
-    registry_label = str(registry_label or "").strip()
-    if registry_label and (
-        not cleaned
-        or cleaned.isdigit()
-        or cleaned.casefold() == native_id.casefold()
-        or cleaned.casefold() == classification_id.casefold()
-    ):
-        return registry_label
-    return cleaned or registry_label or native_id or classification_id
 
 
 def build_source_classification_facet_entries(

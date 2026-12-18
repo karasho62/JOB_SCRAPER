@@ -10,6 +10,10 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.orm import Session
 
 from app.models.source_classification import SourceClassification
+from app.search.source_classification_labels import (
+    is_raw_source_classification_label,
+    resolve_source_classification_label,
+)
 from app.source_classifications.adapters import (
     CTgoodjobsSourceClassificationAdapter,
     GenericSourceClassificationAdapter,
@@ -118,6 +122,8 @@ class SourceClassificationRegistry:
         observations: Sequence[ObservedSourceClassification],
         existing: dict[str, SourceClassification],
         now: datetime,
+        *,
+        complete: bool = True,
     ) -> set[str]:
         missing = {item.classification_id: item for item in observations if item.classification_id not in existing}
         if not missing:
@@ -125,7 +131,15 @@ class SourceClassificationRegistry:
         values = [
             {
                 "source_site": source_site, "classification_id": item.classification_id,
-                "native_id": item.native_id, "label": item.label, "depth": item.depth,
+                "native_id": item.native_id,
+                "label": (
+                    item.label
+                    if complete
+                    else resolve_source_classification_label(
+                        item.classification_id, item.label
+                    )
+                ),
+                "depth": item.depth,
                 "is_top_level": item.depth == 0, "is_active": True,
                 "query_metadata": dict(item.query_metadata),
                 "first_observed_at": now, "last_observed_at": now,
@@ -165,7 +179,13 @@ class SourceClassificationRegistry:
         self.db.flush()
         observed_ids = {item.classification_id for item in observations}
         existing = self._locked_rows(source_site, None if complete else observed_ids)
-        created_identities = self._create_missing(source_site, observations, existing, utc_now())
+        created_identities = self._create_missing(
+            source_site,
+            observations,
+            existing,
+            utc_now(),
+            complete=complete,
+        )
         now = utc_now()
         updated = reactivated = 0
 
@@ -174,14 +194,23 @@ class SourceClassificationRegistry:
                 continue
             row = existing[item.classification_id]
             query_metadata = dict(item.query_metadata)
+            next_label = item.label
             if not complete:
                 query_metadata = {
                     **dict(row.query_metadata or {}),
                     **query_metadata,
                 }
+                # Partial ingest observations must never clobber an authoritative
+                # label with a raw numeric/ID fallback.
+                if is_raw_source_classification_label(item.classification_id, item.label):
+                    next_label = resolve_source_classification_label(
+                        item.classification_id,
+                        item.label,
+                        row.label,
+                    )
             changed = (
                 row.native_id != item.native_id
-                or row.label != item.label
+                or row.label != next_label
                 or row.depth != item.depth
                 or row.query_metadata != query_metadata
             )
@@ -189,7 +218,7 @@ class SourceClassificationRegistry:
                 row.is_active = True
                 reactivated += 1
             row.native_id = item.native_id
-            row.label = item.label
+            row.label = next_label
             row.depth = item.depth
             row.is_top_level = item.depth == 0
             row.query_metadata = query_metadata

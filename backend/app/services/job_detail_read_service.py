@@ -27,6 +27,9 @@ from app.schemas.job import JobDetailSchema, JobSchema
 from app.services.canonical_employer_service import (
     fold_suspected_cross_source_duplicates,
 )
+from app.search.source_classification_labels import (
+    resolve_source_classification_label,
+)
 from app.utils.salary_currency import (
     SOURCE_DEFAULT_COUNTRY,
     resolve_effective_salary_and_monthly,
@@ -357,6 +360,14 @@ def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
             .order_by(EmploymentType.sort_order)
         ).all()
     payload.update(governed_payload)
+    for path in payload.get("source_classification_paths") or ():
+        for node in path.get("nodes") or ():
+            cls_id = str(node.get("source_classification_id") or "")
+            if cls_id:
+                node["label"] = resolve_source_classification_label(
+                    cls_id,
+                    node.get("label"),
+                )
     return JobDetailSchema.model_validate(payload)
 
 
