@@ -12,11 +12,13 @@ import subprocess
 import time
 from typing import Any, Callable, Literal
 import urllib.error
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener, urlopen
 
 from app.config import settings
 from app.manual_actions.live_browser_registry import get_live_browser_registry
 from app.scraper.manual_action import resolve_manual_action_cdp_connect_host
+
+_DEFAULT_URLOPEN = urlopen
 
 
 PROFILE_LOCK_MARKERS = ("SingletonLock", "SingletonSocket", "SingletonCookie")
@@ -421,6 +423,12 @@ def _is_connection_refused_error(exc: BaseException | None) -> bool:
     return False
 
 
+def _open_cdp_url(url: str, *, timeout: float = 1.0):
+    if urlopen is not _DEFAULT_URLOPEN:
+        return urlopen(url, timeout=timeout)
+    return build_opener(ProxyHandler({})).open(url, timeout=timeout)
+
+
 def _probe_registry_session(session: Any) -> Literal["live", "dead", "unknown"]:
     debug_port = int(getattr(session, "debug_port", 0) or 0)
     if debug_port <= 0:
@@ -429,7 +437,7 @@ def _probe_registry_session(session: Any) -> Literal["live", "dead", "unknown"]:
         settings.manual_action_cdp_host or settings.manual_action_helper_host
     )
     try:
-        with urlopen(
+        with _open_cdp_url(
             f"http://{host}:{debug_port}/json/version",
             timeout=1.0,
         ) as response:

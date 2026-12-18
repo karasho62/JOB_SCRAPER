@@ -764,7 +764,11 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
         )
         response.raise_for_status()
         payload = response.json()
-        organic = payload.get("organic") or []
+        if not isinstance(payload, dict):
+            return []
+        organic = payload.get("organic")
+        if not isinstance(organic, list):
+            return []
         return [item for item in organic if isinstance(item, dict)]
 
     async def _search_brave(
@@ -798,8 +802,14 @@ class SerperBraveSerpProvider(PostDiscoveryProvider):
         )
         response.raise_for_status()
         payload = response.json()
-        web = payload.get("web") or {}
-        results = web.get("results") or []
+        if not isinstance(payload, dict):
+            return []
+        web = payload.get("web")
+        if not isinstance(web, dict):
+            return []
+        results = web.get("results")
+        if not isinstance(results, list):
+            return []
         return [item for item in results if isinstance(item, dict)]
 
     async def _get_public_post_following_linkedin_redirects(
