@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -42,8 +43,11 @@ from app.leads.discovery import (
     is_linkedin_post_blocked,
     parse_linkedin_post_json_ld,
 )
-from app.leads.promotion_service import LeadPromotionService
+from app.leads.promotion_service import LeadPromotionError, LeadPromotionService
 from app.leads.triage_service import (
+    ExtractedVacancyOutput,
+    HiringPostIntentOutput,
+    HiringPostVacanciesOutput,
     SocialHiringTriageService,
     extract_outbound_job_urls,
     is_deterministic_job_seeker_post,
@@ -1502,6 +1506,239 @@ def test_task_3_2_inline_keyword_mutations_audit_caps_csv_invalidation_and_froze
         csv_res = client.get(f"{api_prefix}/csv")
         assert csv_res.status_code == 200
         assert "term-000" in csv_res.text
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_lead_promotion_rolls_back_atomically_on_validation_and_db_errors(monkeypatch):
+    engine, _sf, db = _create_sqlite_session()
+    try:
+        monkeypatch.setattr(
+            "app.leads.promotion_service.sync_job_id_best_effort",
+            lambda _db, _job_id: False,
+        )
+        post = SocialHiringPost(
+            activity_urn="urn:li:activity:4001",
+            provider="serper",
+            post_url="https://www.linkedin.com/posts/atom-4001",
+            author_name="Tester",
+            raw_text="Hiring Python Dev",
+            triage_status="extracted",
+        )
+        db.add(post)
+        db.flush()
+        lead = SocialHiringLead(
+            post_id=post.id,
+            role_index=0,
+            status="pending_review",
+            confidence=0.88,
+            title="Original Title",
+            company_name="Atom Corp",
+            country_code="HK",
+            description="Python role",
+        )
+        db.add(lead)
+        db.commit()
+
+        svc = LeadPromotionService(db)
+        with pytest.raises(LeadPromotionError) as exc_info:
+            svc.promote(
+                lead.id,
+                overrides={"title": "Mutated Title", "salary_min": 200, "salary_max": 100},
+            )
+        assert exc_info.value.code == "INVALID_SALARY_RANGE"
+        assert not db.in_transaction()
+        reloaded = db.get(SocialHiringLead, lead.id)
+        assert reloaded is not None
+        assert reloaded.title == "Original Title"
+        assert reloaded.status == "pending_review"
+        assert db.query(Job).count() == 0
+        assert db.query(SocialPostJobEvidence).count() == 0
+
+        # Simulate DB IntegrityError at commit time -> session rolls back cleanly
+        orig_commit = db.commit
+
+        def fail_commit():
+            raise IntegrityError("INSERT INTO jobs", {}, Exception("forced"))
+
+        monkeypatch.setattr(db, "commit", fail_commit)
+        with pytest.raises(IntegrityError):
+            svc.promote(lead.id, overrides={"title": "Commit Failure Title"})
+        monkeypatch.setattr(db, "commit", orig_commit)
+
+        assert not db.in_transaction()
+        reloaded_after = db.get(SocialHiringLead, lead.id)
+        assert reloaded_after is not None
+        assert reloaded_after.title == "Original Title"
+        assert reloaded_after.status == "pending_review"
+        assert db.query(Job).count() == 0
+        assert db.query(SocialPostJobEvidence).count() == 0
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_lead_promotion_skips_soft_deleted_company_and_links_canonical_employer(monkeypatch):
+    engine, _sf, db = _create_sqlite_session()
+    try:
+        monkeypatch.setattr(
+            "app.leads.promotion_service.sync_job_id_best_effort",
+            lambda _db, _job_id: False,
+        )
+        deleted_company = Company(
+            company_id="social_post:acme hk",
+            source_site="social_post",
+            source_company_id="acme hk",
+            name="Acme HK",
+            is_deleted=True,
+        )
+        active_unlinked = Company(
+            company_id="social_post:beta hk",
+            source_site="social_post",
+            source_company_id="beta hk",
+            name="Beta HK",
+            is_deleted=False,
+            canonical_employer_id=None,
+        )
+        db.add_all([deleted_company, active_unlinked])
+        db.flush()
+
+        post = SocialHiringPost(
+            activity_urn="urn:li:activity:4002",
+            provider="serper",
+            post_url="https://www.linkedin.com/posts/company-4002",
+            author_name="HR",
+            raw_text="Hiring engineers",
+            triage_status="extracted",
+        )
+        db.add(post)
+        db.flush()
+        lead_acme = SocialHiringLead(
+            post_id=post.id,
+            role_index=0,
+            status="pending_review",
+            confidence=0.85,
+            title="Backend Engineer",
+            company_name="Acme HK",
+            country_code="HK",
+            description="Backend role",
+        )
+        lead_beta = SocialHiringLead(
+            post_id=post.id,
+            role_index=1,
+            status="pending_review",
+            confidence=0.85,
+            title="Frontend Engineer",
+            company_name="Beta HK",
+            country_code="HK",
+            description="Frontend role",
+        )
+        db.add_all([lead_acme, lead_beta])
+        db.commit()
+
+        svc = LeadPromotionService(db)
+        res_acme = svc.promote(lead_acme.id)
+        assert res_acme.job.company_id != deleted_company.id
+        assert res_acme.job.company.is_deleted is False
+        assert res_acme.job.company.canonical_employer_id is not None
+
+        res_beta = svc.promote(lead_beta.id)
+        assert res_beta.job.company_id == active_unlinked.id
+        assert res_beta.job.company.canonical_employer_id is not None
+        assert res_beta.lead.matched_canonical_employer_id == res_beta.job.company.canonical_employer_id
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_triage_persist_vacancies_guards_already_extracted_and_auto_promote_db_error(
+    monkeypatch,
+):
+    engine, _sf, db = _create_sqlite_session()
+    try:
+        monkeypatch.setattr(
+            "app.leads.promotion_service.sync_job_id_best_effort",
+            lambda _db, _job_id: False,
+        )
+        AIRuntimeSettingsService(db).update_settings(
+            {"auto_promote_high_confidence_leads": True}
+        )
+        emp = CanonicalEmployer(
+            canonical_name="Direct Auto Co",
+            normalized_key="direct auto co",
+            employer_kind="direct",
+        )
+        db.add(emp)
+        db.flush()
+        comp = Company(
+            company_id="jobsdb:direct-auto",
+            source_site="jobsdb",
+            source_company_id="direct-auto",
+            name="Direct Auto Co",
+            canonical_employer_id=emp.id,
+        )
+        db.add(comp)
+        post_extracted = SocialHiringPost(
+            activity_urn="urn:li:activity:4003",
+            provider="serper",
+            post_url="https://www.linkedin.com/posts/already-4003",
+            raw_text="Already extracted",
+            triage_status="extracted",
+        )
+        post_pending = SocialHiringPost(
+            activity_urn="urn:li:activity:4004",
+            provider="serper",
+            post_url="https://www.linkedin.com/posts/auto-4004",
+            raw_text="Two direct roles",
+            triage_status="pending",
+        )
+        db.add_all([post_extracted, post_pending])
+        db.commit()
+
+        triage_svc = SocialHiringTriageService(db)
+        intent = HiringPostIntentOutput(is_hiring_post=True, confidence=0.95)
+        extraction = HiringPostVacanciesOutput(
+            vacancies=[
+                ExtractedVacancyOutput(
+                    title="Role One",
+                    company_name="Direct Auto Co",
+                    country_code="HK",
+                    confidence=0.95,
+                ),
+                ExtractedVacancyOutput(
+                    title="Role Two",
+                    company_name="Direct Auto Co",
+                    country_code="HK",
+                    confidence=0.95,
+                ),
+            ]
+        )
+
+        # Already-extracted post is a no-op under lock
+        dup_out = triage_svc._persist_vacancies(post_extracted.id, extraction, intent, [])
+        assert dup_out["status"] == "already_extracted"
+        assert dup_out["leads_created"] == 0
+        assert db.query(SocialHiringLead).count() == 0
+
+        # If first auto-promote hits IntegrityError, second eligible lead still auto-promotes
+        orig_promote = LeadPromotionService.promote
+        seen_calls = 0
+
+        def flaky_promote(self, lead_id, **kwargs):
+            nonlocal seen_calls
+            seen_calls += 1
+            if seen_calls == 1:
+                raise IntegrityError("INSERT INTO jobs", {}, Exception("race"))
+            return orig_promote(self, lead_id, **kwargs)
+
+        monkeypatch.setattr(LeadPromotionService, "promote", flaky_promote)
+        out = triage_svc._persist_vacancies(post_pending.id, extraction, intent, [])
+        assert out["leads_created"] == 2
+        assert out["auto_promoted_count"] == 1
+        leads = {lead.title: lead for lead in db.query(SocialHiringLead).all()}
+        assert leads["Role One"].status == "pending_review"
+        assert leads["Role Two"].status == "promoted"
     finally:
         db.close()
         engine.dispose()

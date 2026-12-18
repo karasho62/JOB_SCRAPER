@@ -296,192 +296,197 @@ class LeadPromotionService:
                             status_code=422,
                         )
 
-        operator_edited_fields = self._apply_overrides(lead, effective_overrides)
+        try:
+            operator_edited_fields = self._apply_overrides(lead, effective_overrides)
 
-        if not str(lead.title or "").strip():
-            raise LeadPromotionError(
-                "TITLE_REQUIRED",
-                "Job title cannot be empty",
-                status_code=422,
-            )
-
-        if effective_overrides:
-            has_company_id_override = "matched_company_id" in effective_overrides
-            has_employer_id_override = (
-                "matched_canonical_employer_id" in effective_overrides
-            )
-            if (
-                "company_name" in effective_overrides
-                and not has_company_id_override
-                and not has_employer_id_override
-            ):
-                lead.matched_company_id = None
-                lead.matched_canonical_employer_id = None
-            elif has_company_id_override and not has_employer_id_override:
-                lead.matched_canonical_employer_id = None
-            elif has_employer_id_override and not has_company_id_override:
-                lead.matched_company_id = None
-
-            if (
-                "salary_range" in effective_overrides
-                and "salary_min" not in effective_overrides
-                and "salary_max" not in effective_overrides
-            ):
-                parsed_min, parsed_max, parsed_currency = parse_salary_range(
-                    lead.salary_range
+            if not str(lead.title or "").strip():
+                raise LeadPromotionError(
+                    "TITLE_REQUIRED",
+                    "Job title cannot be empty",
+                    status_code=422,
                 )
-                lead.salary_min = parsed_min
-                lead.salary_max = parsed_max
-                if "salary_currency" not in effective_overrides:
-                    lead.salary_currency = parsed_currency
 
-        if (
-            lead.salary_min is not None
-            and lead.salary_max is not None
-            and lead.salary_min > lead.salary_max
-        ):
-            raise LeadPromotionError(
-                "INVALID_SALARY_RANGE",
-                "salary_min must not exceed salary_max",
-                status_code=422,
-            )
-        if (
-            lead.experience_min_years is not None
-            and lead.experience_max_years is not None
-            and lead.experience_min_years > lead.experience_max_years
-        ):
-            raise LeadPromotionError(
-                "INVALID_EXPERIENCE_RANGE",
-                "experience_min_years must not exceed experience_max_years",
-                status_code=422,
-            )
-
-        company = self._resolve_or_create_company(lead)
-        lead.matched_company_id = company.id
-        lead.matched_canonical_employer_id = company.canonical_employer_id
-
-        country_code = _infer_country_code(lead.country_code, lead.location)
-        lead.country_code = country_code
-
-        valid_emp_codes = self._resolve_employment_type_codes(
-            lead.employment_type_codes or [],
-            strict="employment_type_codes" in (effective_overrides or {}),
-        )
-        lead.employment_type_codes = valid_emp_codes
-
-        salary_projection = resolve_effective_salary_and_monthly(
-            salary_label=lead.salary_range,
-            salary_min=lead.salary_min,
-            salary_max=lead.salary_max,
-            salary_currency=lead.salary_currency,
-            country_code=country_code,
-            source_site=SOCIAL_POST_ORIGIN,
-        )
-
-        description = (lead.description or "").strip() or (post.raw_text or "").strip()
-        posted_date = _strip_tz(post.published_at) or _strip_tz(post.discovered_at)
-        raw_data = {
-            "origin": SOCIAL_POST_ORIGIN,
-            "post_url": post.post_url,
-            "url": post.post_url,
-            "activity_urn": post.activity_urn,
-            "lead_id": str(lead.id),
-            "post_id": str(post.id),
-            "provider": post.provider,
-            "country_code": country_code,
-            "application_cta": lead.application_cta,
-        }
-
-        job = Job(
-            job_id=f"{SOCIAL_POST_ORIGIN}:{lead.id}",
-            source_site=SOCIAL_POST_ORIGIN,
-            source_job_id=str(lead.id),
-            company_id=company.id,
-            title=lead.title,
-            description=description,
-            location=lead.location,
-            country_code=country_code,
-            salary_range=lead.salary_range,
-            salary_min=lead.salary_min,
-            salary_max=lead.salary_max,
-            salary_currency=salary_projection.salary_currency,
-            effective_salary_currency=salary_projection.effective_salary_currency,
-            currency_inferred=salary_projection.currency_inferred,
-            salary_period=salary_projection.salary_period,
-            normalized_monthly_salary_min=salary_projection.normalized_monthly_salary_min,
-            normalized_monthly_salary_max=salary_projection.normalized_monthly_salary_max,
-            experience_min_years=lead.experience_min_years,
-            experience_max_years=lead.experience_max_years,
-            posted_date=posted_date,
-            raw_data=raw_data,
-        )
-        self.db.add(job)
-        self.db.flush()
-
-        for code in valid_emp_codes:
-            self.db.add(
-                JobEmploymentType(
-                    job_id=job.id,
-                    employment_type_code=code,
-                    evidence_label_ids=[],
-                    provenance={
-                        "origin": SOCIAL_POST_ORIGIN,
-                        "lead_id": str(lead.id),
-                        "post_id": str(post.id),
-                    },
+            if effective_overrides:
+                has_company_id_override = "matched_company_id" in effective_overrides
+                has_employer_id_override = (
+                    "matched_canonical_employer_id" in effective_overrides
                 )
+                if (
+                    "company_name" in effective_overrides
+                    and not has_company_id_override
+                    and not has_employer_id_override
+                ):
+                    lead.matched_company_id = None
+                    lead.matched_canonical_employer_id = None
+                elif has_company_id_override and not has_employer_id_override:
+                    lead.matched_canonical_employer_id = None
+                elif has_employer_id_override and not has_company_id_override:
+                    lead.matched_company_id = None
+
+                if (
+                    "salary_range" in effective_overrides
+                    and "salary_min" not in effective_overrides
+                    and "salary_max" not in effective_overrides
+                ):
+                    parsed_min, parsed_max, parsed_currency = parse_salary_range(
+                        lead.salary_range
+                    )
+                    lead.salary_min = parsed_min
+                    lead.salary_max = parsed_max
+                    if "salary_currency" not in effective_overrides:
+                        lead.salary_currency = parsed_currency
+
+            if (
+                lead.salary_min is not None
+                and lead.salary_max is not None
+                and lead.salary_min > lead.salary_max
+            ):
+                raise LeadPromotionError(
+                    "INVALID_SALARY_RANGE",
+                    "salary_min must not exceed salary_max",
+                    status_code=422,
+                )
+            if (
+                lead.experience_min_years is not None
+                and lead.experience_max_years is not None
+                and lead.experience_min_years > lead.experience_max_years
+            ):
+                raise LeadPromotionError(
+                    "INVALID_EXPERIENCE_RANGE",
+                    "experience_min_years must not exceed experience_max_years",
+                    status_code=422,
+                )
+
+            company = self._resolve_or_create_company(lead)
+            lead.matched_company_id = company.id
+            lead.matched_canonical_employer_id = company.canonical_employer_id
+
+            country_code = _infer_country_code(lead.country_code, lead.location)
+            lead.country_code = country_code
+
+            valid_emp_codes = self._resolve_employment_type_codes(
+                lead.employment_type_codes or [],
+                strict="employment_type_codes" in (effective_overrides or {}),
+            )
+            lead.employment_type_codes = valid_emp_codes
+
+            salary_projection = resolve_effective_salary_and_monthly(
+                salary_label=lead.salary_range,
+                salary_min=lead.salary_min,
+                salary_max=lead.salary_max,
+                salary_currency=lead.salary_currency,
+                country_code=country_code,
+                source_site=SOCIAL_POST_ORIGIN,
             )
 
-        evidence_hash = normalized_content_hash(
-            {
-                "contract": "social-post-job-evidence-v1",
-                "activity_urn": post.activity_urn,
+            description = (lead.description or "").strip() or (post.raw_text or "").strip()
+            posted_date = _strip_tz(post.published_at) or _strip_tz(post.discovered_at)
+            raw_data = {
+                "origin": SOCIAL_POST_ORIGIN,
                 "post_url": post.post_url,
+                "url": post.post_url,
+                "activity_urn": post.activity_urn,
                 "lead_id": str(lead.id),
-                "company_id": str(company.id),
-                "title": job.title,
-                "description": job.description or "",
-                "location": job.location or "",
+                "post_id": str(post.id),
+                "provider": post.provider,
                 "country_code": country_code,
-                "salary_range": job.salary_range or "",
-                "salary_min": job.salary_min,
-                "salary_max": job.salary_max,
-                "salary_currency": job.salary_currency,
-                "employment_type_codes": valid_emp_codes,
-                "experience_min_years": job.experience_min_years,
-                "experience_max_years": job.experience_max_years,
-                "application_cta": lead.application_cta or "",
-                "operator_authored_fields": operator_edited_fields,
+                "application_cta": lead.application_cta,
             }
-        )
 
-        now = utc_now()
-        evidence = SocialPostJobEvidence(
-            job_id=job.id,
-            post_id=post.id,
-            lead_id=lead.id,
-            evidence_hash=evidence_hash,
-            enriched_evidence_hash=None,
-            operator_authored_fields=list(operator_edited_fields),
-            author_name=post.author_name,
-            author_headline=post.author_headline,
-            author_profile_url=post.author_profile_url,
-            post_url=post.post_url,
-            application_cta=lead.application_cta,
-            captured_at=now,
-            updated_at=now,
-        )
-        self.db.add(evidence)
+            job = Job(
+                job_id=f"{SOCIAL_POST_ORIGIN}:{lead.id}",
+                source_site=SOCIAL_POST_ORIGIN,
+                source_job_id=str(lead.id),
+                company_id=company.id,
+                title=lead.title,
+                description=description,
+                location=lead.location,
+                country_code=country_code,
+                salary_range=lead.salary_range,
+                salary_min=lead.salary_min,
+                salary_max=lead.salary_max,
+                salary_currency=salary_projection.salary_currency,
+                effective_salary_currency=salary_projection.effective_salary_currency,
+                currency_inferred=salary_projection.currency_inferred,
+                salary_period=salary_projection.salary_period,
+                normalized_monthly_salary_min=salary_projection.normalized_monthly_salary_min,
+                normalized_monthly_salary_max=salary_projection.normalized_monthly_salary_max,
+                experience_min_years=lead.experience_min_years,
+                experience_max_years=lead.experience_max_years,
+                posted_date=posted_date,
+                raw_data=raw_data,
+            )
+            self.db.add(job)
+            self.db.flush()
 
-        lead.status = "promoted"
-        lead.promoted_job_id = job.id
-        lead.auto_promoted = bool(auto_promoted)
-        lead.operator_edited_fields = list(operator_edited_fields)
-        lead.reviewed_at = now
-        lead.updated_at = now
+            for code in valid_emp_codes:
+                self.db.add(
+                    JobEmploymentType(
+                        job_id=job.id,
+                        employment_type_code=code,
+                        evidence_label_ids=[],
+                        provenance={
+                            "origin": SOCIAL_POST_ORIGIN,
+                            "lead_id": str(lead.id),
+                            "post_id": str(post.id),
+                        },
+                    )
+                )
 
-        published_id = job.id
-        self.db.commit()
+            evidence_hash = normalized_content_hash(
+                {
+                    "contract": "social-post-job-evidence-v1",
+                    "activity_urn": post.activity_urn,
+                    "post_url": post.post_url,
+                    "lead_id": str(lead.id),
+                    "company_id": str(company.id),
+                    "title": job.title,
+                    "description": job.description or "",
+                    "location": job.location or "",
+                    "country_code": country_code,
+                    "salary_range": job.salary_range or "",
+                    "salary_min": job.salary_min,
+                    "salary_max": job.salary_max,
+                    "salary_currency": job.salary_currency,
+                    "employment_type_codes": valid_emp_codes,
+                    "experience_min_years": job.experience_min_years,
+                    "experience_max_years": job.experience_max_years,
+                    "application_cta": lead.application_cta or "",
+                    "operator_authored_fields": operator_edited_fields,
+                }
+            )
+
+            now = utc_now()
+            evidence = SocialPostJobEvidence(
+                job_id=job.id,
+                post_id=post.id,
+                lead_id=lead.id,
+                evidence_hash=evidence_hash,
+                enriched_evidence_hash=None,
+                operator_authored_fields=list(operator_edited_fields),
+                author_name=post.author_name,
+                author_headline=post.author_headline,
+                author_profile_url=post.author_profile_url,
+                post_url=post.post_url,
+                application_cta=lead.application_cta,
+                captured_at=now,
+                updated_at=now,
+            )
+            self.db.add(evidence)
+
+            lead.status = "promoted"
+            lead.promoted_job_id = job.id
+            lead.auto_promoted = bool(auto_promoted)
+            lead.operator_edited_fields = list(operator_edited_fields)
+            lead.reviewed_at = now
+            lead.updated_at = now
+
+            published_id = job.id
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
         sync_job_id_best_effort(self.db, published_id)
         self.db.refresh(lead)
         self.db.refresh(job)
@@ -661,7 +666,12 @@ class LeadPromotionService:
                 .one_or_none()
             )
             if existing_compat is not None:
-                return existing_compat
+                if not existing_compat.is_deleted:
+                    if existing_compat.canonical_employer_id is None:
+                        resolve_or_create_canonical_employer(self.db, existing_compat)
+                    return existing_compat
+                slug = f"{slug}:{lead.id}"
+                compat_id = f"{SOCIAL_POST_ORIGIN}:{slug}"
             company = Company(
                 company_id=compat_id,
                 source_site=SOCIAL_POST_ORIGIN,
@@ -673,18 +683,22 @@ class LeadPromotionService:
             resolve_or_create_canonical_employer(self.db, company)
             return company
 
-        fallback_compat = f"{SOCIAL_POST_ORIGIN}:unknown-employer"
+        fallback_source_id = "unknown-employer"
+        fallback_compat = f"{SOCIAL_POST_ORIGIN}:{fallback_source_id}"
         existing_fallback = (
             self.db.query(Company)
             .filter(Company.company_id == fallback_compat)
             .one_or_none()
         )
         if existing_fallback is not None:
-            return existing_fallback
+            if not existing_fallback.is_deleted:
+                return existing_fallback
+            fallback_source_id = f"unknown-employer:{lead.id}"
+            fallback_compat = f"{SOCIAL_POST_ORIGIN}:{fallback_source_id}"
         fallback = Company(
             company_id=fallback_compat,
             source_site=SOCIAL_POST_ORIGIN,
-            source_company_id="unknown-employer",
+            source_company_id=fallback_source_id,
             name="Unknown Employer (Social Post)",
         )
         self.db.add(fallback)
