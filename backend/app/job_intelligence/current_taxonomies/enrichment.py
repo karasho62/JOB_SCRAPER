@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import math
 import re
 from threading import RLock
 import time
@@ -165,6 +166,20 @@ def _normalize_job_scan_text(job_text: str) -> str:
 def _compile_short_key_pattern(key: str) -> re.Pattern[str]:
     left = r"(?<![a-z0-9.])" if key[0].isalnum() else r"(?<![a-z0-9])"
     return re.compile(rf"{left}{re.escape(key)}(?![a-z0-9+#])")
+
+
+def _sanitize_confidence(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return max(0.0, min(1.0, parsed))
 
 
 def _display_label(labels: Mapping[str, object]) -> str:
@@ -458,6 +473,7 @@ class CurrentSkillEnrichment:
         source = str(source).strip()
         if not source:
             raise ValueError("Job Skill projection source is required")
+        safe_confidence = _sanitize_confidence(confidence)
         exact_skills = self._exact_skill_codes()
         now = utc_now()
         existing_mentions = tuple(
@@ -638,7 +654,7 @@ class CurrentSkillEnrichment:
                 generic_tag=cast(str | None, entry["generic_tag"]),
                 rejection_reason=cast(str | None, entry["rejection_reason"]),
                 source=source,
-                confidence=cast(Any, confidence),
+                confidence=cast(Any, safe_confidence),
                 provenance=dict(provenance),
                 evidence_hash=evidence_hash,
                 created_at=now,
@@ -668,7 +684,7 @@ class CurrentSkillEnrichment:
                             if code in protected_codes
                             else source
                         ),
-                        confidence=confidence,
+                        confidence=safe_confidence,
                         provenance=(
                             protected_provenance.get(code, {})
                             if code in protected_codes

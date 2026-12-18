@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 from typing import Any
 
 from app.job_intelligence.current_taxonomies.contracts import (
@@ -26,6 +27,26 @@ def _required_text(value: object, *, field: str) -> str:
     return normalized
 
 
+def _required_order(value: object, *, field: str) -> int:
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"{field} must be a finite integer")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{field} must be a finite integer")
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise ValueError(f"{field} must be a finite integer")
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise ValueError(f"{field} must be a finite integer") from exc
+    raise ValueError(f"{field} must be a finite integer")
+
+
 def transform_skill_taxonomy(seed: Mapping[str, Any]) -> CurrentTaxonomySnapshot:
     nodes: list[CurrentTaxonomyNode] = []
     aliases: list[CurrentTaxonomyAlias] = []
@@ -38,7 +59,7 @@ def transform_skill_taxonomy(seed: Mapping[str, Any]) -> CurrentTaxonomySnapshot
                 parent_code=None,
                 level="category",
                 labels={"en": _required_text(category.get("name"), field="category.name")},
-                order=int(category["order"]),
+                order=_required_order(category.get("order"), field="category.order"),
                 is_assignable=False,
                 is_active=bool(category.get("is_active", True)),
             )
@@ -60,7 +81,7 @@ def transform_skill_taxonomy(seed: Mapping[str, Any]) -> CurrentTaxonomySnapshot
                             technology.get("name"), field="technology.name"
                         )
                     },
-                    order=int(technology["order"]),
+                    order=_required_order(technology.get("order"), field="technology.order"),
                     is_assignable=False,
                     is_active=bool(technology.get("is_active", True)),
                 )
@@ -74,7 +95,7 @@ def transform_skill_taxonomy(seed: Mapping[str, Any]) -> CurrentTaxonomySnapshot
                         parent_code=technology_code,
                         level="skill",
                         labels={"en": _required_text(skill.get("name"), field="skill.name")},
-                        order=int(skill["order"]),
+                        order=_required_order(skill.get("order"), field="skill.order"),
                         is_assignable=True,
                         is_active=bool(skill.get("is_active", True)),
                     )
