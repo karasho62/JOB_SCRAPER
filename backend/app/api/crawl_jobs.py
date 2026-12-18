@@ -92,6 +92,20 @@ class ResumeCrawlJobRequest(BaseModel):
     strategy: ResumeStrategy | None = None
 
 
+def _resolve_crawl_mode_filter(crawl_mode: str | None) -> str | None:
+    if crawl_mode is None:
+        return None
+    normalized = str(crawl_mode).strip().lower()
+    if not normalized:
+        return None
+    if normalized not in {"headed", "headless"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Unsupported crawl_mode",
+        )
+    return normalized
+
+
 def _resolve_time_range_start(time_range: str):
     normalized = str(time_range or "all").strip().lower()
     now = utc_now()
@@ -170,13 +184,14 @@ def list_crawl_tasks(
     query_page_offset(page, page_size)
     updated_since = _resolve_time_range_start(time_range)
     normalized_source_site = normalize_source_site(source_site) if source_site else None
+    normalized_crawl_mode = _resolve_crawl_mode_filter(crawl_mode)
     rows, total = crawl_job_repository.list_crawl_task_page(
         db,
         page=page,
         page_size=page_size,
         status=status,
         source_site=normalized_source_site,
-        crawl_mode=crawl_mode,
+        crawl_mode=normalized_crawl_mode,
         updated_since=updated_since,
     )
     preload_crawl_job_dispatch_plans(db, rows)
@@ -216,7 +231,7 @@ def list_crawl_tasks(
         page_size=page_size,
         status=status,
         source_site=normalized_source_site,
-        crawl_mode=crawl_mode,
+        crawl_mode=normalized_crawl_mode,
         time_range=str(time_range or "all").strip().lower() or "all",
         refreshed_at=now.isoformat(),
     )
