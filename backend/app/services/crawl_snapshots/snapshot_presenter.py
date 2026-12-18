@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 import logging
+import math
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -34,6 +36,8 @@ from app.services.crawl_snapshots.snapshot_metrics import (
     _calculate_active_elapsed_seconds,
     _latest_event_of_type,
     _latest_event_of_types,
+    _normalize_timestamp_pair,
+    _optional_non_negative_int,
     _phase_elapsed_seconds,
     _project_recovery_attempt,
     _to_int,
@@ -87,6 +91,67 @@ def preload_crawl_job_dispatch_plans(
             "dispatch_plan",
             plans_by_id.get(plan_id) if plan_id is not None else None,
         )
+
+
+def _resolve_request_payload(event_payload: dict[str, Any], crawl_job: Any) -> dict[str, Any]:
+    raw_event_request_payload = event_payload.get("request_payload")
+    if isinstance(raw_event_request_payload, dict) and raw_event_request_payload:
+        return raw_event_request_payload
+    raw_job_request_payload = getattr(crawl_job, "request_payload", None)
+    return raw_job_request_payload if isinstance(raw_job_request_payload, dict) else {}
+
+
+def _normalize_category_ids(value: Any) -> list[Any]:
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return []
+
+
+def _safe_non_negative_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed) or parsed < 0:
+        return default
+    return parsed
+
+
+def _safe_optional_non_negative_number(value: Any) -> int | float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) and value >= 0 else None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+
+
+def _first_non_negative_int(*values: Any) -> int | None:
+    for candidate in values:
+        parsed = _optional_non_negative_int(candidate)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _within_time_window(reference_time: Any, timestamp: Any, window: timedelta) -> bool:
+    try:
+        pair = _normalize_timestamp_pair(reference_time, timestamp)
+        if pair is None:
+            return False
+        effective_reference, effective_timestamp = pair
+        return bool(effective_reference - effective_timestamp <= window)
+    except (AttributeError, OverflowError, TypeError, ValueError):
+        return False
 
 
 def _loaded_phase(crawl_job: Any) -> str | None:
@@ -199,7 +264,7 @@ def list_snapshot_context_events_by_job(
         for job_id, detail_events in detail_events_by_job.items():
             merged = list(events_by_job.get(job_id, ()))
             merged.extend(detail_events)
-            merged.sort(key=lambda ev: int(getattr(ev, "sequence_no", 0) or 0))
+            merged.sort(key=lambda ev: _optional_non_negative_int(getattr(ev, "sequence_no", 0)) or 0)
             events_by_job[job_id] = merged
     return events_by_job
 
@@ -226,12 +291,11 @@ def preload_category_lookup_cache(
         )
         if event_payload.get("category_name"):
             continue
-        request_payload = (
-            event_payload.get("request_payload")
-            or getattr(job, "request_payload", None)
-            or {}
+        request_payload = _resolve_request_payload(event_payload, job)
+        category_ids = (
+            _normalize_category_ids(event_payload.get("category_ids"))
+            or _normalize_category_ids(request_payload.get("category_ids"))
         )
-        category_ids = event_payload.get("category_ids") or request_payload.get("category_ids")
         if category_ids:
             seen.add(source_site)
             needed_sources.append(source_site)
@@ -642,10 +706,7 @@ def is_snapshot_backlog_visible(snapshot: dict[str, Any], *, crawl_job, now) -> 
         return False
 
     updated_at = getattr(crawl_job, "updated_at", None)
-    if updated_at is None:
-        return False
-
-    return bool(now - updated_at <= BACKLOG_VISIBLE_WINDOW)
+    return _within_time_window(now, updated_at, BACKLOG_VISIBLE_WINDOW)
 
 
 def build_crawl_task_snapshot_with_control_run(
@@ -661,7 +722,7 @@ def build_crawl_task_snapshot_with_control_run(
     active_settings = default_settings if settings_obj is None else settings_obj
     # The log tail includes operator acknowledgements even when progress is
     # derived from an earlier event. Capture its real cursor before filtering.
-    latest_event_sequence = getattr(latest_event, "sequence_no", 0) or 0
+    latest_event_sequence = _optional_non_negative_int(getattr(latest_event, "sequence_no", 0)) or 0
     if getattr(latest_event, "event_type", None) == FAILED_ATTENTION_DISMISSED_EVENT_TYPE:
         latest_event = _latest_event_of_types(
             events,
@@ -713,7 +774,7 @@ def build_crawl_task_snapshot_with_control_run(
         and isinstance(ip_blocked_state_event.payload, dict)
         else {}
     )
-    request_payload = event_payload.get("request_payload") or crawl_job.request_payload or {}
+    request_payload = _resolve_request_payload(event_payload, crawl_job)
     requested_crawl_phase = str(request_payload.get("crawl_phase") or "").strip().lower()
     raw_detail_pacing = (
         request_payload.get("detail_pacing")
@@ -734,14 +795,12 @@ def build_crawl_task_snapshot_with_control_run(
         if requested_crawl_phase == "detail"
         else None
     )
-    try:
-        detail_concurrency = (
-            max(1, min(int(raw_detail_concurrency), 10))
-            if raw_detail_concurrency is not None
-            else None
-        )
-    except (TypeError, ValueError):
-        detail_concurrency = None
+    detail_concurrency: int | None = None
+    if raw_detail_concurrency is not None and not isinstance(raw_detail_concurrency, bool):
+        try:
+            detail_concurrency = max(1, min(int(raw_detail_concurrency), 10))
+        except (TypeError, ValueError, OverflowError):
+            detail_concurrency = None
 
     manual_action_event = None
     if crawl_job.status == "manual_action_required":
@@ -755,8 +814,11 @@ def build_crawl_task_snapshot_with_control_run(
         if manual_action_event and isinstance(manual_action_event.payload, dict)
         else {}
     )
+    raw_manual_action_req_payload = manual_action_event_payload.get("request_payload")
     manual_action_request_payload = (
-        manual_action_event_payload.get("request_payload") or request_payload
+        raw_manual_action_req_payload
+        if isinstance(raw_manual_action_req_payload, dict) and raw_manual_action_req_payload
+        else request_payload
     )
     raw_manual_action = _event_manual_action(manual_action_event)
     normalized_source = str(crawl_job.source_site or "").strip().lower()
@@ -786,8 +848,9 @@ def build_crawl_task_snapshot_with_control_run(
         else None
     )
 
-    category_ids = list(
-        event_payload.get("category_ids") or request_payload.get("category_ids") or []
+    category_ids = (
+        _normalize_category_ids(event_payload.get("category_ids"))
+        or _normalize_category_ids(request_payload.get("category_ids"))
     )
     category_label = event_payload.get("category_name")
     if not category_label:
@@ -911,13 +974,19 @@ def build_crawl_task_snapshot_with_control_run(
         "detail_elapsed_seconds": detail_elapsed_seconds,
         "search_family": m["search_family"],
         "search_families": m["search_families"],
-        "phase_rate": float(event_payload.get("phase_rate") or 0),
-        "eta_seconds": event_payload.get("eta_seconds"),
+        "phase_rate": _safe_non_negative_float(event_payload.get("phase_rate")),
+        "eta_seconds": _safe_optional_non_negative_number(event_payload.get("eta_seconds")),
         "current_job_title": event_payload.get("current_job_title"),
         "detail_job_index": m["detail_job_index"],
         "detail_job_total": m["detail_job_total"],
-        "current_page": event_payload.get("current_page") or metrics.get("current_page"),
-        "total_pages": event_payload.get("total_pages") or metrics.get("total_pages"),
+        "current_page": _first_non_negative_int(
+            event_payload.get("current_page"),
+            metrics.get("current_page"),
+        ),
+        "total_pages": _first_non_negative_int(
+            event_payload.get("total_pages"),
+            metrics.get("total_pages"),
+        ),
         "job_ids_collected": m["job_ids_collected"],
         "raw_job_ids_collected": m["raw_job_ids_collected"],
         "jobs_scraped": m["jobs_scraped"],
@@ -972,18 +1041,22 @@ def build_crawl_task_snapshot_with_control_run(
         "detail_failed": m["detail_failed"],
         "detail_manual_action_required": m["detail_manual_action_required"],
         "detail_terminal_unavailable": m["detail_terminal_unavailable"],
-        "jobs_classified": event_payload.get(
-            "jobs_classified", metrics.get("jobs_classified", 0)
-        ),
-        "new_jobs_added": (
-            event_payload.get("new_jobs_added")
-            or metrics.get("new_jobs_added")
-            or metrics.get("new_jobs_count", 0)
-        ),
-        "classification_total": event_payload.get(
-            "classification_total",
-            metrics.get("classification_total", 0),
-        ),
+        "jobs_classified": _first_non_negative_int(
+            event_payload.get("jobs_classified"),
+            metrics.get("jobs_classified"),
+        )
+        or 0,
+        "new_jobs_added": _first_non_negative_int(
+            event_payload.get("new_jobs_added"),
+            metrics.get("new_jobs_added"),
+            metrics.get("new_jobs_count"),
+        )
+        or 0,
+        "classification_total": _first_non_negative_int(
+            event_payload.get("classification_total"),
+            metrics.get("classification_total"),
+        )
+        or 0,
         "ai_run_id": m["ai_run_id"],
         "ai_completed_items": m["ai_completed_items"],
         "ai_failed_items": m["ai_failed_items"],
@@ -1160,8 +1233,7 @@ def collect_progress_payload(
             )
             is_recent_terminal = (
                 crawl_job.status in TERMINAL_CRAWL_JOB_STATUSES
-                and crawl_job.updated_at is not None
-                and now - crawl_job.updated_at <= RECENT_TERMINAL_WINDOW
+                and _within_time_window(now, crawl_job.updated_at, RECENT_TERMINAL_WINDOW)
             )
             if snapshot_is_active or is_recent_terminal or snapshot_is_backlog:
                 all_progress[key] = snapshot
