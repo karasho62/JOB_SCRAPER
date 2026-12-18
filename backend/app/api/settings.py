@@ -352,18 +352,22 @@ class RuntimeWebSearchState(BaseModel):
 
 
 class RuntimeProfileStatusResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    scope: str | None = None
     provider: str | None = None
     configured_provider: str | None = None
     active_provider: str | None = None
     active_model: str | None = None
     model: str | None = None
     model_version: str | None = None
-    is_degraded: bool
+    is_degraded: bool | None = None
     degradation_reason: str | None = None
-    supports_web_search: bool
-    web_search: RuntimeWebSearchState
-    requires_test: bool
-    is_ready: bool
+    supports_web_search: bool | None = None
+    web_search: RuntimeWebSearchState | None = None
+    requires_test: bool | None = None
+    is_ready: bool | None = None
+    ready: bool | None = None
     last_test_status: str | None = None
     last_tested_at: str | None = None
     last_test_error: str | None = None
@@ -644,12 +648,12 @@ async def probe_profile_configuration(
         return probe, {"ok": False, "error_message": _safe_ai_test_error_message(exc)}
 
 
-@router.get("/ai", response_model=AISettingsResponse)
+@router.get("/ai", response_model=AISettingsResponse, response_model_exclude_unset=True)
 def get_ai_settings(db: Session = DB_SESSION):
     return _build_ai_settings_response(AIRuntimeSettingsService(db))
 
 
-@router.put("/ai", response_model=AISettingsResponse)
+@router.put("/ai", response_model=AISettingsResponse, response_model_exclude_unset=True)
 def update_ai_settings(
     request: AISettingsUpdateRequest,
     db: Session = DB_SESSION,
