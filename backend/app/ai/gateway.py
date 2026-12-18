@@ -21,10 +21,10 @@ import re
 import sys
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import Any
+from typing import Any, TypeVar, cast, overload
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
@@ -342,12 +342,33 @@ def _raise_upstream_error(provider_name: str, exc: Exception) -> None:
     raise error from exc
 
 
+_T = TypeVar("_T")
+
+
+@overload
 async def _call_with_retry(
     provider_name: str,
-    operation: Callable[[], Any],
+    operation: Callable[[], Awaitable[_T]],
     *,
     retry_delays: tuple[float, ...] = RETRY_DELAYS_SECONDS,
-) -> Any:
+) -> _T: ...
+
+
+@overload
+async def _call_with_retry(
+    provider_name: str,
+    operation: Callable[[], _T],
+    *,
+    retry_delays: tuple[float, ...] = RETRY_DELAYS_SECONDS,
+) -> _T: ...
+
+
+async def _call_with_retry(
+    provider_name: str,
+    operation: Callable[[], _T | Awaitable[_T]],
+    *,
+    retry_delays: tuple[float, ...] = RETRY_DELAYS_SECONDS,
+) -> _T:
     """Retry transient upstream failures with bounded backoff."""
     standard_max_attempts = len(retry_delays) + 1
     rate_limit_max_attempts = max(len(retry_delays), len(RATE_LIMIT_RETRY_DELAYS_SECONDS)) + 1
@@ -358,7 +379,7 @@ async def _call_with_retry(
         try:
             result = operation()
             if inspect.isawaitable(result):
-                result = await result
+                return cast(_T, await result)
             return result
         except LLMCapabilityError:
             raise
@@ -762,21 +783,22 @@ def _unwrap_json_object(
             return None
     if not isinstance(payload, dict):
         return None
+    obj: dict[str, Any] = payload
     if output_type is not None:
         model_fields = set(output_type.model_fields.keys())
-        if not model_fields.intersection(payload.keys()) and len(payload) == 1:
-            wrapper_key, inner = next(iter(payload.items()))
+        if not model_fields.intersection(obj.keys()) and len(obj) == 1:
+            wrapper_key, inner = next(iter(obj.items()))
             if (
                 str(wrapper_key).strip().lower() in _WRAPPER_JSON_KEYS
                 and isinstance(inner, dict)
                 and model_fields.intersection(inner.keys())
             ):
-                payload = inner
-        if "experience" in model_fields and "experience" in payload:
-            coerced = _coerce_experience_payload_object(payload["experience"])
-            if coerced is not payload["experience"]:
-                payload = {**payload, "experience": coerced}
-    return payload
+                obj = inner
+        if "experience" in model_fields and "experience" in obj:
+            coerced = _coerce_experience_payload_object(obj["experience"])
+            if coerced is not obj["experience"]:
+                obj = {**obj, "experience": coerced}
+    return obj
 
 
 def _try_extract_json_payload(
@@ -1567,7 +1589,7 @@ class GatewayLLMClient(LLMClient):
             payload["tools"] = [{"type": "web_search"}]
             payload["reasoning"] = {"effort": "low"}
 
-        async def do_request():
+        async def do_request() -> str:
             started_at = time.perf_counter()
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
                 response = await client.post(
@@ -1581,14 +1603,13 @@ class GatewayLLMClient(LLMClient):
                 elapsed_ms=int((time.perf_counter() - started_at) * 1000),
             )
             response.raise_for_status()
-            return response
+            return str(response.text)
 
-        response = await _call_with_retry(
+        return await _call_with_retry(
             "custom",
             do_request,
             retry_delays=CUSTOM_RETRY_DELAYS_SECONDS,
         )
-        return response.text
 
     def _extract_response_text(self, text: str) -> str:
         return _extract_responses_text(text)
@@ -1737,7 +1758,7 @@ class GatewayLLMClient(LLMClient):
             if "response_format" in kwargs and kwargs["response_format"] is not None:
                 call_kwargs["response_format"] = kwargs["response_format"]
 
-            async def do_completion():
+            async def do_completion() -> str:
                 try:
                     response = await litellm.acompletion(**call_kwargs)
                 except Exception as exc:

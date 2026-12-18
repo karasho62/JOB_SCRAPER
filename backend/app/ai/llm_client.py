@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from functools import wraps
 from threading import RLock
 from types import SimpleNamespace
-from typing import Any, NoReturn
+from typing import Any, NoReturn, TypeVar, cast
 
 from app.ai.gateway import (
     AUTH_CIRCUIT_BREAKER_THRESHOLD,
@@ -146,17 +146,20 @@ _runtime_scope_locks = {"jobs": RLock(), "companies": RLock()}
 _runtime_other_scope_lock = RLock()
 
 
-def _runtime_cache_locked(default_scope: str | None = "jobs"):
-    def decorate(operation):
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _runtime_cache_locked(default_scope: str | None = "jobs") -> Callable[[_F], _F]:
+    def decorate(operation: _F) -> _F:
         @wraps(operation)
-        def locked(scope=default_scope):
+        def locked(scope: str | None = default_scope) -> Any:
             scopes = ("jobs", "companies") if scope is None else (scope,)
             with ExitStack() as stack:
                 for key in scopes:
                     stack.enter_context(_runtime_scope_locks.get(key, _runtime_other_scope_lock))
                 return operation(scope)
 
-        return locked
+        return cast(_F, locked)
 
     return decorate
 

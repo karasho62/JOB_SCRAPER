@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from itertools import batched
 from datetime import date, datetime, time, timedelta
 from threading import Lock
-from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict, TypeVar, cast
 from uuid import UUID
 
 import meilisearch
@@ -2519,7 +2519,7 @@ class MeilisearchSyncService:
 
         if isinstance(filter_expression, _RankedIntersection):
             return self._search_ranked_intersection(effective_query, params, filter_expression)
-        return self.index.search(effective_query, params)
+        return cast(dict[str, Any], self.index.search(effective_query, params))
 
     def _compile_scope_search_params(
         self,
