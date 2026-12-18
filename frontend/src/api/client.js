@@ -9,10 +9,20 @@ export const HEAVY_API_TIMEOUT_MS = 45000;
 export const CSV_EXPORT_TIMEOUT_MS = 60000;
 
 export class ApiRequestError extends Error {
+  /**
+   * @param {string} message
+   * @param {{
+   *   status?: number | null,
+   *   code?: string | null,
+   *   details?: unknown,
+   *   detail?: unknown,
+   *   requestId?: string | null,
+   * }} [options]
+   */
   constructor(
     message,
     {
-      status,
+      status = null,
       code = null,
       details = null,
       detail = details,
