@@ -38,7 +38,7 @@ from app.search.meilisearch_service import (
 from app.search.posted_date_filters import apply_posted_date_filters
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.enrichment_dispatch import request_job_enrichment
-from app.utils.async_work import gather_workers, run_sync_step
+from app.utils.async_work import await_owned, gather_workers, run_sync_step
 from app.utils.db_transactions import after_commit_once, release_implicit_read
 from app.utils.time import utc_now_naive
 from app.workers.event_types import INGEST_ITEM_SETTLED_EVENT_TYPE
@@ -55,6 +55,7 @@ TERMINAL_RUN_STATUSES = (
 RESERVED_RUN_STATUSES = ("waiting", *ACTIVE_RUN_STATUSES)
 ACTIVE_SLOT_LOCK_KEY = "job_scraper:enrichment_run:active_slot"
 TERMINAL_PREFECT_FLOW_STATES = PREFECT_TERMINAL_STATES | {"NOT_FOUND"}
+ORPHANED_STOPPING_GRACE_SECONDS = 300
 
 logger = logging.getLogger(__name__)
 
@@ -127,10 +128,10 @@ async def _run_sync_with_db_retry(
         try:
             return await run_sync_step(operation, *args, **kwargs)
         except Exception as exc:
-            if attempt + 1 >= max_attempts or not _is_retryable_db_contention(exc):
-                raise
             if rollback_fn is not None:
                 await run_sync_step(rollback_fn)
+            if attempt + 1 >= max_attempts or not _is_retryable_db_contention(exc):
+                raise
             await asyncio.sleep(0.05 * (attempt + 1))
 
 
@@ -439,7 +440,13 @@ class EnrichmentRunService:
                 return 0
             with self.db.begin():
                 stopping_rows = (
-                    self.db.query(EnrichmentRun.id, EnrichmentRun.prefect_flow_run_id)
+                    self.db.query(
+                        EnrichmentRun.id,
+                        EnrichmentRun.prefect_flow_run_id,
+                        EnrichmentRun.stop_requested_at,
+                        EnrichmentRun.started_at,
+                        EnrichmentRun.created_at,
+                    )
                     .filter(EnrichmentRun.status == "stopping")
                     .all()
                 )
@@ -458,20 +465,34 @@ class EnrichmentRunService:
                     )
                 ]
         except Exception:  # noqa: BLE001
+            try:
+                self.db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
             return 0
         if not stopping_rows and not orphaned_terminal_ids:
             return 0
 
         settled = 0
-        for run_id, flow_run_id in stopping_rows:
-            if not flow_run_id or not self._is_prefect_flow_terminal(flow_run_id):
-                continue
+        stale_stopping_cutoff = utc_now_naive() - timedelta(
+            seconds=ORPHANED_STOPPING_GRACE_SECONDS
+        )
+        for run_id, flow_run_id, stop_requested_at, started_at, created_at in stopping_rows:
+            if flow_run_id:
+                if not self._is_prefect_flow_terminal(flow_run_id):
+                    continue
+                flow_filter = EnrichmentRun.prefect_flow_run_id == flow_run_id
+            else:
+                stop_anchor = stop_requested_at or started_at or created_at
+                if stop_anchor is not None and stop_anchor > stale_stopping_cutoff:
+                    continue
+                flow_filter = EnrichmentRun.prefect_flow_run_id.is_(None)
             try:
                 run = (
                     self.db.query(EnrichmentRun)
                     .filter(
                         EnrichmentRun.id == run_id,
-                        EnrichmentRun.prefect_flow_run_id == flow_run_id,
+                        flow_filter,
                         EnrichmentRun.status == "stopping",
                     )
                     .populate_existing()
@@ -2369,10 +2390,16 @@ class EnrichmentRunService:
             await gather_workers(*(worker() for _ in range(concurrency)))
             return await db_step(self._finalize_execution, run_id)
         except asyncio.CancelledError:
-            await db_step(self._handle_cancelled_execution, run_id)
+            await await_owned(
+                asyncio.create_task(db_step(self._handle_cancelled_execution, run_id))
+            )
             raise
         except Exception as exc:
-            await db_step(self._fail_execution, run_id, safe_llm_error_message(exc))
+            await await_owned(
+                asyncio.create_task(
+                    db_step(self._fail_execution, run_id, safe_llm_error_message(exc))
+                )
+            )
             raise
         finally:
             # All workers have drained, including any publication in flight.
