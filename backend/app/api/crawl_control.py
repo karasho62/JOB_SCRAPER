@@ -4,6 +4,7 @@ from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.exceptions import RequestValidationError
 from app.api.query_limits import POSTGRESQL_MAX_LIMIT
 from sqlalchemy.orm import Session
 
@@ -153,10 +154,22 @@ def preview_crawl_scope(
 def list_automations(
     source_site: str | None = None,
     lifecycle_state: AutomationLifecycleState | None = None,
-    offset: int = Query(default=0, ge=0, le=POSTGRESQL_MAX_LIMIT),
+    offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> AutomationListResponseV1:
+    if offset > POSTGRESQL_MAX_LIMIT:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "less_than_equal",
+                    "loc": ("query", "offset"),
+                    "msg": f"Input should be less than or equal to {POSTGRESQL_MAX_LIMIT}",
+                    "input": offset,
+                    "ctx": {"le": POSTGRESQL_MAX_LIMIT},
+                }
+            ]
+        )
     normalized_source_site = _normalize_control_source_site(source_site)
     items, total = AutomationService(db).list(
         source_site=normalized_source_site,
