@@ -16,8 +16,8 @@ except ModuleNotFoundError:
 
 def resolve_reload_enabled(settings_obj) -> bool:
     if settings_obj.uvicorn_reload is not None:
-        return settings_obj.uvicorn_reload
-    return settings_obj.debug
+        return bool(settings_obj.uvicorn_reload)
+    return bool(settings_obj.debug)
 
 
 def resolve_uvicorn_workers(*, reload_enabled: bool, settings_obj=None) -> int:

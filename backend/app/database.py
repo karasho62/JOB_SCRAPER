@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.engine import Engine, make_url
@@ -81,7 +81,7 @@ def runtime_table_names(db: Session) -> frozenset[str]:
             else inspect(db.connection()).get_table_names()
         )
         db.info["runtime_table_names"] = frozenset(names)
-    return db.info["runtime_table_names"]
+    return cast(frozenset[str], db.info["runtime_table_names"])
 
 
 def get_db():
