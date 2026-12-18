@@ -96,6 +96,10 @@ def issue356_session_factory():
 async def test_browser_runner_reuses_single_cdp_work_page_and_closes_only_if_other_tabs_exist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.sources.connectors.browser_runner.asyncio.sleep", _no_sleep)
     new_page_calls = 0
     goto_urls: list[str] = []
 
@@ -203,7 +207,14 @@ async def test_browser_runner_reuses_single_cdp_work_page_and_closes_only_if_oth
 
 
 @pytest.mark.asyncio
-async def test_browser_runner_does_not_close_sole_cdp_work_page_and_maps_target_closed() -> None:
+async def test_browser_runner_does_not_close_sole_cdp_work_page_and_maps_target_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("app.sources.connectors.browser_runner.asyncio.sleep", _no_sleep)
+
     class _SolePage:
         def __init__(self) -> None:
             self.url = "about:blank"

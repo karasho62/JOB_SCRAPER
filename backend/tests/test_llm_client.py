@@ -149,6 +149,10 @@ async def test_web_search_probe_requires_search_call_and_final_message(monkeypat
 async def test_chat_missing_final_content_returns_bounded_sanitized_shape_error(
     monkeypatch,
 ):
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(gateway.asyncio, "sleep", _no_sleep)
     _fake_litellm(monkeypatch, {})
     client = llm_client.OpenAIChatCompletionsClient(
         "secret-key", "grok-4.5", "https://relay.example/v1"
