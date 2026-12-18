@@ -11,7 +11,10 @@ from uuid import UUID
 import weakref
 
 from sqlalchemy import event, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+import uuid
 
 from app.job_intelligence.current_taxonomies.contracts import (
     CurrentJobSkillInput,
@@ -512,7 +515,8 @@ class CurrentSkillEnrichment:
             for mention in protected_mentions
             if mention.resolution == "match_existing" and mention.skill_code
         }
-        mention_payloads: list[dict[str, object]] = []
+        pending_mentions: list[dict[str, object]] = []
+        pending_candidates: dict[str, str] = {}
         for value in extracted_skills:
             payload = value if isinstance(value, dict) else {"name": value}
             raw_name = normalize_skill_text(payload.get("name"))
@@ -528,9 +532,9 @@ class CurrentSkillEnrichment:
             disposition = str(payload.get("disposition") or "").strip().lower()
             kind = str(payload.get("kind") or "technical").strip().lower()
             resolution = str(payload.get("resolution") or "").strip().lower()
-            candidate_id = None
             generic_tag = None
             rejection_reason = None
+            needs_candidate = False
             if disposition and disposition not in {
                 "match_existing",
                 "unresolved",
@@ -560,13 +564,8 @@ class CurrentSkillEnrichment:
                 else:
                     mention_resolution = "candidate"
                     skill_code = None
-                    candidate = self._upsert_candidate(
-                        normalized_key=normalized_key,
-                        raw_name=raw_name,
-                        now=now,
-                    )
-                    candidate_id = candidate.id
-                    touched_candidate_ids.add(candidate.id)
+                    needs_candidate = True
+                    pending_candidates[normalized_key] = raw_name
             elif disposition == "generic":
                 mention_resolution = "generic_tag"
                 generic_tag = raw_name
@@ -599,33 +598,51 @@ class CurrentSkillEnrichment:
             else:
                 mention_resolution = "candidate"
                 skill_code = None
-                candidate = self._upsert_candidate(
-                    normalized_key=normalized_key,
-                    raw_name=raw_name,
-                    now=now,
-                )
+                needs_candidate = True
+                pending_candidates[normalized_key] = raw_name
+
+            pending_mentions.append(
+                {
+                    "payload": payload,
+                    "raw_name": raw_name,
+                    "normalized_key": normalized_key,
+                    "mention_resolution": mention_resolution,
+                    "skill_code": skill_code,
+                    "needs_candidate": needs_candidate,
+                    "generic_tag": generic_tag,
+                    "rejection_reason": rejection_reason,
+                }
+            )
+
+        candidates_by_key = self._upsert_candidates_batch(pending_candidates, now=now)
+        mention_payloads: list[dict[str, object]] = []
+        for entry in pending_mentions:
+            normalized_key = str(entry["normalized_key"])
+            candidate_id = None
+            if entry["needs_candidate"]:
+                candidate = candidates_by_key[normalized_key]
                 candidate_id = candidate.id
                 touched_candidate_ids.add(candidate.id)
 
             evidence_hash = normalized_content_hash(
                 {
                     "job_id": str(job_id),
-                    "skill": payload,
+                    "skill": entry["payload"],
                     "provenance": provenance,
                 }
             )
             mention = CurrentJobSkillMention(
                 job_id=job_id,
                 taxonomy="skill",
-                raw_name=raw_name,
+                raw_name=str(entry["raw_name"]),
                 normalized_key=normalized_key,
-                resolution=mention_resolution,
+                resolution=str(entry["mention_resolution"]),
                 status="active",
-                skill_code=skill_code,
+                skill_code=entry["skill_code"],
                 candidate_id=candidate_id,
                 origin_candidate_id=None,
-                generic_tag=generic_tag,
-                rejection_reason=rejection_reason,
+                generic_tag=entry["generic_tag"],
+                rejection_reason=entry["rejection_reason"],
                 source=source,
                 confidence=confidence,
                 provenance=dict(provenance),
@@ -638,8 +655,8 @@ class CurrentSkillEnrichment:
             mention_payloads.append(
                 {
                     "normalized_key": normalized_key,
-                    "resolution": mention_resolution,
-                    "skill_code": skill_code,
+                    "resolution": entry["mention_resolution"],
+                    "skill_code": entry["skill_code"],
                     "candidate_id": str(candidate_id) if candidate_id else None,
                 }
             )
@@ -682,6 +699,85 @@ class CurrentSkillEnrichment:
     def _exact_skill_codes(self) -> dict[str, str]:
         return dict(self._get_taxonomy_snapshot().exact_skill_map)
 
+    def _upsert_candidates_batch(
+        self,
+        candidates_by_key: Mapping[str, str],
+        *,
+        now,
+    ) -> dict[str, CurrentSkillCandidate]:
+        sorted_keys = sorted(key for key in candidates_by_key if key)
+        if not sorted_keys:
+            return {}
+
+        insert_rows = [
+            {
+                "id": uuid.uuid4(),
+                "taxonomy": "skill",
+                "normalized_key": key,
+                "canonical_raw_name": candidates_by_key[key],
+                "raw_variants": [candidates_by_key[key]],
+                "occurrence_count": 0,
+                "distinct_job_count": 0,
+                "evidence_summary": {},
+                "first_seen_at": now,
+                "last_seen_at": now,
+                "created_at": now,
+                "updated_at": now,
+            }
+            for key in sorted_keys
+        ]
+        bind = self.db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            self.db.execute(
+                pg_insert(CurrentSkillCandidate)
+                .values(insert_rows)
+                .on_conflict_do_nothing(
+                    index_elements=[CurrentSkillCandidate.normalized_key]
+                )
+            )
+        else:
+            existing_keys = set(
+                self.db.scalars(
+                    select(CurrentSkillCandidate.normalized_key).where(
+                        CurrentSkillCandidate.normalized_key.in_(sorted_keys)
+                    )
+                )
+            )
+            for row_values in insert_rows:
+                if row_values["normalized_key"] in existing_keys:
+                    continue
+                try:
+                    with self.db.begin_nested():
+                        self.db.add(CurrentSkillCandidate(**row_values))
+                        self.db.flush()
+                except IntegrityError:
+                    pass
+
+        # Lock candidate rows in deterministic normalized_key order to prevent
+        # concurrent workers from deadlocking on overlapping unresolved skills.
+        locked = tuple(
+            self.db.scalars(
+                select(CurrentSkillCandidate)
+                .where(CurrentSkillCandidate.normalized_key.in_(sorted_keys))
+                .order_by(CurrentSkillCandidate.normalized_key.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+        )
+        for candidate in locked:
+            raw_name = candidates_by_key[candidate.normalized_key]
+            variants = {
+                normalize_skill_text(value)
+                for value in (candidate.raw_variants or [])
+                if normalize_skill_text(value)
+            }
+            variants.add(raw_name)
+            candidate.raw_variants = sorted(variants, key=str.casefold)
+            candidate.last_seen_at = now
+            candidate.updated_at = now
+        self.db.flush()
+        return {candidate.normalized_key: candidate for candidate in locked}
+
     def _upsert_candidate(
         self,
         *,
@@ -689,38 +785,9 @@ class CurrentSkillEnrichment:
         raw_name: str,
         now,
     ) -> CurrentSkillCandidate:
-        candidate = self.db.scalar(
-            select(CurrentSkillCandidate).where(
-                CurrentSkillCandidate.normalized_key == normalized_key
-            )
-        )
-        if candidate is None:
-            candidate = CurrentSkillCandidate(
-                taxonomy="skill",
-                normalized_key=normalized_key,
-                canonical_raw_name=raw_name,
-                raw_variants=[raw_name],
-                occurrence_count=0,
-                distinct_job_count=0,
-                evidence_summary={},
-                first_seen_at=now,
-                last_seen_at=now,
-                created_at=now,
-                updated_at=now,
-            )
-            self.db.add(candidate)
-            self.db.flush()
-            return candidate
-        variants = {
-            normalize_skill_text(value)
-            for value in (candidate.raw_variants or [])
-            if normalize_skill_text(value)
-        }
-        variants.add(raw_name)
-        candidate.raw_variants = sorted(variants, key=str.casefold)
-        candidate.last_seen_at = now
-        candidate.updated_at = now
-        return candidate
+        return self._upsert_candidates_batch({normalized_key: raw_name}, now=now)[
+            normalized_key
+        ]
 
     def _refresh_candidate_metrics(
         self,
@@ -728,25 +795,45 @@ class CurrentSkillEnrichment:
         *,
         now,
     ) -> None:
-        for candidate_id in candidate_ids:
-            occurrence_count, distinct_job_count = self.db.execute(
+        if not candidate_ids:
+            return
+        sorted_ids = sorted(candidate_ids)
+        candidates = tuple(
+            self.db.scalars(
+                select(CurrentSkillCandidate)
+                .where(CurrentSkillCandidate.id.in_(sorted_ids))
+                .order_by(CurrentSkillCandidate.normalized_key.asc())
+                .execution_options(populate_existing=True)
+                .with_for_update()
+            )
+        )
+        if not candidates:
+            return
+        counts_by_candidate = {
+            candidate_id: (int(occ or 0), int(jobs or 0))
+            for candidate_id, occ, jobs in self.db.execute(
                 select(
+                    CurrentJobSkillMention.candidate_id,
                     func.count(CurrentJobSkillMention.id),
                     func.count(func.distinct(CurrentJobSkillMention.job_id)),
-                ).where(
-                    CurrentJobSkillMention.candidate_id == candidate_id,
+                )
+                .where(
+                    CurrentJobSkillMention.candidate_id.in_(sorted_ids),
                     CurrentJobSkillMention.resolution == "candidate",
                     CurrentJobSkillMention.status == "active",
                 )
-            ).one()
-            candidate = self.db.get(CurrentSkillCandidate, candidate_id)
-            if candidate is None:
-                continue
-            candidate.occurrence_count = int(occurrence_count or 0)
-            candidate.distinct_job_count = int(distinct_job_count or 0)
+                .group_by(CurrentJobSkillMention.candidate_id)
+            )
+        }
+        for candidate in candidates:
+            occurrence_count, distinct_job_count = counts_by_candidate.get(
+                candidate.id, (0, 0)
+            )
+            candidate.occurrence_count = occurrence_count
+            candidate.distinct_job_count = distinct_job_count
             candidate.evidence_summary = {
-                "active_mentions": candidate.occurrence_count,
-                "distinct_jobs": candidate.distinct_job_count,
+                "active_mentions": occurrence_count,
+                "distinct_jobs": distinct_job_count,
             }
             candidate.updated_at = now
         self.db.flush()

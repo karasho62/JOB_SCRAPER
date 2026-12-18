@@ -3,10 +3,12 @@ import logging
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date, timedelta
-from typing import Dict, Iterable, List, Optional, TypedDict
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, Dict, Iterable, List, Optional, TypedDict
 
-from sqlalchemy import String, and_, case, cast, func, or_, text, true
+from sqlalchemy import String, and_, case, cast, exists, func, insert, or_, text, true
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, aliased, defer
 
 from app.ai.llm_client import safe_llm_error_message
@@ -80,6 +82,56 @@ def _is_transient_enrichment_error(result: Dict[str, object]) -> bool:
         return False
     combined = f"{result.get('error_code') or ''} {result.get('error') or ''}".lower()
     return any(marker in combined for marker in _TRANSIENT_RESULT_ERROR_MARKERS)
+
+
+def _is_retryable_db_contention(exc: BaseException) -> bool:
+    if not isinstance(exc, (OperationalError, DBAPIError)):
+        return False
+    orig = getattr(exc, "orig", None)
+    pgcode = getattr(orig, "pgcode", None)
+    if pgcode in {"40P01", "40001"}:
+        return True
+    message = str(exc).lower()
+    return (
+        "deadlock detected" in message
+        or "could not serialize access" in message
+        or "database is locked" in message
+    )
+
+
+def _resolve_db_session_budget(bind: Any, max_workers: int) -> int:
+    pool = getattr(bind, "pool", None)
+    size_fn = getattr(pool, "size", None)
+    if not callable(size_fn):
+        return max(1, int(max_workers))
+    try:
+        pool_size = int(size_fn())
+    except (TypeError, ValueError):
+        return max(1, int(max_workers))
+    if pool_size <= 0:
+        return max(1, int(max_workers))
+    max_overflow = max(0, int(getattr(pool, "_max_overflow", 0) or 0))
+    capacity = pool_size + max_overflow
+    budget = max(1, capacity - 3) if capacity >= 4 else 1
+    return max(1, min(int(max_workers), budget))
+
+
+async def _run_sync_with_db_retry(
+    operation,
+    *args,
+    rollback_fn=None,
+    max_attempts: int = 3,
+    **kwargs,
+):
+    for attempt in range(max_attempts):
+        try:
+            return await run_sync_step(operation, *args, **kwargs)
+        except Exception as exc:
+            if attempt + 1 >= max_attempts or not _is_retryable_db_contention(exc):
+                raise
+            if rollback_fn is not None:
+                await run_sync_step(rollback_fn)
+            await asyncio.sleep(0.05 * (attempt + 1))
 
 
 class AdaptiveConcurrencyController:
@@ -376,7 +428,7 @@ class EnrichmentRunService:
         return state_type in TERMINAL_PREFECT_FLOW_STATES
 
     def reconcile_terminal_stopping_runs(self) -> int:
-        """Settle orphaned 'stopping' runs whose Prefect flow run has already terminated."""
+        """Settle orphaned 'stopping' runs and lingering active items on terminal runs."""
         try:
             if not release_implicit_read(self.db):
                 return 0
@@ -386,9 +438,23 @@ class EnrichmentRunService:
                     .filter(EnrichmentRun.status == "stopping")
                     .all()
                 )
+                orphaned_terminal_ids = [
+                    run_id
+                    for (run_id,) in (
+                        self.db.query(EnrichmentRun.id)
+                        .filter(
+                            EnrichmentRun.status.in_(TERMINAL_RUN_STATUSES),
+                            exists().where(
+                                EnrichmentRunItem.run_id == EnrichmentRun.id,
+                                EnrichmentRunItem.status.in_(("pending", "running")),
+                            ),
+                        )
+                        .all()
+                    )
+                ]
         except Exception:  # noqa: BLE001
             return 0
-        if not stopping_rows:
+        if not stopping_rows and not orphaned_terminal_ids:
             return 0
 
         settled = 0
@@ -417,6 +483,33 @@ class EnrichmentRunService:
                 self.db.rollback()
                 logger.debug(
                     "Best-effort stopping enrichment reconciliation skipped run_id=%s",
+                    run_id,
+                )
+
+        for run_id in orphaned_terminal_ids:
+            try:
+                run = (
+                    self.db.query(EnrichmentRun)
+                    .filter(
+                        EnrichmentRun.id == run_id,
+                        EnrichmentRun.status.in_(TERMINAL_RUN_STATUSES),
+                    )
+                    .populate_existing()
+                    .with_for_update()
+                    .one_or_none()
+                )
+                if run is None or run.status not in TERMINAL_RUN_STATUSES:
+                    self.db.rollback()
+                    continue
+                if self._reconcile_terminal_run_items(run):
+                    self.db.commit()
+                    settled += 1
+                else:
+                    self.db.rollback()
+            except Exception:  # noqa: BLE001
+                self.db.rollback()
+                logger.debug(
+                    "Best-effort terminal item reconciliation skipped run_id=%s",
                     run_id,
                 )
         return settled
@@ -551,7 +644,7 @@ class EnrichmentRunService:
     ) -> PendingSelectionReport:
         """Resolve one oldest-first pending slice and its taxonomy preflight."""
         matching_count = self.count_pending_jobs(filters=filters)
-        selected_jobs = self._select_pending_jobs(filters=filters, limit=limit)
+        selected_jobs = self._select_pending_job_summaries(filters=filters, limit=limit)
         supported_jobs, excluded_reasons, excluded_items = self._preflight_jobs(
             selected_jobs
         )
@@ -562,6 +655,36 @@ class EnrichmentRunService:
             excluded_reasons_by_job_id=dict(excluded_reasons),
             excluded_items=tuple(excluded_items),
         )
+
+    def _select_pending_job_summaries(
+        self,
+        *,
+        filters: PendingJobFilters | None,
+        limit: Optional[int],
+    ) -> list[SimpleNamespace]:
+        has_description = (
+            func.length(func.trim(func.coalesce(Job.description, ""))) > 0
+        ).label("has_description")
+        query = self._query_pending_candidates(
+            Job.id,
+            func.lower(Job.source_site).label("source_site"),
+            Job.source_classification_id,
+            Job.source_classification_name,
+            has_description,
+            filters=filters,
+        ).order_by(Job.created_at.asc(), Job.id.asc())
+        if limit is not None:
+            query = query.limit(limit)
+        return [
+            SimpleNamespace(
+                id=row.id,
+                source_site=row.source_site,
+                source_classification_id=row.source_classification_id,
+                source_classification_name=row.source_classification_name,
+                has_description=bool(row.has_description),
+            )
+            for row in query.all()
+        ]
 
     def _select_pending_jobs(
         self,
@@ -830,15 +953,24 @@ class EnrichmentRunService:
         self.db.add(run)
         self.db.flush()
 
-        for position, job_id in enumerate(normalized_job_ids):
-            self.db.add(
-                EnrichmentRunItem(
-                    run_id=run.id,
-                    job_id=uuid.UUID(job_id),
-                    position=position,
-                    status=("excluded" if job_id in excluded_reasons else "pending"),
-                    error_message=excluded_reasons.get(job_id),
-                )
+        item_created_at = utc_now_naive()
+        item_rows = [
+            {
+                "id": str(uuid.uuid4()),
+                "run_id": run.id,
+                "job_id": uuid.UUID(job_id),
+                "position": position,
+                "status": ("excluded" if job_id in excluded_reasons else "pending"),
+                "error_message": excluded_reasons.get(job_id),
+                "attempt_count": 0,
+                "created_at": item_created_at,
+            }
+            for position, job_id in enumerate(normalized_job_ids)
+        ]
+        for start in range(0, len(item_rows), 1000):
+            self.db.execute(
+                insert(EnrichmentRunItem),
+                item_rows[start : start + 1000],
             )
 
         self.db.flush()
@@ -873,7 +1005,7 @@ class EnrichmentRunService:
     ) -> Optional[EnrichmentRun]:
         """Create a manual run from filtered pending unenriched jobs."""
         self._require_active_slot()
-        selected_jobs = self._select_pending_jobs(filters=filters, limit=limit)
+        selected_jobs = self._select_pending_job_summaries(filters=filters, limit=limit)
         if not selected_jobs:
             return None
         _, excluded_reasons_by_job_id, _ = self._preflight_jobs(selected_jobs)
@@ -1936,6 +2068,143 @@ class EnrichmentRunService:
         self._finalize_stopping_run(run, error_message="Stopped by operator")
         self.db.commit()
 
+    async def _execute_builtin_job_item(
+        self,
+        service: Any,
+        job_id: uuid.UUID,
+        *,
+        sync_buffer: BatchedMeilisearchSyncBuffer,
+        cached_llm_client: Any,
+        cached_llm_runtime_status: dict[str, Any] | None,
+        db_semaphore: asyncio.Semaphore,
+    ) -> dict[str, object]:
+        from app.ai.job_insight_extractor import JobInsightExtractor
+        from app.ai.llm_client import get_llm_status
+        from app.services import ai_enrichment_service as ai_enrichment_mod
+        from app.services.ai_enrichment_service import JobInsightValidationError
+
+        results: dict[str, object] = {"job_id": str(job_id), "status": "success"}
+
+        def _prepare_phase():
+            # Close the prepare session before releasing db_semaphore so no SQLAlchemy
+            # session or QueuePool connection stays checked out across LLM I/O.
+            item_db = ai_enrichment_mod.SessionLocal()
+            try:
+                job = service._load_job(item_db, job_id)
+                if job is None:
+                    item_db.rollback()
+                    return None, {
+                        "job_id": str(job_id),
+                        "status": "error",
+                        "error": "job not found",
+                    }
+                prepared = service._prepare_job(job, item_db, results)
+                if prepared is None:
+                    item_db.rollback()
+                    return None, results
+                enrichment_input, inputs = prepared
+                reused = service._find_reusable_enrichment(
+                    item_db,
+                    job_id=uuid.UUID(str(results["job_id"])),
+                    enrichment_input=enrichment_input,
+                    inputs=inputs,
+                )
+                item_db.rollback()
+                return (enrichment_input, inputs, reused), None
+            except Exception:
+                item_db.rollback()
+                raise
+            finally:
+                item_db.close()
+
+        def _publish_phase(enrichment_input, inputs, insight, llm_status):
+            item_db = ai_enrichment_mod.SessionLocal()
+            try:
+                job = service._load_job(item_db, job_id)
+                if job is None:
+                    item_db.rollback()
+                    results.update(
+                        {
+                            "job_id": str(job_id),
+                            "status": "error",
+                            "error": "job not found",
+                        }
+                    )
+                    return
+                service._publish_job(
+                    job,
+                    item_db,
+                    results,
+                    enrichment_input,
+                    inputs,
+                    insight,
+                    llm_status,
+                    defer_meilisearch_sync=True,
+                    meilisearch_sync_buffer=sync_buffer,
+                )
+            except Exception:
+                item_db.rollback()
+                raise
+            finally:
+                item_db.close()
+
+        try:
+            async with db_semaphore:
+                prep_state, early_result = await _run_sync_with_db_retry(
+                    _prepare_phase,
+                )
+            if early_result is not None:
+                return early_result
+
+            enrichment_input, inputs, reused = prep_state
+            if reused is not None:
+                donor_id, insight, llm_status = reused
+                results["reused_from_job_id"] = str(donor_id)
+            else:
+                extract_with_runtime = getattr(
+                    service.insight_extractor, "extract_with_runtime", None
+                )
+                if callable(extract_with_runtime):
+                    if (
+                        cached_llm_client is not None
+                        and isinstance(service.insight_extractor, JobInsightExtractor)
+                        and service.insight_extractor.llm is None
+                    ):
+                        captured = await extract_with_runtime(
+                            **inputs,
+                            client=cached_llm_client,
+                            runtime_status=cached_llm_runtime_status,
+                        )
+                    else:
+                        captured = await extract_with_runtime(**inputs)
+                    insight, llm_status = captured.insight, captured.runtime_status
+                else:
+                    llm_status = dict(await run_sync_step(get_llm_status, "jobs"))
+                    insight = await service.insight_extractor.extract(**inputs)
+
+            async with db_semaphore:
+                await _run_sync_with_db_retry(
+                    _publish_phase,
+                    enrichment_input,
+                    inputs,
+                    insight,
+                    llm_status,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if getattr(exc, "abort_run", False):
+                raise
+            message = (
+                str(exc)
+                if isinstance(exc, JobInsightValidationError)
+                else safe_llm_error_message(exc)
+            )
+            logger.error("Enrichment failed for job %s: %s", results["job_id"], message)
+            results["status"] = "error"
+            results["error"] = message
+        return results
+
     async def execute_run(
         self,
         run_id: str,
@@ -1947,6 +2216,7 @@ class EnrichmentRunService:
         """Execute with sequential run SQL and independently owned item providers."""
         from app.ai.job_insight_extractor import JobInsightExtractor
         from app.ai.llm_client import resolve_current_llm_runtime
+        from app.services import ai_enrichment_service as ai_enrichment_mod
         from app.services.ai_enrichment_service import (
             AIEnrichmentService,
             get_ai_enrichment_service,
@@ -1956,7 +2226,12 @@ class EnrichmentRunService:
 
         async def db_step(operation, *args, **kwargs):
             async with session_lock:
-                return await run_sync_step(operation, *args, **kwargs)
+                return await _run_sync_with_db_retry(
+                    operation,
+                    *args,
+                    rollback_fn=self.db.rollback,
+                    **kwargs,
+                )
 
         try:
             existing, context = await db_step(self._prepare_execution, run_id, claim=claim)
@@ -1968,6 +2243,13 @@ class EnrichmentRunService:
         items, concurrency = context
         service = enrichment_service or get_ai_enrichment_service()
         is_builtin_service = isinstance(service, AIEnrichmentService)
+        split_builtin_db_phases = (
+            is_builtin_service
+            and type(service).enrich_job_id is AIEnrichmentService.enrich_job_id
+            and type(service).enrich_job is AIEnrichmentService.enrich_job
+            and "enrich_job_id" not in getattr(service, "__dict__", {})
+            and "enrich_job" not in getattr(service, "__dict__", {})
+        )
 
         cached_llm_client = None
         cached_llm_runtime_status = None
@@ -1993,6 +2275,18 @@ class EnrichmentRunService:
                 session_factory=(lambda: Session(bind=bind)) if bind is not None else None,
             )
 
+        pool_bind = None
+        if is_builtin_service:
+            session_factory = getattr(ai_enrichment_mod, "SessionLocal", None)
+            kw = getattr(session_factory, "kw", None)
+            if isinstance(kw, dict):
+                pool_bind = kw.get("bind")
+        db_budget = _resolve_db_session_budget(
+            pool_bind or self.db.get_bind(),
+            concurrency,
+        )
+        db_session_semaphore = asyncio.Semaphore(db_budget)
+
         concurrency_controller = AdaptiveConcurrencyController(
             max_concurrency=concurrency
         )
@@ -2015,14 +2309,24 @@ class EnrichmentRunService:
                             continue
                         transient_failure = False
                         try:
-                            if is_builtin_service:
-                                result = await service.enrich_job_id(
+                            if split_builtin_db_phases:
+                                result = await self._execute_builtin_job_item(
+                                    service,
                                     job_id,
-                                    meilisearch_sync_buffer=sync_buffer,
-                                    llm_client=cached_llm_client,
-                                    llm_runtime_status=cached_llm_runtime_status,
-                                    reuse_identical_enrichment=True,
+                                    sync_buffer=sync_buffer,
+                                    cached_llm_client=cached_llm_client,
+                                    cached_llm_runtime_status=cached_llm_runtime_status,
+                                    db_semaphore=db_session_semaphore,
                                 )
+                            elif is_builtin_service:
+                                async with db_session_semaphore:
+                                    result = await service.enrich_job_id(
+                                        job_id,
+                                        meilisearch_sync_buffer=sync_buffer,
+                                        llm_client=cached_llm_client,
+                                        llm_runtime_status=cached_llm_runtime_status,
+                                        reuse_identical_enrichment=True,
+                                    )
                             else:
                                 result = await service.enrich_job_id(job_id)
                         except Exception as exc:
@@ -2070,6 +2374,57 @@ class EnrichmentRunService:
             if sync_buffer.pending_count:
                 await run_sync_step(sync_buffer.flush)
 
+    def _reconcile_terminal_run_items(
+        self,
+        run: EnrichmentRun,
+        *,
+        timestamp: datetime | None = None,
+    ) -> int:
+        if run.status not in TERMINAL_RUN_STATUSES:
+            return 0
+        ts = timestamp or run.completed_at or utc_now_naive()
+        target_status = "cancelled" if run.status == "cancelled" else "failed"
+        default_error = run.error_message or (
+            "Stopped by operator"
+            if target_status == "cancelled"
+            else "Run finished with unsettled item"
+        )
+        updated = (
+            self.db.query(EnrichmentRunItem)
+            .filter(
+                EnrichmentRunItem.run_id == run.id,
+                EnrichmentRunItem.status.in_(("pending", "running")),
+            )
+            .update(
+                {
+                    EnrichmentRunItem.status: target_status,
+                    EnrichmentRunItem.error_message: func.coalesce(
+                        EnrichmentRunItem.error_message, default_error
+                    ),
+                    EnrichmentRunItem.started_at: func.coalesce(
+                        EnrichmentRunItem.started_at, ts
+                    ),
+                    EnrichmentRunItem.completed_at: ts,
+                },
+                synchronize_session="fetch",
+            )
+        )
+        if not updated:
+            return 0
+        self.db.flush()
+        counts = self._count_items_by_status(run.id)
+        run.pending_items = 0
+        run.completed_items = counts["completed"]
+        run.failed_items = counts["failed"]
+        run.cancelled_items = counts["cancelled"]
+        run.excluded_items = counts["excluded"]
+        run.current_job_title = None
+        if run.completed_at is None:
+            run.completed_at = ts
+        self._sync_linked_crawl_job_ai_metrics(run)
+        self.db.flush()
+        return int(updated)
+
     def _finalize_execution(self, run_id: str) -> EnrichmentRun:
         self.db.expire_all()
         run = (
@@ -2083,8 +2438,37 @@ class EnrichmentRunService:
             self.db.commit()
             return run
         if run.status in TERMINAL_RUN_STATUSES:
+            self._reconcile_terminal_run_items(run)
             self.db.commit()
             return run
+
+        ts = utc_now_naive()
+        (
+            self.db.query(EnrichmentRunItem)
+            .filter(
+                EnrichmentRunItem.run_id == run_id,
+                EnrichmentRunItem.status.in_(("pending", "running")),
+            )
+            .update(
+                {
+                    EnrichmentRunItem.status: "failed",
+                    EnrichmentRunItem.error_message: func.coalesce(
+                        EnrichmentRunItem.error_message,
+                        "Run finished with unsettled item",
+                    ),
+                    EnrichmentRunItem.error_code: func.coalesce(
+                        EnrichmentRunItem.error_code,
+                        "unsettled_item",
+                    ),
+                    EnrichmentRunItem.started_at: func.coalesce(
+                        EnrichmentRunItem.started_at, ts
+                    ),
+                    EnrichmentRunItem.completed_at: ts,
+                },
+                synchronize_session="fetch",
+            )
+        )
+        self.db.flush()
 
         counts = self._count_items_by_status(run_id)
         completed_items = counts["completed"]
@@ -2105,7 +2489,7 @@ class EnrichmentRunService:
         run.error_message = (
             None if failed_items == 0 else f"{failed_items} item(s) failed"
         )
-        run.completed_at = utc_now_naive()
+        run.completed_at = ts
         self._sync_linked_crawl_job_ai_metrics(run)
         self.db.flush()
         self.promote_next_ready_waiting_run()

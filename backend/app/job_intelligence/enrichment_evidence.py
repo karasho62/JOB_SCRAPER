@@ -150,17 +150,20 @@ class JobEnrichmentEvidence:
         results: dict[UUID, tuple[bool, str | None]] = {}
         for job in job_list:
             origin = str(job.source_site or "").strip().lower()
+            has_description = getattr(job, "has_description", None)
+            if has_description is None:
+                has_description = bool(str(getattr(job, "description", "") or "").strip())
             if origin == MANUAL_ORIGIN:
                 if job.id not in manual_present:
                     results[job.id] = (False, "manual_evidence_missing")
-                elif not str(job.description or "").strip():
+                elif not has_description:
                     results[job.id] = (False, "needs_job_description")
                 else:
                     results[job.id] = (True, None)
             elif origin == SOCIAL_POST_ORIGIN:
                 if job.id not in social_present:
                     results[job.id] = (False, "social_post_evidence_missing")
-                elif not str(job.description or "").strip():
+                elif not has_description:
                     results[job.id] = (False, "needs_job_description")
                 else:
                     results[job.id] = (True, None)
