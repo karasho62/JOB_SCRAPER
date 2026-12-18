@@ -72,7 +72,16 @@ _BROWSER_CONTEXT_LOST_MARKERS = (
     "page has been closed",
     "browser has been closed",
     "target closed",
+    "target crashed",
+    "page crashed",
 )
+
+
+def _is_browser_context_lost_error(exc: BaseException) -> bool:
+    if is_target_closed_error(exc):
+        return True
+    message = str(exc or "").lower()
+    return any(marker in message for marker in _BROWSER_CONTEXT_LOST_MARKERS)
 _BROWSER_FETCH_REJECTION_MARKERS = (
     "typeerror: failed to fetch",
     "networkerror when attempting to fetch resource",
@@ -276,8 +285,7 @@ class OfferTodayBrowserRuntime:
                 payload=payload,
             )
         except Exception as exc:
-            message = str(exc or "").lower()
-            if any(marker in message for marker in _BROWSER_CONTEXT_LOST_MARKERS):
+            if _is_browser_context_lost_error(exc):
                 raise OfferTodayBrowserContextLostError(
                     "OfferToday browser context was lost during listing transport"
                 ) from exc
@@ -340,6 +348,12 @@ class OfferTodayBrowserRuntime:
                 probe_payload = exc.payload
                 http_status = exc.http_status
                 current_url = str(exc.response_url or current_url)
+        except Exception as exc:
+            if _is_browser_context_lost_error(exc):
+                raise OfferTodayBrowserContextLostError(
+                    "OfferToday browser context was lost during session preflight"
+                ) from exc
+            raise
 
         classification = classify_offertoday_response(
             probe_payload,
@@ -371,7 +385,23 @@ class OfferTodayBrowserRuntime:
         *,
         listing_payload: dict[str, Any] | None = None,
     ) -> OfferTodaySessionCheckResult:
-        result = await self.check_session(listing_payload=listing_payload)
+        try:
+            result = await self.check_session(listing_payload=listing_payload)
+        except OfferTodayBrowserContextLostError:
+            if not self._runtime_started:
+                raise
+            await self.restart_after_browser_loss()
+            result = await self.check_session(listing_payload=listing_payload)
+        if (
+            not result.healthy
+            and self._runtime_started
+            and result.classification in {
+                OfferTodayResponseKind.INVALID_PAYLOAD,
+                OfferTodayResponseKind.TRANSIENT_TRANSPORT,
+            }
+        ):
+            await self._warmup_page()
+            result = await self.check_session(listing_payload=listing_payload)
         if result.healthy:
             return result
 
