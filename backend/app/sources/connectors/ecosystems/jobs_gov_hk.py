@@ -68,8 +68,10 @@ _RESULTS_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 _ORDER_NO_RE = re.compile(r"\b(\d{2}-\d{2}-\d{7})\b")
+_CURRENCY_TOKEN = r"(?:(?:HK|US|SG|S|AU|CA|NZ|TW)?\$|(?:HKD|USD|SGD|RMB|CNY)\s*\$?)"
 _SALARY_IN_TERM_RE = re.compile(
-    r"((?:HK)?\$\s?[\d,]+(?:\.\d+)?(?:\s*[-–—]\s*(?:(?:HK)?\$)?\s?[\d,]+(?:\.\d+)?)?"
+    rf"({_CURRENCY_TOKEN}\s?[\d,]+(?:\.\d+)?"
+    rf"(?:\s*[-–—]\s*(?:{_CURRENCY_TOKEN})?\s?[\d,]+(?:\.\d+)?)?"
     r"\s*(?:per\s+(?:month|hour|day|week|year|annum|session))?)",
     re.IGNORECASE,
 )
@@ -460,6 +462,8 @@ def parse_jobs_gov_hk_detail(
     if remarks and remarks != "-":
         sections.append(f"Remarks:\n{remarks}")
     description = "\n\n".join(sections).strip() or None
+    if not description:
+        raise ValueError("jobs_gov_hk detail page has empty job description")
 
     raw_data: dict[str, Any] = {
         **card_map,

@@ -313,11 +313,14 @@ def parse_hkstp_careers_detail(
             fallback_url=source_url,
             fallback_title=resolved_fallback_title,
         )
+        resolved_description = detail.description or clean_text(card_map.get("description"))
+        if not resolved_description:
+            raise ValueError("hkstp_careers detail page has empty job description")
         return JobDetailData(
             source_job_id=resolved_id or detail.source_job_id,
             source_url=source_url or detail.source_url,
             title=detail.title or resolved_fallback_title,
-            description=detail.description,
+            description=resolved_description,
             company_name=detail.company_name or HKSTP_CAREERS_COMPANY_NAME,
             location=detail.location or clean_text(card_map.get("location")) or "Hong Kong",
             salary_range=detail.salary_range or clean_text(card_map.get("salary_range")),
@@ -357,8 +360,11 @@ def parse_hkstp_careers_detail(
         if desc_el is not None
         else extract_main_description(soup, (".jobDisplay", ".job"))
     )
-    if scoped_title_el is None and desc_el is None and not description:
+    if scoped_title_el is None and desc_el is None and (has_error_h1 or not description):
         raise ValueError("hkstp_careers detail page is missing job content")
+    resolved_description = description or clean_text(card_map.get("description"))
+    if not resolved_description:
+        raise ValueError("hkstp_careers detail page has empty job description")
     title = title or resolved_fallback_title
 
     org_meta = soup.find("meta", attrs={"itemprop": "hiringOrganization"})
@@ -399,7 +405,7 @@ def parse_hkstp_careers_detail(
         source_job_id=resolved_id,
         source_url=source_url,
         title=title,
-        description=description,
+        description=resolved_description,
         company_name=company_name,
         location=location,
         salary_range=clean_text(card_map.get("salary_range")),
