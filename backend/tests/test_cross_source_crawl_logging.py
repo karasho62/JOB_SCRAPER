@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from sqlalchemy import Column, MetaData, String, Table, Text, create_engine
@@ -10,7 +11,10 @@ from sqlalchemy.exc import IntegrityError
 
 from app.logging_config import redact_url
 from app.models.job import Job
-from app.services.crawl_job_runtime import ListingBatchPersistResult
+from app.services.crawl_job_runtime import (
+    CrawlJobRuntime,
+    ListingBatchPersistResult,
+)
 from app.services.offertoday_detail_pipeline import (
     OfferTodayDetailPipeline,
     OfferTodayDetailProcessResult,
@@ -167,7 +171,7 @@ class _OneTargetRuntime(_FakeRuntime):
             }
         ]
         self.detail_transitions: list[str] = []
-        self.published_identities = []
+        self.published_identities: list[tuple[str, str]] = []
 
     def load_detail_targets(self, **_kwargs):
         return self.targets
@@ -305,7 +309,7 @@ async def test_jobsdb_listing_logs_page_stage_and_terminal_summary(
     )
 
     with caplog.at_level("INFO", logger="jobsdb-crawl"):
-        result = await jobsdb_crawl.run_listing_phase(args, _FakeRuntime())
+        result = await jobsdb_crawl.run_listing_phase(args, cast(CrawlJobRuntime, _FakeRuntime()))
 
     messages = _messages(caplog)
     assert result.rows_created == 1
@@ -365,7 +369,7 @@ async def test_ctgoodjobs_listing_logs_page_stage_and_terminal_summary(
     with caplog.at_level("INFO", logger="ctgoodjobs-crawl"):
         result = await ctgoodjobs_crawl._run_listing_phase(
             args,
-            _FakeRuntime(),
+            cast(CrawlJobRuntime, _FakeRuntime()),
             FakeBrowser(),
         )
 
@@ -571,7 +575,7 @@ async def test_jobsdb_empty_detail_has_empty_and_terminal_summary(monkeypatch, c
     )
 
     with caplog.at_level("INFO", logger="jobsdb-crawl"):
-        result = await jobsdb_crawl.run_detail_phase(args, _FakeRuntime())
+        result = await jobsdb_crawl.run_detail_phase(args, cast(CrawlJobRuntime, _FakeRuntime()))
 
     messages = _messages(caplog)
     assert result["target_rows"] == 0
@@ -595,7 +599,7 @@ async def test_ctgoodjobs_empty_detail_has_empty_and_terminal_summary(caplog) ->
     with caplog.at_level("INFO", logger="ctgoodjobs-crawl"):
         result = await ctgoodjobs_crawl._run_detail_phase(
             args,
-            _FakeRuntime(),
+            cast(CrawlJobRuntime, _FakeRuntime()),
             browser_scraper=object(),
             source_listing_crawl_job_id="listing-task",
             detail_scope="listing_batch",
@@ -628,7 +632,7 @@ async def test_offertoday_empty_detail_has_empty_and_terminal_summary(caplog) ->
         result = await offertoday_crawl._run_detail_phase(
             args=args,
             browser_runtime=object(),
-            crawl_runtime=_FakeRuntime(),
+            crawl_runtime=cast(CrawlJobRuntime, _FakeRuntime()),
             crawl_job_id="offertoday-task",
             detail_load_result=_EmptyTargets(),
         )
@@ -804,7 +808,7 @@ async def test_jobsdb_every_detail_target_has_start_result_and_done(
     )
 
     with caplog.at_level("INFO", logger="jobsdb-crawl"):
-        result = await jobsdb_crawl.run_detail_phase(args, runtime)
+        result = await jobsdb_crawl.run_detail_phase(args, cast(CrawlJobRuntime, runtime))
 
     messages = _messages(caplog)
     assert result["completed"] == 1
@@ -875,7 +879,7 @@ async def test_jobsdb_persistence_error_aborts_before_later_target(monkeypatch) 
                 is_resume=False,
                 resume_strategy="fresh_profile",
             ),
-            runtime,
+            cast(CrawlJobRuntime, runtime),
         )
 
     assert fetch_calls == ["job-1"]
@@ -950,7 +954,7 @@ async def test_ctgoodjobs_every_detail_target_has_start_result_and_done(
     with caplog.at_level("INFO", logger="ctgoodjobs-crawl"):
         result = await ctgoodjobs_crawl._run_detail_phase(
             args,
-            runtime,
+            cast(CrawlJobRuntime, runtime),
             FakeBrowser(),
             source_listing_crawl_job_id="listing-task",
             detail_scope="listing_batch",
@@ -1135,7 +1139,7 @@ async def test_ctgoodjobs_storage_contract_rejection_continues_later_target(
             skip_existing=False,
             resume_strategy="fresh_profile",
         ),
-        runtime,
+        cast(CrawlJobRuntime, runtime),
         FakeBrowser(),
         source_listing_crawl_job_id="listing-task",
         detail_scope="listing_batch",
@@ -1203,7 +1207,7 @@ async def test_ctgoodjobs_unknown_detail_error_aborts_before_later_target(
                 skip_existing=False,
                 resume_strategy="fresh_profile",
             ),
-            runtime,
+            cast(CrawlJobRuntime, runtime),
             FakeBrowser(),
             source_listing_crawl_job_id="listing-task",
             detail_scope="listing_batch",
@@ -1267,7 +1271,7 @@ async def test_ctgoodjobs_persistence_error_aborts_before_later_target(
                 skip_existing=False,
                 resume_strategy="fresh_profile",
             ),
-            runtime,
+            cast(CrawlJobRuntime, runtime),
             FakeBrowser(),
             source_listing_crawl_job_id="listing-task",
             detail_scope="listing_batch",
@@ -1308,7 +1312,7 @@ async def test_offertoday_every_detail_target_has_start_result_and_done(caplog) 
         result = await offertoday_crawl._run_detail_phase(
             args=args,
             browser_runtime=object(),
-            crawl_runtime=runtime,
+            crawl_runtime=cast(CrawlJobRuntime, runtime),
             crawl_job_id="offertoday-detail-task",
             detail_load_result=runtime.targets,
             pipeline=FakePipeline(),
@@ -1369,7 +1373,7 @@ async def test_jobsdb_detail_ip_block_stops_before_later_target(
 
     with caplog.at_level("INFO", logger="jobsdb-crawl"):
         with pytest.raises(Exception):
-            await jobsdb_crawl.run_detail_phase(args, runtime)
+            await jobsdb_crawl.run_detail_phase(args, cast(CrawlJobRuntime, runtime))
 
     assert scraper.calls == 1
     assert runtime.detail_transitions == ["running", "manual_action_required"]
@@ -1422,7 +1426,7 @@ async def test_ctgoodjobs_detail_ip_block_stops_before_later_target(
     with caplog.at_level("INFO", logger="ctgoodjobs-crawl"):
         result = await ctgoodjobs_crawl._run_detail_phase(
             args,
-            runtime,
+            cast(CrawlJobRuntime, runtime),
             browser,
             source_listing_crawl_job_id="listing-task",
             detail_scope="listing_batch",
@@ -1498,7 +1502,7 @@ async def test_ctgoodjobs_repeated_content_anomaly_pauses_before_third_target(
     with caplog.at_level("INFO", logger="ctgoodjobs-crawl"):
         result = await ctgoodjobs_crawl._run_detail_phase(
             args,
-            runtime,
+            cast(CrawlJobRuntime, runtime),
             browser,
             source_listing_crawl_job_id="listing-task",
             detail_scope="listing_batch",
@@ -1567,7 +1571,7 @@ async def test_ctgoodjobs_success_resets_content_anomaly_guard(monkeypatch) -> N
             skip_existing=False,
             resume_strategy="fresh_profile",
         ),
-        runtime,
+        cast(CrawlJobRuntime, runtime),
         FakeBrowser(),
         source_listing_crawl_job_id="listing-task",
         detail_scope="listing_batch",
@@ -1629,7 +1633,7 @@ async def test_ctgoodjobs_terminal_unavailable_continues_to_next_target(
             skip_existing=False,
             resume_strategy="fresh_profile",
         ),
-        runtime,
+        cast(CrawlJobRuntime, runtime),
         browser,
         source_listing_crawl_job_id="listing-task",
         detail_scope="listing_batch",
@@ -1682,7 +1686,7 @@ async def test_offertoday_detail_ip_block_stops_before_later_target(caplog) -> N
         result = await offertoday_crawl._run_detail_phase(
             args=args,
             browser_runtime=object(),
-            crawl_runtime=runtime,
+            crawl_runtime=cast(CrawlJobRuntime, runtime),
             crawl_job_id="offertoday-blocked-detail",
             detail_load_result=runtime.targets,
             pipeline=pipeline,

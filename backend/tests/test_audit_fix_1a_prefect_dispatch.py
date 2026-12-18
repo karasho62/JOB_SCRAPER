@@ -11,6 +11,7 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
@@ -123,7 +124,7 @@ def _create_dispatch_db():
     return engine, factory
 
 
-def _mock_prefect_client(routes: dict[tuple[str, str], object]):
+def _mock_prefect_client(routes: dict[tuple[str, str], Any]):
     recorded: list[tuple[str, str, dict | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -208,6 +209,7 @@ def test_crawl_dispatch_flow_reexecutes_after_operator_resume(monkeypatch) -> No
                 requested_by="operator@example.com",
             )
             crawl_job_id = str(dispatch_result.crawl_job.id)
+            assert dispatch_result.dispatch_plan is not None
             plan_id = str(dispatch_result.dispatch_plan.plan_id)
 
         attempts = 0
@@ -681,7 +683,7 @@ def test_schedule_sync_targets_scheduled_automation_deployment_and_omits_empty_w
     orch = PrefectOrchestrator(
         api_url="http://prefect.test/api", enabled=True, http_client=client
     )
-    res = schedule_sync.sync_schedule_deployment(fake_schedule, orchestrator=orch)
+    res = schedule_sync.sync_schedule_deployment(cast(Any, fake_schedule), orchestrator=orch)
     assert res["synced"] is True
     assert all("crawl-dispatch" not in path for _m, path, _b in recorded)
     create_body = next(body for m, p, body in recorded if m == "POST" and p == "/api/deployments/")
@@ -705,7 +707,7 @@ def test_schedule_sync_targets_scheduled_automation_deployment_and_omits_empty_w
     orch_404 = PrefectOrchestrator(
         api_url="http://prefect.test/api", enabled=True, http_client=client_404
     )
-    res_404 = schedule_sync.sync_schedule_deployment(fake_schedule, orchestrator=orch_404)
+    res_404 = schedule_sync.sync_schedule_deployment(cast(Any, fake_schedule), orchestrator=orch_404)
     assert res_404["synced"] is False
     assert res_404["reason"] == "deployment_not_found"
     assert all("crawl-dispatch" not in path for _m, path, _b in recorded_404)
@@ -905,10 +907,11 @@ def test_linkedin_dispatch_flow_lifecycle_hitl_resume_and_failure(monkeypatch) -
                 requested_by="operator@example.com",
             )
             detail_job_id = str(dispatched_detail.crawl_job.id)
+            assert dispatched_detail.dispatch_plan is not None
             detail_plan_id = str(dispatched_detail.dispatch_plan.plan_id)
 
         # Case 1: LinkedIn listing hits ManualActionRequiredError -> records event -> resumes -> completes
-        li_calls: list[dict[str, object]] = []
+        li_calls: list[dict[str, Any]] = []
 
         async def fake_li_hitl_then_complete(**kwargs):
             li_calls.append(kwargs)
@@ -968,6 +971,7 @@ def test_linkedin_dispatch_flow_lifecycle_hitl_resume_and_failure(monkeypatch) -
             assert job.status == "completed"
             assert job.started_at is not None
             assert job.completed_at is not None
+            assert job.metrics is not None
             assert job.metrics["jobs_created"] == 8
             events = CrawlJobRepository().list_events(db, job.id, limit=50)
             event_types = [e.event_type for e in events]
@@ -976,7 +980,7 @@ def test_linkedin_dispatch_flow_lifecycle_hitl_resume_and_failure(monkeypatch) -
             assert "crawl.completed" in event_types
 
         # Case 2: LinkedIn detail run passes detail_runtime_plan & detail_pacing
-        detail_calls: list[dict[str, object]] = []
+        detail_calls: list[dict[str, Any]] = []
 
         async def fake_li_detail(**kwargs):
             detail_calls.append(kwargs)
@@ -1107,7 +1111,7 @@ def test_snapshot_presenter_and_dispatch_service_resolve_consistent_browser_defa
         "/var/profiles/offertoday-browser-profile",
     )
 
-    adapters = {
+    adapters: dict[str, Any] = {
         "offertoday": lambda: OfferTodaySourceClassificationAdapter(),
         "jobsdb": lambda: JobsDBSourceClassificationAdapter(),
         "jobstreet_sg": lambda: JobStreetSGSourceClassificationAdapter(),
@@ -1362,7 +1366,7 @@ def test_automation_service_computes_and_clears_next_run_at() -> None:
                     resolved_scope=scope, listing_workload=None
                 )
             )
-            service = AutomationService(db, scope_service=stub_scope)
+            service = AutomationService(db, scope_service=cast(Any, stub_scope))
             cfg = AutomationConfigurationV1(
                 name="JobsDB Daily",
                 cron_expression="0 9 * * *",
@@ -1471,10 +1475,10 @@ def test_automation_review_blocks_linkedin_headed_detail_and_preserves_blocking_
         )
     )
     review = AutomationReviewService(
-        SimpleNamespace(),
-        scope_service=stub_scope_service,
-        automation_service=SimpleNamespace(),
-        detail_backlog_builder=over_cap_builder,
+        cast(Any, SimpleNamespace()),
+        scope_service=cast(Any, stub_scope_service),
+        automation_service=cast(Any, SimpleNamespace()),
+        detail_backlog_builder=cast(Any, over_cap_builder),
         runtime_readiness_check=lambda **_kwargs: None,
         clock=lambda: datetime(2026, 7, 21, 3, 0, tzinfo=UTC),
     ).review(
@@ -1539,6 +1543,7 @@ def test_generic_dispatch_flow_marks_failed_result_and_crashed_subprocess_failed
                 requested_by="operator@example.com",
             )
             generic_job_id = str(res_generic.crawl_job.id)
+            assert res_generic.dispatch_plan is not None
             generic_plan_id = str(res_generic.dispatch_plan.plan_id)
 
             # 2. Standalone browser subprocess crashing with returncode=137 while DB is running.
@@ -1564,6 +1569,7 @@ def test_generic_dispatch_flow_marks_failed_result_and_crashed_subprocess_failed
                 requested_by="operator@example.com",
             )
             browser_job_id = str(res_browser.crawl_job.id)
+            assert res_browser.dispatch_plan is not None
             browser_plan_id = str(res_browser.dispatch_plan.plan_id)
 
         async def _fake_generic_failed(**_kwargs):

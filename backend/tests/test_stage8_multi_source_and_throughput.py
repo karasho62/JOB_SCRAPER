@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
@@ -49,6 +50,7 @@ from app.search.meilisearch_service import (
     suppress_post_commit_meilisearch_sync,
 )
 from app.services.crawl_cancellation_token import CrawlCancellationRequested
+from app.services.crawl_job_runtime import CrawlJobRuntime
 from app.services.offertoday_detail_pipeline import OfferTodayDetailPipeline
 from app.services.scraper_pacing_settings_service import (
     BALANCED_DETAIL_CONCURRENCY_BY_SOURCE,
@@ -102,7 +104,7 @@ def settings_client(stage8_db_factory, monkeypatch):
 
     app.dependency_overrides[get_db] = _override_get_db
     client = TestClient(app)
-    client.synced_limits = synced_limits  # type: ignore[attr-defined]
+    cast(Any, client).synced_limits = synced_limits
     return client
 
 
@@ -481,14 +483,14 @@ def test_jobsdb_smart_readiness_polling_exits_early_and_caps_timeout() -> None:
 
     # Ready on second poll (only 100ms instead of fixed 3000ms)
     fast_page = _FakeSyncPage([False, True])
-    scraper._sync_page = fast_page
+    scraper._sync_page = cast(Any, fast_page)
     scraper._wait_until_detail_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
     assert fast_page.eval_calls == 2
     assert fast_page.waited_ms == [100]
 
     # Never ready -> caps cleanly at timeout_ms
     slow_page = _FakeSyncPage([])
-    scraper._sync_page = slow_page
+    scraper._sync_page = cast(Any, slow_page)
     scraper._wait_until_detail_ready_or_timeout(timeout_ms=300, poll_interval_ms=100)
     assert slow_page.eval_calls == 3
     assert slow_page.waited_ms == [100, 100, 100]
@@ -513,7 +515,7 @@ def test_ctgoodjobs_smart_readiness_polling_exits_early() -> None:
             self.waited_ms.append(int(ms))
 
     page = _FakeSyncPage([False, True])
-    scraper._sync_page = page
+    scraper._sync_page = cast(Any, page)
     scraper._wait_until_page_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
     assert page.eval_calls == 2
     assert page.waited_ms == [100]
@@ -704,9 +706,13 @@ def test_offertoday_detail_pipeline_uses_batched_buffer_when_provided(
     direct_sync_calls: list[UUID] = []
     published_identities = []
 
+    def _direct_sync(_db: Any, job_id: UUID) -> bool:
+        direct_sync_calls.append(job_id)
+        return True
+
     monkeypatch.setattr(
         "app.services.offertoday_detail_pipeline.sync_job_id_best_effort",
-        lambda _db, job_id: direct_sync_calls.append(job_id) or True,
+        _direct_sync,
     )
     monkeypatch.setattr(
         "app.services.offertoday_detail_pipeline.build_offertoday_company_data",
@@ -761,7 +767,7 @@ def test_offertoday_detail_pipeline_uses_batched_buffer_when_provided(
         source_attribute_evidence={"source_site": "offertoday"},
     )
     res = pipeline._persist_success(
-        target=target,
+        target=cast(Any, target),
         detail_crawl_job_id=uuid4(),
         detail_payload={},
         failure_detail_payload=None,
@@ -1019,7 +1025,7 @@ def test_jobsdb_run_detail_phase_flushes_batched_meilisearch_buffer_on_manual_ac
 
     async def _run() -> None:
         with pytest.raises(ManualActionRequiredError):
-            await jobsdb_crawl.run_detail_phase(args, _FakeRuntime())
+            await jobsdb_crawl.run_detail_phase(args, cast(CrawlJobRuntime, _FakeRuntime()))
 
     asyncio.run(_run())
     assert persist_sync_flags == [False]
@@ -1145,15 +1151,23 @@ def test_sync_meilisearch_task_batches_uuids_via_sync_job_ids_best_effort(
     batch_calls: list[list[UUID]] = []
     single_calls: list[str] = []
 
+    def _batch_sync(_db: Any, uuids: list[UUID]) -> int:
+        batch_calls.append(list(uuids))
+        return len(uuids)
+
+    def _single_sync(_db: Any, jid: UUID) -> bool:
+        single_calls.append(str(jid))
+        return True
+
     monkeypatch.setattr(
         crawl_flows,
         "sync_job_ids_best_effort",
-        lambda _db, uuids: batch_calls.append(list(uuids)) or len(uuids),
+        _batch_sync,
     )
     monkeypatch.setattr(
         crawl_flows,
         "sync_job_id_best_effort",
-        lambda _db, jid: single_calls.append(str(jid)) or True,
+        _single_sync,
     )
 
     uuids = [uuid4() for _ in range(5)]
@@ -1241,14 +1255,14 @@ def test_prefect_sync_browser_worker_concurrency_limit_patch_and_create() -> Non
             return None
 
     orch = PrefectOrchestrator(enabled=True, api_url="http://prefect.local/api")
-    orch._client = lambda: _FakeClient(patch_status=204)  # type: ignore[method-assign]
+    setattr(orch, "_client", lambda: _FakeClient(patch_status=204))
     assert orch.sync_browser_worker_concurrency_limit(9) is True
     assert calls[-1][0] == "PATCH"
     assert BROWSER_WORKERS_CONCURRENCY_LIMIT_NAME in calls[-1][1]
     assert calls[-1][2] == {"limit": 9, "active": True}
 
     calls.clear()
-    orch._client = lambda: _FakeClient(patch_status=404, post_status=201)  # type: ignore[method-assign]
+    setattr(orch, "_client", lambda: _FakeClient(patch_status=404, post_status=201))
     assert orch.sync_browser_worker_concurrency_limit(12) is True
     assert [c[0] for c in calls] == ["PATCH", "POST"]
     assert calls[1][2] == {
@@ -1268,9 +1282,9 @@ def test_stage8_contracts_and_lightweight_route_resilience() -> None:
     from app.schemas.scraper_pacing import GlobalBrowserBudgetUpdate
 
     with pytest.raises(ValidationError):
-        GlobalBrowserBudgetUpdate(global_browser_worker_budget=True)  # type: ignore[arg-type]
+        GlobalBrowserBudgetUpdate(global_browser_worker_budget=True)
     with pytest.raises(ValidationError):
-        MultiSourceLaunchSourceSpecV1(source_site="jobsdb", detail_run_cap=True)  # type: ignore[arg-type]
+        MultiSourceLaunchSourceSpecV1(source_site="jobsdb", detail_run_cap=True)
     with pytest.raises(ValidationError):
         MultiSourceLaunchDispatchItemV1(
             source_site="jobsdb",
@@ -1312,7 +1326,7 @@ def test_reconcile_terminal_cancelling_jobs_settles_prefect_cancelled_run(
     db = stage8_db_factory()
     try:
         stuck_job = CrawlJob(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             source_site="jobsdb",
             trigger_type="manual",
             status="cancelling",
@@ -1321,7 +1335,7 @@ def test_reconcile_terminal_cancelling_jobs_settles_prefect_cancelled_run(
             error_message="Cancelled by API request.",
         )
         live_job = CrawlJob(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             source_site="ctgoodjobs",
             trigger_type="manual",
             status="cancelling",

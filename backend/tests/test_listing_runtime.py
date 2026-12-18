@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -25,7 +26,10 @@ from app.scraper.category_scraper import CategoryListScraper
 from app.scraper.ctgoodjobs.category_registry import (
     get_static_ctgoodjobs_categories,
 )
-from app.services.crawl_job_runtime import ListingBatchPersistResult
+from app.services.crawl_job_runtime import (
+    CrawlJobRuntime,
+    ListingBatchPersistResult,
+)
 from app.services.source_sites import build_source_sites
 from app.source_classifications.adapters.ctgoodjobs import CTgoodjobsSourceClassificationAdapter
 from app.source_classifications.adapters.jobsdb import JobsDBSourceClassificationAdapter
@@ -72,6 +76,7 @@ def _runtime_plan(
     page_depth: int = 2,
     run_page_cap: int | None = None,
 ) -> ListingRuntimePlan:
+    adapter: Any
     if source_site == "jobsdb":
         adapter = JobsDBSourceClassificationAdapter()
         crawl_mode = "headless"
@@ -361,7 +366,7 @@ async def test_jobsdb_detail_always_uses_mode_aware_browser_transport(
     is_resume: bool,
     resume_strategy: str,
 ) -> None:
-    scraper_calls: list[dict[str, object]] = []
+    scraper_calls: list[dict[str, Any]] = []
 
     class FakeBrowserDetailScraper:
         def __init__(self, **kwargs) -> None:
@@ -525,7 +530,7 @@ async def test_planned_standalone_targets_ignore_payload_and_stop_empty_target(
     )
     jobsdb_crawl._apply_listing_runtime_plan(jobsdb_args, jobsdb_plan)
     assert jobsdb_args.skip_existing is True
-    await jobsdb_crawl.run_listing_phase(jobsdb_args, _Runtime())
+    await jobsdb_crawl.run_listing_phase(jobsdb_args, cast(CrawlJobRuntime, _Runtime()))
     assert jobsdb_calls == [(1200, 2), (6281, 2)]
 
     ctgoodjobs_plan = _runtime_plan(
@@ -574,7 +579,7 @@ async def test_planned_standalone_targets_ignore_payload_and_stop_empty_target(
     assert ctgoodjobs_args.skip_existing is True
     await ctgoodjobs_crawl._run_listing_phase(
         ctgoodjobs_args,
-        _Runtime(),
+        cast(CrawlJobRuntime, _Runtime()),
         Browser(),
     )
     assert fetched_urls == [
@@ -644,7 +649,7 @@ async def test_jobsdb_listing_summary_counts_historical_skips(
         _runtime_plan("jobsdb", ("jobsdb:1200",), page_depth=1),
     )
 
-    result = await jobsdb_crawl.run_listing_phase(args, runtime)
+    result = await jobsdb_crawl.run_listing_phase(args, cast(CrawlJobRuntime, runtime))
 
     assert result.historical_source_job_ids == ("historical",)
     assert result.skipped_existing == 1
@@ -974,7 +979,7 @@ async def test_offertoday_stall_restarts_once_then_marks_only_target_partial():
 
     class Sink:
         def __init__(self) -> None:
-            self.staged_rows = []
+            self.staged_rows: list[Any] = []
 
         async def record_page_start(self, **_kwargs):
             return None
@@ -1102,12 +1107,12 @@ async def test_offertoday_terminal_empty_pages_may_reuse_last_response_cursor():
         browser_context_hash = "e" * 64
 
         def __init__(self) -> None:
-            self.payloads = []
+            self.payloads: list[dict[str, Any]] = []
 
         async def fetch_listing_page(self, payload, *, listing_url):
             self.payloads.append(dict(payload))
             if len(self.payloads) == 1:
-                data = {
+                data: dict[str, Any] = {
                     "resultList": [
                         {
                             "cardType": 0,
@@ -1142,7 +1147,7 @@ async def test_offertoday_terminal_empty_pages_may_reuse_last_response_cursor():
 
     class Sink:
         def __init__(self) -> None:
-            self.observations = []
+            self.observations: list[Any] = []
 
         async def record_page_start(self, **_kwargs):
             return None
@@ -1212,11 +1217,11 @@ async def test_offertoday_terminal_empty_page_rejects_partial_response_cursor():
         browser_context_hash = "e" * 64
 
         def __init__(self) -> None:
-            self.payloads = []
+            self.payloads: list[dict[str, Any]] = []
 
         async def fetch_listing_page(self, payload, *, listing_url):
             self.payloads.append(dict(payload))
-            data = {
+            data: dict[str, Any] = {
                 "resultList": [
                     {
                         "cardType": 0,
@@ -1252,7 +1257,7 @@ async def test_offertoday_terminal_empty_page_rejects_partial_response_cursor():
 
     class Sink:
         def __init__(self) -> None:
-            self.observations = []
+            self.observations: list[Any] = []
 
         async def record_page_start(self, **_kwargs):
             return None
@@ -1378,8 +1383,8 @@ async def test_offertoday_source_collection_window_is_partial_and_continues():
 
     class Sink:
         def __init__(self) -> None:
-            self.observations = []
-            self.staged_rows = []
+            self.observations: list[Any] = []
+            self.staged_rows: list[Any] = []
 
         async def record_page_start(self, **_kwargs):
             return None
@@ -1596,7 +1601,7 @@ async def test_offertoday_standalone_uses_keyword_plan_without_hidden_defaults(
             ("offertoday:118000", "keyword", "Python"),
         )
     )
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     class Browser:
         async def require_healthy_session(self) -> None:
@@ -1722,7 +1727,7 @@ async def test_jobsdb_and_ctgoodjobs_detail_loops_receive_frozen_runtime_plan(
     jobsdb_crawl._apply_detail_runtime_plan(jobsdb_args, jobsdb_plan)
     assert jobsdb_args.skip_existing is True
     jobsdb_runtime = Runtime()
-    await jobsdb_crawl.run_detail_phase(jobsdb_args, jobsdb_runtime)
+    await jobsdb_crawl.run_detail_phase(jobsdb_args, cast(CrawlJobRuntime, jobsdb_runtime))
     assert jobsdb_runtime.calls[0]["detail_runtime_plan"] is jobsdb_plan
     assert "catalog_revision_id" not in jobsdb_runtime.calls[0]["request_payload"]
     assert "catalog_revision_fingerprint" not in jobsdb_runtime.calls[0][
@@ -1754,7 +1759,7 @@ async def test_jobsdb_and_ctgoodjobs_detail_loops_receive_frozen_runtime_plan(
     ctgoodjobs_runtime = Runtime()
     await ctgoodjobs_crawl._run_detail_phase(
         ctgoodjobs_args,
-        ctgoodjobs_runtime,
+        cast(CrawlJobRuntime, ctgoodjobs_runtime),
         browser_scraper=SimpleNamespace(),
         source_listing_crawl_job_id=None,
         detail_scope="source_backlog",
@@ -1850,7 +1855,7 @@ async def test_offertoday_recovery_segments_only_frozen_complete_run_membership(
     result = await offertoday_crawl._run_detail_recovery(
         args=args,
         browser_runtime=SimpleNamespace(),
-        crawl_runtime=runtime,
+        crawl_runtime=cast(CrawlJobRuntime, runtime),
         crawl_job_id=args.crawl_job_id,
     )
 

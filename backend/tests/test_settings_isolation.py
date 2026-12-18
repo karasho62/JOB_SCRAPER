@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 import urllib.request
 
 import httpx
@@ -82,7 +83,7 @@ def test_host_proxy_env_fixture_restores_captured_proxy_vars(
     monkeypatch.setitem(tests_conftest._HOST_PROXY_ENV, "HTTP_PROXY", "http://127.0.0.1:7891")
     monkeypatch.delenv("HTTP_PROXY", raising=False)
 
-    restored = tests_conftest.host_proxy_env.__wrapped__(monkeypatch)
+    restored = cast(Any, tests_conftest.host_proxy_env).__wrapped__(monkeypatch)
     assert restored["HTTP_PROXY"] == "http://127.0.0.1:7891"
     assert os.environ["HTTP_PROXY"] == "http://127.0.0.1:7891"
 
@@ -117,6 +118,7 @@ def test_collection_classifier_marks_postgres_and_meilisearch_items_only() -> No
             self.callspec = callspec
             self.keywords: dict[str, object] = {}
             self.markers: list[str] = []
+            self.session: Any = None
 
         def add_marker(self, marker) -> None:
             self.markers.append(marker.name)
@@ -170,16 +172,19 @@ def test_collection_classifier_marks_postgres_and_meilisearch_items_only() -> No
     )
 
     tests_conftest.pytest_collection_modifyitems(
-        SimpleNamespace(),
-        [
-            pg_item,
-            unit_item,
-            meili_item,
-            batch_pg_item,
-            batch_sqlite_item,
-            dynamic_pg_item,
-            self_item,
-        ],  # type: ignore[list-item]
+        cast(Any, SimpleNamespace()),
+        cast(
+            list[pytest.Item],
+            [
+                pg_item,
+                unit_item,
+                meili_item,
+                batch_pg_item,
+                batch_sqlite_item,
+                dynamic_pg_item,
+                self_item,
+            ],
+        ),
     )
 
     assert "integration" in pg_item.markers
