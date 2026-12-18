@@ -13,6 +13,8 @@ from app.database import Base
 from app.models import EnrichmentRun
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 
+pytestmark = pytest.mark.integration
+
 
 INDEX_NAME = "ix_enrichment_runs_terminal_completed"
 RUN_COUNT = 90_000

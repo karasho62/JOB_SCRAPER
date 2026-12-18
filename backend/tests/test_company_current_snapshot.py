@@ -73,6 +73,7 @@ def client(factory):
     return TestClient(app)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("route", ["current", "company-current"])
 @pytest.mark.parametrize("completion", [False, True])
 def test_concurrent_commit_keeps_current_name_id_and_counts_in_one_snapshot(
@@ -117,6 +118,7 @@ def test_concurrent_commit_keeps_current_name_id_and_counts_in_one_snapshot(
                     None if completion else "Company Beta", 0, 2 if completion else 1)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("route", ["current", "company-current"])
 @pytest.mark.parametrize("status", ["pending", "running", "completed", "completed_with_failures", "failed", "waiting", "unknown"])
 def test_status_no_running_item_one_select_and_nonmutation(company_snapshot_database, route, status):
@@ -150,6 +152,7 @@ def test_status_no_running_item_one_select_and_nonmutation(company_snapshot_data
         assert snapshot(db) == before
 
 
+@pytest.mark.integration
 def test_current_selection_and_running_item_ties_keep_default_service_shapes(company_snapshot_database):
     seed(company_snapshot_database, identity="active-a")
     seed(company_snapshot_database, identity="active-b")
@@ -175,6 +178,7 @@ def test_current_selection_and_running_item_ties_keep_default_service_shapes(com
     assert set(before) == set(Base.metadata.tables)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("route, code, payload", [("current", 200, None), ("missing", 404, {"detail": "Run not found"})])
 def test_empty_current_and_missing_exact(company_snapshot_database, route, code, payload):
     with client(company_snapshot_database) as http:
@@ -191,6 +195,7 @@ def test_legacy_serializer_without_db_retains_existing_name_fallback():
     assert result["current_company_id"] is None and result["current_company_name"] == "Legacy name"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("status, active", [("RUNNING", True), ("PENDING", True), (" Running ", False)])
 def test_exact_read_preserves_legacy_label_case_without_trimming(company_snapshot_database, status, active):
     seed(company_snapshot_database, status)
@@ -201,6 +206,7 @@ def test_exact_read_preserves_legacy_label_case_without_trimming(company_snapsho
         (str(ALPHA), "Company Alpha") if active else (None, None))
 
 
+@pytest.mark.integration
 def test_same_session_identity_map_is_preserved_without_forced_metadata_refresh(company_snapshot_database):
     seed(company_snapshot_database)
     with company_snapshot_database() as db:
@@ -219,6 +225,7 @@ def test_same_session_identity_map_is_preserved_without_forced_metadata_refresh(
         assert (fresh["current_company_name"], fresh["current_company_id"]) == ("Company Beta", str(BETA))
 
 
+@pytest.mark.integration
 def test_terminal_recency_and_final_item_id_tie(company_snapshot_database):
     seed(company_snapshot_database)
     with company_snapshot_database() as db:

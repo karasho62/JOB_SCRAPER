@@ -18,6 +18,8 @@ from tests.db_test_helpers import bootstrap_database
 from test_ai_origin_filter_options import add_source
 from test_salary_search_ranges import snapshot
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def overview_database():

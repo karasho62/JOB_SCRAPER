@@ -21,6 +21,8 @@ from app.workflows import enrichment_flows as flows
 from tests.db_test_helpers import bootstrap_database
 from tests.test_audit_fix_1c_ai_linkedin_leads import _valid_job_insight_payload
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def factory(request):

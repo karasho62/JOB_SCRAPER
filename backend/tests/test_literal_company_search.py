@@ -18,6 +18,8 @@ from app.models import Company
 from app.utils.company_descriptions import has_company_description
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 NAMES = [
     "100% Talent 中文", "1000 Talent 中文", "A100%Talent",

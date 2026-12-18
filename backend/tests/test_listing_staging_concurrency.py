@@ -16,6 +16,8 @@ from app.models import CrawlJob, CrawlJobListing
 from app.services.crawl_job_runtime import CrawlJobRuntime
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture(scope="module")
 def listing_factory():

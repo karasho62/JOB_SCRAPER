@@ -38,6 +38,8 @@ from app.models.source_job_attributes import (
 )
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 def _test_resources():
     database_url = os.getenv("SANDBOX_CUTOVER_TEST_DATABASE_URL", "").strip()

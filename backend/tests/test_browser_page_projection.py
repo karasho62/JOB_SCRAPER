@@ -31,6 +31,8 @@ from app.services import retrieval_service
 from app.services.retrieval_client import RetrievalClient
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 WIDE = '原始資料 AI "quoted",\n' * 1024
 MODES = [("lexical", "Python"), ("semantic", ""), ("hybrid", ""),
          ("semantic", "Python"), ("hybrid", "Python")]

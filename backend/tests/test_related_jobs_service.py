@@ -128,6 +128,7 @@ def _stub_unavailable_intelligence(monkeypatch) -> None:
     )
 
 
+@pytest.mark.integration
 def test_latest_enrichment_snapshot_returns_live_jobs_in_saved_order(
     monkeypatch, related_db
 ) -> None:
@@ -299,6 +300,7 @@ def test_similarity_ranking_uses_job_id_as_the_final_stable_tie_breaker() -> Non
     ] == [higher_id, lower_id]
 
 
+@pytest.mark.integration
 def test_similarity_adapts_candidate_window_after_duplicate_title_saturation(
     monkeypatch, related_db
 ) -> None:
@@ -392,6 +394,7 @@ def test_posted_date_sort_key_preserves_minimum_and_offset_evidence() -> None:
     assert naive_value.tzinfo is None
 
 
+@pytest.mark.integration
 def test_similarity_fallback_orders_mixed_dates_through_related_http(
     monkeypatch, related_db
 ) -> None:

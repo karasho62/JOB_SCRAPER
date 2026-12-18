@@ -111,6 +111,7 @@ def snapshot(db):
     )).scalar_one() for table in Base.metadata.sorted_tables}
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("endpoint", ["search", "search/facets", "search/export"])
 @pytest.mark.parametrize("mode", ["lexical", "semantic", "hybrid"])
 def test_invalid_later_layer_fails_before_sql_or_ranked_delegation(salary_context, monkeypatch, endpoint, mode):
@@ -143,6 +144,7 @@ def test_invalid_later_layer_fails_before_sql_or_ranked_delegation(salary_contex
     assert {job["title"] for job in recovered.json()["jobs"]} == {"wide", "exact"}
 
 
+@pytest.mark.integration
 def test_legacy_get_rejects_inverted_salary_with_zero_query_and_recovers(salary_context):
     db, client = salary_context
     before = snapshot(db)
@@ -163,6 +165,7 @@ def test_legacy_get_rejects_inverted_salary_with_zero_query_and_recovers(salary_
     assert [job["title"] for job in recovered.json()["jobs"]] == ["zero"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("filters", "expected"), WINDOWS)
 def test_valid_salary_membership_agrees_on_search_get_facets_and_csv(salary_context, filters, expected):
     db, client = salary_context
@@ -189,6 +192,7 @@ def test_valid_salary_membership_agrees_on_search_get_facets_and_csv(salary_cont
     assert snapshot(db) == before
 
 
+@pytest.mark.integration
 def test_valid_salary_layer_intersection_remains_inclusive(salary_context):
     db, client = salary_context
     before = snapshot(db)

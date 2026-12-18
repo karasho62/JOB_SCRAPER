@@ -16,6 +16,8 @@ from app.models import Company, Job
 from app.models.source_job_attributes import JobEmploymentType
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def catalog():

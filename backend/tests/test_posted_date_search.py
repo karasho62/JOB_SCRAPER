@@ -22,6 +22,8 @@ from app.search.embedding_contract import EMBEDDING_DIMENSIONS
 from app.services.enrichment_run_service import EnrichmentRunService, PendingJobFilters
 from app.services.retrieval_service import RetrievalService
 
+pytestmark = pytest.mark.integration
+
 
 POSTINGS = {
     "unknown": None,

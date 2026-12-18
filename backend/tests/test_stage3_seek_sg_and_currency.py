@@ -756,6 +756,7 @@ def test_meilisearch_document_and_filter_contracts() -> None:
     assert 'employer_kind != "agency"' in expr
 
 
+@pytest.mark.integration
 def test_live_meilisearch_multi_region_sgd_monthly_direct_only_and_agency_isolation() -> None:
     index_name = f"jobs_stage3_test_{uuid4().hex[:12]}"
     service = MeilisearchSyncService(

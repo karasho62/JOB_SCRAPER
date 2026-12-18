@@ -81,6 +81,7 @@ def source_attribute_db():
         engine.dispose()
 
 
+@pytest.mark.integration
 def test_project_is_idempotent_through_the_source_job_attributes_interface(
     source_attribute_db,
 ):
@@ -163,6 +164,7 @@ def test_project_is_idempotent_through_the_source_job_attributes_interface(
     }
 
 
+@pytest.mark.integration
 def test_changed_evidence_replaces_projection_without_version_identity(
     source_attribute_db,
 ):
@@ -248,6 +250,7 @@ def test_changed_evidence_replaces_projection_without_version_identity(
     }
 
 
+@pytest.mark.integration
 def test_concurrent_exact_projection_serializes_to_one_current_row_and_event(
     source_attribute_db,
 ):
@@ -314,6 +317,7 @@ def test_concurrent_exact_projection_serializes_to_one_current_row_and_event(
     }
 
 
+@pytest.mark.integration
 def test_projection_uses_current_hash_after_a_concurrent_change_and_skips_optional_view(source_attribute_db):
     db = source_attribute_db
     company = Company(
@@ -366,6 +370,7 @@ def test_projection_uses_current_hash_after_a_concurrent_change_and_skips_option
     assert restored.employment_types == first.employment_types
 
 
+@pytest.mark.integration
 def test_changed_projection_is_idempotent_on_identical_evidence(source_attribute_db):
     company = Company(
         company_id="company-2",
@@ -411,6 +416,7 @@ def test_changed_projection_is_idempotent_on_identical_evidence(source_attribute
     assert first.view.evidence_hash == second.view.evidence_hash
 
 
+@pytest.mark.integration
 def test_rollback_restores_job_and_projection_replacement(
     source_attribute_db,
 ):
@@ -489,6 +495,7 @@ def test_rollback_restores_job_and_projection_replacement(
     }
 
 
+@pytest.mark.integration
 def test_database_rejects_classification_node_from_another_source(
     source_attribute_db,
 ):
@@ -543,6 +550,7 @@ def test_database_rejects_classification_node_from_another_source(
     assert node.source_classification_id == "jobsdb:6281"
 
 
+@pytest.mark.integration
 def test_projection_rejects_primary_without_explicit_basis_before_writes(
     source_attribute_db,
 ):
@@ -601,6 +609,7 @@ def test_projection_rejects_primary_without_explicit_basis_before_writes(
     )
 
 
+@pytest.mark.integration
 def test_projection_rejects_node_identity_from_another_source_before_writes(
     source_attribute_db,
 ):
@@ -662,6 +671,7 @@ def test_projection_rejects_node_identity_from_another_source_before_writes(
     )
 
 
+@pytest.mark.integration
 def test_job_detail_schema_serializes_complete_source_attribute_arrays(
     source_attribute_db,
 ):
@@ -770,6 +780,7 @@ def test_job_detail_schema_serializes_complete_source_attribute_arrays(
     }
 
 
+@pytest.mark.integration
 def test_multi_value_filters_are_or_within_each_field_and_and_across_fields(
     source_attribute_db,
 ):
@@ -869,6 +880,7 @@ def test_multi_value_filters_are_or_within_each_field_and_and_across_fields(
     }
 
 
+@pytest.mark.integration
 def test_job_search_route_adapter_delegates_new_arrays_to_the_module(
     source_attribute_db,
 ):
@@ -933,6 +945,7 @@ def test_job_search_route_adapter_delegates_new_arrays_to_the_module(
     assert [job.title for job in results] == ["route-job-1"]
 
 
+@pytest.mark.integration
 def test_job_filter_options_use_stable_codes_and_source_qualified_identities(
     source_attribute_db,
 ):
@@ -1026,6 +1039,7 @@ def test_job_filter_options_use_stable_codes_and_source_qualified_identities(
     }
 
 
+@pytest.mark.integration
 def test_job_search_response_keeps_the_same_source_attribute_arrays(
     source_attribute_db,
 ):
@@ -1086,6 +1100,7 @@ def test_job_search_response_keeps_the_same_source_attribute_arrays(
     }
 
 
+@pytest.mark.integration
 def test_jobsdb_detail_repair_projects_new_evidence_without_mutating_legacy_scalars(
     source_attribute_db,
 ):
@@ -1161,6 +1176,7 @@ def test_jobsdb_detail_repair_projects_new_evidence_without_mutating_legacy_scal
     }
 
 
+@pytest.mark.integration
 def test_rebuild_inspector_reports_recoverable_and_unrecoverable_without_writes(
     source_attribute_db,
 ):
@@ -1300,6 +1316,7 @@ def test_rebuild_inspector_reports_recoverable_and_unrecoverable_without_writes(
     }
 
 
+@pytest.mark.integration
 def test_rebuild_inspector_batches_source_keys_and_merges_rows_deterministically(
     source_attribute_db,
     monkeypatch,
@@ -1428,6 +1445,7 @@ def test_rebuild_inspector_batches_source_keys_and_merges_rows_deterministically
     }
 
 
+@pytest.mark.integration
 def test_rebuild_inspector_prefers_newest_usable_staging_detail_evidence(
     source_attribute_db,
 ):
@@ -1561,6 +1579,7 @@ def test_rebuild_inspector_prefers_newest_usable_staging_detail_evidence(
     }
 
 
+@pytest.mark.integration
 def test_rebuild_inspector_marks_conflicting_equally_fresh_evidence_ambiguous(
     source_attribute_db,
 ):
@@ -1662,6 +1681,7 @@ def test_rebuild_inspector_marks_conflicting_equally_fresh_evidence_ambiguous(
     ]
 
 
+@pytest.mark.integration
 def test_rebuild_inspector_reports_legacy_disagreement_only_for_typed_evidence(
     source_attribute_db,
 ):
@@ -1729,6 +1749,7 @@ def test_rebuild_inspector_reports_legacy_disagreement_only_for_typed_evidence(
     ]
 
 
+@pytest.mark.integration
 def test_rebuild_inspector_recovers_offertoday_arrays_from_preserved_raw_data(
     source_attribute_db,
 ):
@@ -1790,6 +1811,7 @@ def test_rebuild_inspector_recovers_offertoday_arrays_from_preserved_raw_data(
     }
 
 
+@pytest.mark.integration
 def test_rebuild_inspector_recovers_jobsdb_arrays_from_raw_listing_staging(
     source_attribute_db,
 ):

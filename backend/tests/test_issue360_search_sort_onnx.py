@@ -1093,6 +1093,7 @@ def test_lean_onnx_packaging_and_docker_compose_contracts() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.integration
 def test_live_meilisearch_relevance_typo_guard_synonyms_short_tokens_and_sorting() -> None:
     import os
 

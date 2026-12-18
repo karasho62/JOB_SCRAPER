@@ -40,6 +40,8 @@ from tests.db_test_helpers import bootstrap_database
 from test_crawl_read_responsiveness import crawl_read_state
 from test_dispatch_plan_service import _ready
 
+pytestmark = pytest.mark.integration
+
 
 NOTICE = "No new detail targets were discovered for this listing run."
 SCENARIOS = ("empty", "published", "partial", "new", "repair", "failed", "source_failed")

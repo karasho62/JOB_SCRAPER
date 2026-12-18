@@ -50,6 +50,14 @@ onnx = [
     "tokenizers>=0.20.0",
 ]
 
+# Test tiers:
+#   - Unit tier (CI default): `pytest -q -m "not integration and not e2e" -rs tests`
+#     Must run with zero silent external-service skips; isolated from repo_root/.env
+#     (JOB_SCRAPER_ENV_FILE="") and host proxy env vars unless marked @pytest.mark.allow_proxy_env.
+#   - Integration tier: `pytest -q -m integration tests`
+#     Requires live PostgreSQL (*_test URL env vars) and/or live Meilisearch / browser binaries.
+#   - E2E tier: `pytest -q -m e2e tests`
+#     End-to-end smoke scripts requiring a live stack.
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

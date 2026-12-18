@@ -492,6 +492,7 @@ def test_build_index_settings_profiles_and_placeholder_gemini_guard() -> None:
     }
 
 
+@pytest.mark.integration
 def test_live_meilisearch_index_settings_bilingual_symbols_phrases_and_facets(
     isolated_meili_service: MeilisearchSyncService,
     seeded_db,
@@ -859,6 +860,7 @@ def test_post_commit_sync_hooks_and_description_projection(monkeypatch) -> None:
         engine.dispose()
 
 
+@pytest.mark.integration
 def test_live_search_bounded_scopes_preserve_ranking_and_export(
     isolated_meili_service, seeded_db, monkeypatch,
 ):
@@ -905,6 +907,7 @@ def test_live_search_bounded_scopes_preserve_ranking_and_export(
     assert retrieval.export_csv(request).row_count == 5
 
 
+@pytest.mark.integration
 def test_live_folded_cards_never_reappear_after_the_first_page(isolated_meili_service, seeded_db):
     db, _, _ = seeded_db
     employers = [
@@ -945,6 +948,7 @@ def test_live_folded_cards_never_reappear_after_the_first_page(isolated_meili_se
     })).jobs] == [job.job_id for job in all_rows[:3]]
 
 
+@pytest.mark.integration
 def test_live_batch_removal_is_bounded_and_keeps_unrelated_documents(
     isolated_meili_service, seeded_db
 ):

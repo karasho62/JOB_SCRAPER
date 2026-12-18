@@ -17,6 +17,8 @@ from app.models import Company, EnrichmentRun, EnrichmentRunItem, Job
 from app.services.enrichment_run_service import EnrichmentRunService
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 def seed_history(db, size=5000):
     company = Company(company_id="paged-history-company", name="Paged history Company")
