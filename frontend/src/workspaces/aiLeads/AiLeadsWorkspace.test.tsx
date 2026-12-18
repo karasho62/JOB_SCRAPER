@@ -1418,8 +1418,9 @@ describe('AiLeadsWorkspace', () => {
   });
 
   it('auto-refreshes expanded RunItemsPanel while Job AI run is active and clears collectionNotice / renders promoted job link in LeadInboxTab', async () => {
-    const user = userEvent.setup();
+    const user = userEvent.setup({ delay: null });
     let itemFetchCount = 0;
+    let itemCompleted = false;
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = new URL(
@@ -1464,7 +1465,7 @@ describe('AiLeadsWorkspace', () => {
               run_id: 'run-live-items',
               job_id: 'job-live-1',
               position: 1,
-              status: itemFetchCount >= 2 ? 'completed' : 'pending',
+              status: itemCompleted ? 'completed' : 'pending',
               error_message: null,
             },
           ],
@@ -1514,8 +1515,12 @@ describe('AiLeadsWorkspace', () => {
       pollIntervalMs: 40,
     });
 
-    expect(await screen.findByText('Queued')).toBeInTheDocument();
-    expect(await screen.findByText('Completed')).toBeInTheDocument();
+    const itemsTable = await screen.findByRole('table');
+    expect(within(itemsTable).getByText('Queued')).toBeInTheDocument();
+    itemCompleted = true;
+    expect(
+      await within(itemsTable).findByText('Completed'),
+    ).toBeInTheDocument();
     expect(itemFetchCount).toBeGreaterThanOrEqual(2);
 
     // Switch to Lead Inbox, import post -> notice appears, then switch to Promoted -> notice clears & View Promoted Job link shows
@@ -1544,5 +1549,383 @@ describe('AiLeadsWorkspace', () => {
       name: /View Promoted Job/i,
     });
     expect(jumpLink).toHaveAttribute('href', '#/jobs?job_id=job-promoted-42');
+  });
+
+  it('auto-refreshes expanded EmployerEnrichmentTab items while company run is active and invalidates on completion', async () => {
+    const user = userEvent.setup({ delay: null });
+    let runDone = false;
+    let itemCompleted = false;
+    let itemFetchCount = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      if (url.pathname === '/api/capabilities') {
+        return jsonResponse({
+          ai: {
+            companies: {
+              available: true,
+              is_ready: true,
+              web_search: { available: false, reason: null },
+            },
+          },
+        });
+      }
+      if (url.pathname === '/api/companies/enrichment-runs/current') {
+        return jsonResponse({
+          id: 'comp-run-live',
+          status: runDone ? 'completed' : 'running',
+          total_items: 1,
+          pending_items: runDone ? 0 : 1,
+          completed_items: runDone ? 1 : 0,
+          failed_items: 0,
+          mode: 'generate_missing',
+          requested_limit: 1,
+          web_search_enabled: false,
+          execution_mode: 'interactive',
+          current_company_name: runDone ? null : 'Acme Cloud',
+        });
+      }
+      if (
+        url.pathname ===
+        '/api/companies/enrichment-runs/comp-run-live/items'
+      ) {
+        itemFetchCount += 1;
+        return jsonResponse({
+          items: [
+            {
+              id: 'comp-item-live-1',
+              run_id: 'comp-run-live',
+              company_id: 'comp-acme-uuid',
+              position: 1,
+              status: itemCompleted ? 'completed' : 'pending',
+              error_message: null,
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/api/leads') {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          page: 1,
+          page_size: 20,
+          counts_by_status: { pending_review: 0, promoted: 0, dismissed: 0 },
+          auto_promote_high_confidence_leads: false,
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderAiLeadsWorkspace({ initialTab: 'employers', pollIntervalMs: 40 });
+
+    const viewItemsBtn = await screen.findByRole('button', {
+      name: /View Items/i,
+    });
+    await user.click(viewItemsBtn);
+
+    const itemsTable = await screen.findByRole('table');
+    expect(within(itemsTable).getByText('Queued')).toBeInTheDocument();
+    itemCompleted = true;
+    expect(
+      await within(itemsTable).findByText('Completed'),
+    ).toBeInTheDocument();
+    expect(itemFetchCount).toBeGreaterThanOrEqual(2);
+
+    runDone = true;
+    await waitFor(() =>
+      expect(screen.queryByText(/Polling run progress/i)).not.toBeInTheDocument(),
+    );
+    const settledFetchCount = itemFetchCount;
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(itemFetchCount).toBeLessThanOrEqual(settledFetchCount + 1);
+  });
+
+  it('preserves WatchlistSettingsSheet operator edits across background capture-config refetches and re-hydrates on reopen', async () => {
+    const user = userEvent.setup({ delay: null });
+    let configFetchCount = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      if (url.pathname === '/api/leads/browser-session') {
+        return jsonResponse({
+          status: 'browser_closed',
+          available: false,
+          ready_for_capture: false,
+          browser_profile_path: '/tmp/profile',
+          browser_channel: 'chromium',
+          debug_port: null,
+          active_url: null,
+          active_title: null,
+          message: 'Closed',
+        });
+      }
+      if (url.pathname === '/api/leads/capture-config') {
+        configFetchCount += 1;
+        return jsonResponse({
+          provider: 'linkedin_cdp',
+          queries:
+            configFetchCount >= 2
+              ? ['"We are hiring" "Hong Kong" platform']
+              : ['"We are hiring" "Hong Kong" engineer'],
+          date_posted: 'past-week',
+          sort_by: 'date_posted',
+          include_home_feed: true,
+          home_feed_prefilter_mode: 'broad_bilingual',
+          max_queries_per_run: 5,
+          max_posts_per_query: 20,
+          max_home_feed_posts: 30,
+          max_new_posts_per_run: 60,
+          max_runs_per_day: 4,
+          scroll_delay_min_s: 2.5,
+          scroll_delay_max_s: 6.0,
+          query_delay_min_s: 6.0,
+          query_delay_max_s: 12.0,
+          schedule_enabled: false,
+          cron_expression: null,
+          timezone: 'Asia/Hong_Kong',
+          runs_today: configFetchCount,
+          remaining_runs_today: Math.max(0, 4 - configFetchCount),
+          watchlist_presets: ['"We are hiring" "Hong Kong" engineer'],
+          prefect_schedule_sync: null,
+          updated_at: `2026-12-06T02:0${configFetchCount}:00Z`,
+        });
+      }
+      if (url.pathname === '/api/leads/capture-runs') {
+        return jsonResponse({
+          items: [],
+          runs_today: 1,
+          max_runs_per_day: 4,
+          remaining_runs_today: 3,
+          pending_posts_count: 0,
+          failed_posts_count: 0,
+        });
+      }
+      if (url.pathname === '/api/leads/providers') {
+        return jsonResponse({ configured_providers: [], providers: {} });
+      }
+      if (url.pathname === '/api/leads') {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          page: 1,
+          page_size: 20,
+          counts_by_status: { pending_review: 0, promoted: 0, dismissed: 0 },
+          auto_promote_high_confidence_leads: false,
+        });
+      }
+      if (url.pathname === '/api/settings/ai') {
+        return jsonResponse({
+          persisted_config: { auto_promote_high_confidence_leads: false },
+          effective_config: { auto_promote_high_confidence_leads: false },
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const { queryClient } = renderAiLeadsWorkspace({ initialTab: 'leads' });
+
+    const configBtn = await screen.findByRole('button', {
+      name: /Watchlist & Schedule/i,
+    });
+    await user.click(configBtn);
+
+    const dialog = await screen.findByRole('dialog');
+    const queriesField = within(dialog).getByLabelText(
+      /Watchlist Search Queries/i,
+    );
+    expect(queriesField).toHaveValue('"We are hiring" "Hong Kong" engineer');
+
+    await user.clear(queriesField);
+    await user.type(queriesField, '"Hiring" "Singapore" rust');
+    expect(queriesField).toHaveValue('"Hiring" "Singapore" rust');
+
+    // Simulate background config poll updating config reference while sheet is open
+    await queryClient.invalidateQueries({
+      queryKey: ['ai-leads', 'social-capture-config'],
+    });
+    await waitFor(() => expect(configFetchCount).toBeGreaterThanOrEqual(2));
+
+    expect(
+      within(screen.getByRole('dialog')).getByLabelText(
+        /Watchlist Search Queries/i,
+      ),
+    ).toHaveValue('"Hiring" "Singapore" rust');
+
+    // Closing and reopening re-hydrates from latest server config
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+
+    await user.click(
+      screen.getByRole('button', { name: /Watchlist & Schedule/i }),
+    );
+    const reopenedDialog = await screen.findByRole('dialog');
+    expect(
+      within(reopenedDialog).getByLabelText(/Watchlist Search Queries/i),
+    ).toHaveValue('"We are hiring" "Hong Kong" platform');
+  });
+
+  it('auto-recovers LeadInboxTab from an emptied out-of-range page back to page 1 and suppresses empty-state on error', async () => {
+    const user = userEvent.setup({ delay: null });
+    let dismissedPage2 = false;
+    let shouldError = false;
+    const requestedPages: number[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      const method = (init?.method || 'GET').toUpperCase();
+
+      if (url.pathname === '/api/leads/browser-session') {
+        return jsonResponse({
+          status: 'browser_closed',
+          available: false,
+          ready_for_capture: false,
+          browser_profile_path: '/tmp/profile',
+          browser_channel: 'chromium',
+          debug_port: null,
+          active_url: null,
+          active_title: null,
+          message: 'Closed',
+        });
+      }
+      if (url.pathname === '/api/leads/capture-config') {
+        return jsonResponse({
+          provider: 'linkedin_cdp',
+          queries: [],
+          date_posted: 'past-week',
+          sort_by: 'date_posted',
+          include_home_feed: false,
+          home_feed_prefilter_mode: 'broad_bilingual',
+          max_queries_per_run: 5,
+          max_posts_per_query: 20,
+          max_home_feed_posts: 30,
+          max_new_posts_per_run: 60,
+          max_runs_per_day: 4,
+          scroll_delay_min_s: 2.5,
+          scroll_delay_max_s: 6.0,
+          query_delay_min_s: 6.0,
+          query_delay_max_s: 12.0,
+          schedule_enabled: false,
+          cron_expression: null,
+          timezone: 'Asia/Hong_Kong',
+          runs_today: 0,
+          remaining_runs_today: 4,
+          watchlist_presets: [],
+          prefect_schedule_sync: null,
+          updated_at: null,
+        });
+      }
+      if (url.pathname === '/api/leads/capture-runs') {
+        return jsonResponse({
+          items: [],
+          runs_today: 0,
+          max_runs_per_day: 4,
+          remaining_runs_today: 4,
+          pending_posts_count: 0,
+          failed_posts_count: 0,
+        });
+      }
+      if (url.pathname === '/api/leads/providers') {
+        return jsonResponse({ configured_providers: [], providers: {} });
+      }
+      if (url.pathname === '/api/settings/ai') {
+        return jsonResponse({
+          persisted_config: { auto_promote_high_confidence_leads: false },
+          effective_config: { auto_promote_high_confidence_leads: false },
+        });
+      }
+      if (url.pathname === '/api/leads/lead-page2-last/dismiss' && method === 'POST') {
+        dismissedPage2 = true;
+        return jsonResponse({
+          lead: {
+            ...makeSampleLeads()[0],
+            id: 'lead-page2-last',
+            status: 'dismissed',
+          },
+        });
+      }
+      if (url.pathname === '/api/leads') {
+        if (shouldError) {
+          return jsonResponse({ detail: 'Leads backend unavailable' }, 503);
+        }
+        const reqPage = Number(url.searchParams.get('page') ?? '1');
+        requestedPages.push(reqPage);
+        if (reqPage === 2 && !dismissedPage2) {
+          return jsonResponse({
+            items: [
+              {
+                ...makeSampleLeads()[0],
+                id: 'lead-page2-last',
+                title: 'Page 2 Final Lead',
+              },
+            ],
+            total: 21,
+            page: 2,
+            page_size: 20,
+            counts_by_status: { pending_review: 21, promoted: 0, dismissed: 0 },
+            auto_promote_high_confidence_leads: false,
+          });
+        }
+        if (reqPage === 2 && dismissedPage2) {
+          return jsonResponse({
+            items: [],
+            total: 20,
+            page: 2,
+            page_size: 20,
+            counts_by_status: { pending_review: 20, promoted: 0, dismissed: 1 },
+            auto_promote_high_confidence_leads: false,
+          });
+        }
+        return jsonResponse({
+          items: [
+            {
+              ...makeSampleLeads()[0],
+              id: 'lead-page1-first',
+              title: 'Page 1 Lead',
+            },
+          ],
+          total: dismissedPage2 ? 20 : 21,
+          page: 1,
+          page_size: 20,
+          counts_by_status: {
+            pending_review: dismissedPage2 ? 20 : 21,
+            promoted: 0,
+            dismissed: dismissedPage2 ? 1 : 0,
+          },
+          auto_promote_high_confidence_leads: false,
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const { queryClient } = renderAiLeadsWorkspace({ initialTab: 'leads' });
+
+    expect(await screen.findByText('Page 1 Lead')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Next/i }));
+    expect(await screen.findByText('Page 2 Final Lead')).toBeInTheDocument();
+
+    // Dismissing the sole lead on Page 2 shrinks totalPages -> 1 and auto-recovers back to Page 1
+    await user.click(screen.getByRole('button', { name: /^Dismiss$/i }));
+    expect(await screen.findByText('Page 1 Lead')).toBeInTheDocument();
+    expect(screen.queryByText(/No leads in/i)).not.toBeInTheDocument();
+    expect(requestedPages[requestedPages.length - 1]).toBe(1);
+
+    // On subsequent error with empty cache, error banner renders without misleading empty-state text
+    shouldError = true;
+    await queryClient.resetQueries({ queryKey: ['ai-leads', 'leads'] });
+    expect(
+      await screen.findByText(/Leads backend unavailable/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/No leads in Pending Review/i)).not.toBeInTheDocument();
   });
 });

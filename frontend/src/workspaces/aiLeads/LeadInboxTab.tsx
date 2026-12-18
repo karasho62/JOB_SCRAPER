@@ -813,6 +813,27 @@ export function LeadInboxTab() {
   const totalPages = Math.max(1, Math.ceil(totalLeads / pageSize));
   const showPagination = totalLeads > pageSize || page > 1;
 
+  React.useEffect(() => {
+    if (
+      !leadsQuery.isFetching &&
+      !leadsQuery.isPlaceholderData &&
+      !leadsQuery.error &&
+      leadsQuery.data &&
+      page > totalPages &&
+      leads.length === 0
+    ) {
+      setPage(totalPages);
+    }
+  }, [
+    leads.length,
+    leadsQuery.data,
+    leadsQuery.error,
+    leadsQuery.isFetching,
+    leadsQuery.isPlaceholderData,
+    page,
+    totalPages,
+  ]);
+
   const handleStatusFilterChange = (nextStatus: LeadStatus) => {
     setCollectionNotice(null);
     setStatusFilter(nextStatus);
@@ -1095,10 +1116,12 @@ export function LeadInboxTab() {
           <span>Loading hiring leads...</span>
         </div>
       ) : leads.length === 0 ? (
-        <div className="rounded-xl border border-border-subtle bg-surface-1 p-8 text-center text-sm text-ink-secondary">
-          No leads in{' '}
-          {STATUS_OPTIONS.find((s) => s.value === statusFilter)?.label}.
-        </div>
+        leadsQuery.isError ? null : (
+          <div className="rounded-xl border border-border-subtle bg-surface-1 p-8 text-center text-sm text-ink-secondary">
+            No leads in{' '}
+            {STATUS_OPTIONS.find((s) => s.value === statusFilter)?.label}.
+          </div>
+        )
       ) : (
         <div className="flex flex-col gap-3">
           {leads.map((lead) => {
