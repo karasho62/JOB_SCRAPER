@@ -7,7 +7,7 @@ import {
   useSourceCatalog,
 } from '@/lib/sourceCatalog';
 import { useProxyPolicyQuery } from './useSettings';
-import { extractSettingsError, type ProxyPolicySourceEntry } from './types';
+import { extractSettingsError } from './types';
 
 function formatRoutingMode(mode: string, rotatingForbidden?: boolean): {
   label: string;
@@ -55,7 +55,7 @@ export function ProxyPolicySection() {
     () =>
       Object.entries(policy?.sources ?? {}).map(([sourceKey, entry]) => ({
         source_site: sourceKey,
-        entry: entry as ProxyPolicySourceEntry,
+        entry,
       })),
     [policy?.sources],
   );
@@ -249,14 +249,26 @@ export function ProxyPolicySection() {
                       </tr>
                     )}
                     {group.items.map(({ source_site: sourceKey, entry }) => {
+                      const rotatingForbidden =
+                        'rotating_pool_forbidden' in entry
+                          ? Boolean(entry.rotating_pool_forbidden)
+                          : false;
                       const routing = formatRoutingMode(
                         entry.mode,
-                        entry.rotating_pool_forbidden,
+                        rotatingForbidden,
                       );
-                      const activeLeases = entry.active_lease_count ?? 0;
+                      const activeLeases =
+                        'active_lease_count' in entry
+                          ? (entry.active_lease_count ?? 0)
+                          : 0;
                       const quarantinedLeases =
-                        entry.quarantined_lease_count ?? 0;
-                      const quarantinedTotal = entry.quarantined_total ?? 0;
+                        'quarantined_lease_count' in entry
+                          ? (entry.quarantined_lease_count ?? 0)
+                          : 0;
+                      const quarantinedTotal =
+                        'quarantined_total' in entry
+                          ? (entry.quarantined_total ?? 0)
+                          : 0;
 
                       return (
                         <tr key={sourceKey}>
@@ -267,7 +279,7 @@ export function ProxyPolicySection() {
                                 sourceCatalog,
                               )}
                             </div>
-                            {entry.rotating_pool_forbidden && (
+                            {rotatingForbidden && (
                               <div className="mt-0.5 text-[11px] text-ink-muted">
                                 Rotating pool forbidden
                               </div>
@@ -329,7 +341,8 @@ export function ProxyPolicySection() {
                   {formatSourceDisplayLabel(sourceKey, sourceCatalog)} endpoint
                 </dt>
                 <dd className="min-w-0 break-all font-mono text-ink-primary">
-                  {entry.endpoint || 'Direct / none'}
+                  {('endpoint' in entry ? entry.endpoint : null) ||
+                    'Direct / none'}
                 </dd>
               </div>
             ))}

@@ -1,14 +1,32 @@
 import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { apiPath } from '@/api/base';
-import { HEAVY_API_TIMEOUT_MS, apiFetchJson } from '@/api/client';
-import type { AiOverviewResponse, LeadListResponse, LeadStatus } from '@/workspaces/aiLeads/types';
-import type { CapabilitiesFallbackResponse, ProxyPolicyResponse } from '@/workspaces/collection/types';
-import type { CompanyEnrichmentRun } from '@/workspaces/companies/types';
+import { HEAVY_API_TIMEOUT_MS } from '@/api/client';
+import {
+  apiFetchTyped,
+  type OpenApiResponse,
+} from '@/api/openapiClient';
+import type { LeadStatus } from '@/workspaces/aiLeads/types';
+import type { ProxyPolicyResponse } from '@/workspaces/settings/types';
 import {
   CAPABILITIES_QUERY_KEY,
   CAPABILITIES_STALE_TIME_MS,
   fetchRuntimeCapabilities,
 } from '@/lib/sourceCatalog';
+
+export type AiOverviewPayload = OpenApiResponse<'/api/ai/overview', 'get'>;
+export type LeadListPayload = OpenApiResponse<'/api/leads', 'get'>;
+export type CurrentCompanyEnrichmentRunSchema = NonNullable<
+  OpenApiResponse<'/api/companies/enrichment-runs/current', 'get'>
+>;
+export type CurrentCompanyEnrichmentRunPayload =
+  | (CurrentCompanyEnrichmentRunSchema & {
+      started_at: string | null;
+      completed_at: string | null;
+      current_company_id: string | null;
+      current_company_name: string | null;
+      error_message: string | null;
+      created_at: string | null;
+    })
+  | null;
 
 // The same resource must have the same key and response shape in every workspace.
 export const resourceKeys = {
@@ -32,11 +50,14 @@ export function invalidateJobCatalog(client: QueryClient) {
   void client.invalidateQueries({ queryKey: ['ai-leads', 'employer-search'] });
 }
 
-export async function fetchAiOverview(signal: AbortSignal): Promise<AiOverviewResponse> {
-  return (await apiFetchJson(
-    apiPath('/ai/overview?include_excluded_job_ids=false'),
-    { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-  )) as AiOverviewResponse;
+export async function fetchAiOverview(
+  signal: AbortSignal,
+): Promise<AiOverviewPayload> {
+  return await apiFetchTyped('/api/ai/overview', {
+    query: { include_excluded_job_ids: false },
+    signal,
+    timeoutMs: HEAVY_API_TIMEOUT_MS,
+  });
 }
 
 export async function fetchLeadPage(
@@ -44,37 +65,50 @@ export async function fetchLeadPage(
   page: number,
   pageSize: number,
   signal: AbortSignal,
-): Promise<LeadListResponse> {
-  const params = new URLSearchParams({ status, page_size: String(pageSize), page: String(page) });
-  const payload = (await apiFetchJson(
-    apiPath('/leads?' + params.toString()),
-    { signal },
-  )) as LeadListResponse | null;
+): Promise<LeadListPayload> {
+  const payload = await apiFetchTyped('/api/leads', {
+    query: { status, page_size: pageSize, page },
+    signal,
+  });
   const items = Array.isArray(payload?.items) ? payload.items : [];
   return {
     items,
     total: typeof payload?.total === 'number' ? payload.total : items.length,
     page: typeof payload?.page === 'number' ? payload.page : page,
-    page_size: typeof payload?.page_size === 'number' ? payload.page_size : pageSize,
+    page_size:
+      typeof payload?.page_size === 'number' ? payload.page_size : pageSize,
     counts_by_status: payload?.counts_by_status ?? {
-      pending_review: 0, promoted: 0, dismissed: 0, [status]: items.length,
+      pending_review: 0,
+      promoted: 0,
+      dismissed: 0,
+      [status]: items.length,
     },
-    auto_promote_high_confidence_leads: Boolean(payload?.auto_promote_high_confidence_leads),
+    auto_promote_high_confidence_leads: Boolean(
+      payload?.auto_promote_high_confidence_leads,
+    ),
   };
 }
 
 export async function fetchCurrentEnrichmentRun(
   signal?: AbortSignal,
-): Promise<CompanyEnrichmentRun | null> {
+): Promise<CurrentCompanyEnrichmentRunPayload> {
   try {
-    const payload = (await apiFetchJson(
-      apiPath('/companies/enrichment-runs/current'),
+    const payload = await apiFetchTyped(
+      '/api/companies/enrichment-runs/current',
       { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-    )) as CompanyEnrichmentRun | null;
+    );
     if (!payload || typeof payload !== 'object' || !payload.id) {
       return null;
     }
-    return payload;
+    return {
+      ...payload,
+      started_at: payload.started_at ?? null,
+      completed_at: payload.completed_at ?? null,
+      current_company_id: payload.current_company_id ?? null,
+      current_company_name: payload.current_company_name ?? null,
+      error_message: payload.error_message ?? null,
+      created_at: payload.created_at ?? null,
+    };
   } catch (error) {
     const status =
       error && typeof error === 'object' && 'status' in error
@@ -128,10 +162,9 @@ export function useProxyPolicyQuery() {
     queryKey: resourceKeys.proxyPolicy(),
     queryFn: async ({ signal }) => {
       try {
-        const direct = (await apiFetchJson(
-          apiPath('/settings/proxy-policy'),
-          { signal },
-        )) as ProxyPolicyResponse | null;
+        const direct = await apiFetchTyped('/api/settings/proxy-policy', {
+          signal,
+        });
         if (direct && typeof direct === 'object' && direct.sources) {
           return direct;
         }
@@ -151,7 +184,7 @@ export function useProxyPolicyQuery() {
           throw error;
         }
       }
-      const capabilities = (await queryClient.fetchQuery({
+      const capabilities = await queryClient.fetchQuery({
         queryKey: CAPABILITIES_QUERY_KEY,
         queryFn: async ({ signal: capSignal }) => {
           const { signal: combinedSignal, cleanup } = mergeOptionalSignals(
@@ -165,7 +198,7 @@ export function useProxyPolicyQuery() {
           }
         },
         staleTime: CAPABILITIES_STALE_TIME_MS,
-      })) as CapabilitiesFallbackResponse | null;
+      });
       if (capabilities?.proxy_policy && capabilities.proxy_policy.sources) {
         return capabilities.proxy_policy;
       }

@@ -206,16 +206,24 @@ function LeadReviewSheet({
   const modifiedCount = Object.keys(modifiedOverrides).length;
 
   const handleSelectEmployer = (match: EmployerSearchMatch) => {
+    const canonicalId =
+      'canonical_employer_id' in match
+        ? (match.canonical_employer_id ?? null)
+        : null;
+    const canonicalName =
+      'canonical_employer_name' in match
+        ? match.canonical_employer_name
+        : null;
     setDraft((prev) =>
       prev
         ? {
             ...prev,
             matched_company_id: match.id,
-            matched_canonical_employer_id: match.canonical_employer_id ?? null,
+            matched_canonical_employer_id: canonicalId,
           }
         : prev,
     );
-    setSelectedEmployerName(match.canonical_employer_name || match.name);
+    setSelectedEmployerName(canonicalName || match.name);
   };
 
   const hasMatchedEmployer = Boolean(
@@ -327,7 +335,9 @@ function LeadReviewSheet({
                           >
                             <div>
                               <div className="font-medium text-ink-primary">
-                                {match.canonical_employer_name || match.name}
+                                {('canonical_employer_name' in match
+                                  ? match.canonical_employer_name
+                                  : null) || match.name}
                               </div>
                               {match.location && (
                                 <div className="text-[11px] text-ink-muted">
@@ -336,19 +346,20 @@ function LeadReviewSheet({
                               )}
                             </div>
                             <div className="flex items-center gap-1.5">
-                              {match.employer_kind && (
-                                <Badge
-                                  variant={
-                                    match.employer_kind === 'direct'
-                                      ? 'success'
-                                      : 'warning'
-                                  }
-                                >
-                                  {match.employer_kind === 'direct'
-                                    ? 'Direct'
-                                    : 'Agency'}
-                                </Badge>
-                              )}
+                              {'employer_kind' in match &&
+                                match.employer_kind && (
+                                  <Badge
+                                    variant={
+                                      match.employer_kind === 'direct'
+                                        ? 'success'
+                                        : 'warning'
+                                    }
+                                  >
+                                    {match.employer_kind === 'direct'
+                                      ? 'Direct'
+                                      : 'Agency'}
+                                  </Badge>
+                                )}
                               {isSelected && (
                                 <Check
                                   className="h-3.5 w-3.5 text-brand"
@@ -760,10 +771,15 @@ function formatTriageFeedback(result: LeadTriageTriggerResponse): string {
     return `Discovery & triage queued via Prefect (${result.provider || 'default'}).`;
   }
   if (result.status === 'not_dispatched') {
-    return result.reason || 'Triage dispatch was skipped.';
+    const reason =
+      'reason' in result && typeof result.reason === 'string'
+        ? result.reason
+        : null;
+    return reason || 'Triage dispatch was skipped.';
   }
-  const created = result.leads_created ?? 0;
-  const promoted = result.auto_promoted_count ?? 0;
+  const created = 'leads_created' in result ? (result.leads_created ?? 0) : 0;
+  const promoted =
+    'auto_promoted_count' in result ? (result.auto_promoted_count ?? 0) : 0;
   return `Triage completed (${result.provider || 'inline'}): ${created} lead${created === 1 ? '' : 's'} extracted${promoted > 0 ? `, ${promoted} auto-promoted` : ''}.`;
 }
 
@@ -853,7 +869,12 @@ export function LeadInboxTab() {
         onSuccess: (response) => {
           setCollectionNotice({
             message: formatTriageFeedback(response),
-            prefectUrl: getSafeHttpUrl(response.prefect_ui_url),
+            prefectUrl: getSafeHttpUrl(
+              'prefect_ui_url' in response &&
+                typeof response.prefect_ui_url === 'string'
+                ? response.prefect_ui_url
+                : null,
+            ),
           });
         },
       },

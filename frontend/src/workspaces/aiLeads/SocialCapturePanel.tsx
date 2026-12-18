@@ -768,11 +768,21 @@ export function SocialCapturePanel() {
           if (response.triggered) {
             setNotice({
               message: `Queued triage retry for ${failedPostsCount} failed post(s).`,
-              prefectUrl: getSafeHttpUrl(response.prefect_ui_url),
+              prefectUrl: getSafeHttpUrl(
+                'prefect_ui_url' in response &&
+                  typeof response.prefect_ui_url === 'string'
+                  ? response.prefect_ui_url
+                  : null,
+              ),
             });
           } else {
+            const created =
+              'leads_created' in response &&
+              typeof response.leads_created === 'number'
+                ? response.leads_created
+                : 0;
             setNotice({
-              message: `Triage retry finished: ${response.leads_created ?? 0} lead(s) extracted.`,
+              message: `Triage retry finished: ${created} lead(s) extracted.`,
             });
           }
         },

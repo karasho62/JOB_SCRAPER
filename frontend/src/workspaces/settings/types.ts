@@ -1,5 +1,5 @@
 import { formatApiErrorDetail } from '@/api/errors';
-import type { components } from '@/api/generated/schema';
+import type { components, OpenApiResponse } from '@/api/openapiClient';
 
 export type SettingsSection = 'llm' | 'proxy' | 'search' | 'leads';
 export type AiScopeKey = 'jobs' | 'companies';
@@ -9,196 +9,38 @@ export type AiSettingsUpdateRequest =
 export type AiSettingsTestRequest =
   components['schemas']['AISettingsTestRequest'];
 
+export type AiSettingsResponse = OpenApiResponse<'/api/settings/ai', 'get'>;
+export type PersistedAiConfig = AiSettingsResponse['persisted_config'];
+export type EffectiveAiConfig = AiSettingsResponse['effective_config'];
+export type AiRuntimeStatus =
+  | components['schemas']['RuntimeProfileStatusResponse']
+  | components['schemas']['AiProfileRuntimeStatusSchema'];
+export type AiProviderCatalogField = components['schemas']['ProviderFieldSpec'];
+export type AiProviderCatalogItem =
+  components['schemas']['ProviderCatalogEntry'];
+export type AiProviderCatalog = AiSettingsResponse['provider_catalog'];
+export type AiSettingsTestResponse = OpenApiResponse<
+  '/api/settings/ai/test',
+  'post'
+>;
+
+export type ProxyPolicyResponse =
+  | OpenApiResponse<'/api/settings/proxy-policy', 'get'>
+  | components['schemas']['ProxyPolicyCapabilitySchema'];
+export type ProxyPolicySourceEntry = ProxyPolicyResponse['sources'][string];
+
+export type RuntimeCapabilitiesResponse = OpenApiResponse<
+  '/api/capabilities',
+  'get'
+>;
+
 export interface ProviderSecretConfig {
   model?: string | null;
   base_url?: string | null;
   api_format?: string | null;
-  has_api_key?: boolean;
+  has_api_key?: boolean | null;
   api_key_preview?: string | null;
-  api_key_unreadable?: boolean;
-}
-
-export interface PersistedAiConfig {
-  llm_provider?: string | null;
-  company_llm_provider?: string | null;
-  ai_enrichment_run_concurrency?: number | null;
-  company_ai_enrichment_run_concurrency?: number | null;
-  auto_promote_high_confidence_leads?: boolean;
-  anthropic?: ProviderSecretConfig;
-  gemini?: ProviderSecretConfig;
-  custom?: ProviderSecretConfig;
-  zhipu?: ProviderSecretConfig;
-  company_anthropic?: ProviderSecretConfig;
-  company_gemini?: ProviderSecretConfig;
-  company_custom?: ProviderSecretConfig;
-  company_zhipu?: ProviderSecretConfig;
-}
-
-export interface EffectiveAiConfig {
-  llm_provider?: string | null;
-  company_llm_provider?: string | null;
-  ai_enrichment_run_concurrency?: number | null;
-  company_ai_enrichment_run_concurrency?: number | null;
-  auto_promote_high_confidence_leads?: boolean;
-  anthropic?: ProviderSecretConfig;
-  gemini?: ProviderSecretConfig;
-  custom?: ProviderSecretConfig;
-  zhipu?: ProviderSecretConfig;
-  company_anthropic?: ProviderSecretConfig;
-  company_gemini?: ProviderSecretConfig;
-  company_custom?: ProviderSecretConfig;
-  company_zhipu?: ProviderSecretConfig;
-}
-
-export interface AiRuntimeStatus {
-  available?: boolean;
-  is_ready?: boolean;
-  is_degraded?: boolean;
-  requires_test?: boolean;
-  provider?: string | null;
-  configured_provider?: string | null;
-  model?: string | null;
-  degradation_reason?: string | null;
-  reason?: string | null;
-  last_test_status?: string | null;
-  last_tested_at?: string | null;
-  last_test_error?: string | null;
-  last_test_latency_ms?: number | null;
-  web_search?: {
-    available?: boolean;
-    reason?: string | null;
-    last_test_status?: string | null;
-    last_test_latency_ms?: number | null;
-    last_test_error?: string | null;
-  };
-}
-
-export interface AiProviderCatalogField {
-  key: string;
-  label: string;
-  request_key: string;
-}
-
-export interface AiProviderCatalogItem {
-  key: string;
-  label: string;
-  description?: string;
-  fields?: AiProviderCatalogField[];
-  secret_request_key?: string | null;
-}
-
-export interface AiProviderCatalog {
-  providers?: AiProviderCatalogItem[];
-  custom_api_format_options?: Array<{ value: string; label: string }>;
-}
-
-export interface AiSettingsResponse {
-  persisted_config?: PersistedAiConfig;
-  effective_config?: EffectiveAiConfig;
-  runtime_status?: AiRuntimeStatus;
-  company_runtime_status?: AiRuntimeStatus;
-  provider_catalog?: AiProviderCatalog;
-}
-
-export interface AiSettingsTestResponse {
-  ok: boolean;
-  scope: string;
-  configured_provider?: string | null;
-  active_provider?: string | null;
-  model?: string | null;
-  latency_ms?: number | null;
-  response_preview?: string | null;
-  model_check?: {
-    ok?: boolean;
-    latency_ms?: number | null;
-    response_preview?: string | null;
-  };
-  web_search_check?: {
-    attempted?: boolean;
-    supported?: boolean;
-    ok?: boolean;
-    latency_ms?: number | null;
-    error_message?: string | null;
-  };
-}
-
-export interface ProxyPolicySourceEntry {
-  source_site?: string;
-  mode: string;
-  allowed_modes?: string[];
-  configured?: boolean;
-  rotating_pool_forbidden?: boolean;
-  endpoint?: string | null;
-  active_lease_count?: number;
-  quarantined_lease_count?: number;
-  quarantined_total?: number;
-}
-
-export interface ProxyPolicyResponse {
-  residential_gateway_configured: boolean;
-  sticky_ttl_minutes?: number | null;
-  quarantine_minutes_challenge?: number | null;
-  quarantine_minutes_network?: number | null;
-  sources: Record<string, ProxyPolicySourceEntry>;
-}
-
-export interface SearchCapabilityItem {
-  available?: boolean;
-  configured?: boolean;
-  reason?: string | null;
-}
-
-export interface WorkPoolCapability {
-  name?: string;
-  available?: boolean;
-  status?: string;
-}
-
-export interface RuntimeCapabilitiesResponse {
-  search?: {
-    lexical?: SearchCapabilityItem;
-    semantic?: SearchCapabilityItem;
-    hybrid?: SearchCapabilityItem;
-    export?: {
-      lexical?: SearchCapabilityItem;
-      semantic?: SearchCapabilityItem;
-      hybrid?: SearchCapabilityItem;
-    };
-  };
-  ai?: {
-    jobs?: AiRuntimeStatus;
-    companies?: AiRuntimeStatus;
-  };
-  orchestration?: {
-    enabled?: boolean;
-    available?: boolean;
-    running?: boolean;
-    status?: string;
-    api_url?: string | null;
-    ui_url?: string | null;
-    reason?: string | null;
-  };
-  scheduler?: {
-    engine?: string;
-    enabled?: boolean;
-    available?: boolean;
-    running?: boolean;
-    status?: string;
-    api_url?: string | null;
-    ui_url?: string | null;
-    reason?: string | null;
-  };
-  crawl_workers?: {
-    default?: WorkPoolCapability;
-    crawler?: WorkPoolCapability;
-    headed?: {
-      available?: boolean;
-      status?: string;
-      work_pool?: string;
-      reason?: string | null;
-    };
-  };
-  proxy_policy?: ProxyPolicyResponse;
+  api_key_unreadable?: boolean | null;
 }
 
 export const DEFAULT_PROVIDERS: ReadonlyArray<AiProviderCatalogItem> = [
