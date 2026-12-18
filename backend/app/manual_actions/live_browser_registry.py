@@ -105,10 +105,12 @@ class LiveBrowserRegistry:
 
         session_rows: list[dict[str, Any]]
         if isinstance(raw_payload, dict):
-            session_rows = [
-                row for row in raw_payload.get("sessions", [])
-                if isinstance(row, dict)
-            ]
+            raw_sessions = raw_payload.get("sessions")
+            session_rows = (
+                [row for row in raw_sessions if isinstance(row, dict)]
+                if isinstance(raw_sessions, list)
+                else []
+            )
         elif isinstance(raw_payload, list):
             session_rows = [row for row in raw_payload if isinstance(row, dict)]
         else:
@@ -146,9 +148,14 @@ class LiveBrowserRegistry:
             mode="w", encoding="utf-8", dir=self._storage_path.parent,
             prefix=self._storage_path.name + ".", suffix=".tmp", delete_on_close=False,
         ) as tmp:
-            json.dump(payload, tmp, ensure_ascii=True, indent=2)
-            tmp.close()
-            Path(tmp.name).replace(self._storage_path)
+            tmp_path = Path(tmp.name)
+            try:
+                json.dump(payload, tmp, ensure_ascii=True, indent=2)
+                tmp.close()
+                tmp_path.replace(self._storage_path)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
     def register(
         self,

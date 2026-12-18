@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 import errno
+from http.client import HTTPException as HTTPClientException
 import json
 import os
 from pathlib import Path
@@ -449,7 +450,8 @@ def _probe_registry_session(session: Any) -> Literal["live", "dead", "unknown"]:
             payload = json.loads(response.read().decode("utf-8"))
         return (
             LIVENESS_LIVE
-            if payload.get("Browser") or payload.get("webSocketDebuggerUrl")
+            if isinstance(payload, dict)
+            and (payload.get("Browser") or payload.get("webSocketDebuggerUrl"))
             else LIVENESS_DEAD
         )
     except urllib.error.URLError as exc:
@@ -460,7 +462,7 @@ def _probe_registry_session(session: Any) -> Literal["live", "dead", "unknown"]:
         if _is_connection_refused_error(exc):
             return LIVENESS_DEAD
         return LIVENESS_UNKNOWN
-    except (TimeoutError, ValueError, UnicodeError):
+    except (TimeoutError, HTTPClientException, ValueError, UnicodeError):
         return LIVENESS_UNKNOWN
 
 
@@ -726,6 +728,7 @@ def cleanup_orphan_profiles(
     ttl: timedelta = timedelta(hours=24),
     now: float | None = None,
     process_lister: Callable[[], list[dict[str, Any]]] = _default_process_lister,
+    registry: Any = None,
 ) -> tuple[str, ...]:
     profile_root = _profile_root(
         configured_path=configured_path,
@@ -733,6 +736,7 @@ def cleanup_orphan_profiles(
     ).absolute()
     resolved_profile_root = profile_root.resolve(strict=False)
     cutoff = (time.time() if now is None else float(now)) - ttl.total_seconds()
+    resolved_registry = registry or get_live_browser_registry()
     removed: list[str] = []
     for owner_directory in ("tasks", "operations"):
         root = profile_root / owner_directory
@@ -759,6 +763,7 @@ def cleanup_orphan_profiles(
                 owned_candidate,
                 browser_channel=browser_channel,
                 process_lister=process_lister,
+                registry=resolved_registry,
             )
             if liveness.state != LIVENESS_DEAD:
                 continue
@@ -766,5 +771,10 @@ def cleanup_orphan_profiles(
                 shutil.rmtree(owned_candidate)
             except OSError:
                 continue
+            try:
+                if resolved_registry.get(str(owned_candidate)) is not None:
+                    resolved_registry.remove(str(owned_candidate))
+            except Exception:
+                pass
             removed.append(str(owned_candidate))
     return tuple(removed)
