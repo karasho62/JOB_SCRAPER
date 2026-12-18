@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -111,14 +112,17 @@ def test_reconcile_settles_stale_unattached_stopping_run_but_preserves_fresh() -
             db.add(fresh_run)
             db.add(
                 EnrichmentRunItem(
-                    run_id=fresh_run.id, job_id=jobs[0].id, position=0, status="running"
+                    run_id=fresh_run.id, job_id=cast(Any, jobs[0].id), position=0, status="running"
                 )
             )
             db.commit()
 
+            assert fresh_run.id is not None
             service = EnrichmentRunService(db)
             assert service.reconcile_terminal_stopping_runs() == 0
-            assert service.get_run(fresh_run.id).status == "stopping"
+            fetched_fresh = service.get_run(fresh_run.id)
+            assert fetched_fresh is not None
+            assert fetched_fresh.status == "stopping"
 
             # Age past grace period -> reconciled & unblocks active slot
             fresh_run.stop_requested_at = now - timedelta(
@@ -173,7 +177,7 @@ async def test_execute_run_shielded_cancel_completes_under_repeated_cancellation
             db.add(run)
             db.add(
                 EnrichmentRunItem(
-                    run_id=run.id, job_id=jobs[0].id, position=0, status="pending"
+                    run_id=run.id, job_id=cast(Any, jobs[0].id), position=0, status="pending"
                 )
             )
             db.commit()
@@ -357,11 +361,11 @@ async def test_poll_batch_settles_terminal_non_retryable_upstream_error_and_pres
             db.add_all(
                 [
                     EnrichmentRunItem(
-                        run_id=bad_run.id, job_id=jobs[0].id, position=0, status="pending"
+                        run_id=bad_run.id, job_id=cast(Any, jobs[0].id), position=0, status="pending"
                     ),
                     EnrichmentRunItem(
                         run_id=transient_run.id,
-                        job_id=jobs[1].id,
+                        job_id=cast(Any, jobs[1].id),
                         position=0,
                         status="pending",
                     ),

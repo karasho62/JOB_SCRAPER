@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -269,29 +270,23 @@ async def test_jobsdb_resume_fresh_profile_retries_once_after_safe_stale_reset(
         "launch_persistent_context_with_fallback",
         fake_launch,
     )
+    def _fake_cleanup(path: Path, **_kwargs: Any) -> SimpleNamespace:
+        cleanup_calls.append(path)
+        return SimpleNamespace(
+            available=True,
+            liveness=SimpleNamespace(state="dead"),
+            reason=None,
+        )
+
     monkeypatch.setattr(
         jobsdb_browser_module,
         "cleanup_profile",
-        lambda path, **_kwargs: (
-            cleanup_calls.append(path)
-            or SimpleNamespace(
-                available=True,
-                liveness=SimpleNamespace(state="dead"),
-                reason=None,
-            )
-        ),
+        _fake_cleanup,
     )
     monkeypatch.setattr(
         jobsdb_browser_module,
         "delete_owned_profile",
-        lambda path, **_kwargs: (
-            cleanup_calls.append(path)
-            or SimpleNamespace(
-                available=True,
-                liveness=SimpleNamespace(state="dead"),
-                reason=None,
-            )
-        ),
+        _fake_cleanup,
     )
 
     scraper = JobsDBBrowserDetailScraper(
@@ -332,9 +327,12 @@ def test_jobsdb_headless_profile_error_uses_worker_recovery_guidance() -> None:
 
 
 def test_jobsdb_cancellation_gate_runs_immediately_before_navigation() -> None:
+    def _goto(*_args: Any, **_kwargs: Any) -> None:
+        page.goto_calls += 1
+
     page = SimpleNamespace(
         goto_calls=0,
-        goto=lambda *_args, **_kwargs: setattr(page, "goto_calls", page.goto_calls + 1),
+        goto=_goto,
     )
 
     class _CancelledToken:
@@ -342,9 +340,9 @@ def test_jobsdb_cancellation_gate_runs_immediately_before_navigation() -> None:
         def raise_if_cancelled() -> None:
             raise CrawlCancellationRequested("cancelled")
 
-    scraper = JobsDBBrowserDetailScraper(cancellation_token=_CancelledToken())
+    scraper = JobsDBBrowserDetailScraper(cancellation_token=cast(Any, _CancelledToken()))
     scraper._runtime_started = True
-    scraper._sync_page = page
+    scraper._sync_page = cast(Any, page)
 
     with pytest.raises(CrawlCancellationRequested):
         scraper._fetch_page_content_sync("https://hk.jobsdb.com/job/123")
@@ -364,8 +362,8 @@ def test_jobsdb_browser_settle_wait_checks_each_one_second_slice() -> None:
                 raise CrawlCancellationRequested("cancelled")
 
     token = _Token()
-    scraper = JobsDBBrowserDetailScraper(cancellation_token=token)
-    scraper._sync_page = SimpleNamespace(wait_for_timeout=waits.append)
+    scraper = JobsDBBrowserDetailScraper(cancellation_token=cast(Any, token))
+    scraper._sync_page = cast(Any, SimpleNamespace(wait_for_timeout=waits.append))
 
     with pytest.raises(CrawlCancellationRequested):
         scraper._wait_for_timeout_with_cancellation(3000)

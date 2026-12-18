@@ -7,6 +7,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -719,7 +720,7 @@ def test_meilisearch_document_and_filter_contracts() -> None:
         created_at=datetime(2026, 11, 28, tzinfo=UTC),
         raw_data={"country_code": "SG"},
     )
-    doc = build_job_document(sg_agency_job, company=agency_company)
+    doc = build_job_document(cast(Any, sg_agency_job), company=cast(Any, agency_company))
     assert doc["country_code"] == "SG"
     assert doc["region"] == "Central"
     assert doc["district"] == "Raffles Place"
@@ -822,7 +823,7 @@ def test_live_meilisearch_multi_region_sgd_monthly_direct_only_and_agency_isolat
         now = datetime.now(UTC).replace(tzinfo=None)
 
         job_hk = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="hk-1",
             source_site="jobsdb",
             source_job_id="hk-1",
@@ -839,7 +840,7 @@ def test_live_meilisearch_multi_region_sgd_monthly_direct_only_and_agency_isolat
             raw_data={"country_code": "HK"},
         )
         job_sg_monthly = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobstreet_sg:201",
             source_site="jobstreet_sg",
             source_job_id="201",
@@ -856,7 +857,7 @@ def test_live_meilisearch_multi_region_sgd_monthly_direct_only_and_agency_isolat
             raw_data={"country_code": "SG"},
         )
         job_sg_annual = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobstreet_sg:202",
             source_site="jobstreet_sg",
             source_job_id="202",
@@ -873,7 +874,7 @@ def test_live_meilisearch_multi_region_sgd_monthly_direct_only_and_agency_isolat
             raw_data={"country_code": "SG"},
         )
         job_sg_bare_inferred = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobstreet_sg:203",
             source_site="jobstreet_sg",
             source_job_id="203",
@@ -890,7 +891,7 @@ def test_live_meilisearch_multi_region_sgd_monthly_direct_only_and_agency_isolat
             raw_data={"country_code": "SG"},
         )
         job_sg_bare_outlier = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobstreet_sg:204",
             source_site="jobstreet_sg",
             source_job_id="204",
@@ -907,7 +908,7 @@ def test_live_meilisearch_multi_region_sgd_monthly_direct_only_and_agency_isolat
             raw_data={"country_code": "SG"},
         )
         job_sg_agency = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id="jobstreet_sg:205",
             source_site="jobstreet_sg",
             source_job_id="205",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -329,7 +330,7 @@ def test_batch_publish_repairs_seniority_default_using_job_description_and_reuse
             db.add(co)
             db.flush()
             batch_job = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:61-batch",
                 source_site="jobsdb",
                 source_job_id="61-batch",
@@ -338,7 +339,7 @@ def test_batch_publish_repairs_seniority_default_using_job_description_and_reuse
                 description="Requirements:\n- Minimum 9 years of SAP project management experience.",
             )
             donor_job = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:61-donor",
                 source_site="jobsdb",
                 source_job_id="61-donor",
@@ -355,7 +356,7 @@ def test_batch_publish_repairs_seniority_default_using_job_description_and_reuse
                 experience_max_years=None,
             )
             target_job = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:61-target",
                 source_site="jobsdb",
                 source_job_id="61-target",
@@ -367,10 +368,10 @@ def test_batch_publish_repairs_seniority_default_using_job_description_and_reuse
             db.flush()
             db.add(
                 CurrentJobSkillAssignment(
-                    job_id=donor_job.id,
+                    job_id=cast(Any, donor_job.id),
                     skill_code="enterprise.sap",
                     source="ai-extraction",
-                    confidence=0.9,
+                    confidence=cast(Any, 0.9),
                 )
             )
             db.commit()
@@ -403,8 +404,8 @@ def test_batch_publish_repairs_seniority_default_using_job_description_and_reuse
             assert target is not None
             reused = AIEnrichmentService()._find_reusable_enrichment(
                 db,
-                job_id=target.id,
-                enrichment_input=SimpleNamespace(origin="jobsdb"),
+                job_id=cast(Any, target.id),
+                enrichment_input=cast(Any, SimpleNamespace(origin="jobsdb")),
                 inputs={
                     "title": target.title,
                     "description": target.description,

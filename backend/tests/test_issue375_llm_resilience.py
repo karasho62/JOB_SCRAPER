@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -313,7 +314,7 @@ def test_batch_adapter_and_publish_entry_handle_shape_drift_and_corrupt_jsonl() 
             db.add(comp)
             db.flush()
             job = Job(
-                id=uuid4(),
+                id=cast(Any, uuid4()),
                 job_id="jobsdb:batch-1",
                 source_site="jobsdb",
                 source_job_id="batch-1",
@@ -335,6 +336,7 @@ def test_batch_adapter_and_publish_entry_handle_shape_drift_and_corrupt_jsonl() 
         assert (ok, status, err) == (True, "completed", None)
         with factory() as db:
             saved = db.get(Job, job_id)
+            assert saved is not None
             assert saved.experience_evidence == ["e1", "e2", "e3"]
     finally:
         engine.dispose()
@@ -660,7 +662,7 @@ async def test_enrichment_run_aborts_immediately_on_403_circuit_breaker(
             jobs = []
             for idx in range(20):
                 job = Job(
-                    id=uuid4(),
+                    id=cast(Any, uuid4()),
                     job_id=f"manual:abort-{idx}",
                     source_site="manual",
                     source_job_id=f"abort-{idx}",
@@ -681,6 +683,7 @@ async def test_enrichment_run_aborts_immediately_on_403_circuit_breaker(
             run_svc = EnrichmentRunService(db)
             run = run_svc._create_run("manual_pending", [str(j.id) for j in jobs])
             db.commit()
+            assert run.id is not None
             run_id = run.id
 
         client = AnthropicClient("sk-ant-secret-key", "claude-3-5-sonnet-20241022")
@@ -697,7 +700,7 @@ async def test_enrichment_run_aborts_immediately_on_403_circuit_breaker(
 
         with factory() as db:
             run_svc = EnrichmentRunService(db)
-            run_svc._resolve_run_concurrency = lambda: 1
+            setattr(run_svc, "_resolve_run_concurrency", lambda: 1)
             with pytest.raises(LLMUpstreamError) as exc_info:
                 await run_svc.execute_run(run_id, enrichment_service=ai_service)
 
@@ -763,6 +766,7 @@ async def test_company_enrichment_run_aborts_immediately_on_403_circuit_breaker(
                 company_ids=[str(c.id) for c in companies],
             )
             assert run is not None
+            assert run.id is not None
             db.commit()
             run_id = run.id
 
@@ -771,7 +775,7 @@ async def test_company_enrichment_run_aborts_immediately_on_403_circuit_breaker(
 
         with factory() as db:
             run_svc = CompanyEnrichmentRunService(db)
-            run_svc._resolve_run_concurrency = lambda: 1
+            setattr(run_svc, "_resolve_run_concurrency", lambda: 1)
             failed_run = await run_svc.execute_run(
                 run_id, enrichment_service=company_service
             )

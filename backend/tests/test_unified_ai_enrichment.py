@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -93,7 +94,7 @@ def test_enrich_job_atomically_persists_the_unified_result(
     db.add(company)
     db.flush()
     job = Job(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         job_id="unified-source",
         source_site="manual",
         source_job_id="unified-source",
@@ -102,7 +103,7 @@ def test_enrich_job_atomically_persists_the_unified_result(
         description="Python is required. 2+ years.",
     )
     related = Job(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         job_id="unified-related",
         source_site="manual",
         source_job_id="unified-related",
@@ -158,7 +159,7 @@ def test_enrich_job_atomically_persists_the_unified_result(
     assert extractor.calls[0]["related_jobs_candidates"] == [frozen_candidate]
     assert job.ai_summary == "Build reliable backend services."
     assert db.get(CurrentJobSkillAssignment, (job.id, "backend.python")) is not None
-    assert RelatedJobsService(db).recommend_for_job(job.id) == {
+    assert RelatedJobsService(db).recommend_for_job(cast(Any, job.id)) == {
         "result_source": "ai_ranked",
         "recommendations": [
             {
@@ -210,13 +211,15 @@ def test_enrich_job_atomically_persists_the_unified_result(
     assert failed["status"] == "error"
     assert "missing required sections: related_jobs" in failed["error"]
     assert "This must never be persisted" not in failed["error"]
+    assert job.ai_enriched_at is not None
+    assert prior_enriched_at is not None
     assert job.ai_enriched_at.replace(tzinfo=None) == prior_enriched_at.replace(
         tzinfo=None
     )
     assert job.ai_summary == prior_summary
     assert db.get(CurrentJobSkillAssignment, (job.id, "backend.python")) is not None
     assert (
-        RelatedJobsService(db).recommend_for_job(job.id)["recommendations"][0]["id"]
+        RelatedJobsService(db).recommend_for_job(cast(Any, job.id))["recommendations"][0]["id"]
         == related.id
     )
 
@@ -267,6 +270,6 @@ def test_enrich_job_atomically_persists_the_unified_result(
     )
     assert [mention.raw_name for mention in active_mentions] == ["Python"]
     assert (
-        RelatedJobsService(db).recommend_for_job(job.id)["recommendations"][0]["id"]
+        RelatedJobsService(db).recommend_for_job(cast(Any, job.id))["recommendations"][0]["id"]
         == related.id
     )

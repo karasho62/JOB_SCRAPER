@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -18,7 +19,7 @@ from app.scraper.manual_action import (
 )
 from app.scraper.offertoday_browser_runtime import OfferTodayBrowserRuntime
 from app.services.crawl_job_dispatch_service import resolve_resume_detail_statuses
-from app.services.crawl_job_runtime import ListingBatchPersistResult
+from app.services.crawl_job_runtime import CrawlJobRuntime, ListingBatchPersistResult
 from app.sources.offertoday.listing_contract import (
     production_offertoday_listing_request_policy,
 )
@@ -164,7 +165,7 @@ async def test_offertoday_rejected_fetch_uses_post_redirect_url_for_ip_block() -
         "https://www.offertoday.com/web/passport/cm/verify.html?code=-1000035&gateway=otd"
     )
     runtime = OfferTodayBrowserRuntime(headed=False)
-    runtime._page = page
+    runtime._page = cast(Any, page)
 
     result = await runtime.check_session()
 
@@ -188,7 +189,7 @@ async def test_offertoday_rejected_fetch_waits_for_redirect_url_race() -> None:
         "https://www.offertoday.com/web/passport/cm/verify.html?code=-1000035&gateway=otd"
     )
     runtime = OfferTodayBrowserRuntime(headed=False)
-    runtime._page = page
+    runtime._page = cast(Any, page)
 
     result = await runtime.check_session()
 
@@ -200,7 +201,7 @@ async def test_offertoday_rejected_fetch_waits_for_redirect_url_race() -> None:
 @pytest.mark.asyncio
 async def test_offertoday_non_fetch_playwright_errors_still_propagate() -> None:
     runtime = OfferTodayBrowserRuntime(headed=False)
-    runtime._page = _ProgrammingErrorOfferTodayPage()
+    runtime._page = cast(Any, _ProgrammingErrorOfferTodayPage())
 
     with pytest.raises(RuntimeError, match="Execution context was destroyed"):
         await runtime._fetch_json_response(
@@ -260,7 +261,7 @@ async def test_offertoday_listing_ip_block_stops_without_retry_and_preserves_url
 
     class ObservationSink:
         def __init__(self) -> None:
-            self.observations = []
+            self.observations: list[Any] = []
 
         async def record_page_start(self, **_kwargs) -> None:
             return None
@@ -284,7 +285,7 @@ async def test_offertoday_listing_ip_block_stops_without_retry_and_preserves_url
     transport = BlockingTransport()
     observation_sink = ObservationSink()
     staging_sink = StagingSink()
-    runner = OfferTodayListingRunner(transport)
+    runner = OfferTodayListingRunner(cast(Any, transport))
     conditions = build_offertoday_listing_conditions(
         [118000],
         keywords=["python"],
@@ -947,12 +948,12 @@ async def test_jobsdb_standalone_resume_replays_committed_pages_idempotently(
 
     with caplog.at_level("INFO", logger="jobsdb-crawl"):
         with pytest.raises(ManualActionRequiredError):
-            await jobsdb_crawl.run_listing_phase(args, runtime)
+            await jobsdb_crawl.run_listing_phase(args, cast(CrawlJobRuntime, runtime))
         assert runtime.source_job_ids == {"job-1", "job-2"}
         assert state["page_starts"] == [(True, 2)]
 
         state["block"] = False
-        result = await jobsdb_crawl.run_listing_phase(args, runtime)
+        result = await jobsdb_crawl.run_listing_phase(args, cast(CrawlJobRuntime, runtime))
 
     assert runtime.source_job_ids == {"job-1", "job-2", "job-3"}
     assert result.job_ids_seen == 3
@@ -1023,7 +1024,7 @@ async def test_ctgoodjobs_standalone_preserves_page_prefix_and_stops_later_reque
         with pytest.raises(ManualActionRequiredError):
             await ctgoodjobs_crawl._run_listing_phase(
                 args,
-                runtime,
+                cast(CrawlJobRuntime, runtime),
                 blocked_browser,
             )
         assert blocked_browser.calls == 2
@@ -1032,7 +1033,7 @@ async def test_ctgoodjobs_standalone_preserves_page_prefix_and_stops_later_reque
         resumed_browser = FakeBrowser(block_on_second_page=False)
         result = await ctgoodjobs_crawl._run_listing_phase(
             args,
-            runtime,
+            cast(CrawlJobRuntime, runtime),
             resumed_browser,
         )
 
