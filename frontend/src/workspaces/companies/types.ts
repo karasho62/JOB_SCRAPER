@@ -112,48 +112,27 @@ export interface CanonicalEmployerView {
   updatedAt: string;
 }
 
-export interface CompanyEnrichmentRun {
-  id: string;
-  status: string;
-  total_items: number;
-  pending_items: number;
-  completed_items: number;
-  failed_items: number;
-  mode: string;
-  requested_limit: number;
-  web_search_enabled: boolean;
-  started_at: string | null;
-  completed_at: string | null;
-  current_company_id: string | null;
-  current_company_name: string | null;
-  error_message: string | null;
-  created_at: string | null;
+export type CompanyEnrichmentRunSchemaDto =
+  components['schemas']['CompanyEnrichmentRunSchema'];
+export type CompanyEnrichmentRunEmptyDto =
+  components['schemas']['CompanyEnrichmentRunEmptyResponse'];
+export type CompanyEnrichmentResultDto =
+  components['schemas']['CompanyEnrichmentResult'];
+
+export interface CompanyEnrichmentRun
+  extends Omit<CompanyEnrichmentRunSchemaDto, 'execution_mode'> {
+  execution_mode?: CompanyEnrichmentRunSchemaDto['execution_mode'];
 }
 
-export interface CompanyEnrichmentStartResult {
+export interface CompanyEnrichmentStartResult
+  extends Partial<CompanyEnrichmentRunSchemaDto> {
   status: string;
   run?: CompanyEnrichmentRun | null;
-  id?: string;
-  total_items?: number;
-  pending_items?: number;
-  completed_items?: number;
-  failed_items?: number;
-  mode?: string;
-  requested_limit?: number;
-  web_search_enabled?: boolean;
-  started_at?: string | null;
-  completed_at?: string | null;
-  current_company_id?: string | null;
-  current_company_name?: string | null;
-  error_message?: string | null;
-  created_at?: string | null;
 }
 
-export interface CompanyEnrichmentDescriptionResult {
-  company_id: string;
-  ai_description: string;
+export type CompanyEnrichmentDescriptionResult = CompanyEnrichmentResultDto & {
   ai_description_updated_at?: string | null;
-}
+};
 
 export interface CompanyClassificationPayload {
   employer_kind?: EmployerKind;

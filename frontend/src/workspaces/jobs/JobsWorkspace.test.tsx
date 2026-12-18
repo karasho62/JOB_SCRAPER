@@ -2048,4 +2048,173 @@ describe('JobsWorkspace', () => {
     );
     expect(confirmSpy).not.toHaveBeenCalled();
   });
+
+  it('guards CSV export against double-click, announces prepared download, and wraps narrow error banners and active filter chips', async () => {
+    const user = userEvent.setup({ delay: null });
+    let exportAttempts = 0;
+    let resolveFirstExport!: (res: Response) => void;
+    let failSearch = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof Request
+            ? input.url
+            : String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.includes('/api/jobs/filters')) {
+        return makeJsonResponse({
+          locations: ['Hong Kong'],
+          regions: ['HK'],
+          industries: ['Technology'],
+          source_classifications: [],
+          employment_types: [],
+        });
+      }
+      if (url.includes('/api/companies/industries')) {
+        return makeJsonResponse({ industries: [] });
+      }
+      if (url.includes('/api/job-intelligence/skills/tree')) {
+        return makeJsonResponse({ nodes: [] });
+      }
+      if (url.includes('/api/jobs/search/export') && method === 'POST') {
+        exportAttempts += 1;
+        if (exportAttempts === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstExport = resolve;
+          });
+        }
+        return makeJsonResponse(
+          { detail: 'Export row limit (10,000) exceeded for current scope.' },
+          {
+            status: 422,
+            requestId: 'req-export-mobile-wrap-0123456789abcdef',
+          },
+        );
+      }
+      if (url.includes('/api/jobs/search') && method === 'POST') {
+        if (failSearch) {
+          return makeJsonResponse(
+            { detail: 'Search backend temporarily overloaded.' },
+            {
+              status: 503,
+              requestId: 'req-search-mobile-wrap-fedcba9876543210',
+            },
+          );
+        }
+        return makeJsonResponse({
+          jobs: [JOB_1_SUMMARY],
+          total: 1,
+          page: 1,
+          page_size: 25,
+          total_pages: 1,
+          result_kind: 'exhaustive',
+          facets: {
+            sources: [],
+            countries: [{ id: 'HK', label: 'Hong Kong', count: 1 }],
+            employer_kinds: [],
+            company_industries: [],
+            source_classifications: [],
+            employment_types: [],
+            skills: [],
+            companies: [],
+          },
+        });
+      }
+      if (url.includes(`/api/jobs/${JOB_1_SUMMARY.id}/similar`)) {
+        return makeJsonResponse({
+          source_job_id: JOB_1_SUMMARY.id,
+          result_source: 'similarity',
+          recommendations: [],
+        });
+      }
+      if (url.includes(`/api/jobs/${JOB_1_SUMMARY.id}`)) {
+        return makeJsonResponse(JOB_DETAILS[JOB_1_SUMMARY.id]);
+      }
+      return makeJsonResponse({});
+    });
+
+    const longCompany =
+      'Distributed Systems & Cloud Settlement Platform Holdings Limited (Hong Kong / Singapore)';
+    renderJobsWorkspace(
+      `/jobs?company_id=comp-long&company_name=${encodeURIComponent(longCompany)}`,
+    );
+
+    await screen.findByRole('listbox', { name: 'Job postings' });
+
+    // Active filter chip truncates safely for narrow viewports
+    const activeFilters = screen.getByLabelText('Active filters');
+    const removeChipBtn = within(activeFilters).getByRole('button', {
+      name: `Remove Company: ${longCompany}`,
+    });
+    const chipBadge = removeChipBtn.parentElement!;
+    expect(chipBadge.className).toContain('max-w-full');
+    expect(chipBadge.className).toContain('min-w-0');
+    expect(removeChipBtn.previousElementSibling?.className).toContain('truncate');
+
+    // Synchronous double-click on Export CSV triggers only one request
+    const exportBtn = screen.getByRole('button', { name: /Export CSV/i });
+    exportBtn.click();
+    exportBtn.click();
+    await waitFor(() => expect(exportAttempts).toBe(1));
+
+    resolveFirstExport(
+      new Response('id,title\n1,Staff Python Platform Engineer\n', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv',
+          'Content-Disposition': 'attachment; filename="hong-kong-jobs.csv"',
+        },
+      }),
+    );
+
+    const exportStatus = await screen.findByRole('status');
+    expect(exportStatus).toHaveTextContent(
+      'CSV prepared (hong-kong-jobs.csv); download requested.',
+    );
+
+    // Next export fails -> notice clears and inline alert wraps cleanly on narrow screens
+    await user.click(screen.getByRole('button', { name: /Export CSV/i }));
+    const exportAlert = await screen.findByRole('alert');
+    expect(exportAlert).toHaveTextContent(/Export row limit/i);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    const exportRetry = within(exportAlert).getByRole('button', {
+      name: 'Retry',
+    });
+    expect(exportRetry.className).toContain('shrink-0');
+    expect(exportRetry.parentElement?.className).toContain('flex-wrap');
+    expect(exportRetry.previousElementSibling?.className).toContain('min-w-0');
+    await user.click(
+      within(exportAlert).getByRole('button', { name: /Technical Details/i }),
+    );
+    expect(
+      within(exportAlert).getByText(
+        'Diagnostic ID: req-export-mobile-wrap-0123456789abcdef',
+      ).className,
+    ).toContain('break-all');
+
+    // Search error while prior rows are visible wraps cleanly
+    failSearch = true;
+    await user.type(screen.getByLabelText('Search jobs'), 'golang');
+    await user.click(screen.getByRole('button', { name: /^Search$/i }));
+    const resultsRegion = screen.getByRole('region', { name: 'Job results' });
+    const searchAlert = await within(resultsRegion).findByRole('alert');
+    const searchRetry = within(searchAlert).getByRole('button', {
+      name: 'Retry',
+    });
+    expect(searchRetry.className).toContain('shrink-0');
+    expect(searchRetry.parentElement?.className).toContain('flex-wrap');
+    expect(searchRetry.previousElementSibling?.className).toContain('break-words');
+    await user.click(
+      within(searchAlert).getByRole('button', { name: /Technical Details/i }),
+    );
+    expect(
+      within(searchAlert).getByText(
+        'Diagnostic ID: req-search-mobile-wrap-fedcba9876543210',
+      ).className,
+    ).toContain('break-all');
+  });
 });

@@ -10,6 +10,7 @@ from sqlalchemy import (
     Text,
     UUID,
     UniqueConstraint,
+    inspect as sa_inspect,
     text,
 )
 from sqlalchemy.orm import deferred, relationship
@@ -176,13 +177,27 @@ class Job(Base):
 
     @property
     def employment_types(self):
-        return [
-            assignment.employment_type
-            for assignment in sorted(
-                self.employment_type_assignments,
-                key=lambda item: item.employment_type.sort_order,
-            )
-        ]
+        state = sa_inspect(self, raiseerr=False)
+        if (
+            state is not None
+            and state.detached
+            and "employment_type_assignments" in state.unloaded
+        ):
+            return []
+        resolved = []
+        for assignment in self.employment_type_assignments:
+            assignment_state = sa_inspect(assignment, raiseerr=False)
+            if (
+                assignment_state is not None
+                and assignment_state.detached
+                and "employment_type" in assignment_state.unloaded
+            ):
+                continue
+            employment_type = assignment.employment_type
+            if employment_type is not None:
+                resolved.append(employment_type)
+        resolved.sort(key=lambda item: (item.sort_order, item.code))
+        return resolved
 
     @property
     def company_name(self) -> Optional[str]:

@@ -434,7 +434,7 @@ function JobIntakeSheetBody({
               className="flex items-center gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-xs text-status-danger"
             >
               <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{validationError}</span>
+              <span className="min-w-0 flex-1 break-words">{validationError}</span>
             </div>
           )}
 
@@ -448,7 +448,7 @@ function JobIntakeSheetBody({
                   className="mt-0.5 h-4 w-4 shrink-0 text-status-danger"
                   aria-hidden="true"
                 />
-                <span>{submitError.message}</span>
+                <span className="min-w-0 flex-1 break-words">{submitError.message}</span>
               </div>
               {duplicateToken ? (
                 <div>
@@ -477,7 +477,7 @@ function JobIntakeSheetBody({
               )}
               {submitError.requestId && (
                 <TechnicalDetails>
-                  <span className="font-mono">
+                  <span className="block break-all font-mono">
                     Diagnostic ID: {submitError.requestId}
                   </span>
                 </TechnicalDetails>
@@ -504,7 +504,7 @@ function JobIntakeSheetBody({
 
           {/* Company mode switch */}
           <div className="flex flex-col gap-2 rounded-md border border-border-subtle bg-surface-0/60 p-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold text-ink-secondary">
                 Company *
               </span>
@@ -559,9 +559,9 @@ function JobIntakeSheetBody({
                 {companyLookup.isError && (
                   <div
                     role="alert"
-                    className="flex items-center justify-between gap-2 rounded border border-status-danger/40 bg-status-danger/10 px-2.5 py-1.5 text-xs text-ink-primary"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded border border-status-danger/40 bg-status-danger/10 px-2.5 py-1.5 text-xs text-ink-primary"
                   >
-                    <span>
+                    <span className="min-w-0 flex-1 break-words">
                       {extractRequestError(
                         companyLookup.error,
                         'Could not search companies.',
@@ -571,6 +571,7 @@ function JobIntakeSheetBody({
                       type="button"
                       size="sm"
                       variant="secondary"
+                      className="shrink-0"
                       disabled={companyLookup.isFetching}
                       onClick={() => void companyLookup.refetch()}
                     >
