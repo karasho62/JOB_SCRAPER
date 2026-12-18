@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, cast
 
 if TYPE_CHECKING:
     from playwright.sync_api import (
@@ -395,7 +395,7 @@ class JobsDBBrowserDetailScraper:
             self._last_page_url = url
             return await run_worker_io(fetcher, url)
         loop = asyncio.get_running_loop()
-        return await await_owned(loop.run_in_executor(self._executor, fetcher, url))
+        return cast(str, await await_owned(loop.run_in_executor(self._executor, fetcher, url)))
 
     def _start_sync_runtime(self) -> None:
         if self._runtime_started:

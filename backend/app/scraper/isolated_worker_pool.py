@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import re
-from typing import Any, Callable, Coroutine, Iterable, ParamSpec, TypeVar
+from typing import Any, Callable, Coroutine, Iterable, ParamSpec, TypeVar, cast
 
 from app.manual_actions.live_browser_registry import (
     LiveBrowserRegistry,
@@ -146,7 +146,10 @@ async def run_worker_io(
     Cancelling to_thread does not stop the underlying thread. Joining it keeps
     a final search flush from racing a late commit or buffer.add().
     """
-    return await await_owned(asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs)))
+    return cast(
+        _T,
+        await await_owned(asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))),
+    )
 
 
 class WorkerPoolStopped(CrawlCancellationRequested):

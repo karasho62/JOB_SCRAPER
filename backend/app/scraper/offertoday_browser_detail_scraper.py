@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Mapping, Protocol
+
+if TYPE_CHECKING:
+    from playwright.async_api import Page as AsyncPage
 
 from app.scraper.manual_action import RESUME_STRATEGY_FRESH_PROFILE
 from app.scraper.offertoday_browser_runtime import OfferTodayBrowserRuntime
@@ -63,7 +66,7 @@ class OfferTodayBrowserDetailScraper:
             else bool(self.request_payload.get("lightweight_page_mode", False))
         )
         self._runtime: OfferTodayBrowserRuntime | None = None
-        self._page = None
+        self._page: AsyncPage | None = None
 
     @staticmethod
     def is_waf_challenge_url(url: str | None) -> bool:

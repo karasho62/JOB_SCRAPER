@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from collections.abc import Iterator
 import ssl
 from threading import Lock
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -37,7 +37,7 @@ class CrawlHttpClients:
         # synchronous. Cancellation cannot abandon a newly constructed client.
         building = asyncio.create_task(asyncio.to_thread(self._build, options))
         try:
-            return await await_owned(building)
+            return cast(httpx.AsyncClient, await await_owned(building))
         except asyncio.CancelledError:
             if not building.cancelled() and building.exception() is None:
                 await await_owned(asyncio.create_task(building.result().aclose()))
