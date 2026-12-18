@@ -1147,3 +1147,44 @@ async def test_capture_runs_counts_failed_posts_and_triage_retry_failed(
         assert runs_after["pending_posts_count"] == 1
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cdp_provider_disconnects_browser_handle_on_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    profile = str(tmp_path / LINKEDIN_SOCIAL_PROFILE_DIR_NAME)
+    registry = LiveBrowserRegistry(storage_path=tmp_path / "registry.json")
+    registry.register(
+        browser_channel="chromium",
+        browser_profile_path=profile,
+        blocked_url="https://www.linkedin.com/feed/",
+        debug_port=49333,
+        status="live",
+    )
+
+    browser = SimpleNamespace(contexts=[], close=AsyncMock())
+    playwright = MagicMock()
+    playwright.__aenter__ = AsyncMock(return_value=playwright)
+    playwright.__aexit__ = AsyncMock(return_value=False)
+    playwright.chromium.connect_over_cdp = AsyncMock(return_value=browser)
+    monkeypatch.setattr("playwright.async_api.async_playwright", lambda: playwright)
+    monkeypatch.setattr(
+        settings,
+        "manual_action_registry_state_path",
+        str(tmp_path / "registry.json"),
+    )
+
+    provider = LinkedInCdpBrowserPostsProvider(
+        profile_path=profile,
+        registry=registry,
+        cdp_host="127.0.0.1",
+    )
+    with pytest.raises(LinkedInSocialBrowserUnavailableError) as exc_info:
+        await provider.discover_with_stats(["Python HK"])
+    assert exc_info.value.reason == "no_browser_context"
+
+    browser.close.assert_awaited_once()

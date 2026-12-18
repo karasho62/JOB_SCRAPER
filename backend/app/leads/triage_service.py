@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.ai.gateway import (
@@ -509,6 +510,15 @@ class SocialHiringTriageService:
         if post is None:
             self.db.rollback()
             return {"post_id": str(post_id), "status": "not_found", "leads_created": 0}
+        if post.triage_status == "extracted":
+            self.db.rollback()
+            return {
+                "post_id": str(post_id),
+                "triage_status": "extracted",
+                "status": "already_extracted",
+                "leads_created": 0,
+                "auto_promoted_count": 0,
+            }
         post.outbound_job_urls = outbound_urls
         created_leads: list[SocialHiringLead] = []
         existing_indices = set(
@@ -612,12 +622,12 @@ class SocialHiringTriageService:
                     overrides=None,
                     auto_promoted=True,
                 )
-            except LeadPromotionError as exc:
+            except (LeadPromotionError, SQLAlchemyError) as exc:
                 self.db.rollback()
                 logger.warning(
                     "Auto-promotion failed for lead %s (%s); leaving in pending_review",
                     lead_id,
-                    exc.code,
+                    getattr(exc, "code", type(exc).__name__),
                 )
                 continue
             auto_promoted_job_ids.append(str(result.job.id))

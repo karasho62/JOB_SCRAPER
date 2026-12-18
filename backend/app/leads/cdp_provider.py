@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import logging
 import random
@@ -822,24 +822,27 @@ class LinkedInCdpBrowserPostsProvider(PostDiscoveryProvider):
                         f"Could not connect to isolated LinkedIn Social browser over CDP: {exc}",
                     ) from exc
 
-                context = browser.contexts[0] if browser.contexts else None
-                if context is None:
-                    raise LinkedInSocialBrowserUnavailableError(
-                        "no_browser_context",
-                        "Attached LinkedIn Social browser has no open context.",
-                    )
-
-                reused_page = linkedin_tab(context, "social")
-                created_new_page = reused_page is None
-                page = reused_page if reused_page is not None else await context.new_page()
                 try:
-                    await _execute_on_page(page)
+                    context = browser.contexts[0] if browser.contexts else None
+                    if context is None:
+                        raise LinkedInSocialBrowserUnavailableError(
+                            "no_browser_context",
+                            "Attached LinkedIn Social browser has no open context.",
+                        )
+
+                    reused_page = linkedin_tab(context, "social")
+                    created_new_page = reused_page is None
+                    page = reused_page if reused_page is not None else await context.new_page()
+                    try:
+                        await _execute_on_page(page)
+                    finally:
+                        if created_new_page:
+                            with suppress(Exception):
+                                await page.close()
                 finally:
-                    if created_new_page:
-                        try:
-                            await page.close()
-                        except Exception:  # noqa: BLE001
-                            pass
+                    if hasattr(browser, "close"):
+                        with suppress(Exception):
+                            await browser.close()
 
         return discovered, stats
 
