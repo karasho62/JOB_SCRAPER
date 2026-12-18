@@ -1777,4 +1777,197 @@ describe('JobsWorkspace', () => {
       api.similarCalls.filter((id) => id === JOB_1_SUMMARY.id).length,
     ).toBe(job1SimilarCountBefore);
   });
+
+  it('surfaces Normalized Monthly Salary + raw evidence, Related Jobs error/Retry, social-post contact fallback, and JobIntakeSheet in-flight/beforeunload/lookup guards', async () => {
+    const user = userEvent.setup({ delay: null });
+    installMockApi();
+
+    let resolveManualSave!: (res: Response) => void;
+    let manualPostCount = 0;
+    let failSimilar = true;
+    let failCompanyLookup = true;
+
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method ?? 'GET').toUpperCase();
+
+        if (url.includes('/api/jobs/search') && method === 'POST') {
+          return makeJsonResponse({
+            jobs: [
+              {
+                ...JOB_1_SUMMARY,
+                effective_salary_currency: 'SGD',
+                currency_inferred: false,
+                normalized_monthly_salary_min: 6000,
+                normalized_monthly_salary_max: 7000,
+                salary_currency: 'SGD',
+                salary_min: 72000,
+                salary_max: 84000,
+                salary_period: 'year',
+                salary_range: 'SGD 72,000 - 84,000 per annum',
+              },
+              {
+                ...JOB_2_SOCIAL_SUMMARY,
+                hiring_contact_evidence: null,
+              },
+            ],
+            total: 2,
+            page: 1,
+            page_size: 25,
+            total_pages: 1,
+            result_kind: 'exhaustive',
+            export_max_rows: 10000,
+            facets: {},
+          });
+        }
+
+        if (url.includes(`/api/jobs/${JOB_1_SUMMARY.id}/similar`)) {
+          if (failSimilar) {
+            return makeJsonResponse(
+              { detail: 'Vector service temporarily down' },
+              { status: 503, requestId: 'req-sim-503' },
+            );
+          }
+          return makeJsonResponse({
+            recommendations: [
+              {
+                id: JOB_2_SOCIAL_SUMMARY.id,
+                job_id: JOB_2_SOCIAL_SUMMARY.job_id,
+                title: JOB_2_SOCIAL_SUMMARY.title,
+                company_name: JOB_2_SOCIAL_SUMMARY.company_name,
+                location: JOB_2_SOCIAL_SUMMARY.location,
+                score: 0.91,
+              },
+            ],
+          });
+        }
+
+        if (url.includes(`/api/jobs/${JOB_2_SOCIAL_SUMMARY.id}`) && !url.includes('/similar')) {
+          return makeJsonResponse({
+            ...JOB_DETAILS[JOB_2_SOCIAL_SUMMARY.id],
+            hiring_contact_evidence: {
+              author_profile_url: 'javascript:alert(1)',
+              post_url: 'data:text/html,xss',
+            },
+          });
+        }
+
+        if (url.includes('/api/companies') && method === 'GET') {
+          if (failCompanyLookup) {
+            return makeJsonResponse(
+              { detail: 'Company directory unreachable' },
+              { status: 503, requestId: 'req-comp-503' },
+            );
+          }
+          return makeJsonResponse({
+            items: [{ id: 'comp-ok-1', name: 'Merlion Cloud', location: 'SG' }],
+          });
+        }
+
+        if (url.includes('/api/jobs/manual') && method === 'POST') {
+          manualPostCount += 1;
+          return new Promise<Response>((resolve) => {
+            resolveManualSave = resolve;
+          });
+        }
+
+        return originalFetch(input, init);
+      }),
+    );
+
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    renderJobsWorkspace();
+
+    const detailPane = await screen.findByRole('region', {
+      name: 'Job detail preview',
+    });
+
+    // Normalized Monthly Salary + preserved raw salary evidence appear in detail pane
+    expect(
+      await within(detailPane).findByText('SGD 6k–7k/mo'),
+    ).toBeInTheDocument();
+    expect(
+      within(detailPane).getByText('(SGD 72,000 - 84,000 per annum)'),
+    ).toBeInTheDocument();
+
+    // Related Jobs renders inline error + Retry when /similar fails, then recovers on Retry
+    const relatedSection = await within(detailPane).findByRole('region', {
+      name: 'Related jobs',
+    });
+    expect(
+      await within(relatedSection).findByText(/Vector service temporarily down/i),
+    ).toBeInTheDocument();
+    failSimilar = false;
+    await user.click(
+      within(relatedSection).getByRole('button', { name: /Retry/i }),
+    );
+    expect(
+      await within(relatedSection).findByText(/Founding AI Engineer/i),
+    ).toBeInTheDocument();
+
+    // Social post with missing/unsafe contact URLs shows fallback message rather than empty card
+    const listbox = screen.getByRole('listbox', { name: 'Job postings' });
+    await user.click(
+      within(listbox).getByRole('option', {
+        name: /Founding AI Engineer/i,
+      }),
+    );
+    const contactCard = await within(detailPane).findByRole('region', {
+      name: 'Hiring Contact Evidence',
+    });
+    expect(
+      within(contactCard).getByText(/No structured hiring contact metadata recorded/i),
+    ).toBeInTheDocument();
+
+    // JobIntakeSheet: company lookup error + Retry recovery
+    await user.click(screen.getByRole('button', { name: /Add Job/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(
+      within(dialog).getByRole('button', { name: /Existing Company/i }),
+    );
+    expect(
+      await within(dialog).findByText(/Company directory unreachable/i),
+    ).toBeInTheDocument();
+    failCompanyLookup = false;
+    await user.click(within(dialog).getByRole('button', { name: /^Retry$/i }));
+    expect(
+      await within(dialog).findByRole('button', { name: /Merlion Cloud/i }),
+    ).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole('button', { name: /Merlion Cloud/i }),
+    );
+    await user.type(
+      within(dialog).getByLabelText(/Job Title/i),
+      'Staff Systems Architect',
+    );
+
+    // beforeunload warns while dirty
+    const unloadEvent = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(unloadEvent);
+    expect(unloadEvent.defaultPrevented).toBe(true);
+
+    // In-flight Save Job disables Cancel, ignores Escape, and prevents double submit
+    await user.click(within(dialog).getByRole('button', { name: 'Save Job' }));
+    await waitFor(() => expect(manualPostCount).toBe(1));
+    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(confirmSpy).not.toHaveBeenCalled();
+
+    // Settle in-flight save cleanly without triggering discard prompt
+    resolveManualSave(
+      makeJsonResponse({
+        ...JOB_DETAILS[JOB_3_MANUAL_SUMMARY.id],
+        id: '99999999-9999-4999-8999-999999999999',
+        title: 'Staff Systems Architect',
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+    );
+    expect(confirmSpy).not.toHaveBeenCalled();
+  });
 });
