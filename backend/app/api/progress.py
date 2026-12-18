@@ -9,9 +9,11 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from app.request_monitoring import build_monitoring_log_event
 from app.repositories.crawl_job_repository import CrawlJobRepository
+from app.schemas.crawl_job import CrawlTaskListItemSchema
 from app.services.crawl_task_snapshot_service import (
     build_crawl_task_snapshot as _shared_build_crawl_task_snapshot,
     collect_progress_payload,
@@ -490,7 +492,24 @@ async def _progress_event_generator(
             )
 
 
-@router.get("/progress/stream")
+class ScrapeProgressResponseV1(BaseModel):
+    active: dict[str, CrawlTaskListItemSchema]
+    all: dict[str, CrawlTaskListItemSchema]
+    backlog: dict[str, CrawlTaskListItemSchema]
+    has_active: bool
+    has_backlog: bool
+
+
+@router.get(
+    "/progress/stream",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "Server-Sent Events stream of scrape progress payloads",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
+)
 async def stream_progress(
     request: Request,
     client_stream_id: str | None = Query(default=None),
@@ -515,7 +534,7 @@ async def stream_progress(
     )
 
 
-@router.get("/progress")
+@router.get("/progress", response_model=ScrapeProgressResponseV1)
 async def get_progress():
     """
     Get current scraping progress (non-streaming).
