@@ -12,6 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 from bs4 import BeautifulSoup
 import httpx
 
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+)
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
@@ -407,6 +411,8 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
                 or clean_text(aem_job.get("summary"))
                 or clean_text(card.get("description"))
             )
+            if not clean_text(description):
+                raise ValueError(f"{self.source_site} detail page missing job description")
             location = _normalize_rh_location(
                 clean_text(aem_job.get("city")),
                 clean_text(aem_job.get("stateprovince")),
@@ -451,6 +457,22 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
                 extra_raw["client_sector"] = clean_text(aem_job.get("industry"))
             if aem_job.get("response_email"):
                 extra_raw["response_email"] = clean_text(aem_job.get("response_email"))
+            cls_paths = merge_classification_paths(
+                self.source_site,
+                (classification_id, lob_code, classification_label),
+                (lob_code, lob_code, _LOB_LABEL_BY_CODE.get(lob_code) if lob_code else None),
+                (None, None, clean_text(aem_job.get("functional_role"))),
+            )
+            if cls_paths:
+                extra_raw["source_classifications"] = cls_paths
+            emp_tokens = extract_raw_employment_tokens(
+                employment_type,
+                aem_job.get("emptype"),
+                card.get("employment_types"),
+                card.get("employment_type"),
+            )
+            if emp_tokens:
+                extra_raw["employment_types"] = emp_tokens
 
             canonical_url = clean_text(aem_job.get("job_detail_url")) or source_url
             return self.build_agency_detail(
@@ -473,13 +495,15 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
 
         # Fallback: JSON-LD or SSR #joblisting HTML.
         soup = BeautifulSoup(raw_html, "html.parser")
+        jld_raw: dict[str, Any] = {}
         jld_detail: JobDetailData | None = None
         posting = select_detail_posting(
             soup, card=card, source_url=source_url, url_pattern=_JOB_ID_FROM_URL_RE,
         )
         if posting:
+            jld_raw = dict(posting)
             jld_detail = parse_json_ld_to_detail(
-                posting,
+                jld_raw,
                 fallback_id=fallback_id or stable_slug_id(self.source_site, source_url),
                 fallback_url=source_url,
                 fallback_title=fallback_title,
@@ -520,6 +544,30 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
             or stable_slug_id(self.source_site, source_url, title)
         )
         job_ref = clean_text(card.get("job_ref")) or _derive_job_ref(source_job_id)
+        raw_jld_emp = jld_raw.get("employmentType") if jld_raw else None
+        fallback_emp_tokens = extract_raw_employment_tokens(
+            raw_jld_emp,
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        fallback_cls_paths = merge_classification_paths(
+            self.source_site,
+            (
+                clean_text(card.get("source_classification_id")),
+                None,
+                clean_text(card.get("source_classification_name")),
+            ),
+            (
+                None,
+                None,
+                clean_text(jld_raw.get("occupationalCategory")) if jld_raw else None,
+            ),
+        )
+        fallback_extra: dict[str, Any] = {}
+        if fallback_cls_paths:
+            fallback_extra["source_classifications"] = fallback_cls_paths
+        if fallback_emp_tokens:
+            fallback_extra["employment_types"] = fallback_emp_tokens
 
         return self.build_agency_detail(
             source_job_id=source_job_id,
@@ -552,6 +600,7 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
             job_ref=job_ref,
             consultant_name=clean_text(card.get("consultant_name")),
             consultant_email=clean_text(card.get("consultant_email")),
+            extra_raw=fallback_extra or None,
         )
 
     async def fetch_listing_page(

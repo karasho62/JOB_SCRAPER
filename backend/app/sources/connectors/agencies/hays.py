@@ -14,6 +14,11 @@ from weakref import WeakKeyDictionary
 from bs4 import BeautifulSoup
 import httpx
 
+from app.sources.connectors.agencies._detail_guards import (
+    extract_raw_employment_tokens,
+    merge_classification_paths,
+    validate_detail_html_and_description,
+)
 from app.sources.connectors.agency_base import RecruitmentAgencyConnector
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
@@ -53,6 +58,9 @@ _EMP_TYPE_MAP: dict[str, str] = {
     "P": "Permanent",
     "T": "Temporary",
     "C": "Contract",
+    "PERM": "Permanent",
+    "TEMP": "Temporary",
+    "CONT": "Contract",
     "PERMANENT": "Permanent",
     "TEMPORARY": "Temporary",
     "CONTRACT": "Contract",
@@ -207,16 +215,26 @@ def _format_hays_salary(job: Mapping[str, Any]) -> str | None:
 
 
 def _extract_hays_employment_type(job: Mapping[str, Any]) -> str | None:
-    raw_code = _custom_field(job, "xjobType") or _custom_field(job, "4")
-    if raw_code and raw_code.upper() in _EMP_TYPE_MAP:
-        return _EMP_TYPE_MAP[raw_code.upper()]
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_val: Any) -> None:
+        cleaned = clean_text(raw_val)
+        if not cleaned:
+            return
+        mapped = _EMP_TYPE_MAP.get(cleaned.upper(), cleaned)
+        if mapped.casefold() not in seen:
+            seen.add(mapped.casefold())
+            tokens.append(mapped)
+
+    _add(_custom_field(job, "xjobType") or _custom_field(job, "4"))
     emp_types = job.get("employmentTypes")
-    if isinstance(emp_types, list) and emp_types:
-        first = str(emp_types[0] or "").strip().upper()
-        if first in _EMP_TYPE_MAP:
-            return _EMP_TYPE_MAP[first]
-        return clean_text(emp_types[0])
-    return clean_text(raw_code)
+    if isinstance(emp_types, list):
+        for entry in emp_types:
+            _add(entry)
+    elif emp_types is not None:
+        _add(emp_types)
+    return ", ".join(tokens) if tokens else None
 
 
 def _extract_detail_summary_fields(soup: BeautifulSoup) -> dict[str, str]:
@@ -232,6 +250,7 @@ def _extract_detail_summary_fields(soup: BeautifulSoup) -> dict[str, str]:
         "location",
         "specialism",
         "sub specialism",
+        "sub-specialism",
         "ref",
         "ref:",
         "reference",
@@ -239,13 +258,19 @@ def _extract_detail_summary_fields(soup: BeautifulSoup) -> dict[str, str]:
         "pay",
     }
     idx = 0
-    while idx < len(cleaned) - 1:
+    while idx < len(cleaned):
         key = cleaned[idx].rstrip(":").lower()
-        if key in known_labels:
+        if key in known_labels and idx + 1 < len(cleaned):
             fields[key] = cleaned[idx + 1]
             idx += 2
-        else:
-            idx += 1
+            continue
+        if ":" in cleaned[idx]:
+            k_part, _, v_part = cleaned[idx].partition(":")
+            k_norm = k_part.strip().lower()
+            v_norm = clean_text(v_part)
+            if k_norm in known_labels and v_norm:
+                fields[k_norm] = v_norm
+        idx += 1
     return fields
 
 
@@ -380,6 +405,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             or classification_label
         )
         job_specialism_id = _custom_field(job, "xSpecialism") or classification_native_id
+        sub_specialism = _custom_field(job, "xSubSpecialism")
 
         extra_raw: dict[str, Any] = {}
         if job_id:
@@ -387,6 +413,17 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         client_industry = _custom_field(job, "xIndustry")
         if client_industry:
             extra_raw["client_sector"] = client_industry
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (classification_native_id, classification_native_id, classification_label),
+            (None, job_specialism_id, job_sector),
+            (None, None, sub_specialism),
+        )
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        emp_tokens = extract_raw_employment_tokens(employment_type)
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
 
         return self.build_agency_card(
             source_job_id=source_job_id,
@@ -609,13 +646,19 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             or fallback_title
         )
 
-        description = (
+        dom_description = (
             (jld_detail.description if jld_detail else None)
             or extract_main_description(
                 soup,
                 selectors=(".job-description", "[class*='job-detail']", "article"),
             )
-            or clean_text(card.get("description"))
+        )
+        description = dom_description or clean_text(card.get("description"))
+        validate_detail_html_and_description(
+            source_site=self.source_site,
+            soup=soup,
+            has_structured_detail=bool(dom_description),
+            description=description,
         )
 
         # Extract Job Ref & Consultant signature (e.g. "#1292042 - Elsa Lam").
@@ -667,6 +710,9 @@ class HaysHKConnector(RecruitmentAgencyConnector):
 
         # ADR-0012: Specialism maps to Source Classification, NEVER source_industry_label.
         specialism_label = summary.get("specialism")
+        sub_specialism_label = (
+            summary.get("sub-specialism") or summary.get("sub specialism")
+        )
         classification_id = clean_text(card.get("source_classification_id"))
         classification_label = (
             clean_text(card.get("source_classification_name"))
@@ -686,6 +732,29 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             extra_raw["client_sector"] = client_sector
         if card.get("hays_job_id"):
             extra_raw["hays_job_id"] = card["hays_job_id"]
+        raw_occ = jld_raw.get("occupationalCategory")
+        occ_cats = (
+            raw_occ
+            if isinstance(raw_occ, list)
+            else ([raw_occ] if raw_occ else [])
+        )
+        cls_paths = merge_classification_paths(
+            self.source_site,
+            (classification_id, None, classification_label),
+            (None, None, specialism_label),
+            (None, None, sub_specialism_label),
+            *((None, None, clean_text(cat_val)) for cat_val in occ_cats),
+        )
+        if cls_paths:
+            extra_raw["source_classifications"] = cls_paths
+        emp_tokens = extract_raw_employment_tokens(
+            summary.get("job type"),
+            jld_raw.get("employmentType"),
+            card.get("employment_types"),
+            card.get("employment_type"),
+        )
+        if emp_tokens:
+            extra_raw["employment_types"] = emp_tokens
 
         return self.build_agency_detail(
             source_job_id=source_job_id,
