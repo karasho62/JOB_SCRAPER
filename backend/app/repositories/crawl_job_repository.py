@@ -6,7 +6,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import JSON, Row, String, and_, case, column, desc, func, or_, select, true
-from sqlalchemy.orm import Session, lazyload, load_only
+from sqlalchemy.orm import Session, lazyload, load_only, selectinload
 
 from app.database import runtime_table_names
 
@@ -127,8 +127,17 @@ class CrawlJobRepository:
         db.add(event)
         return event
 
-    def get_crawl_job_by_id(self, db: Session, crawl_job_id) -> CrawlJob | None:
-        return db.query(CrawlJob).filter(CrawlJob.id == crawl_job_id).first()
+    def get_crawl_job_by_id(
+        self,
+        db: Session,
+        crawl_job_id,
+        *,
+        include_runs: bool = False,
+    ) -> CrawlJob | None:
+        query = db.query(CrawlJob)
+        if include_runs:
+            query = query.options(selectinload(CrawlJob.crawl_runs))
+        return query.filter(CrawlJob.id == crawl_job_id).first()
 
     @staticmethod
     def get_ingest_policy(db: Session, crawl_job_id) -> tuple[str, bool] | None:
@@ -772,7 +781,8 @@ class CrawlJobRepository:
 
         total = int(query.count() or 0)
         rows = (
-            query.order_by(
+            query.options(selectinload(CrawlJob.crawl_runs))
+            .order_by(
                 desc(CrawlJob.queued_at),
                 desc(CrawlJob.created_at),
                 desc(CrawlJob.id),

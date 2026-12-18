@@ -258,7 +258,7 @@ class JobEmploymentType(Base):
     provenance = Column(JSON, nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
-    employment_type = relationship("EmploymentType")
+    employment_type = relationship("EmploymentType", lazy="joined")
     job = relationship("Job", back_populates="employment_type_assignments")
 
 
