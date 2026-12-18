@@ -139,6 +139,25 @@ for path in "/" "/api/jobs?limit=1" "/_gateway/health"; do
   fi
 done
 
+auth_headers="$(curl -sS --max-time 10 -D - -o /dev/null "http://127.0.0.1:8080/" 2>/dev/null || true)"
+if [[ -n "$auth_headers" ]] && python3 - "$auth_headers" <<'PY' 2>/dev/null
+import sys
+headers = {}
+for line in sys.argv[1].splitlines():
+    if ":" in line:
+        k, v = line.split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+if "server" in headers:
+    sys.exit(1)
+if "www-authenticate" not in headers or headers.get("x-content-type-options", "").lower() != "nosniff":
+    sys.exit(1)
+PY
+then
+  pass "gateway 401 headers omit Server and enforce Basic challenge + nosniff"
+else
+  fail "gateway 401 headers invalid (leaked Server or missing WWW-Authenticate/nosniff)"
+fi
+
 internal_health="$(docker exec web-gateway wget -qO- http://127.0.0.1:8081/_gateway/health 2>/dev/null || true)"
 if [[ "$internal_health" == "ok" ]]; then
   pass "gateway internal :8081/_gateway/health -> ok"
