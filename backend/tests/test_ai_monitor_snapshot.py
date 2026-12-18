@@ -17,6 +17,8 @@ from app.services.enrichment_run_service import EnrichmentRunService
 from tests.db_test_helpers import bootstrap_database
 from test_salary_search_ranges import snapshot
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def monitor_database():

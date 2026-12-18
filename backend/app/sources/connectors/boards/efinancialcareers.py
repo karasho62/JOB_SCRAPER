@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 import re
 from typing import Any
 
@@ -112,24 +113,44 @@ def _extract_efc_html_job_title(soup: BeautifulSoup, fallback_title: str) -> str
     return fallback_title
 
 
+def _safe_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool) or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _safe_non_bool_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 def _format_efc_salary(item: Mapping[str, Any]) -> str | None:
     direct = clean_text(item.get("salary"))
     if direct:
         return direct
     min_sal = item.get("minSalary")
     max_sal = item.get("maxSalary")
-    try:
-        min_num = float(min_sal) if min_sal not in (None, "") else None
-    except (TypeError, ValueError):
-        min_num = None
-    try:
-        max_num = float(max_sal) if max_sal not in (None, "") else None
-    except (TypeError, ValueError):
-        max_num = None
-    if min_num is not None and min_num <= 0:
+    min_num = _safe_finite_float(min_sal)
+    max_num = _safe_finite_float(max_sal)
+    if min_num is None or min_num <= 0:
         min_sal = None
         min_num = None
-    if max_num is not None and max_num <= 0:
+    if max_num is None or max_num <= 0:
         max_sal = None
         max_num = None
     if min_num is not None and max_num is not None and min_num > max_num:
@@ -170,15 +191,43 @@ def _format_efc_location(item: Mapping[str, Any]) -> str:
     return "Hong Kong"
 
 
+def _extract_efc_sector_pairs(raw_sectors: Any) -> list[tuple[str, str]]:
+    """Normalize eFinancialCareers sectors (strings or Mappings) into (code, label) pairs."""
+    if not isinstance(raw_sectors, (list, tuple)):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for entry in raw_sectors:
+        if entry is None or isinstance(entry, bool):
+            continue
+        if isinstance(entry, Mapping):
+            code = clean_text(
+                entry.get("code") or entry.get("id") or entry.get("key") or entry.get("value")
+            )
+            label = clean_text(entry.get("name") or entry.get("label") or entry.get("title"))
+            raw_id = code or label
+            if not raw_id:
+                continue
+            resolved_label = label or raw_id.split("/")[-1].replace("_", " ").title()
+            pairs.append((raw_id, resolved_label))
+        elif isinstance(entry, str):
+            text = entry.strip()
+            if not text:
+                continue
+            pairs.append((text, text.split("/")[-1].replace("_", " ").title()))
+    return pairs
+
+
 def _format_efc_sectors(raw_sectors: Any) -> str | None:
-    if not isinstance(raw_sectors, list):
+    pairs = _extract_efc_sector_pairs(raw_sectors)
+    if not pairs:
         return None
     roots: list[str] = []
-    for entry in raw_sectors:
-        text = str(entry or "").strip()
-        if not text:
-            continue
-        root = text.split("/")[0].replace("_", " ").title()
+    for raw_id, label in pairs:
+        root = (
+            raw_id.split("/")[0].replace("_", " ").title()
+            if "/" in raw_id or raw_id.isupper()
+            else label
+        )
         if root and root not in roots:
             roots.append(root)
     return ", ".join(roots) or None
@@ -230,11 +279,7 @@ def parse_efinancialcareers_search_payload(
         )
         sectors = item.get("sectors") if isinstance(item.get("sectors"), list) else []
         industry_label = _format_efc_sectors(sectors)
-        extra_paths = [
-            (str(sec).strip(), str(sec).strip().split("/")[-1].replace("_", " ").title())
-            for sec in sectors
-            if str(sec or "").strip()
-        ]
+        extra_paths = _extract_efc_sector_pairs(sectors)
         cls_paths = merge_classification_paths(
             "efinancialcareers",
             base_id=classification_id,
@@ -273,10 +318,9 @@ def parse_efinancialcareers_search_payload(
             )
         )
 
-    current_page = int(meta["currentPage"]) if meta.get("currentPage") is not None else None
-    page_count = int(meta.get("pageCount") or 0)
-    total_results = meta.get("totalResults")
-    total_count = int(total_results) if isinstance(total_results, (int, float)) else None
+    current_page = _safe_non_bool_int(meta.get("currentPage"))
+    page_count = _safe_non_bool_int(meta.get("pageCount")) or 0
+    total_count = _safe_non_bool_int(meta.get("totalResults"))
     has_more = (
         page < page_count
         if page_count > 0
@@ -420,6 +464,7 @@ class EFinancialCareersConnector(BaseSourceConnector):
 
     source_site = "efinancialcareers"
     payload_hydrates_detail = False
+    allowed_hosts = ("efinancialcareers.hk", "efinancialcareers.com")
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -485,6 +530,7 @@ class EFinancialCareersConnector(BaseSourceConnector):
             if hydrated is not None:
                 return hydrated
             raise ValueError("efinancialcareers card is missing source_url")
+        source_url = self.validate_request_url(source_url)
 
         raw_html, final_url = await self.get_html(client, source_url)
         return await run_worker_io(

@@ -13,6 +13,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { apiPath } from '@/api/base';
+import { apiFetchTyped, type OpenApiResponse } from '@/api/openapiClient';
 import { HEAVY_API_TIMEOUT_MS, apiFetchJson } from '@/api/client';
 import {
   CAPABILITIES_QUERY_KEY,
@@ -33,7 +34,8 @@ import type {
   ExecutionMode,
   JobEnrichmentRun,
   JobEnrichmentRunItemsResponse,
-  JobEnrichmentRunsResponse,
+  LaunchAiRunResponse,
+  LaunchCompanyEnrichmentRunResponse,
   LeadDiscoveryProvidersResponse,
   LeadDismissResponse,
   LeadListResponse,
@@ -157,10 +159,10 @@ export function useAiPendingFilterOptionsQuery() {
   return useQuery<AiPendingFilterOptionsResponse>({
     queryKey: aiLeadsKeys.pendingFilters(),
     queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(
-        apiPath('/ai/pending/filter-options'),
-        { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as AiPendingFilterOptionsResponse | null;
+      const payload = await apiFetchTyped('/api/ai/pending/filter-options', {
+        signal,
+        timeoutMs: HEAVY_API_TIMEOUT_MS,
+      });
       return {
         sources: Array.isArray(payload?.sources) ? payload.sources : [],
       };
@@ -177,12 +179,15 @@ export function useAiRunsQuery(options?: { pollIntervalMs?: number }) {
   return useQuery<JobEnrichmentRun[]>({
     queryKey: aiLeadsKeys.jobRuns(),
     queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(
-        apiPath(
-          '/ai/runs?limit=20&include_job_ids=false&include_excluded_job_ids=false',
-        ),
-        { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as JobEnrichmentRunsResponse | null;
+      const payload = await apiFetchTyped('/api/ai/runs', {
+        query: {
+          limit: 20,
+          include_job_ids: false,
+          include_excluded_job_ids: false,
+        },
+        signal,
+        timeoutMs: HEAVY_API_TIMEOUT_MS,
+      });
       return Array.isArray(payload?.runs) ? payload.runs : [];
     },
     refetchInterval: (query) =>
@@ -232,21 +237,31 @@ export function useAiRunItemsQuery(
     queryKey: aiLeadsKeys.jobRunItems(runId ?? '', options?.status),
     enabled,
     queryFn: async ({ signal }) => {
-      const params = new URLSearchParams();
-      if (options?.status && options.status !== 'all') {
-        params.set('status', options.status);
-      }
-      const queryStr = params.toString();
-      const suffix = queryStr ? `?${queryStr}` : '';
-      const payload = (await apiFetchJson(
-        apiPath(`/ai/runs/${encodeURIComponent(runId!)}/items${suffix}`),
-        { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as JobEnrichmentRunItemsResponse | null;
+      const payload = await apiFetchTyped('/api/ai/runs/{run_id}/items', {
+        pathParams: { run_id: runId! },
+        query:
+          options?.status && options.status !== 'all'
+            ? { status: options.status }
+            : undefined,
+        signal,
+        timeoutMs: HEAVY_API_TIMEOUT_MS,
+      });
       return {
         items: Array.isArray(payload?.items) ? payload.items : [],
-        total: payload?.total,
-        page: payload?.page,
-        page_size: payload?.page_size,
+        total:
+          payload && 'total' in payload && typeof payload.total === 'number'
+            ? payload.total
+            : undefined,
+        page:
+          payload && 'page' in payload && typeof payload.page === 'number'
+            ? payload.page
+            : undefined,
+        page_size:
+          payload &&
+          'page_size' in payload &&
+          typeof payload.page_size === 'number'
+            ? payload.page_size
+            : undefined,
       };
     },
     refetchInterval: (query) =>
@@ -266,25 +281,23 @@ export function useAiPendingPreviewMutation() {
     unknown,
     { filters: PendingSelectionScope; limit: number }
   >({
-    mutationFn: async ({ filters, limit }) => {
-      return (await apiFetchJson(apiPath('/ai/pending/preview'), {
-        method: 'POST',
+    mutationFn: ({ filters, limit }) =>
+      apiFetchTyped('/api/ai/pending/preview', {
+        method: 'post',
         timeoutMs: HEAVY_API_TIMEOUT_MS,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           filters,
           limit,
           all_pending_acknowledged: true,
-        }),
-      })) as AiPendingPreviewResponse;
-    },
+        },
+      }),
   });
 }
 
 export function useLaunchAiRunMutation() {
   const queryClient = useQueryClient();
   return useMutation<
-    JobEnrichmentRun | { status: 'empty'; run: null },
+    LaunchAiRunResponse,
     unknown,
     {
       filters: PendingSelectionScope;
@@ -292,19 +305,17 @@ export function useLaunchAiRunMutation() {
       executionMode: ExecutionMode;
     }
   >({
-    mutationFn: async ({ filters, limit, executionMode }) => {
-      return (await apiFetchJson(apiPath('/ai/runs'), {
-        method: 'POST',
+    mutationFn: ({ filters, limit, executionMode }) =>
+      apiFetchTyped('/api/ai/runs', {
+        method: 'post',
         timeoutMs: HEAVY_API_TIMEOUT_MS,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           filters,
           limit,
           all_pending_acknowledged: true,
           execution_mode: executionMode,
-        }),
-      })) as JobEnrichmentRun | { status: 'empty'; run: null };
-    },
+        },
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.jobRuns() });
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.overview() });
@@ -315,12 +326,12 @@ export function useLaunchAiRunMutation() {
 export function useStopAiRunMutation() {
   const queryClient = useQueryClient();
   return useMutation<JobEnrichmentRun, unknown, string>({
-    mutationFn: async (runId) => {
-      return (await apiFetchJson(
-        apiPath(`/ai/runs/${encodeURIComponent(runId)}/stop`),
-        { method: 'POST', timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as JobEnrichmentRun;
-    },
+    mutationFn: (runId) =>
+      apiFetchTyped('/api/ai/runs/{run_id}/stop', {
+        method: 'post',
+        pathParams: { run_id: runId },
+        timeoutMs: HEAVY_API_TIMEOUT_MS,
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.jobRuns() });
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.overview() });
@@ -331,12 +342,12 @@ export function useStopAiRunMutation() {
 export function useRetryFailedAiRunMutation() {
   const queryClient = useQueryClient();
   return useMutation<JobEnrichmentRun, unknown, string>({
-    mutationFn: async (runId) => {
-      return (await apiFetchJson(
-        apiPath(`/ai/runs/${encodeURIComponent(runId)}/retry-failed`),
-        { method: 'POST', timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as JobEnrichmentRun;
-    },
+    mutationFn: (runId) =>
+      apiFetchTyped('/api/ai/runs/{run_id}/retry-failed', {
+        method: 'post',
+        pathParams: { run_id: runId },
+        timeoutMs: HEAVY_API_TIMEOUT_MS,
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.jobRuns() });
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.overview() });
@@ -347,7 +358,7 @@ export function useRetryFailedAiRunMutation() {
 const selectAiCapabilities = (
   payload: RuntimeCapabilitiesPayload,
 ): AiCapabilitiesPayload => ({
-  ai: (payload as AiCapabilitiesPayload).ai,
+  ai: payload.ai,
 });
 
 export function useAiCapabilitiesQuery() {
@@ -410,12 +421,14 @@ export function useCompanyRunItemsQuery(
     queryKey: aiLeadsKeys.companyRunItems(runId ?? ''),
     enabled,
     queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(
-        apiPath(
-          `/companies/enrichment-runs/${encodeURIComponent(runId!)}/items`,
-        ),
-        { signal, timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as CompanyEnrichmentRunItemsResponse | null;
+      const payload = await apiFetchTyped(
+        '/api/companies/enrichment-runs/{run_id}/items',
+        {
+          pathParams: { run_id: runId! },
+          signal,
+          timeoutMs: HEAVY_API_TIMEOUT_MS,
+        },
+      );
       return {
         items: Array.isArray(payload?.items) ? payload.items : [],
       };
@@ -434,18 +447,16 @@ export function useCompanyRunItemsQuery(
 export function useLaunchCompanyRunMutation() {
   const queryClient = useQueryClient();
   return useMutation<
-    CompanyEnrichmentRunRecord | { status: 'empty'; run: null },
+    LaunchCompanyEnrichmentRunResponse,
     unknown,
     CompanyEnrichmentRunRequest
   >({
-    mutationFn: async (payload) => {
-      return (await apiFetchJson(apiPath('/companies/enrichment-runs'), {
-        method: 'POST',
+    mutationFn: (payload) =>
+      apiFetchTyped('/api/companies/enrichment-runs', {
+        method: 'post',
         timeoutMs: HEAVY_API_TIMEOUT_MS,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      })) as CompanyEnrichmentRunRecord | { status: 'empty'; run: null };
-    },
+        body: payload,
+      }),
     onSuccess: (data) => {
       if (data && 'id' in data && data.id) {
         queryClient.setQueryData(aiLeadsKeys.companyCurrentRun(), data);
@@ -460,14 +471,12 @@ export function useLaunchCompanyRunMutation() {
 export function useRetryFailedCompanyRunMutation() {
   const queryClient = useQueryClient();
   return useMutation<CompanyEnrichmentRunRecord, unknown, string>({
-    mutationFn: async (runId) => {
-      return (await apiFetchJson(
-        apiPath(
-          `/companies/enrichment-runs/${encodeURIComponent(runId)}/retry-failed`,
-        ),
-        { method: 'POST', timeoutMs: HEAVY_API_TIMEOUT_MS },
-      )) as CompanyEnrichmentRunRecord;
-    },
+    mutationFn: (runId) =>
+      apiFetchTyped('/api/companies/enrichment-runs/{run_id}/retry-failed', {
+        method: 'post',
+        pathParams: { run_id: runId },
+        timeoutMs: HEAVY_API_TIMEOUT_MS,
+      }),
     onSuccess: (data) => {
       if (data?.id) {
         queryClient.setQueryData(aiLeadsKeys.companyCurrentRun(), data);
@@ -495,7 +504,7 @@ export function useLeadsQuery(params: {
   });
 }
 
-type AiSettingsCacheRecord = AiSettingsResponse & {
+type AiSettingsCacheRecord = Partial<AiSettingsResponse> & {
   auto_promote_high_confidence_leads?: boolean | null;
 };
 
@@ -503,9 +512,7 @@ export function useLeadAutoPromoteQuery() {
   return useQuery<AiSettingsCacheRecord, unknown, boolean>({
     queryKey: aiLeadsKeys.aiSettings(),
     queryFn: async ({ signal }) => {
-      const payload = (await apiFetchJson(apiPath('/settings/ai'), {
-        signal,
-      })) as AiSettingsCacheRecord | null;
+      const payload = await apiFetchTyped('/api/settings/ai', { signal });
       return payload ?? {};
     },
     select: (data) =>
@@ -523,19 +530,22 @@ export function useUpdateLeadAutoPromoteMutation() {
   const queryClient = useQueryClient();
   return useMutation<AiSettingsCacheRecord, unknown, boolean>({
     mutationFn: async (enabled) => {
-      const payload = (await apiFetchJson(apiPath('/settings/ai'), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const payload = await apiFetchTyped('/api/settings/ai', {
+        method: 'put',
+        body: {
           auto_promote_high_confidence_leads: enabled,
-        }),
-      })) as AiSettingsCacheRecord | null;
+        },
+      });
       if (payload && typeof payload === 'object') {
         return payload;
       }
       return {
-        persisted_config: { auto_promote_high_confidence_leads: enabled },
-        effective_config: { auto_promote_high_confidence_leads: enabled },
+        persisted_config: {
+          auto_promote_high_confidence_leads: enabled,
+        } as AiSettingsResponse['persisted_config'],
+        effective_config: {
+          auto_promote_high_confidence_leads: enabled,
+        } as AiSettingsResponse['effective_config'],
       };
     },
     onSuccess: (updated) => {
@@ -545,14 +555,23 @@ export function useUpdateLeadAutoPromoteMutation() {
   });
 }
 
+function isAbortOrCancelled(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (error instanceof DOMException && error.name === 'AbortError') ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'name' in error &&
+      (error as { name?: unknown }).name === 'AbortError')
+  );
+}
+
 export function useLeadDiscoveryProvidersQuery() {
   return useQuery<LeadDiscoveryProvidersResponse | null>({
     queryKey: aiLeadsKeys.leadProviders(),
     queryFn: async ({ signal }) => {
       try {
-        const payload = (await apiFetchJson(apiPath('/leads/providers'), {
-          signal,
-        })) as Partial<LeadDiscoveryProvidersResponse> | null;
+        const payload = await apiFetchTyped('/api/leads/providers', { signal });
         if (
           payload &&
           typeof payload === 'object' &&
@@ -560,11 +579,11 @@ export function useLeadDiscoveryProvidersQuery() {
           payload.providers &&
           typeof payload.providers === 'object'
         ) {
-          return payload as LeadDiscoveryProvidersResponse;
+          return payload;
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;
@@ -582,14 +601,16 @@ export function useTriggerLeadTriageMutation() {
     unknown,
     LeadTriageTriggerRequest
   >({
-    mutationFn: async (request) => {
-      return (await apiFetchJson(apiPath('/leads/triage'), {
-        method: 'POST',
-        timeoutMs: 60_000,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(request),
-      })) as LeadTriageTriggerResponse;
-    },
+    mutationFn: (request) =>
+      apiFetchJson<OpenApiResponse<'/api/leads/triage', 'post'>>(
+        apiPath('/leads/triage'),
+        {
+          method: 'POST',
+          timeoutMs: 60_000,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(request),
+        },
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.leadsRoot() });
       void queryClient.invalidateQueries({
@@ -606,14 +627,12 @@ export function useIngestSocialPostsMutation() {
     unknown,
     ManualSocialPostIngestRequest
   >({
-    mutationFn: async (request) => {
-      return (await apiFetchJson(apiPath('/leads/ingest-posts'), {
-        method: 'POST',
+    mutationFn: (request) =>
+      apiFetchTyped('/api/leads/ingest-posts', {
+        method: 'post',
         timeoutMs: 60_000,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(request),
-      })) as ManualSocialPostIngestResponse;
-    },
+        body: request,
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.leadsRoot() });
       void queryClient.invalidateQueries({
@@ -630,17 +649,14 @@ export function usePromoteLeadMutation() {
     unknown,
     { leadId: string; overrides?: LeadPromoteRequest }
   >({
-    mutationFn: async ({ leadId, overrides }) => {
+    mutationFn: ({ leadId, overrides }) => {
       const body =
         overrides && Object.keys(overrides).length > 0 ? overrides : {};
-      return (await apiFetchJson(
-        apiPath(`/leads/${encodeURIComponent(leadId)}/promote`),
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-      )) as LeadPromoteResponse;
+      return apiFetchTyped('/api/leads/{lead_id}/promote', {
+        method: 'post',
+        pathParams: { lead_id: leadId },
+        body,
+      });
     },
     onSuccess: () => {
       invalidateJobCatalog(queryClient);
@@ -659,16 +675,12 @@ export function useDismissLeadMutation() {
     unknown,
     { leadId: string; reason?: string }
   >({
-    mutationFn: async ({ leadId, reason }) => {
-      return (await apiFetchJson(
-        apiPath(`/leads/${encodeURIComponent(leadId)}/dismiss`),
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(reason ? { reason } : {}),
-        },
-      )) as LeadDismissResponse;
-    },
+    mutationFn: ({ leadId, reason }) =>
+      apiFetchTyped('/api/leads/{lead_id}/dismiss', {
+        method: 'post',
+        pathParams: { lead_id: leadId },
+        body: reason ? { reason } : {},
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.leadsRoot() });
       void queryClient.invalidateQueries({
@@ -688,17 +700,15 @@ export function useMatchEmployerSearchQuery(
     queryKey: aiLeadsKeys.employerSearch(trimmed),
     enabled: enabled && trimmed.length > 0,
     queryFn: async ({ signal }) => {
-      const params = new URLSearchParams({
-        status: 'all',
-        q: trimmed,
-        search: trimmed,
-        page: '1',
-        page_size: '15',
+      const payload = await apiFetchTyped('/api/companies', {
+        query: {
+          status: 'all',
+          q: trimmed,
+          page: 1,
+          page_size: 15,
+        },
+        signal,
       });
-      const payload = (await apiFetchJson(
-        apiPath(`/companies?${params.toString()}`),
-        { signal },
-      )) as { items?: EmployerSearchMatch[] } | null;
       return Array.isArray(payload?.items) ? payload.items : [];
     },
     staleTime: 30_000,
@@ -764,16 +774,15 @@ export function useLinkedInSocialBrowserStatusQuery() {
     queryKey: aiLeadsKeys.socialBrowserSession(),
     queryFn: async ({ signal }) => {
       try {
-        const payload = (await apiFetchJson(
-          apiPath('/leads/browser-session'),
-          { signal },
-        )) as Partial<LinkedInSocialBrowserStatus> | null;
+        const payload = await apiFetchTyped('/api/leads/browser-session', {
+          signal,
+        });
         if (payload && typeof payload === 'object' && typeof payload.status === 'string') {
-          return payload as LinkedInSocialBrowserStatus;
+          return payload;
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;
@@ -855,19 +864,19 @@ export function useSocialCaptureConfigQuery() {
     queryKey: aiLeadsKeys.socialCaptureConfig(),
     queryFn: async ({ signal }) => {
       try {
-        const payload = (await apiFetchJson(apiPath('/leads/capture-config'), {
+        const payload = await apiFetchTyped('/api/leads/capture-config', {
           signal,
-        })) as Partial<SocialCaptureConfig> | null;
+        });
         if (
           payload &&
           typeof payload === 'object' &&
           typeof payload.provider === 'string'
         ) {
-          return payload as SocialCaptureConfig;
+          return payload;
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;
@@ -881,13 +890,11 @@ export function useSocialCaptureConfigQuery() {
 export function useUpdateSocialCaptureConfigMutation() {
   const queryClient = useQueryClient();
   return useMutation<SocialCaptureConfig, unknown, SocialCaptureConfigUpdate>({
-    mutationFn: async (patch) => {
-      return (await apiFetchJson(apiPath('/leads/capture-config'), {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      })) as SocialCaptureConfig;
-    },
+    mutationFn: (patch) =>
+      apiFetchTyped('/api/leads/capture-config', {
+        method: 'put',
+        body: patch,
+      }),
     onSuccess: (updated) => {
       queryClient.setQueryData(aiLeadsKeys.socialCaptureConfig(), updated);
       void queryClient.invalidateQueries({
@@ -907,16 +914,16 @@ export function useSocialCaptureRunsQuery(options?: {
     queryKey: aiLeadsKeys.socialCaptureRuns(),
     queryFn: async ({ signal }) => {
       try {
-        const payload = (await apiFetchJson(
-          apiPath('/leads/capture-runs?limit=5'),
-          { signal },
-        )) as Partial<SocialCaptureRunListResponse> | null;
+        const payload = await apiFetchTyped('/api/leads/capture-runs', {
+          query: { limit: 5 },
+          signal,
+        });
         if (payload && typeof payload === 'object' && Array.isArray(payload.items)) {
-          return payload as SocialCaptureRunListResponse;
+          return payload;
         }
         return null;
       } catch (error) {
-        if (error instanceof DOMException && error.name === 'AbortError') {
+        if (isAbortOrCancelled(error, signal)) {
           throw error;
         }
         return null;
@@ -942,14 +949,16 @@ export function useTriggerSocialCaptureRunMutation() {
     unknown,
     SocialCaptureTriggerRequest | undefined
   >({
-    mutationFn: async (request) => {
-      return (await apiFetchJson(apiPath('/leads/capture-runs'), {
-        method: 'POST',
-        timeoutMs: 60_000,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(request ?? {}),
-      })) as SocialCaptureTriggerResponse;
-    },
+    mutationFn: (request) =>
+      apiFetchJson<OpenApiResponse<'/api/leads/capture-runs', 'post'>>(
+        apiPath('/leads/capture-runs'),
+        {
+          method: 'POST',
+          timeoutMs: 60_000,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(request ?? {}),
+        },
+      ),
     onSuccess: () => {
       void queryClient.invalidateQueries({
         queryKey: aiLeadsKeys.socialCaptureRuns(),

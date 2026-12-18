@@ -40,6 +40,7 @@ from app.scraper.manual_action import (
 )
 from app.scraper.proxy_rotation import (
     ProxyLease,
+    ProxyLeaseUnavailableError,
     SourceProxyRuntime,
     build_source_proxy_runtime,
 )
@@ -268,6 +269,25 @@ def _build_manual_action_from_block(
         resume_context=enriched_context,
         message=crawl_error_message(exc),
         evidence=exc.evidence,
+    )
+
+
+def _build_proxy_unavailable_manual_action(
+    *,
+    source_site: str,
+    stage: str,
+    exc: ProxyLeaseUnavailableError,
+    resume_context: dict[str, Any],
+) -> ManualActionRequiredError:
+    spec = get_source_spec(source_site)
+    return build_session_recovery_manual_action(
+        source_site=source_site,
+        stage="proxy_unavailable",
+        blocked_url=(spec.default_blocked_url if spec else None) or "",
+        classification="ip_blocked",
+        resume_context=resume_context,
+        message=crawl_error_message(exc),
+        evidence={"reason": "proxy_lease_unavailable", "phase": stage},
     )
 
 
@@ -911,6 +931,24 @@ async def generic_source_crawl_flow(
             try:
                 try:
                     await transport.open()
+                except ManualActionRequiredError as exc:
+                    exc.resume_context.setdefault("target_index", resume_target_index)
+                    exc.resume_context.setdefault("page", resume_start_page)
+                    coordinator.signal_manual_action(exc)
+                    return
+                except ProxyLeaseUnavailableError as exc:
+                    coordinator.signal_manual_action(
+                        _build_proxy_unavailable_manual_action(
+                            source_site=resolved_source,
+                            stage="listing",
+                            exc=exc,
+                            resume_context={
+                                "target_index": resume_target_index,
+                                "page": resume_start_page,
+                            },
+                        )
+                    )
+                    return
                 except SourceBlockedError as exc:
                     resume_ctx: dict[str, Any] = {
                         "target_index": resume_target_index,
@@ -963,6 +1001,28 @@ async def generic_source_crawl_flow(
                                     page=page_num,
                                     browser_runner=transport.browser_cm,
                                 )
+                            except ManualActionRequiredError as exc:
+                                exc.resume_context.setdefault("target_index", target_idx)
+                                exc.resume_context.setdefault("page", page_num)
+                                exc.resume_context.setdefault(
+                                    "classification_id", target.get("classification_id")
+                                )
+                                coordinator.signal_manual_action(exc)
+                                return
+                            except ProxyLeaseUnavailableError as exc:
+                                coordinator.signal_manual_action(
+                                    _build_proxy_unavailable_manual_action(
+                                        source_site=resolved_source,
+                                        stage="listing",
+                                        exc=exc,
+                                        resume_context={
+                                            "target_index": target_idx,
+                                            "page": page_num,
+                                            "classification_id": target.get("classification_id"),
+                                        },
+                                    )
+                                )
+                                return
                             except SourceBlockedError as exc:
                                 await _report_proxy_block(
                                     resolved_proxy,
@@ -1195,6 +1255,36 @@ async def generic_source_crawl_flow(
                                 browser_runner=transport.browser_cm,
                             )
                             fetched_count += 1
+                        except ManualActionRequiredError as exc:
+                            if not opening:
+                                await run_worker_io(
+                                    mark_listing_detail_status,
+                                    resolved_factory,
+                                    listing_ids=listing_ids,
+                                    status="manual_action_required",
+                                    crawl_job_uuid=crawl_job_uuid,
+                                    attempt_started_at=started,
+                                    error_message=crawl_error_message(exc),
+                                )
+                            exc.resume_context.setdefault("listing_id", listing_id)
+                            exc.resume_context.setdefault(
+                                "source_job_id", item["source_job_id"]
+                            )
+                            coordinator.signal_manual_action(exc)
+                            return
+                        except ProxyLeaseUnavailableError as exc:
+                            coordinator.signal_manual_action(
+                                _build_proxy_unavailable_manual_action(
+                                    source_site=resolved_source,
+                                    stage="detail",
+                                    exc=exc,
+                                    resume_context={
+                                        "listing_id": listing_id,
+                                        "source_job_id": item["source_job_id"],
+                                    },
+                                )
+                            )
+                            return
                         except SourceBlockedError as exc:
                             await _report_proxy_block(
                                 resolved_proxy,

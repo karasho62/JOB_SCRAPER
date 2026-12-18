@@ -927,11 +927,13 @@ class CategoryListScraper:
                 total_pages = min(total_pages, max_pages)
 
             if (
-                first_fetch_page > total_pages and not probe_jobs
+                (first_fetch_page > total_pages or (first_fetch_page == total_pages > 1))
+                and not probe_jobs
                 and all(previous in completed_pages for previous in range(1, first_fetch_page))
             ):
-                # The source shrank since the previous worker saved the prefix.
-                # Record the confirmed terminal request, never an unvisited gap.
+                # The source shrank (or its last partial tail page emptied) since the
+                # previous worker saved the prefix. Record the confirmed terminal
+                # request, never an unvisited gap.
                 if page_sink is not None:
                     await page_sink(
                         category_id=classification_id, category_name=category_name,
@@ -1027,10 +1029,19 @@ class CategoryListScraper:
                     nonlocal inconsistent_empty, remaining_limit
                     if not cards:
                         if count > (current - 1) * effective_page_size:
-                            # Preserve any valid siblings, but never close a gap
-                            # that was advertised as containing results.
-                            inconsistent_empty = True
-                            return
+                            # SEEK/JobStreet SG totalCount is approximate and can
+                            # leave the final tail page empty while earlier pages
+                            # still hold cards; only interior gaps fail closed.
+                            if current == total_pages > 1 and (probe_jobs or job_ids):
+                                remaining_limit = min(
+                                    remaining_limit or total_pages,
+                                    current - 1,
+                                )
+                            else:
+                                # Preserve any valid siblings, but never close a
+                                # gap that was advertised as containing results.
+                                inconsistent_empty = True
+                                return
                         if not probe_jobs and not job_ids:
                             return
                         # Tail drift is distinct from an empty interior page.

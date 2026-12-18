@@ -929,7 +929,7 @@ export function JobsFacetRail({
             placeholder="Save search name..."
             value={savedSearchName}
             onChange={(event) => setSavedSearchName(event.target.value)}
-            className="h-8 flex-1 px-2 text-xs"
+            className="h-8 min-w-0 flex-1 px-2 text-xs"
           />
           <Button
             type="submit"
@@ -952,7 +952,7 @@ export function JobsFacetRail({
                 <button
                   type="button"
                   onClick={() => onExecuteSavedSearch(entry.filters)}
-                  className="flex min-h-8 flex-1 items-center gap-1.5 truncate border-0 bg-transparent px-2 py-1 text-left text-xs font-medium text-ink-primary hover:bg-surface-2"
+                  className="flex min-h-8 min-w-0 flex-1 items-center gap-1.5 truncate border-0 bg-transparent px-2 py-1 text-left text-xs font-medium text-ink-primary hover:bg-surface-2"
                 >
                   <Bookmark
                     className="h-3 w-3 shrink-0 text-brand"
@@ -983,7 +983,7 @@ export function JobsFacetRail({
                 key={entry.id}
                 type="button"
                 onClick={() => onExecuteSavedSearch(entry.filters)}
-                className="flex min-h-7 items-center gap-1.5 truncate rounded border border-transparent bg-transparent px-2 py-1 text-left text-xs text-ink-secondary hover:border-border-subtle hover:bg-surface-2 hover:text-ink-primary"
+                className="flex min-h-7 min-w-0 items-center gap-1.5 truncate rounded border border-transparent bg-transparent px-2 py-1 text-left text-xs text-ink-secondary hover:border-border-subtle hover:bg-surface-2 hover:text-ink-primary"
               >
                 <Clock
                   className="h-3 w-3 shrink-0 text-ink-muted"

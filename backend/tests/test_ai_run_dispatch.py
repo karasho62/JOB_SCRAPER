@@ -25,6 +25,8 @@ from app.services.enrichment_run_service import EnrichmentRunService
 from app.utils.async_work import run_sync_step
 from app.workflows.prefect_runtime import PrefectOrchestrator, PrefectTriggerResult
 
+pytestmark = pytest.mark.integration
+
 
 PHASES = ["claim", "preflight", "start", "finish", "final"]
 

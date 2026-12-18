@@ -275,7 +275,11 @@ def get_crawl_task_detail(
     crawl_job_id: UUID,
     db: Session = Depends(get_db),
 ) -> CrawlTaskDetailProjectionV1:
-    crawl_job = crawl_job_repository.get_crawl_job_by_id(db, crawl_job_id)
+    crawl_job = crawl_job_repository.get_crawl_job_by_id(
+        db,
+        crawl_job_id,
+        include_runs=True,
+    )
     if crawl_job is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

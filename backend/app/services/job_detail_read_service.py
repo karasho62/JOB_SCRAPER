@@ -161,13 +161,21 @@ def _find_alternate_sources_for_job(
     return primary_match["alternate_sources"]
 
 
-def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
-    """Read facts, saved input markers and alternate sources in one snapshot."""
-    has_social = _has_table_cached(db, SocialPostJobEvidence.__tablename__)
-    has_canonical_employers = _has_table_cached(db, "canonical_employers")
+def _build_detail_statement(
+    db: Session,
+    *,
+    job_id: UUID,
+    has_social: bool,
+    has_canonical_employers: bool,
+    active_only: bool,
+):
     company_load = contains_eager(Job.company)
     if has_canonical_employers:
         company_load = company_load.joinedload(Company.canonical_employer)
+
+    predicates = [Job.id == job_id]
+    if active_only:
+        predicates.append(Job.is_deleted.is_(False))
 
     statement = (
         select(
@@ -184,16 +192,25 @@ def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
         .outerjoin(JobRelatedJobsSnapshot, JobRelatedJobsSnapshot.source_job_id == Job.id)
         .outerjoin(JobSourceAttributeProjection, JobSourceAttributeProjection.job_id == Job.id)
         .outerjoin(ManualJobEvidence, ManualJobEvidence.job_id == Job.id)
-        .where(Job.id == job.id)
+        .where(*predicates)
         .options(company_load, undefer(Job.source_site), undefer(Job.source_job_id))
         .execution_options(populate_existing=True)
     )
     if has_social:
         statement = statement.outerjoin(SocialPostJobEvidence, SocialPostJobEvidence.job_id == Job.id)
+    return statement
+
+
+def _compose_current_job_detail_from_row(
+    db: Session,
+    row,
+    *,
+    has_canonical_employers: bool,
+) -> JobDetailSchema:
     (
         job, saved_source_hash, attribute_hash, saved_manual_hash, manual_hash,
         social_post_evidence, alternate_rows,
-    ) = db.execute(statement).one()
+    ) = row
 
     state = resolve_job_intelligence_state(
         job,
@@ -371,4 +388,51 @@ def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
     return JobDetailSchema.model_validate(payload)
 
 
-__all__ = ["compose_current_job_detail", "reset_table_existence_cache"]
+def compose_current_job_detail_by_id(
+    db: Session,
+    job_id: UUID,
+) -> JobDetailSchema | None:
+    """Read facts, saved input markers, and alternate sources in one active-job snapshot."""
+    has_social = _has_table_cached(db, SocialPostJobEvidence.__tablename__)
+    has_canonical_employers = _has_table_cached(db, "canonical_employers")
+    statement = _build_detail_statement(
+        db,
+        job_id=job_id,
+        has_social=has_social,
+        has_canonical_employers=has_canonical_employers,
+        active_only=True,
+    )
+    row = db.execute(statement).one_or_none()
+    if row is None:
+        return None
+    return _compose_current_job_detail_from_row(
+        db,
+        row,
+        has_canonical_employers=has_canonical_employers,
+    )
+
+
+def compose_current_job_detail(db: Session, job: Job) -> JobDetailSchema:
+    """Read facts, saved input markers and alternate sources in one snapshot."""
+    has_social = _has_table_cached(db, SocialPostJobEvidence.__tablename__)
+    has_canonical_employers = _has_table_cached(db, "canonical_employers")
+    statement = _build_detail_statement(
+        db,
+        job_id=job.id,
+        has_social=has_social,
+        has_canonical_employers=has_canonical_employers,
+        active_only=False,
+    )
+    row = db.execute(statement).one()
+    return _compose_current_job_detail_from_row(
+        db,
+        row,
+        has_canonical_employers=has_canonical_employers,
+    )
+
+
+__all__ = [
+    "compose_current_job_detail",
+    "compose_current_job_detail_by_id",
+    "reset_table_existence_cache",
+]

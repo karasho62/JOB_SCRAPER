@@ -134,12 +134,28 @@ class DetailRunConflictError(CrawlControlError):
 class DetailPersistenceError(RuntimeError):
     """Unexpected authoritative detail persistence failure."""
 
-    def __init__(self, *, source_site: str, source_job_id: str) -> None:
+    def __init__(
+        self,
+        *,
+        source_site: str,
+        source_job_id: str,
+        cause: BaseException | None = None,
+    ) -> None:
         self.source_site = source_site
         self.source_job_id = source_job_id
-        super().__init__(
+        self.cause = cause
+        base_message = (
             f"{source_site} detail persistence failed for source_job_id={source_job_id}"
         )
+        if cause is not None:
+            detail = " ".join(str(cause).split()).strip()
+            if len(detail) > 200:
+                detail = f"{detail[:197]}..."
+            cause_suffix = (
+                f"{type(cause).__name__}: {detail}" if detail else type(cause).__name__
+            )
+            base_message = f"{base_message} ({cause_suffix})"
+        super().__init__(base_message)
 
 
 class CrawlTaskNotFoundError(CrawlControlError):

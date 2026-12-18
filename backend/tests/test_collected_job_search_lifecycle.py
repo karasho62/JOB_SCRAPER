@@ -37,6 +37,8 @@ from app.sources.contracts import build_jobsdb_listing_canonical_job
 from app.sources.jobsdb.parsers import parse_search_response
 from app.workflows.ingest_service import JobIngestService
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def database():

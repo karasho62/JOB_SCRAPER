@@ -15,6 +15,8 @@ from app.models import Company, EnrichmentRun, EnrichmentRunItem, Job
 from app.services.ai_exclusion_summary import derive_excluded_summary
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 
+pytestmark = pytest.mark.integration
+
 
 RUN_COUNT = 25
 ITEMS_PER_RUN = 1_000

@@ -21,8 +21,11 @@ from starlette.concurrency import run_in_threadpool
 from app.ai.gateway import GatewayLLMClient, run_structured_output
 from app.ai.llm_client import LLMUpstreamError, resolve_current_llm_runtime
 from app.ai.schemas import (
+    SENIORITY_DEFAULT_EXPERIENCE_BOUNDS,
     JobInsightOutput,
     extract_experience_years_from_description,
+    extract_explicit_experience_years,
+    normalize_experience_level,
     resolve_experience_bounds,
 )
 from app.job_intelligence.current_taxonomies.normalization import (
@@ -497,19 +500,48 @@ class JobInsightExtractor:
         return normalized
 
     @staticmethod
+    def _is_bare_seniority_default(
+        *,
+        level: str,
+        min_years: int | None,
+        max_years: int | None,
+        summary: str | None,
+        evidence: list[str] | tuple[str, ...],
+    ) -> bool:
+        expected_default = SENIORITY_DEFAULT_EXPERIENCE_BOUNDS.get(level)
+        if expected_default is None or (min_years, max_years) != expected_default:
+            return False
+        if extract_explicit_experience_years(summary) is not None:
+            return False
+        return not any(
+            extract_explicit_experience_years(item) is not None for item in evidence
+        )
+
+    @staticmethod
     def _repair_output_experience(
         candidate: JobInsightOutput,
         *,
         description: str,
     ) -> JobInsightOutput:
         """Upgrade seniority-default bounds when explicit years appear in the description."""
-        if candidate.experience._bounds_source != "seniority_default":
+        exp = candidate.experience
+        should_check_description = (
+            exp._bounds_source == "seniority_default"
+            or JobInsightExtractor._is_bare_seniority_default(
+                level=exp.experience_level,
+                min_years=exp.experience_min_years,
+                max_years=exp.experience_max_years,
+                summary=exp.summary,
+                evidence=exp.evidence,
+            )
+        )
+        if not should_check_description:
             return candidate
         matched = extract_experience_years_from_description(description)
         if matched is None:
             return candidate
         min_years, max_years = matched
-        repaired_exp = candidate.experience.model_copy(
+        repaired_exp = exp.model_copy(
             update={
                 "experience_min_years": min_years,
                 "experience_max_years": max_years,
@@ -529,18 +561,25 @@ class JobInsightExtractor:
         exp = result.get("experience")
         if not isinstance(exp, dict):
             return result
-        level = str(exp.get("experience_level") or "not_specified").strip().lower()
-        if (
-            level != "not_specified"
-            and exp.get("experience_min_years") is None
-            and exp.get("experience_max_years") is None
-        ):
-            evidence = (
-                [item for item in exp.get("evidence", []) if isinstance(item, str)]
-                if isinstance(exp.get("evidence"), list)
-                else ()
+        level = normalize_experience_level(exp.get("experience_level"))
+        evidence = (
+            [item for item in exp.get("evidence", []) if isinstance(item, str)]
+            if isinstance(exp.get("evidence"), list)
+            else []
+        )
+        summary_str = exp.get("summary") if isinstance(exp.get("summary"), str) else None
+        raw_min = exp.get("experience_min_years")
+        raw_max = exp.get("experience_max_years")
+        if level != "not_specified" and (
+            (raw_min is None and raw_max is None)
+            or JobInsightExtractor._is_bare_seniority_default(
+                level=level,
+                min_years=raw_min,
+                max_years=raw_max,
+                summary=summary_str,
+                evidence=evidence,
             )
-            summary_str = exp.get("summary") if isinstance(exp.get("summary"), str) else None
+        ):
             resolved_min, resolved_max, _source = resolve_experience_bounds(
                 level,
                 None,
@@ -551,6 +590,7 @@ class JobInsightExtractor:
             )
             if resolved_min is not None or resolved_max is not None:
                 updated_exp = dict(exp)
+                updated_exp["experience_level"] = level
                 updated_exp["experience_min_years"] = resolved_min
                 updated_exp["experience_max_years"] = resolved_max
                 updated = dict(result)
@@ -924,9 +964,9 @@ class JobInsightExtractor:
 
         level_raw = value.get("experience_level")
         level = (
-            str(level_raw).strip().lower()
+            normalize_experience_level(level_raw)
             if isinstance(level_raw, (str, int, float))
-            else ""
+            else "not_specified"
         )
         if level not in self._ALLOWED_EXPERIENCE_LEVELS:
             level = "not_specified"

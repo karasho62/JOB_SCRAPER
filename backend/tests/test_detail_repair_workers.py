@@ -30,6 +30,8 @@ from scripts import repair_offertoday_jobs as ot
 from tests.db_test_helpers import bootstrap_database
 from tests.test_source_salary_currency import canonical
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def factory():

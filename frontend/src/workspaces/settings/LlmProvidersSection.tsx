@@ -54,16 +54,34 @@ function getProviderSection(
   persisted?: ProviderSecretConfig;
   effective?: ProviderSecretConfig;
 } {
-  const key = (
-    scope === 'companies' ? `company_${provider}` : provider
-  ) as keyof NonNullable<AiSettingsResponse['persisted_config']>;
-  const persisted = settings?.persisted_config?.[key] as
-    | ProviderSecretConfig
-    | undefined;
-  const effective = settings?.effective_config?.[key] as
-    | ProviderSecretConfig
-    | undefined;
-  return { persisted, effective };
+  const p = settings?.persisted_config;
+  const e = settings?.effective_config;
+  if (scope === 'companies') {
+    switch (provider) {
+      case 'anthropic':
+        return { persisted: p?.company_anthropic, effective: e?.company_anthropic };
+      case 'gemini':
+        return { persisted: p?.company_gemini, effective: e?.company_gemini };
+      case 'custom':
+        return { persisted: p?.company_custom, effective: e?.company_custom };
+      case 'zhipu':
+        return { persisted: p?.company_zhipu, effective: e?.company_zhipu };
+      default:
+        return {};
+    }
+  }
+  switch (provider) {
+    case 'anthropic':
+      return { persisted: p?.anthropic, effective: e?.anthropic };
+    case 'gemini':
+      return { persisted: p?.gemini, effective: e?.gemini };
+    case 'custom':
+      return { persisted: p?.custom, effective: e?.custom };
+    case 'zhipu':
+      return { persisted: p?.zhipu, effective: e?.zhipu };
+    default:
+      return {};
+  }
 }
 
 function buildScopeDraft(
@@ -121,53 +139,79 @@ function buildUpdatePayloadForScope(
   scope: AiScopeKey,
   draft: ScopeDraftState,
 ): AiSettingsUpdateRequest {
-  const prefix = scope === 'companies' ? 'company_' : '';
-  const body: Record<string, unknown> = {};
   const parsedConcurrency = Math.max(
     1,
     Math.min(Math.floor(Number(draft.concurrency) || 1), 32),
   );
-
-  if (scope === 'companies') {
-    body.company_llm_provider = draft.provider;
-    body.company_ai_enrichment_run_concurrency = parsedConcurrency;
-  } else {
-    body.llm_provider = draft.provider;
-    body.ai_enrichment_run_concurrency = parsedConcurrency;
-  }
+  const body: AiSettingsUpdateRequest =
+    scope === 'companies'
+      ? {
+          company_llm_provider: draft.provider,
+          company_ai_enrichment_run_concurrency: parsedConcurrency,
+        }
+      : {
+          llm_provider: draft.provider,
+          ai_enrichment_run_concurrency: parsedConcurrency,
+        };
 
   if (draft.provider === 'anthropic') {
-    body[`${prefix}anthropic_model`] = draft.model.trim() || null;
-    body[`${prefix}anthropic_base_url`] = draft.baseUrl.trim() || null;
-    if (draft.apiKey.trim()) {
-      body[`${prefix}anthropic_api_key`] = draft.apiKey.trim();
+    const model = draft.model.trim() || null;
+    const baseUrl = draft.baseUrl.trim() || null;
+    const apiKey = draft.apiKey.trim();
+    if (scope === 'companies') {
+      body.company_anthropic_model = model;
+      body.company_anthropic_base_url = baseUrl;
+      if (apiKey) body.company_anthropic_api_key = apiKey;
+    } else {
+      body.anthropic_model = model;
+      body.anthropic_base_url = baseUrl;
+      if (apiKey) body.anthropic_api_key = apiKey;
     }
   } else if (draft.provider === 'gemini') {
-    body[`${prefix}gemini_model`] = draft.model.trim() || null;
-    if (draft.apiKey.trim()) {
-      body[`${prefix}gemini_api_key`] = draft.apiKey.trim();
+    const model = draft.model.trim() || null;
+    const apiKey = draft.apiKey.trim();
+    if (scope === 'companies') {
+      body.company_gemini_model = model;
+      if (apiKey) body.company_gemini_api_key = apiKey;
+    } else {
+      body.gemini_model = model;
+      if (apiKey) body.gemini_api_key = apiKey;
     }
   } else if (draft.provider === 'custom') {
-    body[`${prefix}custom_model`] = draft.model.trim() || null;
-    body[`${prefix}custom_base_url`] = draft.baseUrl.trim() || null;
-    body[`${prefix}custom_api_format`] = draft.apiFormat || null;
-    if (draft.apiKey.trim()) {
-      body[`${prefix}custom_api_key`] = draft.apiKey.trim();
+    const model = draft.model.trim() || null;
+    const baseUrl = draft.baseUrl.trim() || null;
+    const apiFormat = draft.apiFormat || null;
+    const apiKey = draft.apiKey.trim();
+    if (scope === 'companies') {
+      body.company_custom_model = model;
+      body.company_custom_base_url = baseUrl;
+      body.company_custom_api_format = apiFormat;
+      if (apiKey) body.company_custom_api_key = apiKey;
+    } else {
+      body.custom_model = model;
+      body.custom_base_url = baseUrl;
+      body.custom_api_format = apiFormat;
+      if (apiKey) body.custom_api_key = apiKey;
     }
   } else if (draft.provider === 'zhipu') {
-    if (draft.apiKey.trim()) {
-      body[`${prefix}zhipu_api_key`] = draft.apiKey.trim();
+    const apiKey = draft.apiKey.trim();
+    if (apiKey) {
+      if (scope === 'companies') {
+        body.company_zhipu_api_key = apiKey;
+      } else {
+        body.zhipu_api_key = apiKey;
+      }
     }
   }
 
-  return body as AiSettingsUpdateRequest;
+  return body;
 }
 
 function buildTestPayloadForScope(
   scope: AiScopeKey,
   draft: ScopeDraftState,
 ): AiSettingsTestRequest {
-  const profile: Record<string, unknown> = {
+  const profile: NonNullable<AiSettingsTestRequest['profile']> = {
     llm_provider: draft.provider,
   };
 
@@ -189,7 +233,7 @@ function buildTestPayloadForScope(
 
   return {
     scope,
-    profile: profile as AiSettingsTestRequest['profile'],
+    profile,
   };
 }
 
@@ -308,7 +352,14 @@ function ScopeConfigCard({
           if (unchanged || !current) return null;
           if (current.provider !== draft.provider) return current;
           const saved = buildScopeDraft(updated, scope, draft.provider);
-          for (const key of Object.keys(draft) as (keyof ScopeDraftState)[]) {
+          for (const key of [
+            'provider',
+            'model',
+            'baseUrl',
+            'apiFormat',
+            'apiKey',
+            'concurrency',
+          ] as const) {
             if (current[key] !== draft[key]) saved[key] = current[key];
           }
           return saved;
@@ -357,14 +408,19 @@ function ScopeConfigCard({
         if (testSeqRef.current !== seq) return;
         const latency =
           result.latency_ms != null ? `${result.latency_ms} ms` : 'OK';
-        const webSearchSummary =
-          scope === 'companies' && result.web_search_check
-            ? result.web_search_check.ok
-              ? ' • Web Search verified'
-              : result.web_search_check.supported === false
-                ? ' • Web Search unsupported'
-                : ' • Web Search check failed'
-            : '';
+        const webSearchCheck =
+          scope === 'companies' &&
+          'web_search_check' in result &&
+          result.web_search_check
+            ? result.web_search_check
+            : null;
+        const webSearchSummary = webSearchCheck
+          ? webSearchCheck.ok
+            ? ' • Web Search verified'
+            : webSearchCheck.supported === false
+              ? ' • Web Search unsupported'
+              : ' • Web Search check failed'
+          : '';
         setTestFeedback({
           tone: 'success',
           message: `Connection verified (${result.model || draft.provider}, ${latency})${webSearchSummary}`,

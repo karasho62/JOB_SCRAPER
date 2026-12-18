@@ -487,7 +487,8 @@ class LeadPromotionService:
             self.db.rollback()
             raise
 
-        sync_job_id_best_effort(self.db, published_id)
+        if isinstance(published_id, (UUID, str)):
+            sync_job_id_best_effort(self.db, published_id)
         self.db.refresh(lead)
         self.db.refresh(job)
         self.db.refresh(evidence)

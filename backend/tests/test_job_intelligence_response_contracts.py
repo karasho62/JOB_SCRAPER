@@ -481,6 +481,7 @@ def test_manual_related_contract_retains_types_without_source_projection():
     )
 
 
+@pytest.mark.integration
 def test_related_job_service_batches_governed_projection_reads(
     product_contract_db,
 ) -> None:
@@ -524,6 +525,7 @@ def test_related_job_service_batches_governed_projection_reads(
         assert sum(projection_table in statement for statement in statements) == 1
 
 
+@pytest.mark.integration
 def test_related_job_bulk_source_state_distinguishes_empty_from_missing_projection(
     product_contract_db,
 ) -> None:
@@ -603,6 +605,7 @@ def test_job_detail_contract_rejects_missing_composed_governed_states() -> None:
             JobDetailSchema.model_validate(incomplete)
 
 
+@pytest.mark.integration
 def test_job_detail_composes_independent_governed_states_without_fabrication(
     product_contract_db,
 ) -> None:
@@ -630,6 +633,7 @@ def test_job_detail_composes_independent_governed_states_without_fabrication(
     assert payload["source_employment_labels"] == []
 
 
+@pytest.mark.integration
 def test_job_detail_serializes_complete_projected_source_attributes(
     product_contract_db,
 ) -> None:
@@ -694,6 +698,7 @@ def test_job_detail_serializes_complete_projected_source_attributes(
     ]
 
 
+@pytest.mark.integration
 def test_job_detail_uses_structured_governed_knowledge_over_legacy_evidence(
     product_contract_db,
 ) -> None:
@@ -718,6 +723,7 @@ def test_job_detail_uses_structured_governed_knowledge_over_legacy_evidence(
     assert "unreviewed_skill_mentions" not in payload
 
 
+@pytest.mark.integration
 def test_manual_job_snapshot_uses_the_same_composed_read_model(
     product_contract_db,
     monkeypatch,
@@ -743,6 +749,7 @@ def test_manual_job_snapshot_uses_the_same_composed_read_model(
     assert "skill_candidate_mentions" not in payload
 
 
+@pytest.mark.integration
 def test_job_browser_export_reads_current_skills_without_legacy_relationships(
     product_contract_db,
 ) -> None:

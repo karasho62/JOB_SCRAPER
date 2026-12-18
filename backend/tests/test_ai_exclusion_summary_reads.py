@@ -25,6 +25,8 @@ from app.models.source_job_attributes import (
 from tests.db_test_helpers import bootstrap_database
 from app.services.enrichment_run_service import EnrichmentRunService
 
+pytestmark = pytest.mark.integration
+
 RUN_ID = "owned-exclusion-run"
 READS = [
     "/api/ai/runs?include_job_ids=false",

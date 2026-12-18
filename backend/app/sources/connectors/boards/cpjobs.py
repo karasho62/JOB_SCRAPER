@@ -23,6 +23,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._detail_guards import (
+    has_soft_404_body,
+    raise_if_blocked_html,
+)
 from app.sources.connectors.boards._evidence_helpers import (
     extract_raw_employment_tokens,
     merge_classification_paths,
@@ -288,6 +292,7 @@ def parse_cpjobs_detail_html(
 ) -> JobDetailData:
     """Parse cpjobs job detail HTML page (JSON-LD JobPosting primary + HTML fallback)."""
     card = fallback_card or {}
+    raise_if_blocked_html(raw_html, source_site="cpjobs", source_url=source_url)
     fallback_id = str(card.get("source_job_id") or "").strip() or extract_cpjobs_job_id(
         source_url
     )
@@ -347,6 +352,9 @@ def parse_cpjobs_detail_html(
     h1_title = clean_text(h1.get_text(" ", strip=True)) if isinstance(h1, Tag) else None
     if h1_title and _ERROR_HEADING_RE.search(h1_title):
         h1_title = None
+    body_text = clean_text(soup.get_text(" ", strip=True))
+    if h1_title is None and has_soft_404_body(body_text):
+        raise ValueError("cpjobs detail page is unavailable or expired")
     description = extract_main_description(
         soup,
         selectors=(
@@ -395,6 +403,7 @@ class CPJobsConnector(BaseSourceConnector):
     """Direct HTTP connector for cpjobs.com Hong Kong."""
 
     source_site = "cpjobs"
+    allowed_hosts = ("cpjobs.com",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -435,7 +444,7 @@ class CPJobsConnector(BaseSourceConnector):
         )
         classification_name = str(target.get("classification_name") or native_id)
 
-        url = self._resolve_listing_url(target)
+        url = self.validate_request_url(self._resolve_listing_url(target))
         page_num = max(1, int(page))
         params = {"page": page_num} if page_num > 1 else None
         raw_html, final_url = await self.get_html(client, url, params=params)
@@ -467,6 +476,7 @@ class CPJobsConnector(BaseSourceConnector):
         ).strip()
         if not source_url:
             raise ValueError("cpjobs card is missing source_url")
+        source_url = self.validate_request_url(source_url)
         raw_html, final_url = await self.get_html(client, source_url)
         return await run_worker_io(
             parse_cpjobs_detail_html,

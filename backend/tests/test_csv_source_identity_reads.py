@@ -24,6 +24,8 @@ from app.services.retrieval_client import RetrievalClient
 from app.services.retrieval_service import RetrievalService
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 URL_CASES = [
     ("jobsdb", "123", None, "https://hk.jobsdb.com/job/123"),

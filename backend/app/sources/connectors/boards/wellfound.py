@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+import math
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -30,6 +31,7 @@ from app.sources.connectors.boards._detail_guards import (
     is_error_or_expired_heading,
     raise_if_blocked_html,
 )
+from app.sources.connectors.boards._evidence_helpers import attach_source_evidence
 from app.sources.connectors.detail_identity import select_detail_posting
 
 WELLFOUND_BASE_URL = "https://wellfound.com"
@@ -60,13 +62,23 @@ _WELLFOUND_JOB_TYPE_MAP: dict[str, str] = {
 
 
 def _format_unix_timestamp(value: Any) -> str | None:
-    if not isinstance(value, (int, float)) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    ts = float(value)
+    if not math.isfinite(ts) or ts <= 0:
         return None
     try:
-        dt = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
         return None
     return dt.isoformat()
+
+
+def _non_bool_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return int(num) if math.isfinite(num) else None
 
 
 def _format_wellfound_work_arrangement(job: Mapping[str, Any]) -> str | None:
@@ -188,15 +200,15 @@ def parse_wellfound_listing_html(
                     if not isinstance(t_val, Mapping):
                         continue
                     if str(t_key).startswith("seoLandingPageJobSearchResults"):
-                        if isinstance(t_val.get("pageCount"), (int, float)):
-                            apollo_has_next = page < int(t_val["pageCount"])
-                        if isinstance(t_val.get("totalJobCount"), (int, float)):
-                            total_count = int(t_val["totalJobCount"])
-                        elif (
-                            isinstance(t_val.get("totalStartupCount"), (int, float))
-                            and total_count is None
-                        ):
-                            total_count = int(t_val["totalStartupCount"])
+                        page_count = _non_bool_int(t_val.get("pageCount"))
+                        if page_count is not None:
+                            apollo_has_next = page < page_count
+                        total_jobs = _non_bool_int(t_val.get("totalJobCount"))
+                        total_startups = _non_bool_int(t_val.get("totalStartupCount"))
+                        if total_jobs is not None:
+                            total_count = total_jobs
+                        elif total_startups is not None and total_count is None:
+                            total_count = total_startups
                         break
             for val in root_query.values():
                 if isinstance(val, Mapping):
@@ -207,14 +219,19 @@ def parse_wellfound_listing_html(
                         ):
                             apollo_has_next = page_info["hasNextPage"]
                     if total_count is None:
-                        if isinstance(val.get("totalCount"), (int, float)):
-                            total_count = int(val["totalCount"])
-                        elif isinstance(val.get("total"), (int, float)):
-                            total_count = int(val["total"])
-                    if apollo_has_next is None and isinstance(val.get("pageCount"), (int, float)):
-                        apollo_has_next = page < int(val["pageCount"])
-                    if total_count is None and isinstance(val.get("totalJobCount"), (int, float)):
-                        total_count = int(val["totalJobCount"])
+                        cand_total = _non_bool_int(val.get("totalCount"))
+                        if cand_total is None:
+                            cand_total = _non_bool_int(val.get("total"))
+                        if cand_total is not None:
+                            total_count = cand_total
+                    if apollo_has_next is None:
+                        page_count = _non_bool_int(val.get("pageCount"))
+                        if page_count is not None:
+                            apollo_has_next = page < page_count
+                    if total_count is None:
+                        total_jobs = _non_bool_int(val.get("totalJobCount"))
+                        if total_jobs is not None:
+                            total_count = total_jobs
 
         for ref in ordered_job_refs:
             job = apollo.get(ref)
@@ -240,6 +257,26 @@ def parse_wellfound_listing_html(
             else:
                 loc_str = clean_text(locations)
 
+            primary_role = clean_text(job.get("primaryRoleTitle"))
+            raw_card_data = attach_source_evidence(
+                {
+                    "wellfound_slug": slug,
+                    "startup_id": clean_text(startup.get("id")),
+                    "startup_slug": clean_text(startup.get("slug")),
+                    "source_company_id": clean_text(startup.get("id")),
+                    "high_concept": clean_text(startup.get("highConcept")),
+                    "company_size": clean_text(startup.get("companySize")),
+                    "primary_role_title": primary_role,
+                    "years_experience_min": job.get("yearsExperienceMin"),
+                    "years_experience_max": job.get("yearsExperienceMax"),
+                },
+                "wellfound",
+                classification_id=classification_id,
+                classification_name=classification_name,
+                extra_classifications=[(None, primary_role)] if primary_role else (),
+                employment_sources=(job.get("jobType"),),
+            )
+
             cards.append(
                 ListingCard(
                     source_job_id=job_id,
@@ -253,18 +290,8 @@ def parse_wellfound_listing_html(
                     source_classification_id=classification_id,
                     source_classification_name=classification_name,
                     work_arrangement=_format_wellfound_work_arrangement(job),
-                    source_industry_label=clean_text(job.get("primaryRoleTitle")),
-                    raw_data={
-                        "wellfound_slug": slug,
-                        "startup_id": clean_text(startup.get("id")),
-                        "startup_slug": clean_text(startup.get("slug")),
-                        "source_company_id": clean_text(startup.get("id")),
-                        "high_concept": clean_text(startup.get("highConcept")),
-                        "company_size": clean_text(startup.get("companySize")),
-                        "primary_role_title": clean_text(job.get("primaryRoleTitle")),
-                        "years_experience_min": job.get("yearsExperienceMin"),
-                        "years_experience_max": job.get("yearsExperienceMax"),
-                    },
+                    source_industry_label=primary_role,
+                    raw_data=raw_card_data,
                     has_full_detail=False,
                 )
             )
@@ -290,7 +317,12 @@ def parse_wellfound_listing_html(
                     location="Hong Kong",
                     source_classification_id=classification_id,
                     source_classification_name=classification_name,
-                    raw_data={"href": href},
+                    raw_data=attach_source_evidence(
+                        {"href": href},
+                        "wellfound",
+                        classification_id=classification_id,
+                        classification_name=classification_name,
+                    ),
                     has_full_detail=False,
                 )
             )
@@ -358,6 +390,26 @@ def parse_wellfound_detail_html(
         resolved_desc = detail.description or card_desc
         if not resolved_desc:
             raise ValueError("wellfound detail page has an empty description")
+        occ_cat = clean_text(posting.get("occupationalCategory"))
+        primary_role = clean_text(card.get("primary_role_title"))
+        raw_detail_data = attach_source_evidence(
+            {**dict(card), **detail.raw_data},
+            "wellfound",
+            classification_id=clean_text(card.get("source_classification_id")),
+            classification_name=clean_text(card.get("source_classification_name")),
+            existing_classifications=card.get("source_classifications"),
+            extra_classifications=[
+                item
+                for item in ((None, primary_role), (None, occ_cat))
+                if item[1] is not None
+            ],
+            employment_sources=(
+                posting.get("employmentType"),
+                detail.employment_type,
+                card.get("employment_types"),
+                card.get("employment_type"),
+            ),
+        )
         return JobDetailData(
             source_job_id=fallback_id or detail.source_job_id,
             source_url=detail.source_url or source_url,
@@ -374,7 +426,7 @@ def parse_wellfound_detail_html(
             source_industry_label=(
                 detail.source_industry_label or clean_text(card.get("source_industry_label"))
             ),
-            raw_data={**dict(card), **detail.raw_data},
+            raw_data=raw_detail_data,
         )
 
     soup = BeautifulSoup(raw_html or "", "html.parser")
@@ -399,6 +451,7 @@ def parse_wellfound_detail_html(
     if not resolved_desc:
         raise ValueError("wellfound detail page has an empty description")
     title = h1_title or fallback_title
+    primary_role = clean_text(card.get("primary_role_title"))
     return JobDetailData(
         source_job_id=fallback_id,
         source_url=source_url,
@@ -413,7 +466,18 @@ def parse_wellfound_detail_html(
         source_classification_name=clean_text(card.get("source_classification_name")),
         work_arrangement=clean_text(card.get("work_arrangement")),
         source_industry_label=clean_text(card.get("source_industry_label")),
-        raw_data=dict(card),
+        raw_data=attach_source_evidence(
+            dict(card),
+            "wellfound",
+            classification_id=clean_text(card.get("source_classification_id")),
+            classification_name=clean_text(card.get("source_classification_name")),
+            existing_classifications=card.get("source_classifications"),
+            extra_classifications=[(None, primary_role)] if primary_role else (),
+            employment_sources=(
+                card.get("employment_types"),
+                card.get("employment_type"),
+            ),
+        ),
     )
 
 
@@ -426,6 +490,7 @@ class WellfoundHKConnector(BaseSourceConnector):
     """
 
     source_site = "wellfound"
+    allowed_hosts = ("wellfound.com",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -468,7 +533,7 @@ class WellfoundHKConnector(BaseSourceConnector):
         classification_name = str(target.get("classification_name") or native_id)
         page_num = max(1, int(page))
 
-        url = self._build_listing_url(target, page_num)
+        url = self.validate_request_url(self._build_listing_url(target, page_num))
         raw_html, final_url = await self.get_html(
             client,
             url,
@@ -498,6 +563,7 @@ class WellfoundHKConnector(BaseSourceConnector):
         ).strip()
         if not source_url:
             raise ValueError("wellfound card is missing source_url")
+        source_url = self.validate_request_url(source_url)
         raw_html, final_url = await self.get_html(
             client,
             source_url,

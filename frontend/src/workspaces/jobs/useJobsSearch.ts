@@ -11,8 +11,12 @@ import {
   CSV_EXPORT_TIMEOUT_MS,
   apiFetchBlobResponse,
   apiFetchJson,
-  apiFetchJsonResponse,
 } from '@/api/client';
+import {
+  apiFetchTyped,
+  apiFetchTypedResponse,
+  type OpenApiResponse,
+} from '@/api/openapiClient';
 import { useCompanyIndustriesQuery } from '@/workspaces/companies/useCompanies';
 import { buildJobSearchRequest } from './jobsModel';
 import type {
@@ -30,33 +34,9 @@ import type {
 
 export { useCompanyIndustriesQuery };
 
-interface TaxonomyTreeNode {
-  code?: string;
-  level?: string;
-  is_assignable?: boolean;
-  parent_code?: string | null;
-  labels?: Record<string, string>;
-}
-
-interface TaxonomyTreePayload {
-  nodes?: TaxonomyTreeNode[];
-}
-
-interface CompanyLookupPayload {
-  items?: Array<{
-    id: string;
-    name: string;
-    location?: string | null;
-  }>;
-}
-
-export interface EnrichJobResult {
-  run_id?: string | null;
-  task_id?: string | null;
-  status?: string | null;
-  run_status?: string | null;
-  total_items?: number | null;
-}
+export type EnrichJobResult =
+  | OpenApiResponse<'/api/ai/enrich', 'post'>
+  | OpenApiResponse<'/api/ai/runs', 'post'>;
 
 function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
@@ -278,12 +258,11 @@ export function useJobsSearchQuery(
   return useQuery<JobSearchQueryResult>({
     queryKey: ['jobs', 'search', payload],
     queryFn: async ({ signal }) => {
-      const response = (await apiFetchJsonResponse(apiPath('/jobs/search'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+      const response = await apiFetchTypedResponse('/api/jobs/search', {
+        method: 'post',
+        body: payload,
         signal,
-      })) as { data: unknown; requestId?: string | null };
+      });
 
       const requestId = response.requestId ?? null;
       return {
@@ -304,12 +283,13 @@ export function useJobFiltersMetaQuery() {
   return useQuery<ExtendedFilterOptionsResponse>({
     queryKey: ['jobs', 'filters-meta'],
     queryFn: async ({ signal }) => {
-      return (await apiFetchJson(
-        apiPath(
-          '/jobs/filters?include_source_classifications=true&include_all_employment_types=true',
-        ),
-        { signal },
-      )) as ExtendedFilterOptionsResponse;
+      return await apiFetchTyped('/api/jobs/filters', {
+        query: {
+          include_source_classifications: true,
+          include_all_employment_types: true,
+        },
+        signal,
+      });
     },
     staleTime: 5 * 60_000,
     retry: false,
@@ -321,10 +301,9 @@ export function useSkillTreeQuery() {
     queryKey: ['jobs', 'skill-tree'],
     queryFn: async ({ signal }) => {
       try {
-        const tree = (await apiFetchJson(
-          apiPath('/job-intelligence/skills/tree'),
-          { signal },
-        )) as TaxonomyTreePayload | null;
+        const tree = await apiFetchTyped('/api/job-intelligence/skills/tree', {
+          signal,
+        });
         const nodes = Array.isArray(tree?.nodes) ? tree.nodes : [];
         const categoryNames = new Map<string, string>();
         for (const node of nodes) {
@@ -343,7 +322,7 @@ export function useSkillTreeQuery() {
               (node.is_assignable || node.level === 'skill'),
           )
           .map((node) => {
-            const code = node.code as string;
+            const code = node.code;
             const name =
               node.labels?.en ||
               (node.labels ? Object.values(node.labels)[0] : '') ||
@@ -373,19 +352,16 @@ export function useCompanyLookupQuery(queryText: string, enabled: boolean) {
     queryKey: ['jobs', 'company-lookup', trimmed],
     enabled,
     queryFn: async ({ signal }) => {
-      const params = new URLSearchParams({
-        projection: 'lookup',
-        status: 'all',
-        page: '1',
-        page_size: '25',
+      const response = await apiFetchTyped('/api/companies', {
+        query: {
+          projection: 'lookup',
+          status: 'all',
+          page: 1,
+          page_size: 25,
+          ...(trimmed ? { q: trimmed } : {}),
+        },
+        signal,
       });
-      if (trimmed) {
-        params.set('q', trimmed);
-      }
-      const response = (await apiFetchJson(
-        apiPath(`/companies?${params.toString()}`),
-        { signal },
-      )) as CompanyLookupPayload | null;
 
       return (response?.items ?? []).map((item) => ({
         id: item.id,
@@ -405,10 +381,13 @@ export function useJobDetailQuery(jobId: string | null) {
     queryKey: ['jobs', 'detail', jobId],
     enabled: Boolean(jobId),
     queryFn: async ({ signal }) => {
-      const response = (await apiFetchJsonResponse(
-        apiPath(`/jobs/${encodeURIComponent(jobId as string)}`),
-        { signal },
-      )) as { data: JobDetailRecord; requestId?: string | null };
+      if (!jobId) {
+        throw new Error('jobId is required');
+      }
+      const response = await apiFetchTypedResponse('/api/jobs/{job_id}', {
+        pathParams: { job_id: jobId },
+        signal,
+      });
 
       return {
         data: response.data,
@@ -425,10 +404,14 @@ export function useSimilarJobsQuery(jobId: string | null) {
     queryKey: ['jobs', 'similar', jobId],
     enabled: Boolean(jobId),
     queryFn: async ({ signal }) => {
-      return (await apiFetchJson(
-        apiPath(`/jobs/${encodeURIComponent(jobId as string)}/similar?limit=5`),
-        { signal },
-      )) as JobRecommendationsResponse;
+      if (!jobId) {
+        throw new Error('jobId is required');
+      }
+      return await apiFetchTyped('/api/jobs/{job_id}/similar', {
+        pathParams: { job_id: jobId },
+        query: { limit: 5 },
+        signal,
+      });
     },
     staleTime: JOB_DETAIL_STALE_TIME_MS,
     retry: false,
@@ -441,30 +424,37 @@ export function useEnrichJobMutation() {
   return useMutation<EnrichJobResult, unknown, { jobId: string }>({
     mutationFn: async ({ jobId }) => {
       try {
-        return (await apiFetchJson(apiPath('/ai/enrich'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            job_id: jobId,
-            job_ids: [jobId],
-            limit: 1,
-          }),
-        })) as EnrichJobResult;
-      } catch (error) {
-        const status =
-          error instanceof ApiRequestError
-            ? (error as { status?: number }).status
-            : (error as { status?: number } | null)?.status;
-        if (status === 404 || status === 405 || status === 422) {
-          return (await apiFetchJson(apiPath('/ai/runs'), {
+        // Wire body omits server-defaulted all_pending_acknowledged/execution_mode per JobsWorkspace contract.
+        return await apiFetchJson<OpenApiResponse<'/api/ai/enrich', 'post'>>(
+          apiPath('/ai/enrich'),
+          {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+              job_id: jobId,
+              job_ids: [jobId],
               limit: 1,
-              all_pending_acknowledged: true,
-              filters: { job_ids: [jobId] },
             }),
-          })) as EnrichJobResult;
+          },
+        );
+      } catch (error) {
+        const status =
+          error instanceof ApiRequestError
+            ? error.status
+            : (error as { status?: number } | null)?.status;
+        if (status === 404 || status === 405 || status === 422) {
+          return await apiFetchJson<OpenApiResponse<'/api/ai/runs', 'post'>>(
+            apiPath('/ai/runs'),
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                limit: 1,
+                all_pending_acknowledged: true,
+                filters: { job_ids: [jobId] },
+              }),
+            },
+          );
         }
         throw error;
       }
@@ -488,20 +478,19 @@ export function useSaveManualJobMutation() {
 
   return useMutation<JobDetailRecord, unknown, ManualJobMutationInput>({
     mutationFn: async ({ mode, jobId, idempotencyKey, payload }) => {
-      const endpoint =
-        mode === 'edit' && jobId
-          ? `/jobs/manual/${encodeURIComponent(jobId)}`
-          : '/jobs/manual';
-      const method = mode === 'edit' ? 'PATCH' : 'POST';
-
-      return (await apiFetchJson(apiPath(endpoint), {
-        method,
-        headers: {
-          'Content-Type': 'application/json',
-          'Idempotency-Key': idempotencyKey,
-        },
-        body: JSON.stringify(payload),
-      })) as JobDetailRecord;
+      if (mode === 'edit' && jobId) {
+        return await apiFetchTyped('/api/jobs/manual/{job_id}', {
+          method: 'patch',
+          pathParams: { job_id: jobId },
+          headers: { 'Idempotency-Key': idempotencyKey },
+          body: payload,
+        });
+      }
+      return await apiFetchTyped('/api/jobs/manual', {
+        method: 'post',
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: payload,
+      });
     },
     onSuccess: (savedJob) => {
       invalidateJobCatalog(queryClient);
@@ -531,7 +520,7 @@ function parseCsvFilename(headers: Headers): string {
 
 export async function exportJobsCsv(filters: JobsFilterState): Promise<string> {
   const payload = buildJobSearchRequest(filters, 1, 25);
-  const { blob, headers } = (await apiFetchBlobResponse(
+  const { blob, headers } = await apiFetchBlobResponse(
     apiPath('/jobs/search/export'),
     {
       method: 'POST',
@@ -539,7 +528,7 @@ export async function exportJobsCsv(filters: JobsFilterState): Promise<string> {
       body: JSON.stringify(payload),
       timeoutMs: CSV_EXPORT_TIMEOUT_MS,
     },
-  )) as { blob: Blob; headers: Headers };
+  );
 
   const filename = parseCsvFilename(headers);
   if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {

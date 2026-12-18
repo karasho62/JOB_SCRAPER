@@ -565,9 +565,16 @@ def _persist_ctgoodjobs_job_sync(
             raise
         except Exception as exc:
             db.rollback()
+            source_job_id = str(canonical_job.get("source_job_id") or "unknown")
+            logger.exception(
+                "Detail persistence failed for source_site=%s source_job_id=%s",
+                CTGOODJOBS_SOURCE_SITE,
+                source_job_id,
+            )
             raise DetailPersistenceError(
                 source_site=CTGOODJOBS_SOURCE_SITE,
-                source_job_id=str(canonical_job.get("source_job_id") or "unknown"),
+                source_job_id=source_job_id,
+                cause=exc,
             ) from exc
     finally:
         db.close()

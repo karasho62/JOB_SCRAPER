@@ -227,17 +227,14 @@ export type CrawlTaskDetailProjection =
     failure_event_sequence?: number | null;
   };
 
-export interface SourceClassificationItem {
-  id: string;
-  label: string;
-  native_id: string;
-  active: boolean;
-}
+export type SourceClassificationItem =
+  components['schemas']['SourceClassificationItemSchema'];
 
-export interface SourceClassificationsResponse {
-  source_site: string;
-  classifications: SourceClassificationItem[];
-}
+export type SourceClassificationsResponse =
+  components['schemas']['SourceClassificationListResponseSchema'];
+
+export type BrowserProfileResetResponse =
+  components['schemas']['BrowserProfileResetResponseV1'];
 
 export type KeywordEntry =
   | components['schemas']['OfferTodayKeywordEntryV1']

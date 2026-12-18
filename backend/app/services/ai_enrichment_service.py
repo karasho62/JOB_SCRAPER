@@ -18,6 +18,7 @@ from app.ai.job_insight_extractor import (
     JobInsightValidationError,
     get_job_insight_extractor,
 )
+from app.ai.schemas import normalize_experience_level, resolve_experience_bounds
 from app.ai.llm_client import get_llm_status, safe_llm_error_message
 from app.job_intelligence.current_taxonomies.enrichment import (
     CurrentSkillEnrichment,
@@ -285,7 +286,7 @@ class AIEnrichmentService:
                     }
                     for row in valid_assignments[:20]
                 ]
-                level = str(donor.experience_level or "not_specified").strip().lower()
+                level = normalize_experience_level(donor.experience_level)
                 if level not in JobInsightExtractor._ALLOWED_EXPERIENCE_LEVELS:
                     level = "not_specified"
                 min_years = donor.experience_min_years
@@ -309,9 +310,6 @@ class AIEnrichmentService:
                 ):
                     min_years = None
                     max_years = None
-                if level == "not_specified":
-                    min_years = None
-                    max_years = None
 
                 raw_ev = donor.experience_evidence or []
                 evidence = [
@@ -321,6 +319,19 @@ class AIEnrichmentService:
                     and item.strip()
                     and "operator-authored value preserved" not in item
                 ][:3]
+                summary_str = (
+                    donor.experience_summary.strip() or None
+                    if isinstance(donor.experience_summary, str)
+                    else None
+                )
+                min_years, max_years, _source = resolve_experience_bounds(
+                    level,
+                    min_years,
+                    max_years,
+                    summary=summary_str,
+                    evidence=evidence,
+                    description=donor.description,
+                )
                 related_jobs: list[dict[str, str]] = []
                 seen_rel: set[str] = set()
                 for cand in inputs.get("related_jobs_candidates") or []:
@@ -355,11 +366,7 @@ class AIEnrichmentService:
                         "experience_level": level,
                         "experience_min_years": min_years,
                         "experience_max_years": max_years,
-                        "summary": (
-                            donor.experience_summary.strip() or None
-                            if isinstance(donor.experience_summary, str)
-                            else None
-                        ),
+                        "summary": summary_str,
                         "evidence": evidence,
                     },
                     "related_jobs": related_jobs,
@@ -435,7 +442,10 @@ class AIEnrichmentService:
         experience = insight.get("experience") or {}
         if not isinstance(experience, dict):
             experience = {}
-        job.experience_level = experience.get("experience_level") or "not_specified"
+        normalized_level = normalize_experience_level(experience.get("experience_level"))
+        if normalized_level not in JobInsightExtractor._ALLOWED_EXPERIENCE_LEVELS:
+            normalized_level = "not_specified"
+        job.experience_level = normalized_level
         operator_fields = enrichment_input.operator_authored_fields
         extracted_min = experience.get("experience_min_years")
         extracted_max = experience.get("experience_max_years")
@@ -443,6 +453,30 @@ class AIEnrichmentService:
             job.experience_min_years = extracted_min
         if "experience_max_years" not in operator_fields:
             job.experience_max_years = extracted_max
+        # Enforce searchability contract even if an operator-locked field left both bounds null.
+        if (
+            job.experience_level != "not_specified"
+            and job.experience_min_years is None
+            and job.experience_max_years is None
+            and "experience_min_years" not in operator_fields
+            and "experience_max_years" not in operator_fields
+        ):
+            resolved_min, resolved_max, _source = resolve_experience_bounds(
+                job.experience_level,
+                None,
+                None,
+                summary=experience.get("summary")
+                if isinstance(experience.get("summary"), str)
+                else None,
+                evidence=(
+                    [item for item in experience.get("evidence", []) if isinstance(item, str)]
+                    if isinstance(experience.get("evidence"), list)
+                    else ()
+                ),
+                description=job.description,
+            )
+            job.experience_min_years = resolved_min
+            job.experience_max_years = resolved_max
         job.experience_summary = experience.get("summary")
         job.experience_evidence = self._experience_evidence(
             experience.get("evidence"),

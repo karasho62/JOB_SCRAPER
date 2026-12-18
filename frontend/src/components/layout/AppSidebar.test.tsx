@@ -124,4 +124,109 @@ describe('AppSidebar', () => {
       screen.getByRole('button', { name: 'Open navigation menu' }),
     ).toHaveAttribute('aria-expanded', 'false');
   });
+
+  it('traps Tab/Shift+Tab inside the open mobile drawer, uses h-dvh, and marks background siblings inert and aria-hidden', async () => {
+    const user = userEvent.setup();
+    render(
+      <div>
+        <a href="#main-content">Skip to main content</a>
+        <AppSidebar activePath="/jobs" />
+        <main id="main-content">
+          <button type="button">Outside action</button>
+        </main>
+      </div>,
+    );
+
+    const aside = document.getElementById('app-sidebar-nav');
+    expect(aside?.className).toContain('h-dvh');
+    expect(aside?.className).not.toContain('h-screen');
+
+    const skipLink = screen.getByRole('link', { name: 'Skip to main content' });
+    const main = document.getElementById('main-content');
+    expect(main).not.toHaveAttribute('inert');
+    expect(main).not.toHaveAttribute('aria-hidden');
+
+    await user.click(
+      screen.getByRole('button', { name: 'Open navigation menu' }),
+    );
+
+    const dialog = screen.getByRole('dialog', { name: 'Navigation menu' });
+    const closeBtn = within(dialog).getByRole('button', {
+      name: 'Close navigation drawer',
+    });
+    const settingsLink = within(dialog).getByRole('link', { name: 'Settings' });
+
+    expect(closeBtn).toHaveFocus();
+    expect(main).toHaveAttribute('inert');
+    expect(main).toHaveAttribute('aria-hidden', 'true');
+    expect(skipLink).toHaveAttribute('inert');
+    expect(skipLink).toHaveAttribute('aria-hidden', 'true');
+
+    // Shift+Tab from first focusable wraps to last link inside drawer
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(settingsLink).toHaveFocus();
+
+    // Tab from last link inside drawer wraps back to first focusable
+    await user.keyboard('{Tab}');
+    expect(closeBtn).toHaveFocus();
+
+    // Closing restores background siblings cleanly
+    await user.keyboard('{Escape}');
+    expect(main).not.toHaveAttribute('inert');
+    expect(main).not.toHaveAttribute('aria-hidden');
+    expect(skipLink).not.toHaveAttribute('inert');
+    expect(skipLink).not.toHaveAttribute('aria-hidden');
+  });
+
+  it('closes the mobile drawer and clears inert/aria-hidden when resizing to desktop width', async () => {
+    const user = userEvent.setup();
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    const originalMatchMedia = window.matchMedia;
+    let desktopMatches = false;
+
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(min-width: 768px)' ? desktopMatches : false,
+      media: query,
+      onchange: null,
+      addEventListener: (_type: string, cb: (event: MediaQueryListEvent) => void) => {
+        listeners.add(cb);
+      },
+      removeEventListener: (_type: string, cb: (event: MediaQueryListEvent) => void) => {
+        listeners.delete(cb);
+      },
+      addListener: (cb: (event: MediaQueryListEvent) => void) => listeners.add(cb),
+      removeListener: (cb: (event: MediaQueryListEvent) => void) => listeners.delete(cb),
+      dispatchEvent: () => true,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      render(
+        <div>
+          <AppSidebar activePath="/jobs" />
+          <main id="main-content">Content</main>
+        </div>,
+      );
+
+      await user.click(
+        screen.getByRole('button', { name: 'Open navigation menu' }),
+      );
+      expect(screen.getByRole('dialog', { name: 'Navigation menu' })).toBeInTheDocument();
+      const main = document.getElementById('main-content');
+      expect(main).toHaveAttribute('inert');
+      expect(main).toHaveAttribute('aria-hidden', 'true');
+
+      desktopMatches = true;
+      for (const listener of listeners) {
+        listener({ matches: true } as MediaQueryListEvent);
+      }
+
+      await vi.waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(main).not.toHaveAttribute('inert');
+      expect(main).not.toHaveAttribute('aria-hidden');
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });

@@ -18,6 +18,8 @@ from app.utils.company_descriptions import COMPANY_DESCRIPTION_WHITESPACE
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 from test_salary_search_ranges import snapshot
 
+pytestmark = pytest.mark.integration
+
 
 PENDING_INDEX = "ix_companies_pending_created"
 READY_INDEX = "ix_companies_ready_created"

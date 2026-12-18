@@ -1,4 +1,4 @@
-import type { components } from '@/api/generated/schema';
+import type { components, OpenApiResponse } from '@/api/openapiClient';
 import {
   FALLBACK_SOURCE_CATALOG,
   buildSourceLabelMap,
@@ -10,38 +10,22 @@ export type DashboardSkillStats =
 export type JobSearchFacets = components['schemas']['JobSearchFacetsSchema'];
 export type JobSearchFacetOption =
   components['schemas']['JobSearchFacetOptionSchema'];
-export type LeadListSummary = components['schemas']['LeadListResponseSchema'];
+export type LeadListSummary = OpenApiResponse<'/api/leads', 'get'>;
 
-export interface StatsOverviewResponse {
-  total_jobs: number;
-  enriched_jobs: number;
-  eligible_enriched_jobs?: number;
-  ai_eligible_jobs?: number;
-  ineligible_jobs?: number;
-  pending_enrichment: number;
-}
+export type StatsOverviewResponse = OpenApiResponse<
+  '/api/stats/overview',
+  'get'
+>;
 
-export interface OverviewAiSummary {
-  total_jobs?: number;
-  enriched_jobs?: number;
-  pending_jobs?: number;
-  running_runs?: number;
-  active_runs?: number;
-  failed_jobs: number;
-  failed_items?: number;
-}
+export type OverviewAiSummary = OpenApiResponse<'/api/ai/overview', 'get'>;
 
-export interface ManualActionCrawlTaskItem {
-  id: string;
-  source_site?: string | null;
-  status?: string | null;
-  query_label?: string | null;
-}
+export type ManualActionCrawlTasksResponse = OpenApiResponse<
+  '/api/crawl-jobs/tasks',
+  'get'
+>;
 
-export interface ManualActionCrawlTasksResponse {
-  items: ManualActionCrawlTaskItem[];
-  total: number;
-}
+export type ManualActionCrawlTaskItem =
+  ManualActionCrawlTasksResponse['items'][number];
 
 export interface SourceChartDatum {
   id: string;
@@ -95,4 +79,48 @@ export function extractOverviewErrorMessage(error: unknown): string {
     }
   }
   return 'Unable to load overview data. Please try again.';
+}
+
+export interface OverviewChartLayout {
+  skillsAxisWidth: number;
+  sourcesAxisWidth: number;
+  skillsMaxTickChars: number;
+  sourcesMaxTickChars: number;
+  axisFontSize: number;
+  skillsMargin: { top: number; right: number; bottom: number; left: number };
+  sourcesMargin: { top: number; right: number; bottom: number; left: number };
+}
+
+export function resolveOverviewChartLayout(
+  isCompactViewport: boolean,
+): OverviewChartLayout {
+  if (isCompactViewport) {
+    return {
+      skillsAxisWidth: 104,
+      sourcesAxisWidth: 112,
+      skillsMaxTickChars: 14,
+      sourcesMaxTickChars: 15,
+      axisFontSize: 11,
+      skillsMargin: { top: 4, right: 12, bottom: 4, left: 4 },
+      sourcesMargin: { top: 8, right: 12, bottom: 8, left: 4 },
+    };
+  }
+  return {
+    skillsAxisWidth: 145,
+    sourcesAxisWidth: 165,
+    skillsMaxTickChars: 24,
+    sourcesMaxTickChars: 26,
+    axisFontSize: 12,
+    skillsMargin: { top: 4, right: 20, bottom: 4, left: 16 },
+    sourcesMargin: { top: 8, right: 20, bottom: 8, left: 16 },
+  };
+}
+
+export function formatCompactAxisLabel(
+  value: unknown,
+  maxChars: number,
+): string {
+  const label = String(value ?? '');
+  if (label.length <= maxChars) return label;
+  return `${label.slice(0, Math.max(1, maxChars - 1))}…`;
 }

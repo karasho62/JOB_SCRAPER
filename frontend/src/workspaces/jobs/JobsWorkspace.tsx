@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {
-  Badge, Button, Input, NativeSelect, Sheet, SheetContent, SheetTitle, TechnicalDetails,
+  Badge, Button, Input, NativeSelect, Sheet, SheetContent, SheetHeader, SheetTitle, TechnicalDetails,
 } from '@/components/ui';
 import { useMediaQuery } from '@/lib/useMediaQuery';
 import { cn } from '@/lib/utils';
@@ -138,6 +138,8 @@ export function JobsWorkspace() {
     RecentSearchEntry[]
   >(() => readRecentSearches());
   const [isExporting, setIsExporting] = React.useState(false);
+  const exportLockRef = React.useRef(false);
+  const [exportNotice, setExportNotice] = React.useState<string | null>(null);
   const [exportError, setExportError] = React.useState<RequestErrorInfo | null>(
     null,
   );
@@ -184,6 +186,7 @@ export function JobsWorkspace() {
       setAppliedFilters(nextFilters);
       setFilterSheetOpen(false);
       setSavedPreview(false);
+      setExportNotice(null);
       setPage(1);
       setPinnedJobId(null);
       if (hasActiveFilters(nextFilters)) {
@@ -494,13 +497,22 @@ export function JobsWorkspace() {
   };
 
   const handleExportCsv = async () => {
+    if (exportLockRef.current || isExporting) return;
+    exportLockRef.current = true;
     setIsExporting(true);
+    setExportNotice(null);
     setExportError(null);
     try {
-      await exportJobsCsv(appliedFilters);
+      const filename = await exportJobsCsv(appliedFilters);
+      setExportNotice(
+        filename
+          ? `CSV prepared (${filename}); download requested.`
+          : 'CSV prepared; download requested.',
+      );
     } catch (error) {
       setExportError(extractRequestError(error, 'Failed to export CSV.'));
     } finally {
+      exportLockRef.current = false;
       setIsExporting(false);
     }
   };
@@ -911,13 +923,17 @@ export function JobsWorkspace() {
             className="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2"
           >
             {activeChips.map((chip) => (
-              <Badge key={chip.key} variant="secondary" className="gap-1 pr-1">
-                <span>{chip.label}</span>
+              <Badge
+                key={chip.key}
+                variant="secondary"
+                className="max-w-full min-w-0 gap-1 pr-1"
+              >
+                <span className="truncate">{chip.label}</span>
                 <button
                   type="button"
                   aria-label={`Remove ${chip.label}`}
                   onClick={chip.onRemove}
-                  className="inline-flex h-4 w-4 min-h-0 items-center justify-center rounded-full border-0 bg-transparent p-0 text-ink-muted hover:bg-surface-3 hover:text-ink-primary"
+                  className="inline-flex h-4 w-4 min-h-0 shrink-0 items-center justify-center rounded-full border-0 bg-transparent p-0 text-ink-muted hover:bg-surface-3 hover:text-ink-primary"
                 >
                   <X className="h-3 w-3" aria-hidden="true" />
                 </button>
@@ -933,23 +949,44 @@ export function JobsWorkspace() {
           </div>
         )}
 
+        {/* CSV export confirmation notice */}
+        {exportNotice && !exportError && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-status-success/40 bg-status-success/10 px-3 py-2 text-xs text-ink-primary"
+          >
+            <span className="min-w-0 flex-1 break-words">{exportNotice}</span>
+            <button
+              type="button"
+              aria-label="Dismiss export notice"
+              onClick={() => setExportNotice(null)}
+              className="inline-flex h-5 w-5 min-h-0 shrink-0 items-center justify-center rounded border-0 bg-transparent p-0 text-ink-muted hover:bg-surface-2 hover:text-ink-primary"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {/* Inline CSV export error (only shown on actual failure) */}
         {exportError && (
           <div
             role="alert"
             className="flex flex-col gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 px-3 py-2 text-xs"
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-ink-primary">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 text-ink-primary">
                 <AlertCircle
                   className="h-3.5 w-3.5 shrink-0 text-status-danger"
                   aria-hidden="true"
                 />
-                <span>{exportError.message}</span>
+                <span className="min-w-0 break-words">{exportError.message}</span>
               </div>
               <Button
                 variant="secondary"
                 size="sm"
+                className="shrink-0"
+                disabled={isExporting}
                 onClick={() => void handleExportCsv()}
               >
                 Retry
@@ -957,7 +994,7 @@ export function JobsWorkspace() {
             </div>
             {exportError.requestId && (
               <TechnicalDetails>
-                <span className="font-mono">
+                <span className="block break-all font-mono">
                   Diagnostic ID: {exportError.requestId}
                 </span>
               </TechnicalDetails>
@@ -979,7 +1016,9 @@ export function JobsWorkspace() {
                 filterButton.current?.focus({ preventScroll: true });
               }}
             >
-              <SheetTitle className="mb-2 px-4 text-sm">Job filters</SheetTitle>
+              <SheetHeader className="px-4 pb-0">
+                <SheetTitle className="text-sm">Job filters</SheetTitle>
+              </SheetHeader>
               <div className="min-h-0 flex-1 overflow-y-auto">{filterRail}</div>
             </SheetContent>
           </Sheet>
@@ -1022,7 +1061,9 @@ export function JobsWorkspace() {
                 }
               }}
             >
-              <SheetTitle className="mb-2 px-3 text-sm">Job details</SheetTitle>
+              <SheetHeader className="px-3 pb-0">
+                <SheetTitle className="text-sm">Job details</SheetTitle>
+              </SheetHeader>
               <div className="flex min-h-0 flex-1 flex-col overflow-y-auto" key={effectiveSelectedJobId}>
                 {detailPane}
               </div>

@@ -533,9 +533,83 @@ describe('api client', () => {
       const result = apiFetchJson('/api/stats/overview').catch((error) => error);
       await vi.advanceTimersByTimeAsync(15_000);
       expect(await result).toMatchObject({
-        code: 'REQUEST_TIMEOUT',
-        message: 'Request timed out after 15000 ms',
+      code: 'REQUEST_TIMEOUT',
+      message: 'Request timed out after 15000 ms',
+    });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not retry or log when a caller aborts retryTransient requests with a non-AbortError reason', async () => {
+    for (const reason of ['route-change', new Error('unmount-abort')]) {
+      logErrorSpy.mockClear();
+      const controller = new AbortController();
+      globalThis.fetch = vi.fn((_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          reject(init.signal.reason ?? reason);
+        });
+      }));
+
+      const promise = apiFetchJson('/api/jobs/search', {
+        method: 'POST',
+        retryTransient: true,
+        signal: controller.signal,
+      }).catch((error) => error);
+
+      await Promise.resolve();
+      controller.abort(reason);
+      const caught = await promise;
+      expect(caught).toBe(reason);
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      expect(logErrorSpy).not.toHaveBeenCalled();
+    }
+  });
+
+  it('propagates non-AbortError signal.reason during retry backoff and JSON body reads without retrying or logging', async () => {
+    vi.useFakeTimers();
+    try {
+      const retryController = new AbortController();
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        json: async () => ({ detail: 'Temporarily unavailable' }),
       });
+
+      const retryPromise = apiFetchJson('/api/jobs/search', {
+        method: 'POST',
+        retryTransient: true,
+        signal: retryController.signal,
+      }).catch((error) => error);
+
+      await vi.advanceTimersByTimeAsync(0);
+      const retryReason = { kind: 'superseded-search' };
+      retryController.abort(retryReason);
+      expect(await retryPromise).toBe(retryReason);
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      expect(logErrorSpy).not.toHaveBeenCalled();
+
+      const bodyController = new AbortController();
+      globalThis.fetch = vi.fn().mockResolvedValueOnce({
+        ok: true,
+        json: () => new Promise((_resolve, reject) => {
+          bodyController.signal.addEventListener('abort', () => {
+            reject(new SyntaxError('Body stream interrupted'));
+          });
+        }),
+      });
+
+      const bodyPromise = apiFetchJson('/api/jobs/search', {
+        method: 'POST',
+        retryTransient: true,
+        signal: bodyController.signal,
+      }).catch((error) => error);
+
+      await vi.advanceTimersByTimeAsync(0);
+      bodyController.abort('');
+      expect(await bodyPromise).toBe('');
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      expect(logErrorSpy).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { apiPath } from '@/api/base';
-import { apiFetchJson } from '@/api/client';
+import { apiFetchTyped, type OpenApiResponse } from '@/api/openapiClient';
 import type { components } from '@/api/generated/schema';
 
 export type SourceGroupKey = 'boards' | 'ecosystems' | 'agencies';
@@ -115,8 +114,8 @@ export interface CapabilitiesSourcePayload {
   default_run_page_cap?: number;
   allowed_proxy_modes?: string[];
   default_proxy_mode?: string;
-  polite_pacing?: Partial<PacingPresetValues>;
-  balanced_pacing?: Partial<PacingPresetValues>;
+  polite_pacing?: Partial<PacingPresetValues> | Record<string, unknown>;
+  balanced_pacing?: Partial<PacingPresetValues> | Record<string, unknown>;
   balanced_listing_concurrency?: number;
   balanced_detail_concurrency?: number;
   available?: boolean;
@@ -766,7 +765,7 @@ function normalizeCrawlModes(
 
 function mergePacingPreset(
   fallback: PacingPresetValues,
-  override?: Partial<PacingPresetValues>,
+  override?: Partial<PacingPresetValues> | Record<string, unknown>,
 ): PacingPresetValues {
   if (!override || typeof override !== 'object') return fallback;
   return {
@@ -1175,16 +1174,16 @@ export const CAPABILITIES_QUERY_KEY = ['capabilities'] as const;
 export const CAPABILITIES_STALE_TIME_MS = 60_000;
 export const SOURCE_CATALOG_QUERY_KEY = CAPABILITIES_QUERY_KEY;
 
-export type RuntimeCapabilitiesPayload = CapabilitiesSourceCatalogResponse &
-  Record<string, unknown>;
+export type RuntimeCapabilitiesPayload = OpenApiResponse<
+  '/api/capabilities',
+  'get'
+>;
 
 export async function fetchRuntimeCapabilities(
   signal?: AbortSignal,
 ): Promise<RuntimeCapabilitiesPayload> {
-  const payload = await apiFetchJson(apiPath('/capabilities'), { signal });
-  return (
-    payload && typeof payload === 'object' ? payload : {}
-  ) as RuntimeCapabilitiesPayload;
+  const payload = await apiFetchTyped('/api/capabilities', { signal });
+  return payload && typeof payload === 'object' ? payload : {};
 }
 
 export function useRuntimeCapabilitiesQuery<

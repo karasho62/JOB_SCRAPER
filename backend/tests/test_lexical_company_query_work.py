@@ -26,6 +26,8 @@ from app.services.job_search_facets import JobSearchFacets, _scope_without_field
 from tests.db_test_helpers import bootstrap_database
 from tests.test_classification_facet_catalog import seed_catalog
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture(scope="module")
 def lexical_engine():

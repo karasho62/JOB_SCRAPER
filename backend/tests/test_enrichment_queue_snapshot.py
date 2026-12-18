@@ -16,6 +16,8 @@ from app.services.enrichment_run_service import EnrichmentRunService
 from app.models.related_jobs_snapshot import JobRelatedJobsSnapshot
 from tests.db_test_helpers import bootstrap_database
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def queue_db():

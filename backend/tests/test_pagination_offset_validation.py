@@ -123,6 +123,7 @@ def test_schema_keeps_exact_legal_page_boundary(size):
     assert (request.page - 1) * request.page_size <= MAX_OFFSET
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("path", PAGED_PATHS)
 @pytest.mark.parametrize("size", [1, 20, 100])
 def test_query_overflow_is422_before_sql_with_next_read_recovery(offset_context, path, size):
@@ -146,6 +147,7 @@ def test_query_overflow_is422_before_sql_with_next_read_recovery(offset_context,
     assert len(normal.json()[key]) == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("path", PAGED_PATHS)
 @pytest.mark.parametrize("size", [1, 20, 100])
 def test_query_exact_legal_boundary_remains200_with_truthful_total(offset_context, path, size):
@@ -160,6 +162,7 @@ def test_query_exact_legal_boundary_remains200_with_truthful_total(offset_contex
     assert data[key] == []
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("endpoint", ["search", "search/export"])
 @pytest.mark.parametrize("mode", ["lexical", "semantic", "hybrid"])
 def test_post_overflow_rejects_before_sql_and_ranked_delegation(offset_context, monkeypatch, endpoint, mode):
@@ -185,6 +188,7 @@ def test_post_overflow_rejects_before_sql_and_ranked_delegation(offset_context, 
     assert len(normal.json()["jobs"]) == 2 and delegated == []
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("size", [1, 20, 100])
 def test_post_legal_boundary_preserves_empty_page_and_all_scope_export(offset_context, size):
     _factory, client = offset_context
@@ -199,6 +203,7 @@ def test_post_legal_boundary_preserves_empty_page_and_all_scope_export(offset_co
     assert len(exported.text.strip().splitlines()) == 7
 
 
+@pytest.mark.integration
 def test_job_skip_domain_and_ai_omitted_page_compatibility(offset_context):
     factory, client = offset_context
     statements = []

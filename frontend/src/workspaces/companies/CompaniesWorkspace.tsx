@@ -128,9 +128,11 @@ export function CompaniesWorkspace({
   const [enrichBatchSize, setEnrichBatchSize] = React.useState(
     String(DEFAULT_ENRICH_BATCH_SIZE),
   );
-  const [enrichingCompanyId, setEnrichingCompanyId] = React.useState<
-    string | null
-  >(null);
+  const [enrichingCompanyIds, setEnrichingCompanyIds] = React.useState<
+    Set<string>
+  >(() => new Set());
+  const enrichingCompanyIdsRef = React.useRef<Set<string>>(new Set());
+  const runActionLockRef = React.useRef(false);
   const [cardEnrichErrors, setCardEnrichErrors] = React.useState<
     Record<string, ReturnType<typeof extractErrorInfo>>
   >({});
@@ -468,6 +470,8 @@ export function CompaniesWorkspace({
     : DEFAULT_ENRICH_BATCH_SIZE;
 
   const handleStartEnrichmentRun = async () => {
+    if (runActionLockRef.current || startEnrichmentMutation.isPending) return;
+    runActionLockRef.current = true;
     setEmptyRunNotice(false);
     setEnrichBatchSize(String(resolvedBatchLimit));
     try {
@@ -478,16 +482,27 @@ export function CompaniesWorkspace({
       }
     } catch {
       // Rendered inline via startEnrichmentMutation.error
+    } finally {
+      runActionLockRef.current = false;
     }
   };
 
   const handleRetryFailedRun = async () => {
-    if (!currentRun?.id) return;
+    if (
+      !currentRun?.id ||
+      runActionLockRef.current ||
+      retryEnrichmentMutation.isPending
+    ) {
+      return;
+    }
+    runActionLockRef.current = true;
     setEmptyRunNotice(false);
     try {
       await retryEnrichmentMutation.mutateAsync(currentRun.id);
     } catch {
       // Rendered inline via retryEnrichmentMutation.error
+    } finally {
+      runActionLockRef.current = false;
     }
   };
 
@@ -495,7 +510,9 @@ export function CompaniesWorkspace({
     companyId: string,
     force = false,
   ) => {
-    setEnrichingCompanyId(companyId);
+    if (enrichingCompanyIdsRef.current.has(companyId)) return;
+    enrichingCompanyIdsRef.current.add(companyId);
+    setEnrichingCompanyIds((prev) => new Set(prev).add(companyId));
     setCardEnrichErrors((prev) => {
       if (!(companyId in prev)) return prev;
       const next = { ...prev };
@@ -510,9 +527,13 @@ export function CompaniesWorkspace({
         [companyId]: extractErrorInfo(error),
       }));
     } finally {
-      setEnrichingCompanyId((current) =>
-        current === companyId ? null : current,
-      );
+      enrichingCompanyIdsRef.current.delete(companyId);
+      setEnrichingCompanyIds((prev) => {
+        if (!prev.has(companyId)) return prev;
+        const next = new Set(prev);
+        next.delete(companyId);
+        return next;
+      });
     }
   };
 
@@ -526,6 +547,10 @@ export function CompaniesWorkspace({
   const listError = companiesQuery.isError
     ? extractErrorInfo(companiesQuery.error)
     : null;
+  const detailError =
+    missingDetailId && companyDetailQuery.isError
+      ? extractErrorInfo(companyDetailQuery.error)
+      : null;
   const runActionError = startEnrichmentMutation.isError
     ? extractErrorInfo(startEnrichmentMutation.error)
     : retryEnrichmentMutation.isError
@@ -659,16 +684,17 @@ export function CompaniesWorkspace({
           className="flex flex-col gap-2 rounded-lg border border-status-danger/40 bg-status-danger/10 p-3.5 text-sm text-ink-primary"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               <AlertCircle
                 className="h-4 w-4 shrink-0 text-status-danger"
                 aria-hidden="true"
               />
-              <span>{runActionError.message}</span>
+              <span className="min-w-0 break-words">{runActionError.message}</span>
             </div>
             <Button
               variant="danger"
               size="sm"
+              className="shrink-0"
               onClick={() =>
                 void (runHasFailed
                   ? handleRetryFailedRun()
@@ -684,7 +710,7 @@ export function CompaniesWorkspace({
                 {runActionError.requestId && (
                   <>
                     <dt className="text-ink-muted">Diagnostic ID</dt>
-                    <dd className="font-mono text-ink-primary">
+                    <dd className="min-w-0 break-all font-mono text-ink-primary">
                       {runActionError.requestId}
                     </dd>
                   </>
@@ -692,7 +718,7 @@ export function CompaniesWorkspace({
                 {runActionError.status && (
                   <>
                     <dt className="text-ink-muted">HTTP Status</dt>
-                    <dd className="font-mono text-ink-primary">
+                    <dd className="min-w-0 break-all font-mono text-ink-primary">
                       {runActionError.status}
                     </dd>
                   </>
@@ -874,6 +900,79 @@ export function CompaniesWorkspace({
         )}
       </div>
 
+      {/* Deep-Link Company Detail Load Error */}
+      {detailError && (
+        <div
+          role="alert"
+          className="flex flex-col gap-3 rounded-xl border border-status-danger/40 bg-status-danger/10 p-4 text-sm text-ink-primary"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <AlertCircle
+                className="mt-0.5 h-4 w-4 shrink-0 text-status-danger"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <h2 className="text-sm font-semibold text-ink-primary">
+                  Unable to load selected employer
+                </h2>
+                <p className="mt-0.5 break-words text-xs text-ink-secondary">
+                  {detailError.message}
+                </p>
+              </div>
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={companyDetailQuery.isFetching}
+                onClick={() => void companyDetailQuery.refetch()}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                {companyDetailQuery.isFetching ? 'Retrying...' : 'Retry'}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => handleSheetOpenChange(false)}
+              >
+                Dismiss
+              </Button>
+            </div>
+          </div>
+          {(detailError.requestId || detailError.status || detailError.code) && (
+            <TechnicalDetails label="Technical Details">
+              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                {detailError.requestId && (
+                  <>
+                    <dt className="text-ink-muted">Diagnostic ID</dt>
+                    <dd className="min-w-0 break-all font-mono text-ink-primary">
+                      {detailError.requestId}
+                    </dd>
+                  </>
+                )}
+                {detailError.status && (
+                  <>
+                    <dt className="text-ink-muted">HTTP Status</dt>
+                    <dd className="min-w-0 break-all font-mono text-ink-primary">
+                      {detailError.status}
+                    </dd>
+                  </>
+                )}
+                {detailError.code && (
+                  <>
+                    <dt className="text-ink-muted">Error Code</dt>
+                    <dd className="min-w-0 break-all font-mono text-ink-primary">
+                      {detailError.code}
+                    </dd>
+                  </>
+                )}
+              </dl>
+            </TechnicalDetails>
+          )}
+        </div>
+      )}
+
       {/* Directory Content */}
       {listError && !hasListData ? (
         <div
@@ -908,13 +1007,13 @@ export function CompaniesWorkspace({
           <TechnicalDetails label="Technical Details">
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
               <dt className="text-ink-muted">Diagnostic ID</dt>
-              <dd className="font-mono text-ink-primary">
+              <dd className="min-w-0 break-all font-mono text-ink-primary">
                 {listError.requestId ?? 'Unavailable'}
               </dd>
               {listError.status && (
                 <>
                   <dt className="text-ink-muted">HTTP Status</dt>
-                  <dd className="font-mono text-ink-primary">
+                  <dd className="min-w-0 break-all font-mono text-ink-primary">
                     {listError.status}
                   </dd>
                 </>
@@ -922,7 +1021,7 @@ export function CompaniesWorkspace({
               {listError.code && (
                 <>
                   <dt className="text-ink-muted">Error Code</dt>
-                  <dd className="font-mono text-ink-primary">
+                  <dd className="min-w-0 break-all font-mono text-ink-primary">
                     {listError.code}
                   </dd>
                 </>
@@ -976,13 +1075,13 @@ export function CompaniesWorkspace({
               <TechnicalDetails label="Technical Details">
                 <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
                   <dt className="text-ink-muted">Diagnostic ID</dt>
-                  <dd className="font-mono text-ink-primary">
+                  <dd className="min-w-0 break-all font-mono text-ink-primary">
                     {listError.requestId ?? 'Unavailable'}
                   </dd>
                   {listError.status && (
                     <>
                       <dt className="text-ink-muted">HTTP Status</dt>
-                      <dd className="font-mono text-ink-primary">
+                      <dd className="min-w-0 break-all font-mono text-ink-primary">
                         {listError.status}
                       </dd>
                     </>
@@ -990,7 +1089,7 @@ export function CompaniesWorkspace({
                   {listError.code && (
                     <>
                       <dt className="text-ink-muted">Error Code</dt>
-                      <dd className="font-mono text-ink-primary">
+                      <dd className="min-w-0 break-all font-mono text-ink-primary">
                         {listError.code}
                       </dd>
                     </>
@@ -1026,8 +1125,9 @@ export function CompaniesWorkspace({
         <div className="flex flex-col gap-3">
           {visibleEmployers.map((employer) => {
             const industryText = formatIndustryDisplay(employer);
-            const isEnrichingCard =
-              enrichingCompanyId === employer.primaryCompanyId;
+            const isEnrichingCard = enrichingCompanyIds.has(
+              employer.primaryCompanyId,
+            );
             const cardError = cardEnrichErrors[employer.primaryCompanyId];
             const jobsLinkText =
               employer.jobCount != null
@@ -1187,11 +1287,14 @@ export function CompaniesWorkspace({
                     role="alert"
                     className="flex flex-col gap-2 rounded-md border border-status-danger/35 bg-status-danger/10 p-3 text-xs text-ink-primary"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span>{cardError.message}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1 break-words">
+                        {cardError.message}
+                      </span>
                       <Button
                         variant="danger"
                         size="sm"
+                        className="shrink-0"
                         disabled={isEnrichingCard}
                         onClick={() =>
                           void handleEnrichSingleCompany(
@@ -1205,7 +1308,7 @@ export function CompaniesWorkspace({
                     </div>
                     {cardError.requestId && (
                       <TechnicalDetails label="Technical Details">
-                        <span className="font-mono">
+                        <span className="break-all font-mono">
                           Diagnostic ID: {cardError.requestId}
                         </span>
                       </TechnicalDetails>
@@ -1232,7 +1335,7 @@ export function CompaniesWorkspace({
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={page <= 1}
+                  disabled={page <= 1 || companiesQuery.isFetching}
                   onClick={() =>
                     setPage((current) =>
                       Math.max(
@@ -1250,7 +1353,7 @@ export function CompaniesWorkspace({
                 <Button
                   variant="secondary"
                   size="sm"
-                  disabled={page >= totalPages}
+                  disabled={page >= totalPages || companiesQuery.isFetching}
                   onClick={() =>
                     setPage((current) => Math.min(totalPages, current + 1))
                   }
@@ -1273,10 +1376,10 @@ export function CompaniesWorkspace({
         onViewJobs={handleViewJobs}
         buildJobsHref={buildJobsHref}
         onEnrichDescription={handleEnrichSingleCompany}
-        isEnrichingDescription={
-          Boolean(selectedEmployer) &&
-          enrichingCompanyId === selectedEmployer?.primaryCompanyId
-        }
+        isEnrichingDescription={Boolean(
+          selectedEmployer &&
+            enrichingCompanyIds.has(selectedEmployer.primaryCompanyId),
+        )}
         enrichError={
           selectedEmployer
             ? (cardEnrichErrors[selectedEmployer.primaryCompanyId] ?? null)

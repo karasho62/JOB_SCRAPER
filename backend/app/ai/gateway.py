@@ -7,6 +7,7 @@ automatic PydanticAI validation retries.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import hashlib
@@ -581,6 +582,91 @@ def _extract_fenced_segments(text: str) -> list[str]:
     return segments
 
 
+def _strip_json_comments_outside_strings(text: str) -> str:
+    """Remove JS-style `//` and `/* ... */` comments outside JSON strings."""
+    out: list[str] = []
+    in_string = False
+    escape = False
+    length = len(text)
+    index = 0
+    while index < length:
+        ch = text[index]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            index += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            index += 1
+            continue
+        if ch == "/" and index + 1 < length:
+            nxt = text[index + 1]
+            if nxt == "/":
+                index += 2
+                while index < length and text[index] not in "\r\n":
+                    index += 1
+                continue
+            if nxt == "*":
+                end = text.find("*/", index + 2)
+                index = length if end == -1 else end + 2
+                continue
+        out.append(ch)
+        index += 1
+    return "".join(out)
+
+
+def _close_unclosed_json_containers(text: str) -> str:
+    """Append missing closing `}` / `]` for JSON truncated at EOF after complete tokens."""
+    stack: list[str] = []
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in {"}", "]"} and stack and stack[-1] == ch:
+            stack.pop()
+    if in_string or not stack:
+        return text
+    trimmed = text.rstrip().rstrip(",")
+    return trimmed + "".join(reversed(stack))
+
+
+def _try_parse_json_or_literal(text: str) -> tuple[bool, Any]:
+    try:
+        return True, json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    stripped = text.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            literal = ast.literal_eval(stripped)
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            pass
+        else:
+            if isinstance(literal, (dict, list)):
+                return True, literal
+    return False, None
+
+
 def _iter_json_candidates(text: str) -> list[Any]:
     raw = text.strip()
     if not raw:
@@ -596,14 +682,24 @@ def _iter_json_candidates(text: str) -> list[Any]:
     parsed_values: list[Any] = []
     decoder = json.JSONDecoder()
     for candidate in candidates:
-        for variant in (candidate, _strip_trailing_commas_outside_strings(candidate)):
-            try:
-                parsed_values.append(json.loads(variant))
+        comment_free = _strip_json_comments_outside_strings(candidate)
+        variants: list[str] = []
+        for base_text in (candidate, comment_free):
+            for v in (
+                base_text,
+                _strip_trailing_commas_outside_strings(base_text),
+                _close_unclosed_json_containers(_strip_trailing_commas_outside_strings(base_text)),
+            ):
+                if v and v not in variants:
+                    variants.append(v)
+
+        for variant in variants:
+            ok, parsed = _try_parse_json_or_literal(variant)
+            if ok:
+                parsed_values.append(parsed)
                 break
-            except json.JSONDecodeError:
-                pass
         else:
-            for variant in (candidate, _strip_trailing_commas_outside_strings(candidate)):
+            for variant in variants:
                 found = False
                 for idx, ch in enumerate(variant):
                     if ch not in "{[":
@@ -618,6 +714,40 @@ def _iter_json_candidates(text: str) -> list[Any]:
                 if found:
                     break
     return parsed_values
+
+
+def _coerce_experience_payload_object(value: Any) -> Any:
+    """Coerce non-object LLM `experience` shapes (scalars, list of dicts) into a dict."""
+    if isinstance(value, bool):
+        return {
+            "experience_level": "not_specified",
+            "experience_min_years": None,
+            "experience_max_years": None,
+            "summary": None,
+            "evidence": [],
+        }
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return {
+                "experience_level": "not_specified",
+                "experience_min_years": None,
+                "experience_max_years": None,
+                "summary": None,
+                "evidence": [],
+            }
+        rendered = str(int(value)) if float(value).is_integer() else str(value)
+        return {
+            "experience_level": "not_specified",
+            "experience_min_years": None,
+            "experience_max_years": None,
+            "summary": f"{rendered} years",
+            "evidence": [f"{rendered} years"],
+        }
+    if isinstance(value, list):
+        dict_items = [item for item in value if isinstance(item, dict)]
+        if dict_items:
+            return dict_items[0]
+    return value
 
 
 def _unwrap_json_object(
@@ -641,7 +771,11 @@ def _unwrap_json_object(
                 and isinstance(inner, dict)
                 and model_fields.intersection(inner.keys())
             ):
-                return inner
+                payload = inner
+        if "experience" in model_fields and "experience" in payload:
+            coerced = _coerce_experience_payload_object(payload["experience"])
+            if coerced is not payload["experience"]:
+                payload = {**payload, "experience": coerced}
     return payload
 
 
@@ -1092,39 +1226,12 @@ def _serialize_response_shape(response: Any) -> str:
                 return json.dumps(dumped, default=str)
         except Exception:
             pass
-    return "{}"
+    if response is None:
+        return "{}"
+    return json.dumps({"response_type": type(response).__name__}, default=str)
 
 
-def _extract_completion_content(response: Any, *, provider_name: str) -> str:
-    choices = (
-        response.get("choices")
-        if isinstance(response, dict)
-        else getattr(response, "choices", None)
-    )
-    if not isinstance(choices, list) or not choices:
-        raise LLMResponseShapeError(
-            provider_name=provider_name,
-            detail="missing choices[0].message.content",
-            raw_response=_serialize_response_shape(response),
-            retryable=True,
-        )
-    first = choices[0]
-    message = (
-        first.get("message")
-        if isinstance(first, dict)
-        else getattr(first, "message", None)
-    )
-    content = (
-        message.get("content")
-        if isinstance(message, dict)
-        else getattr(message, "content", None)
-    )
-    if content is None:
-        content = (
-            first.get("text")
-            if isinstance(first, dict)
-            else getattr(first, "text", None)
-        )
+def _extract_text_blocks(content: Any) -> str | None:
     if isinstance(content, list):
         text_parts: list[str] = []
         for part in content:
@@ -1136,15 +1243,58 @@ def _extract_completion_content(response: Any, *, provider_name: str) -> str:
                 part_text = str(getattr(part, "text", None) or "").strip()
             if part_text:
                 text_parts.append(part_text)
-        content = "\n".join(text_parts)
-    if not isinstance(content, str) or not content.strip():
-        raise LLMResponseShapeError(
-            provider_name=provider_name,
-            detail="missing choices[0].message.content",
-            raw_response=_serialize_response_shape(response),
-            retryable=True,
+        joined = "\n".join(text_parts).strip()
+        return joined or None
+    if isinstance(content, str):
+        cleaned = content.strip()
+        return cleaned or None
+    return None
+
+
+def _extract_completion_content(response: Any, *, provider_name: str) -> str:
+    choices = (
+        response.get("choices")
+        if isinstance(response, dict)
+        else getattr(response, "choices", None)
+    )
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        message = (
+            first.get("message")
+            if isinstance(first, dict)
+            else getattr(first, "message", None)
         )
-    return content.strip()
+        raw_content = (
+            message.get("content")
+            if isinstance(message, dict)
+            else getattr(message, "content", None)
+        )
+        if raw_content is None:
+            raw_content = (
+                first.get("text")
+                if isinstance(first, dict)
+                else getattr(first, "text", None)
+            )
+        extracted = _extract_text_blocks(raw_content)
+        if extracted:
+            return extracted
+    else:
+        # Some Anthropic-compatible proxies return native Messages API `{content: [...]}`.
+        top_content = (
+            response.get("content")
+            if isinstance(response, dict)
+            else getattr(response, "content", None)
+        )
+        extracted = _extract_text_blocks(top_content)
+        if extracted:
+            return extracted
+
+    raise LLMResponseShapeError(
+        provider_name=provider_name,
+        detail="missing choices[0].message.content",
+        raw_response=_serialize_response_shape(response),
+        retryable=True,
+    )
 
 
 class GatewayLLMClient(LLMClient):

@@ -995,7 +995,13 @@ def test_detail_review_reclaims_rows_left_running_by_terminal_run(dispatch_db):
     ]
 
 
-@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+@pytest.mark.parametrize(
+    "database",
+    [
+        "dispatch_db",
+        pytest.param("postgres_dispatch_db", marks=pytest.mark.integration),
+    ],
+)
 def test_detail_runtime_uses_only_frozen_membership_and_tracks_future(
     request, database,
 ):
@@ -2171,6 +2177,7 @@ def test_scheduled_dispatch_failure_rolls_back_plan_and_run_artifacts(
     assert db.get(ScrapeSchedule, created.snapshot.automation_id).last_run_at is None
 
 
+@pytest.mark.integration
 def test_postgres_scheduled_detail_failure_rolls_back_every_dispatch_artifact(
     postgres_dispatch_db,
 ):
@@ -2223,6 +2230,7 @@ def test_postgres_scheduled_detail_failure_rolls_back_every_dispatch_artifact(
     assert db.get(ScrapeSchedule, created.snapshot.automation_id).last_run_at is None
 
 
+@pytest.mark.integration
 def test_postgres_concurrent_dispatch_consumes_one_plan_once(
     postgres_dispatch_db,
 ):
@@ -2282,6 +2290,7 @@ def test_postgres_concurrent_dispatch_consumes_one_plan_once(
     assert db.query(CrawlJobEvent).count() == 1
 
 
+@pytest.mark.integration
 def test_postgres_recovery_lock_cannot_overwrite_concurrent_terminal_outcome(
     postgres_dispatch_db,
 ):
@@ -2412,6 +2421,7 @@ def test_listing_plan_retains_reviewed_pacing_across_settings_edits(dispatch_db)
     }
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("change", ["plan", "execution", "target", "member", "delete"])
 def test_postgres_detail_progress_refreshes_links_and_never_caches_counts(
     postgres_dispatch_db, change,
@@ -2513,7 +2523,13 @@ def test_postgres_detail_progress_refreshes_links_and_never_caches_counts(
     assert db.get(CrawlJob, listing_id).metrics["detail_completed"] == 2
 
 
-@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+@pytest.mark.parametrize(
+    "database",
+    [
+        "dispatch_db",
+        pytest.param("postgres_dispatch_db", marks=pytest.mark.integration),
+    ],
+)
 @pytest.mark.parametrize("outcome", [
     "missing", "lookup_timeout", "bad_deployment", "post_timeout", "bad_id",
     "already_claimed", "claimed_before_response", "completed", "disabled",
@@ -2613,7 +2629,13 @@ def test_scheduled_detail_submission_releases_only_unsubmitted_untouched_claims(
             assert row.detail_status == "running"
 
 
-@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+@pytest.mark.parametrize(
+    "database",
+    [
+        "dispatch_db",
+        pytest.param("postgres_dispatch_db", marks=pytest.mark.integration),
+    ],
+)
 def test_capped_detail_plan_loads_only_selected_siblings_and_preserves_original_hash(request, database):
     from app.crawl_control.dispatch_plan_contracts import dispatch_plan_fingerprint
     from app.crawl_control.detail_runtime import detail_membership_fingerprint
@@ -2696,7 +2718,13 @@ def test_capped_detail_plan_loads_only_selected_siblings_and_preserves_original_
         })
 
 
-@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+@pytest.mark.parametrize(
+    "database",
+    [
+        "dispatch_db",
+        pytest.param("postgres_dispatch_db", marks=pytest.mark.integration),
+    ],
+)
 def test_multi_batch_detail_claim_checks_last_member_before_writes_and_rolls_back(request, database):
     engine, _factory, db, revision = request.getfixturevalue(database)
     moment = datetime(2026, 7, 29, 8, 0, tzinfo=UTC)
@@ -2743,7 +2771,13 @@ def test_multi_batch_detail_claim_checks_last_member_before_writes_and_rolls_bac
         event.remove(engine, "before_cursor_execute", capture)
 
 
-@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+@pytest.mark.parametrize(
+    "database",
+    [
+        "dispatch_db",
+        pytest.param("postgres_dispatch_db", marks=pytest.mark.integration),
+    ],
+)
 def test_streamed_plan_membership_is_atomic_and_missing_rows_fail_closed(request, database):
     from app.models.crawl_dispatch_plan import CrawlDispatchPlanTarget, CrawlDispatchPlanTargetRow
 
@@ -2802,7 +2836,13 @@ def test_streamed_plan_membership_is_atomic_and_missing_rows_fail_closed(request
         service.get(saved.plan_id)
 
 
-@pytest.mark.parametrize("database", ["dispatch_db", "postgres_dispatch_db"])
+@pytest.mark.parametrize(
+    "database",
+    [
+        "dispatch_db",
+        pytest.param("postgres_dispatch_db", marks=pytest.mark.integration),
+    ],
+)
 def test_multi_source_counts_use_same_eligibility_and_trim_as_frozen_plans(request, database):
     engine, _factory, db, _revision = request.getfixturevalue(database)
     now = datetime(2026, 7, 30, 10, 0, tzinfo=UTC)

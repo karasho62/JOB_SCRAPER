@@ -63,7 +63,7 @@ export function DialogHeader({
 }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn('flex flex-col space-y-1.5 text-left', className)}
+      className={cn('flex flex-col space-y-1.5 pr-8 text-left', className)}
       {...props}
     />
   );

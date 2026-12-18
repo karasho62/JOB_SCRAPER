@@ -83,9 +83,14 @@ def _build_company_canonical_payloads(
     )
     # One aggregate for the page and all live siblings. Never join descriptions
     # to jobs here, as they would be transferred once per country.
+    member_filter = (
+        or_(Company.id.in_(company_ids), Company.canonical_employer_id.in_(canonical_ids))
+        if canonical_ids
+        else Company.id.in_(company_ids)
+    )
     members_query: Any = db.query(*columns).filter(
         Company.is_deleted.is_(False),
-        or_(Company.id.in_(company_ids), Company.canonical_employer_id.in_(canonical_ids)),
+        member_filter,
     )
     if has_jobs:
         members_query = (
@@ -645,7 +650,9 @@ def list_companies(
     elif employer_kind == "agency":
         matches.append(CanonicalEmployer.employer_kind == "agency" if has_employers else False)
     if industry_code and industry_code.strip():
-        matching_codes = get_industry_code_with_descendants(industry_code.strip())
+        matching_codes = get_industry_code_with_descendants(
+            industry_code.strip().lower()
+        )
         matches.append(
             CanonicalEmployer.primary_industry_code.in_(matching_codes) if has_employers else False
         )
@@ -719,7 +726,17 @@ def list_companies(
         full_query = full_query.filter(pending if effective_status == "pending" else ~pending)
     full_rows = full_query.order_by(*ordering).offset(current_offset).limit(page_size).all()
     companies = [row[0] for row in full_rows]
-    total = int(full_rows[0].total) if full_rows else (full_query.count() if current_offset else 0)
+    if full_rows:
+        total = int(full_rows[0].total)
+    elif current_offset:
+        count_query = db.query(func.count()).select_from(groups)
+        if effective_status != "all":
+            count_query = count_query.filter(
+                pending if effective_status == "pending" else ~pending
+            )
+        total = int(count_query.scalar() or 0)
+    else:
+        total = 0
     total_pages = (total + page_size - 1) // page_size if total else 0
 
     page_metadata = {

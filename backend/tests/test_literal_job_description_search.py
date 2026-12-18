@@ -19,6 +19,8 @@ from app.services.retrieval_service import RetrievalService
 from tests.db_test_helpers import bootstrap_database
 from test_legacy_skill_search_scope import ControlledQueryVector, snapshot
 
+pytestmark = pytest.mark.integration
+
 
 DESCRIPTIONS = {
     "Percent literal": "Python guarantee 100% uptime",

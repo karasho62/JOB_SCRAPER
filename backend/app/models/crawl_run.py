@@ -56,7 +56,7 @@ class CrawlRun(Base):
     completed_at = Column(DateTime, nullable=True)
 
     # Optional FK back to the product crawl_job
-    crawl_job = relationship("CrawlJob", back_populates="crawl_runs", lazy="selectin")
+    crawl_job = relationship("CrawlJob", back_populates="crawl_runs")
 
     __table_args__ = (
         {"extend_existing": True},
