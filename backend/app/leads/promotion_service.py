@@ -623,8 +623,22 @@ class LeadPromotionService:
                 if linked is not None:
                     return linked
                 source_company_id = f"canonical:{canonical.id}"
+                compat_id = f"{SOCIAL_POST_ORIGIN}:{source_company_id}"
+                existing_canonical_compat = (
+                    self.db.query(Company)
+                    .filter(Company.company_id == compat_id)
+                    .one_or_none()
+                )
+                if existing_canonical_compat is not None:
+                    if not existing_canonical_compat.is_deleted:
+                        if existing_canonical_compat.canonical_employer_id is None:
+                            existing_canonical_compat.canonical_employer_id = canonical.id
+                            self.db.flush()
+                        return existing_canonical_compat
+                    source_company_id = f"{source_company_id}:{lead.id}"
+                    compat_id = f"{SOCIAL_POST_ORIGIN}:{source_company_id}"
                 company = Company(
-                    company_id=f"{SOCIAL_POST_ORIGIN}:{source_company_id}",
+                    company_id=compat_id,
                     source_site=SOCIAL_POST_ORIGIN,
                     source_company_id=source_company_id,
                     name=canonical.canonical_name,

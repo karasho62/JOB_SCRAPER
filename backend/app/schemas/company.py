@@ -35,10 +35,14 @@ class CompanyCreateSchema(BaseModel):
     def _normalize_website(cls, value):
         return normalize_company_website(value)
 
-    @field_validator("industry", "location", mode="before")
+    @field_validator("company_id", "industry", "location", mode="before")
     @classmethod
     def _normalize_optional_text(cls, value):
-        normalized = str(value or "").strip()
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, str):
+            raise ValueError("must be a string or null")
+        normalized = value.strip()
         return normalized or None
 
 

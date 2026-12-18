@@ -20,7 +20,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from difflib import SequenceMatcher
 from typing import Any, Literal, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import case
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -36,7 +36,10 @@ from app.data.company_industries import (
 )
 from app.models.canonical_employer import CanonicalEmployer, CompanyIndustry
 from app.models.company import Company
-from app.utils.company_descriptions import company_description_present_clause
+from app.utils.company_descriptions import (
+    company_description_present_clause,
+    has_company_description,
+)
 from app.utils.job_urls import build_job_url
 from app.utils.time import utc_now
 
@@ -285,11 +288,14 @@ def normalize_employer_name(name: str | None) -> str:
     ``有限公司``) and HK/SG regional qualifiers so HK and SG entities of the same
     multinational share one global ``CanonicalEmployer``.
     """
-    text = _normalize_unicode_text(name)
+    if name is None or isinstance(name, bool):
+        return ""
+    # Strip trademark symbols before NFKC normalization so "™" (U+2122) is
+    # removed rather than folded into the literal word "tm".
+    text = _normalize_unicode_text(_TRADEMARK_CHARS_RE.sub(" ", str(name)))
     if not text:
         return ""
 
-    text = _TRADEMARK_CHARS_RE.sub(" ", text)
     text = _PAREN_QUALIFIERS_RE.sub(" ", text)
     text = text.replace("&", " and ")
 
@@ -401,7 +407,8 @@ def _backfill_employer_from_company(
 ) -> bool:
     """Fill missing non-overridden employer facts from a linked Source company."""
     changed = False
-    if not employer.ai_description and company.ai_description:
+    has_valid_company_desc = has_company_description(company.ai_description)
+    if not has_company_description(employer.ai_description) and has_valid_company_desc:
         employer.ai_description = company.ai_description
         employer.ai_description_updated_at = company.ai_description_updated_at
         changed = True
@@ -463,9 +470,12 @@ def resolve_or_create_canonical_employer(
                     db.flush()
             return existing
 
+    # Linking a new source company may also contribute a description or
+    # classification. Flush first so an empty-key fallback uses the assigned PK.
+    db.flush()
     normalized_key = normalize_employer_name(company.name)
     if not normalized_key:
-        normalized_key = f"company:{company.id or company.company_id}"
+        normalized_key = f"company:{company.id or company.company_id or uuid4()}"
 
     def lock_matching_employer():
         return (
@@ -476,9 +486,7 @@ def resolve_or_create_canonical_employer(
             .one_or_none()
         )
 
-    # Linking a new source company may also contribute a description or
-    # classification. Check the latest operator flags before changing either.
-    db.flush()
+    has_valid_desc = has_company_description(company.ai_description)
     facts: dict[str, Any] = dict(
         canonical_name=str(company.name or "").strip() or normalized_key,
         normalized_key=normalized_key,
@@ -486,8 +494,10 @@ def resolve_or_create_canonical_employer(
         primary_industry_code=mapped_industry,
         industry_override_by_operator=False,
         employer_kind_override_by_operator=False,
-        ai_description=company.ai_description,
-        ai_description_updated_at=company.ai_description_updated_at,
+        ai_description=company.ai_description if has_valid_desc else None,
+        ai_description_updated_at=(
+            company.ai_description_updated_at if has_valid_desc else None
+        ),
     )
     if db.get_bind().dialect.name == "postgresql":
         # A first sighting needs one round trip. A competing source can only win
@@ -625,7 +635,9 @@ def update_employer_classification(
             primary_industry_code = _UNSET
 
     if employer_kind is not _UNSET:
-        normalized_kind = str(employer_kind or "").strip().lower()
+        if not isinstance(employer_kind, str):
+            raise ValueError("employer_kind must be 'direct' or 'agency'")
+        normalized_kind = employer_kind.strip().lower()
         if normalized_kind not in {"direct", "agency"}:
             raise ValueError("employer_kind must be 'direct' or 'agency'")
         employer.employer_kind = normalized_kind
@@ -633,10 +645,14 @@ def update_employer_classification(
             employer.employer_kind_override_by_operator = True
 
     if primary_industry_code is not _UNSET:
-        if primary_industry_code is None or str(primary_industry_code).strip() == "":
+        if primary_industry_code is None:
+            employer.primary_industry_code = None
+        elif not isinstance(primary_industry_code, str):
+            raise ValueError("primary_industry_code must be a string or null")
+        elif primary_industry_code.strip() == "":
             employer.primary_industry_code = None
         else:
-            normalized_code = str(primary_industry_code).strip()
+            normalized_code = primary_industry_code.strip()
             db_industry = (
                 db.get(CompanyIndustry, normalized_code)
                 if _table_exists(db, CompanyIndustry.__tablename__)
@@ -779,6 +795,10 @@ def _extract_employer_bucket(item: Any) -> str | None:
     if canonical_id is not None and not isinstance(canonical_id, bool):
         normalized_ce_id = str(canonical_id).strip().lower()
         if normalized_ce_id:
+            try:
+                normalized_ce_id = str(UUID(normalized_ce_id))
+            except ValueError:
+                pass
             return f"ce:{normalized_ce_id}"
 
     company_name = (
