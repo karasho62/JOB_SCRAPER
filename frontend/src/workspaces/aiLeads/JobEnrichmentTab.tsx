@@ -95,77 +95,101 @@ function RunItemsPanel({
   isRunActive: boolean;
   pollIntervalMs?: number;
 }) {
+  const [statusFilter, setStatusFilter] = React.useState<'all' | 'failed'>(
+    'all',
+  );
   const itemsQuery = useAiRunItemsQuery(runId, {
     enabled: true,
+    status: statusFilter === 'failed' ? 'failed' : undefined,
     isRunActive,
     pollIntervalMs,
   });
 
-  if (itemsQuery.isLoading) {
-    return (
-      <div className="flex items-center gap-2 py-3 text-xs text-ink-secondary">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-        <span>Loading run items...</span>
-      </div>
-    );
-  }
-
-  if (itemsQuery.isError) {
-    const err = extractApiError(itemsQuery.error);
-    return (
-      <div className="flex items-center justify-between gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs text-ink-primary">
-        <span>{err.message}</span>
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => void itemsQuery.refetch()}
-        >
-          Retry
-        </Button>
-      </div>
-    );
-  }
-
   const items = itemsQuery.data?.items ?? [];
-  if (items.length === 0) {
-    return (
-      <p className="py-2 text-xs text-ink-muted">No run items recorded yet.</p>
-    );
-  }
 
   return (
-    <div className="mt-3 max-h-60 overflow-y-auto rounded-md border border-border-subtle bg-surface-0/80">
-      <table className="w-full border-collapse text-left text-xs">
-        <thead className="sticky top-0 border-b border-border-subtle bg-surface-1 text-ink-muted">
-          <tr>
-            <th className="px-3 py-2 font-medium">#</th>
-            <th className="px-3 py-2 font-medium">Job ID</th>
-            <th className="px-3 py-2 font-medium">Status</th>
-            <th className="px-3 py-2 font-medium">Details</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-border-subtle text-ink-secondary">
-          {items.map((item) => {
-            const statusMeta = getRunStatusMeta(item.status);
-            return (
-              <tr key={item.id}>
-                <td className="px-3 py-2 font-mono text-ink-muted">
-                  {item.position}
-                </td>
-                <td className="px-3 py-2 font-mono text-ink-primary">
-                  {item.job_id}
-                </td>
-                <td className="px-3 py-2">
-                  <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge>
-                </td>
-                <td className="px-3 py-2 text-ink-muted">
-                  {item.error_message || '—'}
-                </td>
+    <div className="mt-3 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          type="button"
+          size="sm"
+          variant={statusFilter === 'all' ? 'primary' : 'secondary'}
+          aria-pressed={statusFilter === 'all'}
+          onClick={() => setStatusFilter('all')}
+        >
+          All Items
+        </Button>
+        <Button
+          type="button"
+          size="sm"
+          variant={statusFilter === 'failed' ? 'primary' : 'secondary'}
+          aria-pressed={statusFilter === 'failed'}
+          onClick={() => setStatusFilter('failed')}
+        >
+          Failed Items
+        </Button>
+      </div>
+
+      {itemsQuery.isLoading ? (
+        <div className="flex items-center gap-2 py-3 text-xs text-ink-secondary">
+          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          <span>Loading run items...</span>
+        </div>
+      ) : itemsQuery.isError ? (
+        <div className="flex items-center justify-between gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-2.5 text-xs text-ink-primary">
+          <span>{extractApiError(itemsQuery.error).message}</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => void itemsQuery.refetch()}
+          >
+            Retry
+          </Button>
+        </div>
+      ) : items.length === 0 ? (
+        <p className="py-2 text-xs text-ink-muted">
+          {statusFilter === 'failed'
+            ? 'No failed items recorded in this run.'
+            : 'No run items recorded yet.'}
+        </p>
+      ) : (
+        <div className="max-h-60 overflow-y-auto rounded-md border border-border-subtle bg-surface-0/80">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead className="sticky top-0 border-b border-border-subtle bg-surface-1 text-ink-muted">
+              <tr>
+                <th className="px-3 py-2 font-medium">#</th>
+                <th className="px-3 py-2 font-medium">Job ID</th>
+                <th className="px-3 py-2 font-medium">Status</th>
+                <th className="px-3 py-2 font-medium">Details</th>
               </tr>
-            );
-          })}
-        </tbody>
-      </table>
+            </thead>
+            <tbody className="divide-y divide-border-subtle text-ink-secondary">
+              {items.map((item) => {
+                const statusMeta = getRunStatusMeta(item.status);
+                const details = item.error_code
+                  ? `[${item.error_code}] ${item.error_message || 'Failed'}`
+                  : item.error_message || '—';
+                return (
+                  <tr key={item.id}>
+                    <td className="px-3 py-2 font-mono text-ink-muted">
+                      {item.position}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-ink-primary">
+                      {item.job_id}
+                    </td>
+                    <td className="px-3 py-2">
+                      <Badge variant={statusMeta.variant}>
+                        {statusMeta.label}
+                      </Badge>
+                    </td>
+                    <td className="px-3 py-2 text-ink-muted">{details}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
@@ -174,7 +198,17 @@ export function JobEnrichmentTab({
   initialRunId = null,
   pollIntervalMs,
 }: JobEnrichmentTabProps) {
-  const runsQuery = useAiRunsQuery({ pollIntervalMs });
+  const [runFilter, setRunFilter] = React.useState<'all' | 'with_failures'>(
+    'all',
+  );
+  const runsQuery = useAiRunsQuery({
+    pollIntervalMs,
+    status:
+      runFilter === 'with_failures'
+        ? 'failed,completed_with_failures'
+        : undefined,
+    limit: runFilter === 'with_failures' ? 50 : 20,
+  });
   const activeRunsExist = hasActiveJobRuns(runsQuery.data);
   const overviewQuery = useAiOverviewQuery({
     pollIntervalMs,
@@ -344,6 +378,11 @@ export function JobEnrichmentTab({
           >
             {overview ? overview.failed_jobs.toLocaleString() : '—'}
           </div>
+          {overview && overview.failed_items > 0 && (
+            <div className="mt-1 text-xs text-ink-secondary">
+              across {overview.failed_items.toLocaleString()} failed attempts
+            </div>
+          )}
         </div>
       </div>
 
@@ -558,10 +597,32 @@ export function JobEnrichmentTab({
 
       {/* Runs History & Active Monitor */}
       <section aria-label="Enrichment Runs" className="flex flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-ink-primary">
-            Recent Runs
-          </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-base font-semibold text-ink-primary">
+              Recent Runs
+            </h2>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant={runFilter === 'all' ? 'primary' : 'secondary'}
+                aria-pressed={runFilter === 'all'}
+                onClick={() => setRunFilter('all')}
+              >
+                All Runs
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={runFilter === 'with_failures' ? 'primary' : 'secondary'}
+                aria-pressed={runFilter === 'with_failures'}
+                onClick={() => setRunFilter('with_failures')}
+              >
+                With Failures
+              </Button>
+            </div>
+          </div>
           {activeRunsExist && (
             <span className="inline-flex items-center gap-1.5 text-xs text-brand">
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -577,7 +638,9 @@ export function JobEnrichmentTab({
           </div>
         ) : runs.length === 0 ? (
           <div className="rounded-xl border border-border-subtle bg-surface-1 p-6 text-sm text-ink-secondary">
-            No enrichment runs yet. Launch a run above to enrich pending jobs.
+            {runFilter === 'with_failures'
+              ? 'No enrichment runs with failures found.'
+              : 'No enrichment runs yet. Launch a run above to enrich pending jobs.'}
           </div>
         ) : (
           <div className="flex flex-col gap-3">

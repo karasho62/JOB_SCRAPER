@@ -1313,7 +1313,11 @@ class EnrichmentRunService:
         if not include_job_ids:
             query = query.options(defer(EnrichmentRun.job_ids, raiseload=True))
         if status:
-            query = query.filter(EnrichmentRun.status == status)
+            statuses = [part.strip() for part in status.split(",") if part.strip()]
+            if len(statuses) == 1:
+                query = query.filter(EnrichmentRun.status == statuses[0])
+            elif statuses:
+                query = query.filter(EnrichmentRun.status.in_(statuses))
         if source_type:
             query = query.filter(EnrichmentRun.source_type == source_type)
         query = query.order_by(
@@ -2580,9 +2584,33 @@ class EnrichmentRunService:
         failed_items = [item for _, item in failed_item_rows if item is not None]
         if not failed_items:
             raise ValueError(f"Run {run_id} has no failed items to retry")
+        ordered_job_ids = list(
+            dict.fromkeys(item.job_id for item in failed_items if item.job_id is not None)
+        )
+        eligible_ids: set[object] = set()
+        for start in range(0, len(ordered_job_ids), 500):
+            batch = ordered_job_ids[start : start + 500]
+            rows = (
+                self._query_ai_actionable_jobs(Job.id)
+                .filter(
+                    self._pending_evidence_predicate(),
+                    ~self._reserved_job_exists(),
+                    Job.id.in_(batch),
+                )
+                .all()
+            )
+            eligible_ids.update(job_id for (job_id,) in rows)
+
+        retry_job_ids = [
+            str(job_id) for job_id in ordered_job_ids if job_id in eligible_ids
+        ]
+        if not retry_job_ids:
+            raise ValueError(
+                f"Run {run_id} has no remaining eligible failed items to retry"
+            )
         return self._create_run(
             source_type="retry_failed",
-            job_ids=[str(item.job_id) for item in failed_items],
+            job_ids=retry_job_ids,
             execution_mode=getattr(original, "execution_mode", "interactive")
             or "interactive",
         )

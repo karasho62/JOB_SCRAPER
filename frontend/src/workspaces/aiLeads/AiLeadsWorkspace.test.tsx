@@ -1928,4 +1928,115 @@ describe('AiLeadsWorkspace', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/No leads in Pending Review/i)).not.toBeInTheDocument();
   });
+
+  it('surfaces failed_items attempt context, filters recent runs with failures, and filters failed items in RunItemsPanel', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runQueries: string[] = [];
+    const itemQueries: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      if (url.pathname === '/api/ai/overview') {
+        return jsonResponse({
+          total_jobs: 5000,
+          enriched_jobs: 4550,
+          pending_jobs: 450,
+          running_runs: 0,
+          active_runs: 0,
+          failed_jobs: 402,
+          failed_items: 2142,
+        });
+      }
+      if (url.pathname === '/api/ai/pending/filter-options') {
+        return jsonResponse({ sources: [] });
+      }
+      if (url.pathname === '/api/ai/runs') {
+        runQueries.push(url.search);
+        const statusParam = url.searchParams.get('status') ?? '';
+        if (statusParam.includes('failed')) {
+          return jsonResponse({
+            runs: [
+              {
+                id: 'run-failed-old',
+                status: 'failed',
+                total_items: 50,
+                pending_items: 0,
+                completed_items: 0,
+                failed_items: 50,
+                excluded_items: 0,
+                execution_mode: 'interactive',
+                error_message: '50 item(s) failed',
+              },
+            ],
+          });
+        }
+        return jsonResponse({
+          runs: [
+            {
+              id: 'run-latest-clean',
+              status: 'completed',
+              total_items: 10,
+              pending_items: 0,
+              completed_items: 10,
+              failed_items: 0,
+              excluded_items: 0,
+              execution_mode: 'interactive',
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/api/ai/runs/run-failed-old/items') {
+        itemQueries.push(url.search);
+        const statusParam = url.searchParams.get('status');
+        return jsonResponse({
+          items:
+            statusParam === 'failed'
+              ? [
+                  {
+                    id: 'item-fail-1',
+                    run_id: 'run-failed-old',
+                    job_id: 'job-fail-uuid-1',
+                    position: 0,
+                    status: 'failed',
+                    error_code: 'rate_limited',
+                    error_message: 'Upstream 429',
+                  },
+                ]
+              : [
+                  {
+                    id: 'item-ok-1',
+                    run_id: 'run-failed-old',
+                    job_id: 'job-ok-uuid-1',
+                    position: 0,
+                    status: 'completed',
+                    error_message: null,
+                  },
+                ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderAiLeadsWorkspace({ initialTab: 'jobs' });
+
+    expect(await screen.findByText('402')).toBeInTheDocument();
+    expect(screen.getByText(/across 2,142 failed attempts/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /With Failures/i }));
+    expect(await screen.findByText(/50 failed/i)).toBeInTheDocument();
+    expect(
+      runQueries.some((q) => q.includes('status=failed%2Ccompleted_with_failures')),
+    ).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: /View Items/i }));
+    expect(await screen.findByText('job-ok-uuid-1')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^Failed Items$/i }));
+    expect(await screen.findByText('job-fail-uuid-1')).toBeInTheDocument();
+    expect(screen.getByText(/\[rate_limited\] Upstream 429/i)).toBeInTheDocument();
+    expect(itemQueries.some((q) => q.includes('status=failed'))).toBe(true);
+  });
 });
