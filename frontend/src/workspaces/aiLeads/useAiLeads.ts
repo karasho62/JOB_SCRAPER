@@ -2,6 +2,7 @@ import {
   fetchAiOverview,
   fetchCurrentEnrichmentRun,
   fetchLeadPage,
+  invalidateCompanyCatalog,
   invalidateJobCatalog,
   resourceKeys,
 } from '@/api/workspaceQueries';
@@ -83,8 +84,8 @@ export const aiLeadsKeys = {
   pendingFilters: () => ['ai-leads', 'pending-filters'] as const,
   jobRuns: (status?: string, limit?: number) =>
     status === undefined && limit === undefined
-      ? (['ai-leads', 'job-runs'] as const)
-      : (['ai-leads', 'job-runs', status ?? 'all', limit ?? 20] as const),
+      ? resourceKeys.aiJobRuns()
+      : ([...resourceKeys.aiJobRuns(), status ?? 'all', limit ?? 20] as const),
   jobRunItems: (runId: string, status?: string) =>
     ['ai-leads', 'job-run-items', runId, status ?? 'all'] as const,
   capabilities: () => CAPABILITIES_QUERY_KEY,
@@ -97,9 +98,9 @@ export const aiLeadsKeys = {
   socialBrowserSession: () => ['ai-leads', 'social-browser-session'] as const,
   socialCaptureConfig: () => ['ai-leads', 'social-capture-config'] as const,
   socialCaptureRuns: () => ['ai-leads', 'social-capture-runs'] as const,
-  aiSettings: () => ['settings', 'ai'] as const,
+  aiSettings: resourceKeys.aiSettings,
   employerSearch: (query: string) =>
-    ['ai-leads', 'employer-search', query] as const,
+    [...resourceKeys.employerSearchRoot(), query] as const,
 };
 
 const ACTIVE_JOB_RUN_STATUSES = new Set([
@@ -385,21 +386,37 @@ export function useAiCapabilitiesQuery() {
 export function useCurrentCompanyRunQuery(options?: {
   pollIntervalMs?: number;
 }) {
+  const queryClient = useQueryClient();
   const pollIntervalMs =
     options?.pollIntervalMs ?? DEFAULT_AI_POLL_INTERVAL_MS;
+  const previousActiveRunIdRef = React.useRef<string | null>(null);
 
-  return useQuery<CompanyEnrichmentRunRecord | null>({
+  const query = useQuery<CompanyEnrichmentRunRecord | null>({
     queryKey: aiLeadsKeys.companyCurrentRun(),
     queryFn: ({ signal }) => fetchCurrentEnrichmentRun(signal),
-    refetchInterval: (query) =>
+    refetchInterval: (q) =>
       resolveAiPollInterval(
-        isActiveCompanyRun(query.state.data),
-        query.state.status,
-        query.state.errorUpdateCount,
+        isActiveCompanyRun(q.state.data),
+        q.state.status,
+        q.state.errorUpdateCount,
         pollIntervalMs,
       ),
     retry: false,
   });
+
+  React.useEffect(() => {
+    const run = query.data;
+    if (isActiveCompanyRun(run)) {
+      previousActiveRunIdRef.current = run?.id ?? null;
+      return;
+    }
+    if (previousActiveRunIdRef.current) {
+      previousActiveRunIdRef.current = null;
+      invalidateCompanyCatalog(queryClient);
+    }
+  }, [query.data, queryClient]);
+
+  return query;
 }
 
 export function useCompanyRunItemsQuery(
@@ -544,6 +561,7 @@ export function useLeadAutoPromoteQuery() {
 export function useUpdateLeadAutoPromoteMutation() {
   const queryClient = useQueryClient();
   return useMutation<AiSettingsCacheRecord, unknown, boolean>({
+    scope: { id: 'ai-settings' },
     mutationFn: async (enabled) => {
       const payload = await apiFetchTyped('/api/settings/ai', {
         method: 'put',
@@ -563,9 +581,13 @@ export function useUpdateLeadAutoPromoteMutation() {
         } as AiSettingsResponse['effective_config'],
       };
     },
-    onSuccess: (updated) => {
+    onSuccess: async (updated) => {
+      await queryClient.cancelQueries({ queryKey: aiLeadsKeys.aiSettings() });
       queryClient.setQueryData(aiLeadsKeys.aiSettings(), updated);
       void queryClient.invalidateQueries({ queryKey: aiLeadsKeys.leadsRoot() });
+      void queryClient.invalidateQueries({
+        queryKey: aiLeadsKeys.capabilities(),
+      });
     },
   });
 }
