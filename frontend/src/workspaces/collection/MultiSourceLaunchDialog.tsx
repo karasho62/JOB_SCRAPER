@@ -685,20 +685,24 @@ export function MultiSourceLaunchDialog({
                               : '—')}
                       </td>
                       <td className="min-w-0 lg:px-3 lg:py-2.5 lg:text-right">
-                        {row.crawl_job_id ? (
-                          <Button
-                            aria-label={`Inspect Run for ${formatSourceLabel(row.source_site, sourceCatalog)}`}
-                            className="max-sm:w-full"
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              onOpenChange(false);
-                              onInspectRun?.(row.crawl_job_id as string);
-                            }}
-                          >
-                            Inspect Run
-                          </Button>
-                        ) : (
+                        {typeof row.crawl_job_id === 'string' &&
+                        row.crawl_job_id.length > 0 ? (() => {
+                          const crawlJobId = row.crawl_job_id;
+                          return (
+                            <Button
+                              aria-label={`Inspect Run for ${formatSourceLabel(row.source_site, sourceCatalog)}`}
+                              className="max-sm:w-full"
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                onOpenChange(false);
+                                onInspectRun?.(crawlJobId);
+                              }}
+                            >
+                              Inspect Run
+                            </Button>
+                          );
+                        })() : (
                           <span className="text-ink-muted max-lg:hidden">
                             —
                           </span>
@@ -741,9 +745,14 @@ export function MultiSourceLaunchDialog({
                   <NativeSelect
                     aria-label="Launch Phase"
                     value={phase}
-                    onChange={(e) =>
-                      handlePhaseChange(e.target.value as LaunchPhase)
-                    }
+                    onChange={(e) => {
+                      const nextPhase = (
+                        ['detail', 'listing', 'listing_and_detail'] as const
+                      ).find((candidate) => candidate === e.target.value);
+                      if (nextPhase) {
+                        handlePhaseChange(nextPhase);
+                      }
+                    }}
                   >
                     <option value="detail">Detail Backlog Only</option>
                     <option value="listing">Listing Only</option>

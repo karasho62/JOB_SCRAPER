@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { AppSidebar, type WorkspacePath } from './AppSidebar';
@@ -184,20 +184,34 @@ describe('AppSidebar', () => {
     const originalMatchMedia = window.matchMedia;
     let desktopMatches = false;
 
-    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+    window.matchMedia = vi.fn((query: string): MediaQueryList => ({
       matches: query === '(min-width: 768px)' ? desktopMatches : false,
       media: query,
       onchange: null,
-      addEventListener: (_type: string, cb: (event: MediaQueryListEvent) => void) => {
-        listeners.add(cb);
+      addEventListener: (
+        _type: string,
+        listener: EventListenerOrEventListenerObject | null,
+      ) => {
+        if (typeof listener === 'function') {
+          listeners.add(listener as (event: MediaQueryListEvent) => void);
+        }
       },
-      removeEventListener: (_type: string, cb: (event: MediaQueryListEvent) => void) => {
-        listeners.delete(cb);
+      removeEventListener: (
+        _type: string,
+        listener: EventListenerOrEventListenerObject | null,
+      ) => {
+        if (typeof listener === 'function') {
+          listeners.delete(listener as (event: MediaQueryListEvent) => void);
+        }
       },
-      addListener: (cb: (event: MediaQueryListEvent) => void) => listeners.add(cb),
-      removeListener: (cb: (event: MediaQueryListEvent) => void) => listeners.delete(cb),
+      addListener: (cb) => {
+        if (cb) listeners.add(cb);
+      },
+      removeListener: (cb) => {
+        if (cb) listeners.delete(cb);
+      },
       dispatchEvent: () => true,
-    })) as unknown as typeof window.matchMedia;
+    }));
 
     try {
       render(
@@ -215,16 +229,22 @@ describe('AppSidebar', () => {
       expect(main).toHaveAttribute('inert');
       expect(main).toHaveAttribute('aria-hidden', 'true');
 
-      desktopMatches = true;
-      for (const listener of listeners) {
-        listener({ matches: true } as MediaQueryListEvent);
-      }
+      act(() => {
+        desktopMatches = true;
+        const resizeEvent = {
+          matches: true,
+          media: '(min-width: 768px)',
+        } as MediaQueryListEvent;
+        for (const listener of listeners) {
+          listener(resizeEvent);
+        }
+      });
 
       await vi.waitFor(() => {
         expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+        expect(main).not.toHaveAttribute('inert');
+        expect(main).not.toHaveAttribute('aria-hidden');
       });
-      expect(main).not.toHaveAttribute('inert');
-      expect(main).not.toHaveAttribute('aria-hidden');
     } finally {
       window.matchMedia = originalMatchMedia;
     }
