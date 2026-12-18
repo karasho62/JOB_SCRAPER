@@ -4,16 +4,20 @@ from typing import Any
 
 
 def normalize_source_site(source_site: Any) -> str:
-    normalized = str(source_site or "jobsdb").strip().lower()
+    if source_site is None or isinstance(source_site, bool):
+        return "jobsdb"
+    normalized = str(source_site).strip().lower()
     return normalized or "jobsdb"
 
 
 def strip_source_prefix(value: Any, source_site: Any) -> str:
-    raw_value = str(value or "").strip()
+    if value is None or isinstance(value, bool):
+        return ""
+    raw_value = str(value).strip()
     normalized_source = normalize_source_site(source_site)
     prefix = f"{normalized_source}:"
     if raw_value.lower().startswith(prefix):
-        return raw_value[len(prefix) :]
+        return raw_value[len(prefix) :].strip()
     return raw_value
 
 
@@ -53,7 +57,7 @@ def derive_source_company_id_from_raw_data(source_site: Any, raw_data: Any) -> s
 
     for candidate in _iter_source_identity_payloads(raw_data):
         value = _derive_source_company_id_from_payload(normalized_source, candidate)
-        if value is None:
+        if value is None or isinstance(value, bool):
             continue
         normalized_value = str(value).strip()
         if normalized_value:

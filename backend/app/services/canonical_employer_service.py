@@ -13,6 +13,7 @@ Implements ADR-0008 and ADR-0012:
 from __future__ import annotations
 
 import logging
+import math
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -46,6 +47,7 @@ _UNSET = object()
 EmployerKind = Literal["direct", "agency"]
 
 _TRADEMARK_CHARS_RE = re.compile(r"[®™©]")
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200d\ufeff\u00ad]")
 _PAREN_QUALIFIERS_RE = re.compile(
     r"\(\s*(?:"
     r"hong\s*kong|hk|h\.k\.|singapore|sg|s\.g\.|"
@@ -269,6 +271,13 @@ _LEVEL_TOKEN_MAP: dict[str, str] = {
 }
 
 
+def _normalize_unicode_text(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    normalized = unicodedata.normalize("NFKC", str(value))
+    return _INVISIBLE_UNICODE_RE.sub("", normalized).strip()
+
+
 def normalize_employer_name(name: str | None) -> str:
     """Normalize an employer display name into a stable brand-grouping key.
 
@@ -276,7 +285,7 @@ def normalize_employer_name(name: str | None) -> str:
     ``有限公司``) and HK/SG regional qualifiers so HK and SG entities of the same
     multinational share one global ``CanonicalEmployer``.
     """
-    text = unicodedata.normalize("NFKC", str(name or "")).strip()
+    text = _normalize_unicode_text(name)
     if not text:
         return ""
 
@@ -319,7 +328,7 @@ def detect_agency_kind(
     industry_hint: str | None = None,
 ) -> EmployerKind:
     """Classify an employer as ``agency`` or ``direct`` from known HK/SG agency patterns."""
-    raw_name = unicodedata.normalize("NFKC", str(name or "")).strip()
+    raw_name = _normalize_unicode_text(name)
     if raw_name:
         if _AGENCY_NAME_KEYWORD_RE.search(raw_name):
             return "agency"
@@ -327,7 +336,7 @@ def detect_agency_kind(
             if pattern.search(raw_name):
                 return "agency"
 
-    raw_hint = unicodedata.normalize("NFKC", str(industry_hint or "")).strip()
+    raw_hint = _normalize_unicode_text(industry_hint)
     if raw_hint and _AGENCY_INDUSTRY_HINT_RE.search(raw_hint):
         return "agency"
 
@@ -343,7 +352,7 @@ def map_source_industry_label_to_code(
     if employer_kind == "agency":
         return RECRUITMENT_STAFFING_L1_CODE
 
-    raw_hint = unicodedata.normalize("NFKC", str(industry_hint or "")).strip()
+    raw_hint = _normalize_unicode_text(industry_hint)
     if not raw_hint:
         return None
     if is_valid_industry_code(raw_hint):
@@ -670,7 +679,7 @@ def _extract_attr(item: Any, key: str, default: Any = None) -> Any:
 
 
 def _normalize_job_title(title: str | None) -> str:
-    text = unicodedata.normalize("NFKC", str(title or "")).strip()
+    text = _normalize_unicode_text(title)
     if not text:
         return ""
     text = _TITLE_NOISE_RE.sub(" ", text)
@@ -767,8 +776,10 @@ def _extract_employer_bucket(item: Any) -> str | None:
     company_obj = _extract_attr(item, "company")
     if canonical_id is None and company_obj is not None:
         canonical_id = _extract_attr(company_obj, "canonical_employer_id")
-    if canonical_id is not None and str(canonical_id).strip():
-        return f"ce:{canonical_id}"
+    if canonical_id is not None and not isinstance(canonical_id, bool):
+        normalized_ce_id = str(canonical_id).strip().lower()
+        if normalized_ce_id:
+            return f"ce:{normalized_ce_id}"
 
     company_name = (
         _extract_attr(item, "canonical_employer_name")
@@ -790,12 +801,37 @@ def _format_optional_posted_date(value: Any) -> str | None:
     return cleaned or None
 
 
+def _normalized_source_site(item: Any) -> str:
+    raw = _extract_attr(item, "source_site")
+    if raw is None or isinstance(raw, bool):
+        return "jobsdb"
+    return str(raw).strip().lower() or "jobsdb"
+
+
+def _normalized_country_code(item: Any) -> str:
+    raw = _extract_attr(item, "country_code")
+    if raw is None or isinstance(raw, bool):
+        return "HK"
+    return str(raw).strip().upper() or "HK"
+
+
+def _normalized_original_job_url(
+    item: Any,
+    *,
+    source_site: str,
+    job_id: Any,
+) -> str | None:
+    raw_url = _extract_attr(item, "original_job_url")
+    cleaned = raw_url.strip() if isinstance(raw_url, str) else ""
+    return cleaned or build_job_url(source_site, job_id)
+
+
 def _build_alternate_source_entry(item: Any, *, similarity: float) -> dict[str, Any]:
     raw_id = _extract_attr(item, "id")
-    source_site = str(_extract_attr(item, "source_site") or "jobsdb").strip().lower()
+    source_site = _normalized_source_site(item)
     job_id = _extract_attr(item, "job_id")
-    original_job_url = _extract_attr(item, "original_job_url") or build_job_url(
-        source_site, job_id
+    original_job_url = _normalized_original_job_url(
+        item, source_site=source_site, job_id=job_id
     )
     posted_date = _format_optional_posted_date(_extract_attr(item, "posted_date"))
     return {
@@ -803,7 +839,7 @@ def _build_alternate_source_entry(item: Any, *, similarity: float) -> dict[str, 
         "job_id": job_id,
         "source_site": source_site,
         "title": _extract_attr(item, "title"),
-        "country_code": str(_extract_attr(item, "country_code") or "HK").strip().upper(),
+        "country_code": _normalized_country_code(item),
         "original_job_url": original_job_url,
         "posted_date": posted_date,
         "similarity": similarity,
@@ -826,7 +862,7 @@ def _serialize_folded_primary(
     canonical_id = _extract_attr(item, "canonical_employer_id")
     if canonical_id is None and company_obj is not None:
         canonical_id = _extract_attr(company_obj, "canonical_employer_id")
-    source_site = str(_extract_attr(item, "source_site") or "jobsdb").strip().lower()
+    source_site = _normalized_source_site(item)
     job_id = _extract_attr(item, "job_id")
     return {
         "job": item,
@@ -834,14 +870,15 @@ def _serialize_folded_primary(
         "job_id": job_id,
         "source_site": source_site,
         "title": _extract_attr(item, "title"),
-        "country_code": str(_extract_attr(item, "country_code") or "HK").strip().upper(),
+        "country_code": _normalized_country_code(item),
         "company_name": (
             _extract_attr(item, "company_name")
             or (_extract_attr(company_obj, "name") if company_obj is not None else None)
         ),
         "canonical_employer_id": str(canonical_id) if canonical_id is not None else None,
-        "original_job_url": _extract_attr(item, "original_job_url")
-        or build_job_url(source_site, job_id),
+        "original_job_url": _normalized_original_job_url(
+            item, source_site=source_site, job_id=job_id
+        ),
         "posted_date": _format_optional_posted_date(_extract_attr(item, "posted_date")),
         "alternate_sources": list(alternate_sources),
         "suspected_duplicates": list(alternate_sources),
@@ -861,11 +898,19 @@ def fold_suspected_cross_source_duplicates(
     - Different ``source_site`` (cross-source duplicate association)
     - Normalized title similarity >= ``title_similarity_threshold``
     """
+    if (
+        isinstance(title_similarity_threshold, bool)
+        or not math.isfinite(title_similarity_threshold)
+        or title_similarity_threshold <= 0.0
+        or title_similarity_threshold > 1.0
+    ):
+        raise ValueError("title_similarity_threshold must be a finite float in (0, 1]")
+
     clusters: list[dict[str, Any]] = []
 
     for job in jobs:
-        source_site = str(_extract_attr(job, "source_site") or "jobsdb").strip().lower()
-        country_code = str(_extract_attr(job, "country_code") or "HK").strip().upper()
+        source_site = _normalized_source_site(job)
+        country_code = _normalized_country_code(job)
         employer_bucket = _extract_employer_bucket(job)
         normalized_title = _normalize_job_title(_extract_attr(job, "title"))
 

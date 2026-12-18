@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlsplit
 
 
 from app.sources.registry import ALL_SOURCE_SPECS
@@ -30,11 +31,18 @@ def _clean_http_url(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     candidate = value.strip()
-    if not candidate or _has_control_chars(candidate):
+    if not candidate or _has_control_chars(candidate) or any(ch.isspace() for ch in candidate):
         return None
-    if candidate.startswith(("http://", "https://")):
-        return candidate
-    return None
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        return None
+    if "://" not in candidate:
+        return None
+    return f"{scheme}://{candidate.split('://', 1)[1]}"
 
 
 def resolve_original_job_url(
@@ -44,7 +52,8 @@ def resolve_original_job_url(
     raw_data: Any = None,
 ) -> str | None:
     """Resolve a collected Job's URL; Manual Entry has no Source post."""
-    source = (source_site or "jobsdb").strip().lower()
+    raw_source = source_site.strip().lower() if isinstance(source_site, str) else ""
+    source = raw_source or "jobsdb"
     if source == "manual":
         return None
     if isinstance(raw_data, str):
@@ -70,7 +79,7 @@ def resolve_original_job_url(
         if cleaned_job_id.lower().startswith(prefix)
         else cleaned_job_id
     )
-    if not identity or _has_control_chars(identity):
+    if not identity or _has_control_chars(identity) or any(ch.isspace() for ch in identity):
         return None
     base_url = _SOURCE_JOB_BASE_URLS.get(source)
     if base_url is None:
