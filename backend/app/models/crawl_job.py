@@ -18,7 +18,15 @@ from sqlalchemy import (
     inspect,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import query_expression, relationship
+from typing import TYPE_CHECKING, Any, Optional
+
+from sqlalchemy.orm import Mapped, query_expression, relationship
+
+if TYPE_CHECKING:
+    from app.models.crawl_dispatch_plan import CrawlDispatchPlan
+    from app.models.crawl_job_execution import CrawlJobExecution
+    from app.models.crawl_run import CrawlRun
+    from app.models.schedule import ScheduleExecution, ScrapeSchedule
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -84,25 +92,25 @@ class CrawlJob(Base):
     error_message = Column(Text, nullable=True)
     metrics = Column(JSON, nullable=True)
     # Read-only page counts for legacy listings and live OfferToday attempts.
-    listing_request_summary = query_expression()
+    listing_request_summary: Mapped[Any] = query_expression()
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
-    schedule = relationship("ScrapeSchedule", back_populates="crawl_jobs")
-    dispatch_plan = relationship(
+    schedule: Mapped[Optional["ScrapeSchedule"]] = relationship("ScrapeSchedule", back_populates="crawl_jobs")
+    dispatch_plan: Mapped[Optional["CrawlDispatchPlan"]] = relationship(
         "CrawlDispatchPlan",
         foreign_keys=[dispatch_plan_id],
         uselist=False,
     )
-    events = relationship(
+    events: Mapped[list["CrawlJobEvent"]] = relationship(
         "CrawlJobEvent",
         back_populates="crawl_job",
         cascade="all, delete-orphan",
         order_by="asc(CrawlJobEvent.sequence_no)",
     )
-    schedule_executions = relationship("ScheduleExecution", back_populates="crawl_job")
-    crawl_runs = relationship("CrawlRun", back_populates="crawl_job")
-    executions = relationship(
+    schedule_executions: Mapped[list["ScheduleExecution"]] = relationship("ScheduleExecution", back_populates="crawl_job")
+    crawl_runs: Mapped[list["CrawlRun"]] = relationship("CrawlRun", back_populates="crawl_job")
+    executions: Mapped[list["CrawlJobExecution"]] = relationship(
         "CrawlJobExecution",
         back_populates="crawl_job",
         cascade="all, delete-orphan",
@@ -140,7 +148,7 @@ class CrawlJobEvent(Base):
     emitted_by = Column(String(100), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
 
-    crawl_job = relationship("CrawlJob", back_populates="events")
+    crawl_job: Mapped["CrawlJob"] = relationship("CrawlJob", back_populates="events")
 
 
 @event.listens_for(CrawlJob, "before_update")

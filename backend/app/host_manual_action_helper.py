@@ -303,9 +303,10 @@ def _load_manual_action_payload(
         or crawl_job.request_payload
         or {}
     )
+    source_site_str = normalized_source or str(crawl_job.source_site or "")
     manual_action = normalize_manual_action_payload(
         latest_event_payload.get("manual_action"),
-        source_site=crawl_job.source_site,
+        source_site=source_site_str,
         request_payload=effective_request_payload,
         default_browser_channel=default_channel,
         default_browser_profile_path=default_profile_path,
@@ -330,7 +331,7 @@ def _load_manual_action_payload(
 
                 configured_listing = ScraperPacingSettingsService(
                     db
-                ).resolve_concurrency(crawl_job.source_site, phase="listing")
+                ).resolve_concurrency(source_site_str, phase="listing")
                 worker_count = clamp_worker_count(
                     min(configured_listing, len(raw_categories)),
                     default=1,
@@ -756,7 +757,7 @@ def _list_browser_processes(
     except ImportError:
         psutil = None
 
-    processes: list[dict[str, Any]] = []
+    processes = []
     if psutil is not None:
         psutil_incomplete = False
         for process in psutil.process_iter(["pid", "name", "cmdline"]):
@@ -1081,7 +1082,7 @@ def _register_launch_result(
         browser_channel=str(launch_result.get("browser_channel") or browser_channel),
         browser_profile_path=str(launch_result.get("browser_profile_path") or browser_profile_path),
         blocked_url=str(launch_result.get("blocked_url") or blocked_url),
-        debug_port=int(launch_result.get("debug_port")),
+        debug_port=int(launch_result.get("debug_port") or 0),
         status=str(launch_result.get("status") or "live"),
     )
     return session.to_dict()
@@ -1570,7 +1571,7 @@ class HostManualActionHelperServer:
                 access_log=False,
             )
         )
-        self.server.install_signal_handlers = lambda: None
+        setattr(self.server, "install_signal_handlers", lambda: None)
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 
     def start(self) -> None:

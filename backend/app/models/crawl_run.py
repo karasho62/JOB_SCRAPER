@@ -6,7 +6,12 @@ import uuid
 
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING, Optional
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.crawl_job import CrawlJob
 
 from app.database import Base
 from app.utils.time import utc_now_naive
@@ -56,7 +61,7 @@ class CrawlRun(Base):
     completed_at = Column(DateTime, nullable=True)
 
     # Optional FK back to the product crawl_job
-    crawl_job = relationship("CrawlJob", back_populates="crawl_runs")
+    crawl_job: Mapped[Optional["CrawlJob"]] = relationship("CrawlJob", back_populates="crawl_runs")
 
     __table_args__ = (
         {"extend_existing": True},

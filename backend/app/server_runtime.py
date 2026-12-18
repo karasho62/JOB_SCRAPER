@@ -1,8 +1,11 @@
 import os
 from typing import Any
 
+uvicorn: Any
 try:
-    import uvicorn
+    import uvicorn as _uvicorn
+
+    uvicorn = _uvicorn
 except ModuleNotFoundError:
     class _MissingUvicorn:
         def run(self, *args, **kwargs):

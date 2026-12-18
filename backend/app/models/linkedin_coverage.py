@@ -20,7 +20,12 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.source_classification import SourceClassification
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -84,7 +89,7 @@ class LinkedInKeywordEntry(Base):
     last_duplicate_rate = Column(Float, nullable=True)
     last_run_at = Column(DateTime(timezone=True), nullable=True)
 
-    source_classification = relationship("SourceClassification")
+    source_classification: Mapped["SourceClassification"] = relationship("SourceClassification")
 
 
 class LinkedInKeywordCsvReview(Base):

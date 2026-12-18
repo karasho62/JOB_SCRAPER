@@ -17,7 +17,14 @@ from sqlalchemy import (
     inspect,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING, Optional
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.crawl_job import CrawlJob
+    from app.models.crawl_job_listing import CrawlJobListing
+    from app.models.schedule import ScrapeSchedule
 
 from app.database import Base
 from app.services.source_sites import SOURCE_SITE_SLUG_CHECK_SQL
@@ -142,14 +149,14 @@ class CrawlDispatchPlan(Base):
         nullable=True,
     )
 
-    automation = relationship("ScrapeSchedule")
-    crawl_job = relationship(
+    automation: Mapped[Optional["ScrapeSchedule"]] = relationship("ScrapeSchedule")
+    crawl_job: Mapped[Optional["CrawlJob"]] = relationship(
         "CrawlJob",
         foreign_keys=[crawl_job_id],
         uselist=False,
         post_update=True,
     )
-    targets = relationship(
+    targets: Mapped[list["CrawlDispatchPlanTarget"]] = relationship(
         "CrawlDispatchPlanTarget",
         back_populates="plan",
         cascade="all, delete-orphan",
@@ -208,8 +215,8 @@ class CrawlDispatchPlanTarget(Base):
         default=utc_now,
     )
 
-    plan = relationship("CrawlDispatchPlan", back_populates="targets")
-    rows = relationship(
+    plan: Mapped["CrawlDispatchPlan"] = relationship("CrawlDispatchPlan", back_populates="targets")
+    rows: Mapped[list["CrawlDispatchPlanTargetRow"]] = relationship(
         "CrawlDispatchPlanTargetRow",
         back_populates="target",
         cascade="all, delete-orphan",
@@ -270,8 +277,8 @@ class CrawlDispatchPlanTargetRow(Base):
         default=utc_now,
     )
 
-    target = relationship("CrawlDispatchPlanTarget", back_populates="rows")
-    listing_row = relationship("CrawlJobListing")
+    target: Mapped["CrawlDispatchPlanTarget"] = relationship("CrawlDispatchPlanTarget", back_populates="rows")
+    listing_row: Mapped["CrawlJobListing"] = relationship("CrawlJobListing")
 
 
 _PLAN_IMMUTABLE_FIELDS = (

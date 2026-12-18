@@ -17,7 +17,12 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.job import Job
 
 from app.database import Base
 from app.services.source_sites import SOURCE_SITE_SLUG_CHECK_SQL
@@ -46,7 +51,7 @@ class JobSourceAttributeProjection(Base):
     evidence_hash = Column(String(64), nullable=False)
     captured_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
-    job = relationship("Job", back_populates="source_attribute_projection")
+    job: Mapped["Job"] = relationship("Job", back_populates="source_attribute_projection")
 
 
 class EmploymentType(Base):
@@ -122,13 +127,13 @@ class JobSourceClassificationPath(Base):
     provenance = Column(JSON, nullable=False)
     captured_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
-    nodes = relationship(
+    nodes: Mapped[list["JobSourceClassificationPathNode"]] = relationship(
         "JobSourceClassificationPathNode",
         back_populates="path",
         cascade="all, delete-orphan",
         order_by="JobSourceClassificationPathNode.source_position",
     )
-    job = relationship("Job", back_populates="source_classification_paths")
+    job: Mapped["Job"] = relationship("Job", back_populates="source_classification_paths")
 
 
 class JobSourceClassificationPathNode(Base):
@@ -186,7 +191,7 @@ class JobSourceClassificationPathNode(Base):
     native_id = Column(String(255), nullable=False)
     label = Column(String(255), nullable=False)
 
-    path = relationship("JobSourceClassificationPath", back_populates="nodes")
+    path: Mapped["JobSourceClassificationPath"] = relationship("JobSourceClassificationPath", back_populates="nodes")
 
 
 class JobSourceEmploymentLabel(Base):
@@ -238,7 +243,7 @@ class JobSourceEmploymentLabel(Base):
     provenance = Column(JSON, nullable=False)
     captured_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
-    job = relationship("Job", back_populates="source_employment_labels")
+    job: Mapped["Job"] = relationship("Job", back_populates="source_employment_labels")
 
 
 class JobEmploymentType(Base):
@@ -258,8 +263,8 @@ class JobEmploymentType(Base):
     provenance = Column(JSON, nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
-    employment_type = relationship("EmploymentType", lazy="joined")
-    job = relationship("Job", back_populates="employment_type_assignments")
+    employment_type: Mapped["EmploymentType"] = relationship("EmploymentType", lazy="joined")
+    job: Mapped["Job"] = relationship("Job", back_populates="employment_type_assignments")
 
 
 SOURCE_JOB_ATTRIBUTE_TABLES = (

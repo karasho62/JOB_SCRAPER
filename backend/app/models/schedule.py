@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import TYPE_CHECKING
 
 from sqlalchemy import (
     Boolean,
@@ -19,10 +20,14 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Mapped, relationship
 
 from app.database import Base
 from app.utils.time import utc_now
+
+if TYPE_CHECKING:
+    from app.models.crawl_dispatch_plan import CrawlDispatchPlan
+    from app.models.crawl_job import CrawlJob
 
 
 AUTOMATION_LIFECYCLE_STATES = (
@@ -134,13 +139,13 @@ class ScrapeSchedule(Base):
     )
 
     # Relationships
-    executions = relationship(
+    executions: Mapped[list[ScheduleExecution]] = relationship(
         "ScheduleExecution",
         back_populates="schedule",
         order_by="desc(ScheduleExecution.started_at)",
         passive_deletes=True,
     )
-    crawl_jobs = relationship("CrawlJob", back_populates="schedule")
+    crawl_jobs: Mapped[list[CrawlJob]] = relationship("CrawlJob", back_populates="schedule")
 
     def __repr__(self):
         return f"<ScrapeSchedule(id={self.id}, name={self.name}, cron={self.cron_expression})>"
@@ -285,9 +290,9 @@ class ScheduleExecution(Base):
     )
 
     # Relationships
-    schedule = relationship("ScrapeSchedule", back_populates="executions")
-    crawl_job = relationship("CrawlJob", back_populates="schedule_executions")
-    dispatch_plan = relationship(
+    schedule: Mapped[ScrapeSchedule | None] = relationship("ScrapeSchedule", back_populates="executions")
+    crawl_job: Mapped[CrawlJob | None] = relationship("CrawlJob", back_populates="schedule_executions")
+    dispatch_plan: Mapped[CrawlDispatchPlan | None] = relationship(
         "CrawlDispatchPlan",
         foreign_keys=[dispatch_plan_id],
     )

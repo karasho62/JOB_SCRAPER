@@ -15,7 +15,9 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import Optional
+
+from sqlalchemy.orm import Mapped, relationship
 
 from app.database import Base
 from app.services.source_sites import SOURCE_SITE_SLUG_CHECK_SQL
@@ -72,7 +74,7 @@ class SourceClassification(Base):
     first_observed_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
     last_observed_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
-    parent = relationship("SourceClassification", remote_side=[id])
+    parent: Mapped[Optional["SourceClassification"]] = relationship("SourceClassification", remote_side=[id])
 
 
 SOURCE_CLASSIFICATION_TABLES = (SourceClassification.__table__,)

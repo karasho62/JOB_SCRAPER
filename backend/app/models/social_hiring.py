@@ -20,7 +20,14 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import relationship
+from typing import TYPE_CHECKING, Optional
+
+from sqlalchemy.orm import Mapped, relationship
+
+if TYPE_CHECKING:
+    from app.models.canonical_employer import CanonicalEmployer
+    from app.models.company import Company
+    from app.models.job import Job
 
 from app.database import Base
 from app.utils.time import utc_now
@@ -127,7 +134,7 @@ class SocialHiringPost(Base):
         onupdate=utc_now,
     )
 
-    leads = relationship(
+    leads: Mapped[list["SocialHiringLead"]] = relationship(
         "SocialHiringLead",
         back_populates="post",
         cascade="all, delete-orphan",
@@ -244,13 +251,13 @@ class SocialHiringLead(Base):
     )
     reviewed_at = Column(DateTime(timezone=True), nullable=True)
 
-    post = relationship("SocialHiringPost", back_populates="leads")
-    matched_company = relationship("Company", foreign_keys=[matched_company_id])
-    matched_canonical_employer = relationship(
+    post: Mapped["SocialHiringPost"] = relationship("SocialHiringPost", back_populates="leads")
+    matched_company: Mapped[Optional["Company"]] = relationship("Company", foreign_keys=[matched_company_id])
+    matched_canonical_employer: Mapped[Optional["CanonicalEmployer"]] = relationship(
         "CanonicalEmployer",
         foreign_keys=[matched_canonical_employer_id],
     )
-    promoted_job = relationship("Job", foreign_keys=[promoted_job_id])
+    promoted_job: Mapped[Optional["Job"]] = relationship("Job", foreign_keys=[promoted_job_id])
 
 
 class SocialPostJobEvidence(Base):
@@ -302,9 +309,9 @@ class SocialPostJobEvidence(Base):
         onupdate=utc_now,
     )
 
-    job = relationship("Job", back_populates="social_post_evidence")
-    post = relationship("SocialHiringPost", foreign_keys=[post_id])
-    lead = relationship("SocialHiringLead", foreign_keys=[lead_id])
+    job: Mapped["Job"] = relationship("Job", back_populates="social_post_evidence")
+    post: Mapped["SocialHiringPost"] = relationship("SocialHiringPost", foreign_keys=[post_id])
+    lead: Mapped["SocialHiringLead"] = relationship("SocialHiringLead", foreign_keys=[lead_id])
 
 
 class SocialCaptureConfig(Base):

@@ -1,6 +1,14 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, String, Text, UUID, UniqueConstraint, text
-from sqlalchemy.orm import deferred, relationship
+from sqlalchemy.orm import Mapped, deferred, relationship
 from app.database import Base
+
+if TYPE_CHECKING:
+    from app.models.canonical_employer import CanonicalEmployer
+    from app.models.job import Job
 from app.utils.time import utc_now_naive
 from app.utils.company_descriptions import COMPANY_DESCRIPTION_WHITESPACE
 from app.utils.source_identity import derive_source_company_id_from_compat, normalize_source_site
@@ -85,8 +93,8 @@ class Company(Base):
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     # Relationships
-    canonical_employer = relationship("CanonicalEmployer", back_populates="companies")
-    jobs = relationship("Job", back_populates="company", cascade="all, delete-orphan")
+    canonical_employer: Mapped[CanonicalEmployer | None] = relationship("CanonicalEmployer", back_populates="companies")
+    jobs: Mapped[list[Job]] = relationship("Job", back_populates="company", cascade="all, delete-orphan")
 
     def __repr__(self):
         return f"<Company(id={self.id}, name={self.name})>"

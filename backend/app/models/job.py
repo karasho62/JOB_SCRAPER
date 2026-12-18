@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from sqlalchemy import (
     Boolean,
     Column,
@@ -13,16 +15,27 @@ from sqlalchemy import (
     inspect as sa_inspect,
     text,
 )
-from sqlalchemy.orm import deferred, relationship
+from sqlalchemy.orm import Mapped, deferred, relationship
 from datetime import datetime, UTC
 import json
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 from app.utils.company_descriptions import effective_company_description
 from app.database import Base
 from app.utils.time import utc_now_naive
 from app.utils.source_identity import derive_source_job_id, normalize_source_site
 from app.utils.job_urls import resolve_original_job_url
 import uuid
+
+if TYPE_CHECKING:
+    from app.models.company import Company
+    from app.models.manual_job import ManualJobEvidence
+    from app.models.social_hiring import SocialPostJobEvidence
+    from app.models.source_job_attributes import (
+        JobEmploymentType,
+        JobSourceAttributeProjection,
+        JobSourceClassificationPath,
+        JobSourceEmploymentLabel,
+    )
 
 
 def _default_source_site(context) -> str:
@@ -132,42 +145,42 @@ class Job(Base):
     updated_at = Column(DateTime, default=utc_now_naive, onupdate=utc_now_naive)
 
     # Relationships
-    company = relationship("Company", back_populates="jobs")
-    source_attribute_projection = relationship(
+    company: Mapped[Company | None] = relationship("Company", back_populates="jobs")
+    source_attribute_projection: Mapped[JobSourceAttributeProjection | None] = relationship(
         "JobSourceAttributeProjection",
         back_populates="job",
         cascade="all, delete-orphan",
         uselist=False,
         passive_deletes=True,
     )
-    source_classification_paths = relationship(
+    source_classification_paths: Mapped[list[JobSourceClassificationPath]] = relationship(
         "JobSourceClassificationPath",
         back_populates="job",
         cascade="all, delete-orphan",
         order_by="JobSourceClassificationPath.source_order",
         passive_deletes=True,
     )
-    source_employment_labels = relationship(
+    source_employment_labels: Mapped[list[JobSourceEmploymentLabel]] = relationship(
         "JobSourceEmploymentLabel",
         back_populates="job",
         cascade="all, delete-orphan",
         order_by="JobSourceEmploymentLabel.source_order",
         passive_deletes=True,
     )
-    employment_type_assignments = relationship(
+    employment_type_assignments: Mapped[list[JobEmploymentType]] = relationship(
         "JobEmploymentType",
         back_populates="job",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    manual_evidence = relationship(
+    manual_evidence: Mapped[ManualJobEvidence | None] = relationship(
         "ManualJobEvidence",
         back_populates="job",
         cascade="all, delete-orphan",
         uselist=False,
         passive_deletes=True,
     )
-    social_post_evidence = relationship(
+    social_post_evidence: Mapped[SocialPostJobEvidence | None] = relationship(
         "SocialPostJobEvidence",
         back_populates="job",
         cascade="all, delete-orphan",
@@ -202,7 +215,9 @@ class Job(Base):
     @property
     def company_name(self) -> Optional[str]:
         """Convenience field for job detail responses."""
-        return self.company.name if self.company else None
+        if not self.company:
+            return None
+        return cast(Optional[str], getattr(self.company, "name", None))
 
     @property
     def company_ai_description(self) -> Optional[str]:
