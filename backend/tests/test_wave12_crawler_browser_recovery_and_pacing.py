@@ -10,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator
 import urllib.error
 
@@ -510,3 +511,32 @@ def test_manual_action_contracts_and_registry_corrupt_reload_and_revalidate(
     assert summary == {"total_sessions": 1, "live_sessions": 1, "stale_sessions": 0}
     latest = registry.get("/tmp/p1")
     assert latest is not None and latest.debug_port == 47672 and latest.status == "live"
+
+
+def test_probe_registry_session_remote_connrefused_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = SimpleNamespace(debug_port=47800)
+
+    def _refuse(_url: str, *, timeout: float = 1.0) -> Any:
+        del timeout
+        raise urllib.error.URLError(ConnectionRefusedError("refused"))
+
+    monkeypatch.setattr(recovery_mod, "_open_cdp_url", _refuse)
+
+    # Loopback ECONNREFUSED remains LIVENESS_DEAD.
+    monkeypatch.setattr(
+        recovery_mod,
+        "resolve_manual_action_cdp_connect_host",
+        lambda _host: "127.0.0.1",
+    )
+    assert recovery_mod._probe_registry_session(session) == LIVENESS_DEAD
+
+    # Remote bridge/container ECONNREFUSED must classify as LIVENESS_UNKNOWN.
+    for remote_host in ("172.17.0.1", "host.docker.internal"):
+        monkeypatch.setattr(
+            recovery_mod,
+            "resolve_manual_action_cdp_connect_host",
+            lambda _host, value=remote_host: value,
+        )
+        assert recovery_mod._probe_registry_session(session) == LIVENESS_UNKNOWN

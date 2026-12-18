@@ -1630,3 +1630,112 @@ async def test_jobsdb_and_ctgoodjobs_acknowledge_cancelled_and_sync_meilisearch(
     assert saved_id == "job-uuid-1"
     assert synced_ids == ["job-uuid-1"]
 
+
+def test_host_helper_cors_auto_8080_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    tailscale_origin = "https://nas.tailnet.ts.net"
+    monkeypatch.setattr(settings, "cors_origins", tailscale_origin)
+    monkeypatch.setattr(
+        settings,
+        "manual_action_helper_extra_cors_origins",
+        "http://127.0.0.1:8080,http://localhost:8080",
+    )
+    app = helper_module.build_host_manual_action_helper_app()
+    client = TestClient(app)
+
+    for allowed in ("http://127.0.0.1:8080", "http://localhost:8080", tailscale_origin):
+        resp = client.options(
+            "/health",
+            headers={
+                "Origin": allowed,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert resp.headers.get("access-control-allow-origin") == allowed
+
+    rejected = client.options(
+        "/health",
+        headers={
+            "Origin": "https://evil.example.test",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert rejected.headers.get("access-control-allow-origin") is None
+
+    monkeypatch.setattr(settings, "manual_action_helper_extra_cors_origins", "")
+    origins_no_extra = helper_module._resolve_cors_origins()
+    assert tailscale_origin in origins_no_extra
+    assert "http://127.0.0.1:8080" not in origins_no_extra
+    assert "http://localhost:8080" not in origins_no_extra
+
+
+async def test_cdp_listing_client_rejects_stale_and_logs_sanitized_attach_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    # 1. Stale session is rejected before invoking Playwright.
+    pw_started = False
+
+    def _forbid_pw():
+        nonlocal pw_started
+        pw_started = True
+        return SimpleNamespace(start=AsyncMock())
+
+    monkeypatch.setattr("playwright.async_api.async_playwright", _forbid_pw)
+    stale_registry = SimpleNamespace(
+        get=lambda _path: SimpleNamespace(status="stale", debug_port=47800)
+    )
+    stale_client = _VerifiedBrowserCDPListingClient(
+        source_site="jobsdb",
+        base_url="https://hk.jobsdb.com",
+        browser_profile_path="/tmp/jobsdb-profile",
+        registry=stale_registry,
+    )
+    with pytest.raises(ManualActionRequiredError):
+        await stale_client.__aenter__()
+    assert pw_started is False
+
+    # 2. Live session attach failure logs structured event with redacted ws:// URL.
+    driver = SimpleNamespace(
+        chromium=SimpleNamespace(
+            connect_over_cdp=AsyncMock(
+                side_effect=RuntimeError(
+                    "connect failed ws://172.17.0.1:47800/devtools/browser/secret-token-123"
+                )
+            )
+        ),
+        stop=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "playwright.async_api.async_playwright",
+        lambda: SimpleNamespace(start=AsyncMock(return_value=driver)),
+    )
+    monkeypatch.setattr(settings, "manual_action_cdp_host", "host.docker.internal")
+    live_registry = SimpleNamespace(
+        get=lambda _path: SimpleNamespace(status="live", debug_port=47800)
+    )
+    live_client = _VerifiedBrowserCDPListingClient(
+        source_site="jobsdb",
+        base_url="https://hk.jobsdb.com",
+        browser_profile_path="/tmp/jobsdb-profile",
+        registry=live_registry,
+    )
+    caplog.set_level(logging.INFO, logger="app.scraper.category_scraper")
+    with pytest.raises(ManualActionRequiredError):
+        await live_client.__aenter__()
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("manual_action_attach_attempt" in m and "debug_port=47800" in m for m in messages)
+    failure_logs = [
+        record
+        for record in caplog.records
+        if "manual_action_attach_failure" in record.getMessage()
+    ]
+    assert len(failure_logs) == 1
+    assert failure_logs[0].levelno == logging.WARNING
+    assert "error_type=RuntimeError" in failure_logs[0].getMessage()
+    assert "secret-token-123" not in failure_logs[0].getMessage()
+    assert "[redacted-ws-url]" in failure_logs[0].getMessage()
+
+

@@ -305,6 +305,11 @@ export interface ManualActionHelperHealthResponse {
   total_sessions?: number;
   live_sessions?: number;
   stale_sessions?: number;
+  checked_at?: string;
+  cdp_bridge_enabled?: boolean;
+  cdp_bridge_host?: string | null;
+  cdp_bridge_active_ports?: number[];
+  cdp_bridge_errors?: Record<string, string>;
 }
 
 export type ManualActionHelperHealthState =
@@ -323,6 +328,8 @@ export interface ManualActionHelperSessionSummary {
   debug_port?: number | null;
   browser_profile_path?: string | null;
   status?: string | null;
+  bridge_ready?: boolean;
+  bridge_error?: string | null;
 }
 
 export interface OpenVerificationBrowserResponse {
@@ -333,6 +340,8 @@ export interface OpenVerificationBrowserResponse {
   status?: string | null;
   requested_workers?: number;
   ready_workers?: number;
+  bridge_ready?: boolean;
+  bridge_error?: string | null;
   sessions?: ManualActionHelperSessionSummary[];
 }
 
@@ -345,6 +354,8 @@ export interface BrowserReuseStatusResponse {
   status?: string | null;
   requested_workers?: number;
   ready_workers?: number;
+  bridge_ready?: boolean | null;
+  bridge_error?: string | null;
   sessions?: ManualActionHelperSessionSummary[];
 }
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 import base64
+from datetime import datetime, timezone
 import inspect
 import json
 import logging
@@ -32,12 +33,19 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import SessionLocal
 from app.manual_actions.browser_tabs import page_is_closed
+from app.manual_actions.cdp_bridge import (
+    LoopbackCdpBridgeManager,
+    parse_allowed_bridge_cidrs,
+    resolve_cdp_bridge_bind_host,
+)
 from app.manual_actions.live_browser_registry import (
     LiveBrowserRegistry,
     get_live_browser_registry,
+    is_live_browser_session,
     normalize_browser_profile_path,
 )
 from app.repositories.crawl_job_repository import CrawlJobRepository
+from app.scraper.log_events import build_scrape_log_event
 from app.scraper.isolated_worker_pool import (
     MAX_ISOLATED_WORKERS,
     clamp_worker_count,
@@ -100,10 +108,121 @@ def _validate_manual_action_url(raw_url: str) -> str:
     return cleaned
 
 
+def _try_bind_candidate_port(
+    port: int,
+    cdp_bridge: LoopbackCdpBridgeManager | None,
+) -> tuple[int, socket.socket | None] | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as loopback_probe:
+            loopback_probe.bind(("127.0.0.1", port))
+    except OSError:
+        return None
+
+    if cdp_bridge is None or not cdp_bridge.enabled or not cdp_bridge.bind_host:
+        return port, None
+
+    bridge_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        bridge_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bridge_sock.bind((cdp_bridge.bind_host, port))
+        return port, bridge_sock
+    except OSError:
+        bridge_sock.close()
+        return None
+
+
+def _pick_ephemeral_port(
+    *,
+    excluded_ports: set[int],
+    cdp_bridge: LoopbackCdpBridgeManager | None,
+) -> tuple[int, socket.socket | None]:
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            candidate = int(sock.getsockname()[1])
+        if candidate in excluded_ports:
+            continue
+        if cdp_bridge is None or not cdp_bridge.enabled or not cdp_bridge.bind_host:
+            return candidate, None
+        reserved = _try_bind_candidate_port(candidate, cdp_bridge)
+        if reserved is not None:
+            return reserved
+    raise RuntimeError("Unable to reserve a free remote debugging port")
+
+
+class _PortAllocator:
+    """Coordinate preferred CDP port range allocation and per-profile launch serialization."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending_ports: set[int] = set()
+        self._profile_locks: dict[str, threading.Lock] = {}
+
+    def profile_lock(self, browser_profile_path: str) -> threading.Lock:
+        key = normalize_browser_profile_path(browser_profile_path) or browser_profile_path
+        with self._lock:
+            lock = self._profile_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._profile_locks[key] = lock
+            return lock
+
+    def reserve(
+        self,
+        registry: LiveBrowserRegistry,
+        cdp_bridge: LoopbackCdpBridgeManager | None,
+    ) -> tuple[int, socket.socket | None]:
+        with self._lock:
+            live_ports = {
+                int(session.debug_port)
+                for session in registry.list_sessions()
+                if is_live_browser_session(session)
+            }
+            excluded = live_ports | self._pending_ports
+            start = int(settings.manual_action_cdp_port_range_start)
+            end = int(settings.manual_action_cdp_port_range_end)
+            for candidate in range(start, end + 1):
+                if candidate in excluded:
+                    continue
+                reserved = _try_bind_candidate_port(candidate, cdp_bridge)
+                if reserved is not None:
+                    port, bridge_sock = reserved
+                    self._pending_ports.add(port)
+                    return port, bridge_sock
+            logger.warning(
+                "Preferred manual action CDP port range %s-%s exhausted; falling back to ephemeral port",
+                start,
+                end,
+            )
+            port, bridge_sock = _pick_ephemeral_port(
+                excluded_ports=excluded,
+                cdp_bridge=cdp_bridge,
+            )
+            self._pending_ports.add(port)
+            return port, bridge_sock
+
+    def release(self, port: int) -> None:
+        with self._lock:
+            self._pending_ports.discard(int(port))
+
+    def pending_ports_snapshot(self) -> set[int]:
+        with self._lock:
+            return set(self._pending_ports)
+
+
 def reserve_remote_debugging_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    start = int(settings.manual_action_cdp_port_range_start)
+    end = int(settings.manual_action_cdp_port_range_end)
+    for candidate in range(start, end + 1):
+        reserved = _try_bind_candidate_port(candidate, None)
+        if reserved is not None:
+            return reserved[0]
+    logger.warning(
+        "Preferred manual action CDP port range %s-%s exhausted; falling back to ephemeral port",
+        start,
+        end,
+    )
+    return _pick_ephemeral_port(excluded_ports=set(), cdp_bridge=None)[0]
 
 
 def _is_default_browser_profile_path(browser_profile_path: str) -> bool:
@@ -132,7 +251,7 @@ def _is_default_browser_profile_path(browser_profile_path: str) -> bool:
     )
 
 
-def probe_live_browser_session(session: Any) -> bool:
+def probe_live_browser_session(session: Any, *, timeout_seconds: float = 1.0) -> bool:
     debug_port = getattr(session, "debug_port", None)
     if not debug_port or isinstance(debug_port, bool):
         return False
@@ -140,7 +259,7 @@ def probe_live_browser_session(session: Any) -> bool:
     try:
         with _LOOPBACK_HTTP_OPENER.open(
             f"http://127.0.0.1:{int(debug_port)}/json/version",
-            timeout=1.0,
+            timeout=max(float(timeout_seconds), 0.05),
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, URLError, HTTPClientException, ValueError, TimeoutError):
@@ -489,6 +608,7 @@ def launch_browser_process(
     live_browser_registry: LiveBrowserRegistry | None = None,
     port_reserver: Callable[[], int] = reserve_remote_debugging_port,
     process_launcher: Callable[..., subprocess.Popen] = subprocess.Popen,
+    initial_status: str = "live",
 ) -> dict[str, Any]:
     validated_url = _validate_manual_action_url(blocked_url)
     host_profile_path = _resolve_host_browser_profile_path(browser_profile_path)
@@ -542,7 +662,7 @@ def launch_browser_process(
         browser_profile_path=browser_profile_path,
         blocked_url=validated_url,
         debug_port=debug_port,
-        status="live",
+        status=initial_status,
     )
     return session.to_dict()
 
@@ -1018,7 +1138,7 @@ def _get_reusable_live_browser_session(
     reachability_probe: Callable[[Any], bool],
 ):
     session = registry.get(browser_profile_path)
-    if session is None:
+    if not is_live_browser_session(session):
         return None
     if reachability_probe(session):
         registry.touch(browser_profile_path, status="live")
@@ -1064,13 +1184,16 @@ def _wait_for_live_browser_session_ready(
     reachability_probe: Callable[[Any], bool],
     timeout_seconds: float = 10.0,
     poll_interval_seconds: float = 0.1,
+    promote_to_live: bool = True,
 ):
     deadline = time.time() + max(float(timeout_seconds), 0.0)
     while time.time() < deadline:
         session = registry.get(browser_profile_path)
         if session is not None and reachability_probe(session):
-            registry.touch(browser_profile_path, status="live")
-            return registry.get(browser_profile_path)
+            if promote_to_live:
+                registry.touch(browser_profile_path, status="live")
+                return registry.get(browser_profile_path)
+            return session
         time.sleep(max(float(poll_interval_seconds), 0.01))
     return None
 
@@ -1082,6 +1205,7 @@ def _register_launch_result(
     browser_profile_path: str,
     blocked_url: str,
     launch_result: dict[str, Any],
+    default_status: str = "live",
 ) -> dict[str, Any]:
     existing = registry.get(browser_profile_path)
     if existing is not None and int(existing.debug_port) == int(launch_result.get("debug_port") or 0):
@@ -1092,9 +1216,233 @@ def _register_launch_result(
         browser_profile_path=str(launch_result.get("browser_profile_path") or browser_profile_path),
         blocked_url=str(launch_result.get("blocked_url") or blocked_url),
         debug_port=int(launch_result.get("debug_port") or 0),
-        status=str(launch_result.get("status") or "live"),
+        status=default_status,
     )
     return session.to_dict()
+
+
+def _sync_bridge_ports(
+    registry: LiveBrowserRegistry,
+    cdp_bridge: LoopbackCdpBridgeManager,
+    *,
+    keep_ports: set[int] | frozenset[int] = frozenset(),
+) -> dict[str, Any]:
+    if not cdp_bridge.enabled:
+        return cdp_bridge.status()
+    live_ports = [
+        int(session.debug_port)
+        for session in registry.list_sessions()
+        if is_live_browser_session(session)
+    ]
+    return cdp_bridge.sync_ports(live_ports, keep_ports=keep_ports)
+
+
+def _ensure_session_bridge(
+    session: Any,
+    cdp_bridge: LoopbackCdpBridgeManager,
+    registry: LiveBrowserRegistry,
+    *,
+    prebound_sock: socket.socket | None = None,
+) -> tuple[bool, str | None]:
+    if not cdp_bridge.enabled:
+        if prebound_sock is not None:
+            prebound_sock.close()
+        return True, None
+    ok, error = cdp_bridge.ensure_port(
+        int(session.debug_port),
+        prebound_sock=prebound_sock,
+    )
+    if not ok:
+        registry.mark_stale(session.browser_profile_path)
+        return False, error
+    return True, None
+
+
+def _build_health_snapshot(
+    *,
+    counts: dict[str, int],
+    bridge_status: dict[str, Any],
+    checked_at: str,
+) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "total_sessions": int(counts["total_sessions"]),
+        "live_sessions": int(counts["live_sessions"]),
+        "stale_sessions": int(counts["stale_sessions"]),
+        "checked_at": checked_at,
+        "cdp_bridge_enabled": bool(bridge_status.get("enabled")),
+        "cdp_bridge_host": bridge_status.get("bind_host"),
+        "cdp_bridge_active_ports": list(bridge_status.get("active_ports") or []),
+        "cdp_bridge_errors": dict(bridge_status.get("failed_ports") or {}),
+    }
+
+
+class _SessionReconciler:
+    """Coalesced parallel health revalidator and periodic Docker CDP bridge synchronizer."""
+
+    def __init__(
+        self,
+        *,
+        registry: LiveBrowserRegistry,
+        cdp_bridge: LoopbackCdpBridgeManager,
+        reachability_probe: Callable[[Any], bool],
+        keep_ports_provider: Callable[[], set[int]] | None = None,
+        interval_seconds: float = 10.0,
+        wait_timeout_seconds: float = 0.8,
+        max_workers: int = 4,
+    ) -> None:
+        self._registry = registry
+        self._cdp_bridge = cdp_bridge
+        self._reachability_probe = reachability_probe
+        self._keep_ports_provider = keep_ports_provider
+        self._interval_seconds = max(0.5, float(interval_seconds))
+        self._wait_timeout_seconds = max(0.05, float(wait_timeout_seconds))
+        self._max_workers = max(1, int(max_workers))
+        self._lock = threading.Lock()
+        self._last_snapshot: dict[str, Any] | None = None
+        self._inflight_done: threading.Event | None = None
+        self._inflight_thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._periodic_thread: threading.Thread | None = None
+
+    def _probe_for_reconcile(self, session: Any) -> bool:
+        if self._reachability_probe is probe_live_browser_session:
+            return probe_live_browser_session(session, timeout_seconds=0.35)
+        return bool(self._reachability_probe(session))
+
+    def _run_once(self) -> dict[str, Any]:
+        counts = self._registry.revalidate(
+            self._probe_for_reconcile,
+            max_workers=self._max_workers,
+        )
+        keep_ports = self._keep_ports_provider() if self._keep_ports_provider is not None else set()
+        bridge_status = _sync_bridge_ports(
+            self._registry,
+            self._cdp_bridge,
+            keep_ports=keep_ports,
+        )
+        snapshot = _build_health_snapshot(
+            counts=counts,
+            bridge_status=bridge_status,
+            checked_at=datetime.now(timezone.utc).isoformat(),
+        )
+        with self._lock:
+            self._last_snapshot = snapshot
+        return dict(snapshot)
+
+    def refresh_sync(self) -> dict[str, Any]:
+        return self._run_once()
+
+    def refresh_coalesced(self) -> dict[str, Any]:
+        with self._lock:
+            done = self._inflight_done
+            if done is None:
+                done = threading.Event()
+                self._inflight_done = done
+
+                def _worker() -> None:
+                    try:
+                        self._run_once()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Manual action helper reconciliation failed: %s",
+                            type(exc).__name__,
+                        )
+                    finally:
+                        with self._lock:
+                            if self._inflight_done is done:
+                                self._inflight_done = None
+                                self._inflight_thread = None
+                        done.set()
+
+                thread = threading.Thread(
+                    target=_worker,
+                    name="manual-action-reconcile",
+                    daemon=True,
+                )
+                self._inflight_thread = thread
+                thread.start()
+
+        done.wait(timeout=self._wait_timeout_seconds)
+        bridge_status = self._cdp_bridge.status()
+        with self._lock:
+            if self._last_snapshot is not None:
+                snapshot = dict(self._last_snapshot)
+                snapshot["cdp_bridge_enabled"] = bool(bridge_status.get("enabled"))
+                snapshot["cdp_bridge_host"] = bridge_status.get("bind_host")
+                snapshot["cdp_bridge_active_ports"] = list(
+                    bridge_status.get("active_ports") or []
+                )
+                snapshot["cdp_bridge_errors"] = dict(bridge_status.get("failed_ports") or {})
+                return snapshot
+
+        sessions = self._registry.list_sessions()
+        live = sum(session.status == "live" for session in sessions)
+        total = len(sessions)
+        return _build_health_snapshot(
+            counts={
+                "total_sessions": total,
+                "live_sessions": live,
+                "stale_sessions": total - live,
+            },
+            bridge_status=bridge_status,
+            checked_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+    def start_periodic(self) -> None:
+        with self._lock:
+            if self._periodic_thread is not None and self._periodic_thread.is_alive():
+                return
+            self._stop_event.clear()
+
+            def _loop() -> None:
+                while not self._stop_event.wait(self._interval_seconds):
+                    try:
+                        self.refresh_coalesced()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Periodic manual action reconciliation failed: %s",
+                            type(exc).__name__,
+                        )
+
+            thread = threading.Thread(
+                target=_loop,
+                name="manual-action-reconciler-tick",
+                daemon=True,
+            )
+            self._periodic_thread = thread
+            thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            periodic = self._periodic_thread
+            self._periodic_thread = None
+        if periodic is not None and periodic.is_alive():
+            periodic.join(timeout=2.0)
+        with self._lock:
+            inflight = self._inflight_thread
+        if inflight is not None and inflight.is_alive():
+            inflight.join(timeout=2.0)
+
+
+def _is_valid_http_origin(origin: str) -> bool:
+    if not origin or origin == "*" or _CONTROL_OR_WHITESPACE_RE.search(origin):
+        return False
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() in {"http", "https"}
+        and bool(parsed.netloc)
+        and bool(parsed.hostname)
+        and parsed.path == ""
+        and not parsed.query
+        and not parsed.fragment
+        and parsed.username is None
+        and parsed.password is None
+    )
 
 
 def _resolve_cors_origins() -> list[str]:
@@ -1116,6 +1464,20 @@ def _resolve_cors_origins() -> list[str]:
         for fallback_origin in ("http://localhost:5174", "http://127.0.0.1:5174"):
             if fallback_origin not in origins:
                 origins.append(fallback_origin)
+    extra_origins = [
+        origin.strip()
+        for origin in str(settings.manual_action_helper_extra_cors_origins or "").split(",")
+        if origin.strip()
+    ]
+    for extra in extra_origins:
+        if not _is_valid_http_origin(extra):
+            logger.warning(
+                "Ignoring invalid manual_action_helper_extra_cors_origins entry: %r",
+                extra,
+            )
+            continue
+        if extra not in origins:
+            origins.append(extra)
     return origins
 
 
@@ -1129,6 +1491,14 @@ def _callable_accepts_kwarg(func: Callable[..., Any], name: str) -> bool:
     )
 
 
+def _callable_accepts_explicit_kwarg(func: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params
+
+
 def build_host_manual_action_helper_app(
     *,
     session_factory: Callable[[], Session] = SessionLocal,
@@ -1140,10 +1510,23 @@ def build_host_manual_action_helper_app(
     process_killer: Callable[[int], bool] | None = None,
     live_browser_registry: LiveBrowserRegistry | None = None,
     session_reachability_probe: Callable[[Any], bool] = probe_live_browser_session,
+    cdp_bridge: LoopbackCdpBridgeManager | None = None,
+    reconciler: _SessionReconciler | None = None,
+    port_allocator: _PortAllocator | None = None,
 ) -> FastAPI:
     crawl_job_repository = crawl_job_repository or CrawlJobRepository()
     live_browser_registry = live_browser_registry or get_live_browser_registry()
+    active_bridge = cdp_bridge if cdp_bridge is not None else LoopbackCdpBridgeManager(bind_host=None)
+    active_allocator = port_allocator or _PortAllocator()
+    active_reconciler = reconciler or _SessionReconciler(
+        registry=live_browser_registry,
+        cdp_bridge=active_bridge,
+        reachability_probe=session_reachability_probe,
+        keep_ports_provider=active_allocator.pending_ports_snapshot,
+    )
     app = FastAPI(title="Headed Manual Action Helper", docs_url=None, redoc_url=None)
+    app.state.cdp_bridge = active_bridge
+    app.state.reconciler = active_reconciler
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_resolve_cors_origins(),
@@ -1151,6 +1534,107 @@ def build_host_manual_action_helper_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    def _launch_and_verify_slot(
+        *,
+        slot_profile: str,
+        browser_channel: str,
+        blocked_url: str,
+        source_site: str | None,
+    ) -> dict[str, Any]:
+        reserved_port: int | None = None
+        bridge_sock: socket.socket | None = None
+        uses_managed_port = (
+            browser_launcher is launch_browser_process
+            or _callable_accepts_explicit_kwarg(browser_launcher, "port_reserver")
+        )
+        try:
+            launcher_kwargs: dict[str, Any] = {
+                "browser_channel": browser_channel,
+                "browser_profile_path": slot_profile,
+                "blocked_url": blocked_url,
+                "live_browser_registry": live_browser_registry,
+            }
+            if _callable_accepts_kwarg(browser_launcher, "source_site"):
+                launcher_kwargs["source_site"] = source_site
+            if uses_managed_port:
+                reserved_port, bridge_sock = active_allocator.reserve(
+                    live_browser_registry,
+                    active_bridge,
+                )
+                bound_port = reserved_port
+                launcher_kwargs["port_reserver"] = lambda: bound_port
+            if browser_launcher is launch_browser_process or _callable_accepts_explicit_kwarg(
+                browser_launcher,
+                "initial_status",
+            ):
+                launcher_kwargs["initial_status"] = "starting"
+
+            launch_result = browser_launcher(**launcher_kwargs)
+            launch_payload = _register_launch_result(
+                registry=live_browser_registry,
+                browser_channel=browser_channel,
+                browser_profile_path=slot_profile,
+                blocked_url=blocked_url,
+                launch_result=launch_result,
+                default_status="starting",
+            )
+            ready_session = _wait_for_live_browser_session_ready(
+                registry=live_browser_registry,
+                browser_profile_path=slot_profile,
+                reachability_probe=session_reachability_probe,
+                promote_to_live=not active_bridge.enabled,
+            )
+            if ready_session is None:
+                stale_session = live_browser_registry.mark_stale(slot_profile)
+                payload = stale_session.to_dict() if stale_session is not None else dict(launch_payload)
+                payload["status"] = "stale"
+                payload["bridge_ready"] = False if active_bridge.enabled else True
+                payload["bridge_error"] = None
+                return payload
+
+            sock_for_bridge: socket.socket | None = None
+            if bridge_sock is not None and reserved_port is not None:
+                if int(ready_session.debug_port) == reserved_port:
+                    sock_for_bridge = bridge_sock
+                    bridge_sock = None
+                else:
+                    bridge_sock.close()
+                    bridge_sock = None
+
+            bridge_ready, bridge_error = _ensure_session_bridge(
+                ready_session,
+                active_bridge,
+                live_browser_registry,
+                prebound_sock=sock_for_bridge,
+            )
+            if not bridge_ready:
+                stale_session = live_browser_registry.get(slot_profile)
+                payload = stale_session.to_dict() if stale_session is not None else ready_session.to_dict()
+                payload["status"] = "stale"
+                payload["bridge_ready"] = False
+                payload["bridge_error"] = bridge_error
+                return payload
+
+            live_session = live_browser_registry.touch(slot_profile, status="live")
+            if live_session is None:
+                if active_bridge.enabled:
+                    active_bridge.remove_port(int(ready_session.debug_port))
+                payload = dict(ready_session.to_dict())
+                payload["status"] = "stale"
+                payload["bridge_ready"] = False
+                payload["bridge_error"] = "profile_removed_during_launch"
+                return payload
+            payload = live_session.to_dict()
+            payload["bridge_ready"] = True
+            payload["bridge_error"] = None
+            return payload
+        finally:
+            if bridge_sock is not None:
+                with suppress(OSError):
+                    bridge_sock.close()
+            if reserved_port is not None:
+                active_allocator.release(reserved_port)
 
     # All helper operations are synchronous (database, process, file and CDP I/O).
     # FastAPI runs regular def routes on its worker pool, keeping each Session
@@ -1168,13 +1652,20 @@ def build_host_manual_action_helper_app(
 
     @app.get("/health")
     def health():
-        sessions = live_browser_registry.list_sessions()
-        return {
-            "status": "ok",
-            "total_sessions": len(sessions),
-            "live_sessions": len([session for session in sessions if session.status == "live"]),
-            "stale_sessions": len([session for session in sessions if session.status == "stale"]),
-        }
+        snapshot = active_reconciler.refresh_coalesced()
+        logger.info(
+            build_scrape_log_event(
+                "manual_action_helper_health_check",
+                total_sessions=snapshot["total_sessions"],
+                live_sessions=snapshot["live_sessions"],
+                stale_sessions=snapshot["stale_sessions"],
+                cdp_bridge_enabled=snapshot["cdp_bridge_enabled"],
+                cdp_bridge_host=snapshot["cdp_bridge_host"],
+                active_ports=len(snapshot["cdp_bridge_active_ports"]),
+                error_count=len(snapshot["cdp_bridge_errors"]),
+            )
+        )
+        return snapshot
 
     @app.post("/manual-actions/open-browser")
     def open_browser(request: ManualActionRequest):
@@ -1198,81 +1689,85 @@ def build_host_manual_action_helper_app(
 
         sessions_payload: list[dict[str, Any]] = []
         for slot_profile in profile_paths:
-            existing_session = _get_reusable_live_browser_session(
-                registry=live_browser_registry,
-                browser_profile_path=slot_profile,
-                reachability_probe=session_reachability_probe,
-            )
-            if existing_session is not None:
-                if str(existing_session.blocked_url or "").strip() != blocked_url:
-                    _open_url_in_live_browser_session(
-                        existing_session,
-                        blocked_url,
-                    )
-                    existing_session = live_browser_registry.register(
-                        browser_channel=existing_session.browser_channel or browser_channel,
-                        browser_profile_path=slot_profile,
-                        blocked_url=blocked_url,
-                        debug_port=existing_session.debug_port,
-                        status="live",
-                    )
-                logger.info(
-                    "manual_action_registry_reuse_hit",
-                    extra={
-                        "crawl_job_id": request.crawl_job_id,
-                        "strategy": RESUME_STRATEGY_REUSE_OPEN_BROWSER,
-                        "source_site": source_site,
-                        "browser_channel": browser_channel,
-                        "browser_profile_path": slot_profile,
-                        "debug_port": existing_session.debug_port,
-                    },
+            with active_allocator.profile_lock(slot_profile):
+                existing_session = _get_reusable_live_browser_session(
+                    registry=live_browser_registry,
+                    browser_profile_path=slot_profile,
+                    reachability_probe=session_reachability_probe,
                 )
-                sessions_payload.append(existing_session.to_dict())
-                continue
+                if existing_session is not None:
+                    bridge_ready, bridge_error = _ensure_session_bridge(
+                        existing_session,
+                        active_bridge,
+                        live_browser_registry,
+                    )
+                    if not bridge_ready:
+                        stale_session = live_browser_registry.get(slot_profile)
+                        slot_payload = (
+                            stale_session.to_dict()
+                            if stale_session is not None
+                            else existing_session.to_dict()
+                        )
+                        slot_payload["status"] = "stale"
+                        slot_payload["bridge_ready"] = False
+                        slot_payload["bridge_error"] = bridge_error
+                        sessions_payload.append(slot_payload)
+                        continue
+                    if str(existing_session.blocked_url or "").strip() != blocked_url:
+                        _open_url_in_live_browser_session(
+                            existing_session,
+                            blocked_url,
+                        )
+                        existing_session = live_browser_registry.register(
+                            browser_channel=existing_session.browser_channel or browser_channel,
+                            browser_profile_path=slot_profile,
+                            blocked_url=blocked_url,
+                            debug_port=existing_session.debug_port,
+                            status="live",
+                        )
+                    logger.info(
+                        "manual_action_registry_reuse_hit",
+                        extra={
+                            "crawl_job_id": request.crawl_job_id,
+                            "strategy": RESUME_STRATEGY_REUSE_OPEN_BROWSER,
+                            "source_site": source_site,
+                            "browser_channel": browser_channel,
+                            "browser_profile_path": slot_profile,
+                            "debug_port": existing_session.debug_port,
+                        },
+                    )
+                    slot_payload = existing_session.to_dict()
+                    slot_payload["bridge_ready"] = True
+                    slot_payload["bridge_error"] = None
+                    sessions_payload.append(slot_payload)
+                    continue
 
-            launcher_kwargs: dict[str, Any] = {
-                "browser_channel": browser_channel,
-                "browser_profile_path": slot_profile,
-                "blocked_url": blocked_url,
-                "live_browser_registry": live_browser_registry,
-            }
-            if _callable_accepts_kwarg(browser_launcher, "source_site"):
-                launcher_kwargs["source_site"] = source_site
-            launch_result = browser_launcher(
-                **launcher_kwargs,
-            )
-            launch_payload = _register_launch_result(
-                registry=live_browser_registry,
-                browser_channel=browser_channel,
-                browser_profile_path=slot_profile,
-                blocked_url=blocked_url,
-                launch_result=launch_result,
-            )
-            ready_session = _wait_for_live_browser_session_ready(
-                registry=live_browser_registry,
-                browser_profile_path=slot_profile,
-                reachability_probe=session_reachability_probe,
-            )
-            if ready_session is None:
-                stale_session = live_browser_registry.mark_stale(slot_profile)
-                if stale_session is not None:
-                    launch_payload = stale_session.to_dict()
-                else:
-                    launch_payload["status"] = "stale"
-            sessions_payload.append(
-                ready_session.to_dict() if ready_session is not None else launch_payload
-            )
+                sessions_payload.append(
+                    _launch_and_verify_slot(
+                        slot_profile=slot_profile,
+                        browser_channel=browser_channel,
+                        blocked_url=blocked_url,
+                        source_site=source_site,
+                    )
+                )
 
-        primary_payload = dict(sessions_payload[0])
+        ready_sessions = [
+            s
+            for s in sessions_payload
+            if str(s.get("status") or "").lower() == "live"
+            and int(s.get("debug_port") or 0) > 0
+            and bool(s.get("bridge_ready", True))
+        ]
+        bridge_errors = [
+            str(s["bridge_error"])
+            for s in sessions_payload
+            if s.get("bridge_error")
+        ]
+        primary_payload = dict(ready_sessions[0] if ready_sessions else sessions_payload[0])
         primary_payload["requested_workers"] = requested_workers
-        primary_payload["ready_workers"] = len(
-            [
-                s
-                for s in sessions_payload
-                if str(s.get("status") or "").lower() == "live"
-                and int(s.get("debug_port") or 0) > 0
-            ]
-        )
+        primary_payload["ready_workers"] = len(ready_sessions)
+        primary_payload["bridge_ready"] = bool(ready_sessions) if active_bridge.enabled else True
+        primary_payload["bridge_error"] = "; ".join(bridge_errors) if bridge_errors else None
         primary_payload["sessions"] = sessions_payload
         return primary_payload
 
@@ -1291,8 +1786,11 @@ def build_host_manual_action_helper_app(
         for slot_profile in profile_paths:
             _ensure_non_default_browser_profile(slot_profile)
 
-        live_sessions = []
+        live_session_payloads: list[dict[str, Any]] = []
+        failed_bridge_payloads: list[dict[str, Any]] = []
+        bridge_errors: list[str] = []
         any_registered = False
+        any_bridge_failed = False
         for slot_profile in profile_paths:
             if live_browser_registry.get(slot_profile) is not None:
                 any_registered = True
@@ -1301,24 +1799,57 @@ def build_host_manual_action_helper_app(
                 browser_profile_path=slot_profile,
                 reachability_probe=session_reachability_probe,
             )
-            if existing_session is not None:
-                live_sessions.append(existing_session)
+            if existing_session is None:
+                continue
+            bridge_ready, bridge_error = _ensure_session_bridge(
+                existing_session,
+                active_bridge,
+                live_browser_registry,
+            )
+            if not bridge_ready:
+                any_bridge_failed = True
+                if bridge_error:
+                    bridge_errors.append(bridge_error)
+                stale_session = live_browser_registry.get(slot_profile)
+                failed_payload = (
+                    stale_session.to_dict()
+                    if stale_session is not None
+                    else existing_session.to_dict()
+                )
+                failed_payload["status"] = "stale"
+                failed_payload["bridge_ready"] = False
+                failed_payload["bridge_error"] = bridge_error
+                failed_bridge_payloads.append(failed_payload)
+                continue
+            payload_item = existing_session.to_dict()
+            payload_item["bridge_ready"] = True
+            payload_item["bridge_error"] = None
+            live_session_payloads.append(payload_item)
 
-        if not live_sessions:
-            reason = "live_browser_unreachable" if any_registered else "live_browser_not_found"
+        if not live_session_payloads:
+            if any_bridge_failed:
+                reason = "cdp_bridge_unavailable"
+            elif any_registered:
+                reason = "live_browser_unreachable"
+            else:
+                reason = "live_browser_not_found"
             return {
                 "available": False,
                 "reason": reason,
                 "requested_workers": requested_workers,
                 "ready_workers": 0,
-                "sessions": [],
+                "bridge_ready": False if any_bridge_failed else None,
+                "bridge_error": "; ".join(bridge_errors) if bridge_errors else None,
+                "sessions": failed_bridge_payloads,
             }
 
-        payload = live_sessions[0].to_dict()
+        payload = dict(live_session_payloads[0])
         payload["available"] = True
         payload["requested_workers"] = requested_workers
-        payload["ready_workers"] = len(live_sessions)
-        payload["sessions"] = [session.to_dict() for session in live_sessions]
+        payload["ready_workers"] = len(live_session_payloads)
+        payload["bridge_ready"] = True
+        payload["bridge_error"] = "; ".join(bridge_errors) if bridge_errors else None
+        payload["sessions"] = live_session_payloads
         return payload
 
     @app.post("/manual-actions/close-profile-windows")
@@ -1340,31 +1871,38 @@ def build_host_manual_action_helper_app(
             if live_browser_registry.get(extra_profile) is not None:
                 target_profiles.append(extra_profile)
 
-        if len(target_profiles) == 1:
-            return close_profile_windows(
-                browser_channel=browser_channel,
-                browser_profile_path=target_profiles[0],
-                live_browser_registry=live_browser_registry,
-                process_lister=process_lister,
-                process_killer=process_killer,
-            )
+        try:
+            if len(target_profiles) == 1:
+                return close_profile_windows(
+                    browser_channel=browser_channel,
+                    browser_profile_path=target_profiles[0],
+                    live_browser_registry=live_browser_registry,
+                    process_lister=process_lister,
+                    process_killer=process_killer,
+                )
 
-        total_matched = 0
-        total_closed = 0
-        for slot_profile in target_profiles:
-            result = close_profile_windows(
-                browser_channel=browser_channel,
-                browser_profile_path=slot_profile,
-                live_browser_registry=live_browser_registry,
-                process_lister=process_lister,
-                process_killer=process_killer,
+            total_matched = 0
+            total_closed = 0
+            for slot_profile in target_profiles:
+                result = close_profile_windows(
+                    browser_channel=browser_channel,
+                    browser_profile_path=slot_profile,
+                    live_browser_registry=live_browser_registry,
+                    process_lister=process_lister,
+                    process_killer=process_killer,
+                )
+                total_matched += int(result.get("matched_processes") or 0)
+                total_closed += int(result.get("closed_processes") or 0)
+            return {
+                "matched_processes": total_matched,
+                "closed_processes": total_closed,
+            }
+        finally:
+            _sync_bridge_ports(
+                live_browser_registry,
+                active_bridge,
+                keep_ports=active_allocator.pending_ports_snapshot(),
             )
-            total_matched += int(result.get("matched_processes") or 0)
-            total_closed += int(result.get("closed_processes") or 0)
-        return {
-            "matched_processes": total_matched,
-            "closed_processes": total_closed,
-        }
 
     @app.post("/manual-actions/capture-screenshot")
     def capture_screenshot(request: ManualActionRequest):
@@ -1391,9 +1929,14 @@ def build_host_manual_action_helper_app(
         }
         if _callable_accepts_kwarg(screenshot_capturer, "source_site"):
             screenshot_kwargs["source_site"] = source_site
-        return screenshot_capturer(
-            **screenshot_kwargs,
-        )
+        try:
+            return screenshot_capturer(**screenshot_kwargs)
+        finally:
+            _sync_bridge_ports(
+                live_browser_registry,
+                active_bridge,
+                keep_ports=active_allocator.pending_ports_snapshot(),
+            )
 
     def _resolve_social_request_profile_and_channel(
         request: LinkedInSocialBrowserActionRequest | None,
@@ -1456,48 +1999,40 @@ def build_host_manual_action_helper_app(
             request
         )
 
-        existing_session = _get_reusable_live_browser_session(
-            registry=live_browser_registry,
-            browser_profile_path=browser_profile_path,
-            reachability_probe=session_reachability_probe,
-        )
-        if existing_session is None:
-            matched_alias = find_linkedin_social_live_session(
-                live_browser_registry,
-                browser_profile_path,
-            )
-            if matched_alias is not None and session_reachability_probe(
-                matched_alias,
-            ):
-                existing_session = matched_alias
-                browser_profile_path = matched_alias.browser_profile_path
-
-        if existing_session is None:
-            launcher_kwargs: dict[str, Any] = {
-                "browser_channel": browser_channel,
-                "browser_profile_path": browser_profile_path,
-                "blocked_url": LINKEDIN_SOCIAL_ENTRY_URL,
-                "live_browser_registry": live_browser_registry,
-            }
-            if _callable_accepts_kwarg(browser_launcher, "source_site"):
-                launcher_kwargs["source_site"] = "linkedin_social"
-            launch_result = browser_launcher(
-                **launcher_kwargs,
-            )
-            _register_launch_result(
-                registry=live_browser_registry,
-                browser_channel=browser_channel,
-                browser_profile_path=browser_profile_path,
-                blocked_url=LINKEDIN_SOCIAL_ENTRY_URL,
-                launch_result=launch_result,
-            )
-            ready_social = _wait_for_live_browser_session_ready(
+        bridge_ready = True
+        bridge_error: str | None = None
+        with active_allocator.profile_lock(browser_profile_path):
+            existing_session = _get_reusable_live_browser_session(
                 registry=live_browser_registry,
                 browser_profile_path=browser_profile_path,
                 reachability_probe=session_reachability_probe,
             )
-            if ready_social is None:
-                live_browser_registry.mark_stale(browser_profile_path)
+            if existing_session is None:
+                matched_alias = find_linkedin_social_live_session(
+                    live_browser_registry,
+                    browser_profile_path,
+                )
+                if is_live_browser_session(matched_alias) and session_reachability_probe(
+                    matched_alias,
+                ):
+                    existing_session = matched_alias
+                    browser_profile_path = matched_alias.browser_profile_path
+
+            if existing_session is not None:
+                bridge_ready, bridge_error = _ensure_session_bridge(
+                    existing_session,
+                    active_bridge,
+                    live_browser_registry,
+                )
+            else:
+                launch_payload = _launch_and_verify_slot(
+                    slot_profile=browser_profile_path,
+                    browser_channel=browser_channel,
+                    blocked_url=LINKEDIN_SOCIAL_ENTRY_URL,
+                    source_site="linkedin_social",
+                )
+                bridge_ready = bool(launch_payload.get("bridge_ready", True))
+                bridge_error = launch_payload.get("bridge_error")
 
         status_snapshot = probe_linkedin_social_browser_status(
             registry=live_browser_registry,
@@ -1505,6 +2040,11 @@ def build_host_manual_action_helper_app(
             cdp_host="127.0.0.1",
         )
         payload = status_snapshot.to_dict()
+        payload["bridge_ready"] = bridge_ready
+        payload["bridge_error"] = bridge_error
+        if not bridge_ready:
+            payload["available"] = False
+            payload["ready_for_capture"] = False
         if not payload.get("available"):
             session = live_browser_registry.get(browser_profile_path)
             if session is not None and int(getattr(session, "debug_port", 0) or 0) > 0:
@@ -1514,6 +2054,7 @@ def build_host_manual_action_helper_app(
     @app.get("/manual-actions/linkedin-social/status")
     def linkedin_social_browser_status():
         from app.leads.cdp_session import (
+            find_linkedin_social_live_session,
             probe_linkedin_social_browser_status,
             resolve_linkedin_social_browser_profile_path,
         )
@@ -1524,7 +2065,31 @@ def build_host_manual_action_helper_app(
             profile_path=browser_profile_path,
             cdp_host="127.0.0.1",
         )
-        return status_snapshot.to_dict()
+        payload = status_snapshot.to_dict()
+        bridge_ready = True
+        bridge_error: str | None = None
+        if payload.get("available") and browser_profile_path and active_bridge.enabled:
+            session = find_linkedin_social_live_session(
+                live_browser_registry,
+                browser_profile_path,
+            )
+            if is_live_browser_session(session):
+                bridge_ready, bridge_error = _ensure_session_bridge(
+                    session,
+                    active_bridge,
+                    live_browser_registry,
+                )
+                if not bridge_ready:
+                    payload["available"] = False
+                    payload["ready_for_capture"] = False
+        _sync_bridge_ports(
+            live_browser_registry,
+            active_bridge,
+            keep_ports=active_allocator.pending_ports_snapshot(),
+        )
+        payload["bridge_ready"] = bridge_ready
+        payload["bridge_error"] = bridge_error
+        return payload
 
     @app.post("/manual-actions/linkedin-social/close-windows")
     def close_linkedin_social_browser_windows(
@@ -1541,13 +2106,20 @@ def build_host_manual_action_helper_app(
         )
         if existing is not None:
             browser_profile_path = existing.browser_profile_path
-        return close_profile_windows(
-            browser_channel=browser_channel,
-            browser_profile_path=browser_profile_path,
-            live_browser_registry=live_browser_registry,
-            process_lister=process_lister,
-            process_killer=process_killer,
-        )
+        try:
+            return close_profile_windows(
+                browser_channel=browser_channel,
+                browser_profile_path=browser_profile_path,
+                live_browser_registry=live_browser_registry,
+                process_lister=process_lister,
+                process_killer=process_killer,
+            )
+        finally:
+            _sync_bridge_ports(
+                live_browser_registry,
+                active_bridge,
+                keep_ports=active_allocator.pending_ports_snapshot(),
+            )
 
     return app
 
@@ -1560,6 +2132,8 @@ class HostManualActionHelperServer:
         port: int | None = None,
         live_browser_registry: LiveBrowserRegistry | None = None,
         session_reachability_probe: Callable[[Any], bool] = probe_live_browser_session,
+        cdp_bridge: LoopbackCdpBridgeManager | None = None,
+        reconcile_interval_seconds: float = 10.0,
     ) -> None:
         import uvicorn
 
@@ -1567,9 +2141,31 @@ class HostManualActionHelperServer:
         self.port = int(port or settings.jobsdb_headed_manual_action_helper_port)
         self.live_browser_registry = live_browser_registry or get_live_browser_registry()
         self.session_reachability_probe = session_reachability_probe
+        if cdp_bridge is None:
+            bind_host = resolve_cdp_bridge_bind_host(settings.manual_action_cdp_bridge_bind_host)
+            allowed_cidrs = parse_allowed_bridge_cidrs(
+                settings.manual_action_cdp_bridge_allowed_cidrs
+            )
+            self.cdp_bridge = LoopbackCdpBridgeManager(
+                bind_host=bind_host,
+                allowed_cidrs=allowed_cidrs,
+            )
+        else:
+            self.cdp_bridge = cdp_bridge
+        self.port_allocator = _PortAllocator()
+        self.reconciler = _SessionReconciler(
+            registry=self.live_browser_registry,
+            cdp_bridge=self.cdp_bridge,
+            reachability_probe=self.session_reachability_probe,
+            keep_ports_provider=self.port_allocator.pending_ports_snapshot,
+            interval_seconds=reconcile_interval_seconds,
+        )
         self.app = build_host_manual_action_helper_app(
             live_browser_registry=self.live_browser_registry,
             session_reachability_probe=self.session_reachability_probe,
+            cdp_bridge=self.cdp_bridge,
+            reconciler=self.reconciler,
+            port_allocator=self.port_allocator,
         )
         self.server = uvicorn.Server(
             uvicorn.Config(
@@ -1581,24 +2177,44 @@ class HostManualActionHelperServer:
             )
         )
         cast(Any, self.server).install_signal_handlers = lambda: None
-        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self._startup_exit_code: int | str | None = None
+
+        def _run_server() -> None:
+            try:
+                self.server.run()
+            except SystemExit as exc:
+                self._startup_exit_code = exc.code
+
+        self.thread = threading.Thread(target=_run_server, daemon=True)
 
     def start(self) -> None:
-        self.live_browser_registry.revalidate(self.session_reachability_probe)
-        self.thread.start()
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            if self.server.started:
-                return
-            if not self.thread.is_alive():
-                break
-            time.sleep(0.05)
-        self.server.should_exit = True
-        raise RuntimeError(
-            f"Manual action helper failed to start on http://{self.host}:{self.port}"
-        )
+        try:
+            self.cdp_bridge.start()
+            self.reconciler.refresh_sync()
+            self.reconciler.start_periodic()
+            self.thread.start()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if self.server.started:
+                    return
+                if not self.thread.is_alive():
+                    break
+                time.sleep(0.05)
+            exit_suffix = (
+                f" (exit_code={self._startup_exit_code})"
+                if self._startup_exit_code is not None
+                else ""
+            )
+            raise RuntimeError(
+                f"Manual action helper failed to start on http://{self.host}:{self.port}{exit_suffix}"
+            )
+        except BaseException:
+            self.stop()
+            raise
 
     def stop(self) -> None:
+        self.reconciler.stop()
         self.server.should_exit = True
         if self.thread.is_alive():
             self.thread.join(timeout=5)
+        self.cdp_bridge.stop()

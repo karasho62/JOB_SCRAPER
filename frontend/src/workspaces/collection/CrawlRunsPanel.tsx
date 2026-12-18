@@ -194,6 +194,7 @@ export function CrawlRunsPanel({
   const [copiedCommand, setCopiedCommand] = React.useState<
     'windows' | 'unix' | null
   >(null);
+  const [isRecheckingHelper, setIsRecheckingHelper] = React.useState(false);
   const resumingRunIdsRef = React.useRef<Set<string>>(new Set());
   const [resumingRunIds, setResumingRunIds] = React.useState<string[]>([]);
   const runActionLockRef = React.useRef(false);
@@ -384,12 +385,23 @@ export function CrawlRunsPanel({
 
   React.useEffect(() => {
     if (
+      manualGuidance !== null &&
       availableStrategies.length > 0 &&
       !availableStrategies.includes(resumeStrategy)
     ) {
       setResumeStrategy(availableStrategies[0]);
     }
-  }, [availableStrategies, resumeStrategy]);
+  }, [manualGuidance, availableStrategies, resumeStrategy]);
+
+  const selectStrategies: ResumeStrategy[] = React.useMemo(() => {
+    if (
+      manualGuidance === null &&
+      !availableStrategies.includes(resumeStrategy)
+    ) {
+      return [...availableStrategies, resumeStrategy];
+    }
+    return availableStrategies;
+  }, [manualGuidance, availableStrategies, resumeStrategy]);
 
   const canCancel =
     findActionEnabled(detail?.actions, 'cancel') ??
@@ -433,12 +445,13 @@ export function CrawlRunsPanel({
     dismissFailedMutation.isPending;
 
   const resumeDisabled =
-    !canResume || !retryReady || !detail || isMutating || isSelectedResumeInFlight ||
+    !canResume || !retryReady || !detail || manualGuidance === null || isMutating || isSelectedResumeInFlight ||
     !availableStrategies.includes(resumeStrategy);
   const isHelperMutating =
     openBrowserMutation.isPending ||
     reuseStatusMutation.isPending ||
-    closeWindowsMutation.isPending;
+    closeWindowsMutation.isPending ||
+    isRecheckingHelper;
 
   const runAction = async (
     label: string,
@@ -516,6 +529,68 @@ export function CrawlRunsPanel({
       ? { crawlJobId, workerCount: recoveryWorkerCount }
       : crawlJobId;
 
+  const handleRecheckHelper = async () => {
+    if (!selectedRunId || helperActionLockRef.current) return;
+    const targetRunId = selectedRunId;
+    helperActionLockRef.current = true;
+    setIsRecheckingHelper(true);
+    setHelperFeedback(null);
+    try {
+      const result = await helperHealthQuery.refetch();
+      if (activeRun.current !== targetRunId) return;
+      const health = result.data;
+      if (!health?.online) {
+        setHelperFeedback({
+          kind: 'warning',
+          text: 'Host Helper is offline — start the local helper command above, then retry.',
+        });
+        return;
+      }
+      const bridgeErrors = Object.entries(health.data.cdp_bridge_errors ?? {});
+      if (bridgeErrors.length > 0) {
+        const formatted = bridgeErrors
+          .map(([port, reason]) => `port ${port} (${reason})`)
+          .join(', ');
+        setHelperFeedback({
+          kind: 'warning',
+          text: `Host Helper online, but Docker CDP bridge failed on ${formatted}.`,
+        });
+        return;
+      }
+      const parsedCheckedAt = health.data.checked_at
+        ? new Date(health.data.checked_at)
+        : new Date();
+      const checkedAt = Number.isNaN(parsedCheckedAt.getTime())
+        ? new Date()
+        : parsedCheckedAt;
+      const timeText = checkedAt.toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+      const liveSessions =
+        typeof health.data.live_sessions === 'number'
+          ? health.data.live_sessions
+          : 0;
+      const sessionSummary =
+        liveSessions > 0
+          ? `${liveSessions} live browser session${liveSessions === 1 ? '' : 's'} ready`
+          : 'no live browser sessions yet';
+      const bridgeSuffix =
+        health.data.cdp_bridge_enabled && health.data.cdp_bridge_host
+          ? ` · Docker CDP bridge: ${health.data.cdp_bridge_host}`
+          : '';
+      setHelperFeedback({
+        kind: 'success',
+        text: `Host Helper online — ${sessionSummary} (checked ${timeText})${bridgeSuffix}.`,
+      });
+    } finally {
+      setIsRecheckingHelper(false);
+      helperActionLockRef.current = false;
+    }
+  };
+
   const handleOpenVerificationBrowser = async () => {
     if (!selectedRunId || !retryReadyNow() || helperActionLockRef.current) return;
     helperActionLockRef.current = true;
@@ -525,17 +600,32 @@ export function CrawlRunsPanel({
         buildHelperRequest(selectedRunId),
       );
       if (activeRun.current !== selectedRunId) return;
+      const requestedWorkers = opened?.requested_workers ?? recoveryWorkerCount;
+      const readyWorkers =
+        typeof opened?.ready_workers === 'number'
+          ? opened.ready_workers
+          : (opened?.sessions?.length ?? requestedWorkers);
+      const sessionBridgeError =
+        opened?.sessions?.find((s) => s.bridge_error)?.bridge_error ?? null;
+      const bridgeError = opened?.bridge_error ?? sessionBridgeError;
+      if (readyWorkers === 0) {
+        const errorDetail = bridgeError ? ` (${bridgeError})` : '';
+        setHelperFeedback({
+          kind: 'warning',
+          text: `Verification browser opened, but the session is not ready for container reuse${errorDetail} — fix the bridge or choose Fresh Browser Profile.`,
+        });
+        return;
+      }
       if (availableStrategies.includes('reuse_open_browser')) {
         setResumeStrategy('reuse_open_browser');
       }
-      const requestedWorkers = opened?.requested_workers ?? recoveryWorkerCount;
-      const readyWorkers =
-        opened?.ready_workers ?? opened?.sessions?.length ?? requestedWorkers;
       setHelperFeedback({
         kind: 'success',
         text:
           requestedWorkers > 1
-            ? `Opened ${readyWorkers}/${requestedWorkers} isolated verification browser windows — complete verification in each window, then click Resume.`
+            ? readyWorkers < requestedWorkers && bridgeError
+              ? `Opened ${readyWorkers}/${requestedWorkers} isolated verification browser windows (${bridgeError}) — complete verification in ready windows or fix the bridge, then click Resume.`
+              : `Opened ${readyWorkers}/${requestedWorkers} isolated verification browser windows — complete verification in each window, then click Resume.`
             : 'Verification browser opened — complete verification in the browser window, then click Resume.',
       });
     } catch (error) {
@@ -580,9 +670,18 @@ export function CrawlRunsPanel({
           });
         }
       } else {
-        const reasonText = status.reason
-          ? ` (${formatStatusLabel(status.reason)})`
-          : '';
+        const reasonParts: string[] = [];
+        if (status.reason) {
+          reasonParts.push(formatStatusLabel(status.reason));
+        }
+        const sessionBridgeError =
+          status.sessions?.find((s) => s.bridge_error)?.bridge_error ?? null;
+        const bridgeError = status.bridge_error ?? sessionBridgeError;
+        if (bridgeError) {
+          reasonParts.push(bridgeError);
+        }
+        const reasonText =
+          reasonParts.length > 0 ? ` (${reasonParts.join(': ')})` : '';
         setHelperFeedback({
           kind: 'warning',
           text:
@@ -1162,8 +1261,8 @@ export function CrawlRunsPanel({
                         <Button
                           size="sm"
                           variant="ghost"
-                          onClick={() => void helperHealthQuery.refetch()}
-                          disabled={helperHealthQuery.isFetching}
+                          onClick={() => void handleRecheckHelper()}
+                          disabled={helperHealthQuery.isFetching || isHelperMutating}
                         >
                           <RefreshCw
                             className={`h-3.5 w-3.5 ${helperHealthQuery.isFetching ? 'animate-spin' : ''}`}
@@ -1411,6 +1510,11 @@ export function CrawlRunsPanel({
                         <NativeSelect
                           aria-label="Resume Strategy"
                           value={resumeStrategy}
+                          disabled={
+                            manualGuidance === null ||
+                            isMutating ||
+                            isSelectedResumeInFlight
+                          }
                           onChange={(e) => {
                             const nextStrategy = availableStrategies.find(
                               (strategy) => strategy === e.target.value,
@@ -1421,7 +1525,7 @@ export function CrawlRunsPanel({
                           }}
                           className="h-8 text-xs"
                         >
-                          {availableStrategies.map((strat) => (
+                          {selectStrategies.map((strat) => (
                             <option key={strat} value={strat}>
                               {strat === 'fresh_profile'
                                 ? 'Fresh Browser Profile'

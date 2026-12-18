@@ -61,6 +61,22 @@ Deployment and rollback share a lock. They check running, pending and cancelling
   sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
   ```
 
+### Headed Verification Helper on Linux NAS
+
+Start the host helper directly on the NAS (no `CORS_ORIGINS` prefix is required for local `http://127.0.0.1:8080` / `http://localhost:8080`, configured via `MANUAL_ACTION_HELPER_EXTRA_CORS_ORIGINS`):
+
+```bash
+python3 backend/scripts/prepare_headed_crawl_worker_host.py --serve
+```
+
+- **Automatic Docker CDP bridge**: Chrome stays bound strictly to `127.0.0.1`. On Linux, the helper auto-detects `docker0` (e.g. `172.17.0.1`) and forwards Docker container traffic to live loopback Chrome CDP ports. Override via `MANUAL_ACTION_CDP_BRIDGE_BIND_HOST` (explicit RFC1918 IPv4 or `off`); invalid explicit values fail closed at startup.
+- **Peer allowlist**: Controlled by `MANUAL_ACTION_CDP_BRIDGE_ALLOWED_CIDRS` (default `172.16.0.0/12`). You can tighten this in NAS `.env` to your Compose subnet (e.g. `MANUAL_ACTION_CDP_BRIDGE_ALLOWED_CIDRS=172.18.0.0/16`).
+- **Preferred CDP port range & optional `ufw` rule**: Newly opened verification browsers allocate ports in `47800–47899` (`MANUAL_ACTION_CDP_PORT_RANGE_START` / `MANUAL_ACTION_CDP_PORT_RANGE_END`). If `ufw` denies incoming traffic by default on the NAS, add a one-time rule:
+  ```bash
+  sudo ufw allow in from 172.18.0.0/16 to 172.17.0.1 proto tcp port 47800:47899 comment "job-scraper docker cdp bridge"
+  ```
+  Reopen any pre-existing verification browser running on an ephemeral port via **Close Browser Windows** → **Open Verification Browser** so it binds inside `47800–47899`.
+
 ## Enabling the Manual GitHub Actions "Deploy to NAS" Button
 
 The `.github/workflows/deploy-nas.yml` workflow (`workflow_dispatch` only; supports `branch`, `force`, `skip_backup`, `no_build`, `redeploy`, and `dry_run` inputs) lets repository maintainers deploy to the NAS without local Tailscale access. Configure once:

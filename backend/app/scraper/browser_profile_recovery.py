@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 import errno
 from http.client import HTTPException as HTTPClientException
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -435,6 +436,19 @@ def _open_cdp_url(url: str, *, timeout: float = 1.0):
     return build_opener(ProxyHandler({})).open(url, timeout=timeout)
 
 
+def _is_loopback_host(host: str) -> bool:
+    cleaned = str(host or "").strip().strip("[]").lower()
+    if cleaned == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
 def _probe_registry_session(session: Any) -> Literal["live", "dead", "unknown"]:
     debug_port = int(getattr(session, "debug_port", 0) or 0)
     if debug_port <= 0:
@@ -442,6 +456,7 @@ def _probe_registry_session(session: Any) -> Literal["live", "dead", "unknown"]:
     host = resolve_manual_action_cdp_connect_host(
         settings.manual_action_cdp_host or settings.manual_action_helper_host
     )
+    is_loopback = _is_loopback_host(host)
     try:
         with _open_cdp_url(
             f"http://{host}:{debug_port}/json/version",
@@ -456,11 +471,11 @@ def _probe_registry_session(session: Any) -> Literal["live", "dead", "unknown"]:
         )
     except urllib.error.URLError as exc:
         if _is_connection_refused_error(getattr(exc, "reason", None)):
-            return LIVENESS_DEAD
+            return LIVENESS_DEAD if is_loopback else LIVENESS_UNKNOWN
         return LIVENESS_UNKNOWN
     except OSError as exc:
         if _is_connection_refused_error(exc):
-            return LIVENESS_DEAD
+            return LIVENESS_DEAD if is_loopback else LIVENESS_UNKNOWN
         return LIVENESS_UNKNOWN
     except (TimeoutError, HTTPClientException, ValueError, UnicodeError):
         return LIVENESS_UNKNOWN

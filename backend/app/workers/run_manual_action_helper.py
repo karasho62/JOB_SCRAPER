@@ -58,13 +58,27 @@ async def main() -> None:
         host=settings.manual_action_helper_host,
         port=settings.jobsdb_headed_manual_action_helper_port,
     )
-    server.start()
-    logger.info(
-        "Manual action helper listening at http://%s:%s",
-        settings.manual_action_helper_host,
-        settings.jobsdb_headed_manual_action_helper_port,
-    )
     try:
+        server.start()
+        bridge_status = server.cdp_bridge.status()
+        if bridge_status["enabled"]:
+            logger.info(
+                "Docker CDP bridge active on %s (allowed_cidrs=%s port_range=%s-%s "
+                "active_ports=%s failed_ports=%s)",
+                bridge_status["bind_host"],
+                ",".join(bridge_status["allowed_cidrs"]),
+                settings.manual_action_cdp_port_range_start,
+                settings.manual_action_cdp_port_range_end,
+                bridge_status["active_ports"],
+                bridge_status["failed_ports"],
+            )
+        else:
+            logger.info("Docker CDP bridge disabled")
+        logger.info(
+            "Manual action helper listening at http://%s:%s",
+            settings.manual_action_helper_host,
+            settings.jobsdb_headed_manual_action_helper_port,
+        )
         while True:
             await asyncio.sleep(3600)
     finally:

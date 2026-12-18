@@ -36,7 +36,7 @@ async def test_cdp_listing_client_cancelling_connect_stops_playwright(
         "playwright.async_api.async_playwright",
         lambda: SimpleNamespace(start=AsyncMock(return_value=driver)),
     )
-    registry = SimpleNamespace(get=lambda _path: SimpleNamespace(debug_port=9222))
+    registry = SimpleNamespace(get=lambda _path: SimpleNamespace(status="live", debug_port=9222))
     client = _VerifiedBrowserCDPListingClient(
         source_site="jobsdb",
         base_url="https://hk.jobsdb.com",

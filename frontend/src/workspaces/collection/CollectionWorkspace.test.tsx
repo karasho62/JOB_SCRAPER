@@ -4382,4 +4382,335 @@ describe('CollectionWorkspace', () => {
       screen.queryByText(/Control board unavailable/i),
     ).not.toBeInTheDocument();
   });
+
+  it('shows Host Helper online feedback with bridge host on Recheck Helper without duplicating Helper Connected', async () => {
+    const { fetchMock } = createApiMock({ helperOnline: true });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === `${MANUAL_ACTION_HELPER_URL}/health` && method === 'GET') {
+          return jsonResponse({
+            status: 'ok',
+            total_sessions: 1,
+            live_sessions: 1,
+            stale_sessions: 0,
+            checked_at: '2026-11-29T07:30:12Z',
+            cdp_bridge_enabled: true,
+            cdp_bridge_host: '172.17.0.1',
+            cdp_bridge_active_ports: [47800],
+            cdp_bridge_errors: {},
+          });
+        }
+        return fetchMock(input, init);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    await user.click(
+      await screen.findByRole('button', { name: /JobsDB.*Manual Action Required/i }),
+    );
+    expect(await screen.findByText('Helper Connected')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Recheck Helper/i }));
+    const status = await screen.findByText(
+      /Host Helper online — 1 live browser session ready \(checked .+?\).*Docker CDP bridge: 172\.17\.0\.1/i,
+    );
+    expect(status.closest('[role="status"]')).toBeInTheDocument();
+    expect(screen.getAllByText(/Helper Connected/i)).toHaveLength(1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows warning feedback on Recheck Helper when cdp_bridge_errors are reported', async () => {
+    const { fetchMock } = createApiMock({ helperOnline: true });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === `${MANUAL_ACTION_HELPER_URL}/health` && method === 'GET') {
+          return jsonResponse({
+            status: 'ok',
+            total_sessions: 1,
+            live_sessions: 1,
+            stale_sessions: 0,
+            checked_at: '2026-11-29T07:30:12Z',
+            cdp_bridge_enabled: true,
+            cdp_bridge_host: '172.17.0.1',
+            cdp_bridge_active_ports: [],
+            cdp_bridge_errors: { '47800': 'Address already in use' },
+          });
+        }
+        return fetchMock(input, init);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    await user.click(
+      await screen.findByRole('button', { name: /JobsDB.*Manual Action Required/i }),
+    );
+    await screen.findByText('Helper Connected');
+
+    await user.click(screen.getByRole('button', { name: /Recheck Helper/i }));
+    const warning = await screen.findByText(
+      /Host Helper online, but Docker CDP bridge failed on port 47800 \(Address already in use\)/i,
+    );
+    expect(warning.closest('[role="status"]')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows offline warning status without role=alert when Recheck Helper finds helper offline', async () => {
+    const { fetchMock } = createApiMock({ helperOnline: false });
+    vi.stubGlobal('fetch', fetchMock);
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    await user.click(
+      await screen.findByRole('button', { name: /JobsDB.*Manual Action Required/i }),
+    );
+    expect(await screen.findByText('Helper Offline')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Recheck Helper/i }));
+    const warning = await screen.findByText(
+      'Host Helper is offline — start the local helper command above, then retry.',
+    );
+    expect(warning.closest('[role="status"]')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('ignores delayed Recheck Helper response after switching to a different crawl run', async () => {
+    const { fetchMock } = createApiMock({ helperOnline: true });
+    let healthCount = 0;
+    let resolveDelayedHealth!: (res: Response) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.startsWith('/api/crawl-jobs/tasks?') && method === 'GET') {
+          const resp = await fetchMock(input, init);
+          const payload = (await resp.json()) as {
+            items: Array<Record<string, unknown>>;
+            total: number;
+          };
+          const manualItem = payload.items.find(
+            (item) => item.crawl_job_id === 'run-manual-1',
+          );
+          const secondManualItem = manualItem
+            ? {
+                ...manualItem,
+                crawl_job_id: 'run-manual-2',
+                source_site: 'ctgoodjobs',
+              }
+            : null;
+          return jsonResponse({
+            ...payload,
+            items: secondManualItem
+              ? [...payload.items, secondManualItem]
+              : payload.items,
+            total: secondManualItem ? payload.total + 1 : payload.total,
+          });
+        }
+        if (url === '/api/crawl-jobs/tasks/run-manual-2' && method === 'GET') {
+          const resp = await fetchMock('/api/crawl-jobs/tasks/run-manual-1', init);
+          const payload = (await resp.json()) as Record<string, unknown>;
+          return jsonResponse({
+            ...payload,
+            run: {
+              ...(payload.run as Record<string, unknown>),
+              crawl_job_id: 'run-manual-2',
+              source_site: 'ctgoodjobs',
+            },
+          });
+        }
+        if (url === '/api/crawl-jobs/run-manual-2/events' && method === 'GET') {
+          return jsonResponse({ events: [], total: 0 });
+        }
+        if (url === `${MANUAL_ACTION_HELPER_URL}/health` && method === 'GET') {
+          healthCount += 1;
+          if (healthCount === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveDelayedHealth = resolve;
+            });
+          }
+          return jsonResponse({
+            status: 'ok',
+            total_sessions: 0,
+            live_sessions: 0,
+            stale_sessions: 0,
+          });
+        }
+        return fetchMock(input, init);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    const firstManualRunButton = await screen.findByRole('button', {
+      name: /JobsDB.*Manual Action Required/i,
+    });
+    const secondManualRunButton = await screen.findByRole('button', {
+      name: /CTgoodjobs.*Manual Action Required/i,
+    });
+
+    await user.click(firstManualRunButton);
+    await screen.findByText('Helper Connected');
+
+    await user.click(screen.getByRole('button', { name: /Recheck Helper/i }));
+    await waitFor(() => expect(healthCount).toBe(2));
+
+    // Switch to a second manual_action_required run where helperFeedback IS rendered.
+    await user.click(secondManualRunButton);
+    await screen.findByRole('heading', { name: /CTgoodjobs/i });
+
+    await act(async () => {
+      resolveDelayedHealth(
+        jsonResponse({
+          status: 'ok',
+          total_sessions: 1,
+          live_sessions: 1,
+          stale_sessions: 0,
+          cdp_bridge_enabled: true,
+          cdp_bridge_host: '172.17.0.1',
+          cdp_bridge_errors: {},
+        }),
+      );
+    });
+
+    // Delayed response from run-manual-1 must not bleed into run-manual-2.
+    expect(screen.queryByText(/Host Helper online/i)).not.toBeInTheDocument();
+  });
+
+  it('warns and does not auto-select reuse_open_browser when open-browser returns ready_workers=0 with bridge_error', async () => {
+    const { fetchMock } = createApiMock({ helperOnline: true });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (
+          url === `${MANUAL_ACTION_HELPER_URL}/manual-actions/open-browser` &&
+          method === 'POST'
+        ) {
+          return jsonResponse({
+            browser_channel: 'chrome',
+            browser_profile_path: '/tmp/profile-jobsdb',
+            blocked_url: 'https://hk.jobsdb.com/jobs',
+            debug_port: 47800,
+            status: 'stale',
+            requested_workers: 1,
+            ready_workers: 0,
+            bridge_error: 'bind failed on 172.17.0.1:47800',
+            sessions: [
+              {
+                worker_index: 1,
+                browser_profile_path: '/tmp/profile-jobsdb',
+                debug_port: 47800,
+                status: 'stale',
+                bridge_ready: false,
+                bridge_error: 'bind failed on 172.17.0.1:47800',
+              },
+            ],
+          });
+        }
+        if (
+          url === `${MANUAL_ACTION_HELPER_URL}/manual-actions/reuse-status` &&
+          method === 'POST'
+        ) {
+          return jsonResponse({
+            available: false,
+            reason: 'cdp_bridge_unavailable',
+            requested_workers: 1,
+            ready_workers: 0,
+            bridge_error: 'bind failed on 172.17.0.1:47800',
+          });
+        }
+        return fetchMock(input, init);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    await user.click(
+      await screen.findByRole('button', { name: /JobsDB.*Manual Action Required/i }),
+    );
+    await screen.findByText('Helper Connected');
+
+    const strategySelect = screen.getByLabelText('Resume Strategy');
+    expect(strategySelect).toHaveValue('fresh_profile');
+
+    await user.click(
+      screen.getByRole('button', { name: /Open Verification Browser/i }),
+    );
+    const openWarning = await screen.findByText(
+      /not ready for container reuse.*bind failed on 172\.17\.0\.1:47800/i,
+    );
+    expect(openWarning.closest('[role="status"]')).toBeInTheDocument();
+    expect(strategySelect).toHaveValue('fresh_profile');
+
+    await user.click(
+      screen.getByRole('button', { name: /Verify Browser Ready/i }),
+    );
+    const reuseWarning = await screen.findByText(
+      /Open browser session is not ready.*bind failed on 172\.17\.0\.1:47800/i,
+    );
+    expect(reuseWarning.closest('[role="status"]')).toBeInTheDocument();
+  });
+
+  it('preserves reuse_open_browser across transient manual_action_guidance=null reload and disables select while unresolved', async () => {
+    const { fetchMock } = createApiMock({ helperOnline: true });
+    let guidanceMode: 'present' | 'null' = 'present';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url === '/api/crawl-jobs/tasks/run-manual-1' && method === 'GET') {
+          const resp = await fetchMock(input, init);
+          if (guidanceMode === 'null') {
+            const payload = (await resp.json()) as Record<string, unknown>;
+            return jsonResponse({
+              ...payload,
+              manual_action_guidance: null,
+            });
+          }
+          return resp;
+        }
+        return fetchMock(input, init);
+      }),
+    );
+    const user = userEvent.setup();
+
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    await user.click(
+      await screen.findByRole('button', { name: /JobsDB.*Manual Action Required/i }),
+    );
+    await screen.findByText('Helper Connected');
+
+    const strategySelect = screen.getByLabelText('Resume Strategy');
+    await user.selectOptions(strategySelect, 'reuse_open_browser');
+    expect(strategySelect).toHaveValue('reuse_open_browser');
+
+    // Transient reload returns manual_action_guidance: null
+    guidanceMode = 'null';
+    await user.click(screen.getByRole('button', { name: /Refresh crawl runs/i }));
+    await waitFor(() => {
+      expect(strategySelect).toBeDisabled();
+    });
+    expect(
+      screen.getByRole('button', { name: /Resume with Strategy/i }),
+    ).toBeDisabled();
+    expect(strategySelect).toHaveValue('reuse_open_browser');
+
+    // Subsequent reload restores manual_action_guidance -> reuse_open_browser stays selected
+    guidanceMode = 'present';
+    await user.click(screen.getByRole('button', { name: /Refresh crawl runs/i }));
+    await waitFor(() => {
+      expect(strategySelect).toBeEnabled();
+    });
+    expect(strategySelect).toHaveValue('reuse_open_browser');
+  });
 });

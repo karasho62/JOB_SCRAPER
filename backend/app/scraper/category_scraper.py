@@ -8,6 +8,7 @@ Phase 1 of the two-phase scraping approach.
 import asyncio
 import logging
 import random
+import re
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, cast
@@ -26,7 +27,10 @@ import httpx
 
 from app.config import settings
 from app.manual_actions.browser_tabs import has_other_open_tab, page_is_closed
-from app.manual_actions.live_browser_registry import get_live_browser_registry
+from app.manual_actions.live_browser_registry import (
+    get_live_browser_registry,
+    is_live_browser_session,
+)
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.categories import JOBSDB_CATEGORIES, get_category_by_id, get_category_name
 from app.scraper.isolated_worker_pool import run_worker_io
@@ -101,6 +105,15 @@ def _listing_page_data(payload: Any, *, page: int) -> tuple[int, list[dict[str, 
     return count, jobs
 
 
+_WS_URL_RE = re.compile(r"wss?://\S+", re.IGNORECASE)
+
+
+def _sanitize_cdp_error(exc: BaseException) -> str:
+    redacted = _WS_URL_RE.sub("[redacted-ws-url]", str(exc))
+    collapsed = " ".join(redacted.splitlines())
+    return collapsed[:240]
+
+
 class _VerifiedBrowserCDPListingClient:
     """Reuse an operator-verified visible browser session over CDP for listing API calls."""
 
@@ -148,7 +161,7 @@ class _VerifiedBrowserCDPListingClient:
         registry = self._registry or get_live_browser_registry()
         profile_path = str(self.browser_profile_path or "").strip()
         session = registry.get(profile_path) if profile_path else None
-        if session is None or int(getattr(session, "debug_port", 0) or 0) <= 0:
+        if not is_live_browser_session(session):
             raise self._build_unavailable_error(
                 "No reusable verified browser session is available for this listing profile. "
                 "Open the verification browser again or choose Fresh Profile."
@@ -156,22 +169,52 @@ class _VerifiedBrowserCDPListingClient:
 
         cdp_host = settings.manual_action_cdp_host or settings.manual_action_helper_host
         cdp_connect_host = resolve_manual_action_cdp_connect_host(cdp_host)
+        debug_port = int(session.debug_port)
+        logger.info(
+            build_scrape_log_event(
+                "manual_action_attach_attempt",
+                source=self.source_site,
+                cdp_host=cdp_host,
+                cdp_connect_host=cdp_connect_host,
+                debug_port=debug_port,
+            )
+        )
         from playwright.async_api import async_playwright
 
         playwright = await async_playwright().start()
         self._playwright = playwright
         try:
             browser = await playwright.chromium.connect_over_cdp(
-                f"http://{cdp_connect_host}:{int(session.debug_port)}"
+                f"http://{cdp_connect_host}:{debug_port}"
             )
             self._browser = browser
             self._context = browser.contexts[0] if browser.contexts else None
             if self._context is None:
                 raise RuntimeError("Attached browser exposes no reusable context")
+            logger.info(
+                build_scrape_log_event(
+                    "manual_action_attach_success",
+                    source=self.source_site,
+                    cdp_host=cdp_host,
+                    cdp_connect_host=cdp_connect_host,
+                    debug_port=debug_port,
+                )
+            )
         except ManualActionRequiredError:
             await self.aclose()
             raise
         except Exception as exc:
+            logger.warning(
+                build_scrape_log_event(
+                    "manual_action_attach_failure",
+                    source=self.source_site,
+                    cdp_host=cdp_host,
+                    cdp_connect_host=cdp_connect_host,
+                    debug_port=debug_port,
+                    error_type=type(exc).__name__,
+                    error=_sanitize_cdp_error(exc),
+                )
+            )
             await self.aclose()
             raise self._build_unavailable_error(
                 "Unable to attach to the operator's verified browser session over CDP. "

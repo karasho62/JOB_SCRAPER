@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -173,6 +174,18 @@ class LiveBrowserRegistry:
         if validated_port == 0:
             raise ValueError(f"debug_port must be between 1 and 65535 (got {debug_port!r})")
         with self._edit():
+            for other_key, other_session in list(self._sessions.items()):
+                if other_key == normalized_profile_path:
+                    continue
+                if other_session.debug_port != validated_port:
+                    continue
+                if other_session.status in {"live", "starting"}:
+                    raise ValueError(
+                        f"debug_port {validated_port} is already owned by {other_session.status} profile "
+                        f"{other_session.browser_profile_path}"
+                    )
+                self._sessions.pop(other_key, None)
+
             existing = self._sessions.get(normalized_profile_path)
             launched_at = existing.launched_at if existing is not None else _utcnow()
             session = LiveBrowserSession(
@@ -214,11 +227,22 @@ class LiveBrowserRegistry:
             self._load_unlocked()
             return list(self._sessions.values())
 
-    def revalidate(self, reachability_probe: Callable[[LiveBrowserSession], bool]) -> dict[str, int]:
+    def revalidate(
+        self,
+        reachability_probe: Callable[[LiveBrowserSession], bool],
+        *,
+        max_workers: int = 1,
+    ) -> dict[str, int]:
         # A slow CDP probe must not block registrations. Discard stale probe
         # results when another process has replaced or touched the session.
-        observations = []
-        for session in self.list_sessions():
+        # Only probe currently live sessions so stale rows are never resurrected.
+        candidates = [
+            session for session in self.list_sessions() if is_live_browser_session(session)
+        ]
+
+        def _probe_one(
+            session: LiveBrowserSession,
+        ) -> tuple[str, tuple[int, datetime, datetime, str], bool]:
             key = normalize_browser_profile_path(session.browser_profile_path)
             state = (session.debug_port, session.launched_at, session.last_seen_at, session.status)
             try:
@@ -231,13 +255,23 @@ class LiveBrowserRegistry:
                     exc,
                 )
                 reachable = False
-            observations.append((key, state, reachable))
+            return key, state, reachable
+
+        workers = max(1, min(int(max_workers), len(candidates) or 1))
+        if workers == 1 or len(candidates) <= 1:
+            observations = [_probe_one(session) for session in candidates]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                observations = list(pool.map(_probe_one, candidates))
+
         with self._edit():
             for key, state, reachable in observations:
                 current = self._sessions.get(key)
                 if current is None or state != (
                     current.debug_port, current.launched_at, current.last_seen_at, current.status
                 ):
+                    continue
+                if not is_live_browser_session(current):
                     continue
                 previous_status = current.status
                 current.status = "live" if reachable else "stale"
