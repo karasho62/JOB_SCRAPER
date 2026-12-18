@@ -43,7 +43,7 @@ class SeekSourceClassificationAdapter:
         self.site_config = resolved
         self.source_site = resolved.source_site
         self._client_factory = client_factory or (
-            lambda: httpx.AsyncClient(timeout=30.0)
+            lambda: httpx.AsyncClient(timeout=30.0, trust_env=False)
         )
 
     def discover(self) -> DiscoveredCatalog:
