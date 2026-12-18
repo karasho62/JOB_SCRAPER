@@ -533,11 +533,36 @@ describe('api client', () => {
       const result = apiFetchJson('/api/stats/overview').catch((error) => error);
       await vi.advanceTimersByTimeAsync(15_000);
       expect(await result).toMatchObject({
-        code: 'REQUEST_TIMEOUT',
-        message: 'Request timed out after 15000 ms',
-      });
+      code: 'REQUEST_TIMEOUT',
+      message: 'Request timed out after 15000 ms',
+    });
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('does not retry or log when a caller aborts retryTransient requests with a non-AbortError reason', async () => {
+    for (const reason of ['route-change', new Error('unmount-abort')]) {
+      logErrorSpy.mockClear();
+      const controller = new AbortController();
+      globalThis.fetch = vi.fn((_url, init) => new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          reject(init.signal.reason ?? reason);
+        });
+      }));
+
+      const promise = apiFetchJson('/api/jobs/search', {
+        method: 'POST',
+        retryTransient: true,
+        signal: controller.signal,
+      }).catch((error) => error);
+
+      await Promise.resolve();
+      controller.abort(reason);
+      const caught = await promise;
+      expect(caught).toBe(reason);
+      expect(globalThis.fetch).toHaveBeenCalledOnce();
+      expect(logErrorSpy).not.toHaveBeenCalled();
     }
   });
 
