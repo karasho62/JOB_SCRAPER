@@ -8,10 +8,11 @@ from dataclasses import dataclass, field
 import hashlib
 import html as html_lib
 from html.parser import HTMLParser
+import ipaddress
 import json
 import re
 from typing import Any, TYPE_CHECKING
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 import httpx
@@ -222,6 +223,84 @@ def html_to_text(raw_html: str | None) -> str | None:
     ]
     cleaned = "\n".join(line for line in lines if line)
     return cleaned or None
+
+
+_URL_DISALLOWED_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f\\]")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_RESERVED_INTERNAL_TLDS = frozenset({"localhost", "local", "internal", "arpa"})
+_UNSAFE_PATH_SEGMENT_RE = re.compile(r"[\s/\\?#]")
+
+
+def validate_connector_url(
+    url: str | None,
+    *,
+    allowed_hosts: tuple[str, ...] = (),
+    label: str = "Source URL",
+) -> str:
+    """Validate that a connector request URL uses http(s) and targets a safe public host."""
+    if not isinstance(url, str):
+        raise ValueError(f"{label} must be a string")
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must not be empty")
+    if _URL_DISALLOWED_CHARS_RE.search(cleaned):
+        raise ValueError(f"{label} contains disallowed whitespace or control characters")
+
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError(f"{label} must use http or https")
+    if not parsed.netloc:
+        raise ValueError(f"{label} must include a host")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"{label} must not include userinfo credentials")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} specifies an invalid port") from exc
+    if port is not None and port not in {80, 443}:
+        raise ValueError(f"{label} must not specify a non-standard port")
+    if "[" in parsed.netloc or "]" in parsed.netloc:
+        raise ValueError(f"{label} must not use an IP literal host")
+
+    raw_host = (parsed.hostname or "").lower()
+    normalized_host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if (
+        not normalized_host
+        or normalized_host.startswith(".")
+        or normalized_host.endswith(".")
+        or ".." in normalized_host
+    ):
+        raise ValueError(f"{label} has an invalid hostname")
+    try:
+        ipaddress.ip_address(normalized_host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"{label} must not use an IP literal host")
+
+    labels = normalized_host.split(".")
+    if len(labels) < 2 or not all(_DNS_LABEL_RE.fullmatch(part) for part in labels):
+        raise ValueError(f"{label} contains invalid or non-public hostname characters")
+    if labels[-1] in _RESERVED_INTERNAL_TLDS:
+        raise ValueError(f"{label} must not target an internal hostname")
+
+    if allowed_hosts:
+        allowed_norm = tuple(h.strip().lower().lstrip(".") for h in allowed_hosts if h.strip())
+        if not any(
+            normalized_host == host or normalized_host.endswith(f".{host}")
+            for host in allowed_norm
+        ):
+            raise ValueError(f"{label} host {normalized_host!r} is outside allowed Source domains")
+    return cleaned
+
+
+def validate_safe_path_segment(value: Any, *, label: str = "source_job_id") -> str:
+    """Validate that a dynamic path segment (such as source_job_id) contains no traversal chars."""
+    text = str(value or "").strip()
+    if not text or ".." in text or _UNSAFE_PATH_SEGMENT_RE.search(text):
+        raise ValueError(f"{label} contains invalid path characters")
+    return text
 
 
 def normalize_url(href: str | None, base_url: str) -> str:
@@ -561,6 +640,21 @@ class BaseSourceConnector(ABC):
 
     source_site: str
     payload_hydrates_detail: bool = False
+    allowed_hosts: tuple[str, ...] = ()
+
+    def validate_request_url(
+        self,
+        url: str | None,
+        *,
+        label: str | None = None,
+        enforce_allowed_hosts: bool = True,
+    ) -> str:
+        """Validate outbound Source URLs against scheme, internal-host, and Source domain rules."""
+        return validate_connector_url(
+            url,
+            allowed_hosts=self.allowed_hosts if enforce_allowed_hosts else (),
+            label=label or f"{self.source_site} URL",
+        )
 
     @abstractmethod
     def categories(self) -> tuple[ConnectorCategory, ...]:
@@ -636,11 +730,18 @@ class BaseSourceConnector(ABC):
         wait_selector: str | None = None,
     ) -> tuple[str, str]:
         """Fetch HTML via browser_runner (if browser-backed) or httpx, raising SourceBlockedError on WAF."""
+        validated_url = self.validate_request_url(url, enforce_allowed_hosts=False)
         if browser_runner is not None:
             result = await browser_runner.fetch_page(
-                url,
+                validated_url,
                 wait_selector=wait_selector,
             )
+            if result.final_url:
+                self.validate_request_url(
+                    result.final_url,
+                    label=f"{self.source_site} redirect URL",
+                    enforce_allowed_hosts=False,
+                )
             blocked = detect_waf_or_block(
                 source_site=self.source_site,
                 status_code=result.status_code,
@@ -649,27 +750,35 @@ class BaseSourceConnector(ABC):
             )
             if blocked is not None:
                 raise blocked
-            raise_for_browser_status(self.source_site, result.final_url or url, result.status_code)
+            raise_for_browser_status(
+                self.source_site, result.final_url or validated_url, result.status_code
+            )
             return result.html, result.final_url
 
         merged_headers = {**DEFAULT_HTTP_HEADERS, **(dict(headers or {}))}
         response = await client.get(
-            url,
+            validated_url,
             params=params,
             headers=merged_headers,
             follow_redirects=True,
         )
+        final_url = str(response.url)
+        self.validate_request_url(
+            final_url,
+            label=f"{self.source_site} redirect URL",
+            enforce_allowed_hosts=False,
+        )
         blocked = detect_waf_or_block(
             source_site=self.source_site,
             status_code=response.status_code,
-            url=str(response.url),
+            url=final_url,
             body=response.text,
             headers=response.headers,
         )
         if blocked is not None:
             raise blocked
         response.raise_for_status()
-        return response.text, str(response.url)
+        return response.text, final_url
 
     async def get_json(
         self,
@@ -679,21 +788,28 @@ class BaseSourceConnector(ABC):
         params: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> Any:
+        validated_url = self.validate_request_url(url, enforce_allowed_hosts=False)
         merged_headers = {
             **DEFAULT_HTTP_HEADERS,
             "Accept": "application/json, text/plain, */*",
             **(dict(headers or {})),
         }
         response = await client.get(
-            url,
+            validated_url,
             params=params,
             headers=merged_headers,
             follow_redirects=True,
         )
+        final_url = str(response.url)
+        self.validate_request_url(
+            final_url,
+            label=f"{self.source_site} redirect URL",
+            enforce_allowed_hosts=False,
+        )
         blocked = detect_waf_or_block(
             source_site=self.source_site,
             status_code=response.status_code,
-            url=str(response.url),
+            url=final_url,
             body=response.text,
             headers=response.headers,
         )

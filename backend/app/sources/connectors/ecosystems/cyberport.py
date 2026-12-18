@@ -35,6 +35,10 @@ from app.sources.connectors.base import (
     parse_json_ld_to_detail,
     stable_slug_id,
 )
+from app.sources.connectors.boards._detail_guards import (
+    has_soft_404_body,
+    raise_if_blocked_html,
+)
 from app.sources.connectors.boards._evidence_helpers import (
     extract_raw_employment_tokens,
     merge_classification_paths,
@@ -456,6 +460,11 @@ def parse_cyberport_listing(
             if source_job_id in seen_ids:
                 continue
             seen_ids.add(source_job_id)
+            fallback_cls = merge_classification_paths(
+                "cyberport",
+                base_id=classification_id,
+                base_name=classification_name,
+            )
             cards.append(
                 ListingCard(
                     source_job_id=source_job_id,
@@ -466,6 +475,7 @@ def parse_cyberport_listing(
                     source_classification_id=classification_id,
                     source_classification_name=classification_name,
                     source_industry_label="Digital Technology & Innovation",
+                    raw_data={"source_classifications": fallback_cls} if fallback_cls else {},
                     has_full_detail=False,
                 )
             )
@@ -491,6 +501,7 @@ def parse_cyberport_detail(
     card: Mapping[str, Any] | None = None,
 ) -> JobDetailData:
     """Parse a Cyberport job detail page via JSON-LD or semantic HTML containers."""
+    raise_if_blocked_html(raw_html, source_site="cyberport", source_url=source_url)
     card_map = dict(card or {})
     resolved_id = (
         str(fallback_job_id or card_map.get("source_job_id") or "").strip()
@@ -566,6 +577,9 @@ def parse_cyberport_detail(
     raw_heading = clean_text(title_el.get_text(" ", strip=True)) if title_el else None
     if raw_heading and _ERROR_TITLE_RE.search(raw_heading):
         raw_heading = None
+    body_text = clean_text(soup.get_text(" ", strip=True))
+    if raw_heading is None and has_soft_404_body(body_text):
+        raise ValueError("cyberport detail page is unavailable or expired")
 
     extracted_desc = extract_main_description(
         soup,
@@ -653,6 +667,7 @@ class CyberportConnector(BaseSourceConnector):
 
     source_site = "cyberport"
     payload_hydrates_detail = False
+    allowed_hosts = ("cyberport.hk",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(
@@ -689,9 +704,11 @@ class CyberportConnector(BaseSourceConnector):
             or (cat_info[0] if cat_info else native_id)
         )
 
-        target_url = _append_page_query(
-            normalize_url(url_path, CYBERPORT_BASE_URL),
-            page_num,
+        target_url = self.validate_request_url(
+            _append_page_query(
+                normalize_url(url_path, CYBERPORT_BASE_URL),
+                page_num,
+            )
         )
         html, final_url = await self.get_html(
             client,
@@ -731,6 +748,7 @@ class CyberportConnector(BaseSourceConnector):
         ).strip()
         if not source_url:
             raise ValueError("cyberport card missing source_url")
+        source_url = self.validate_request_url(source_url)
 
         html, final_url = await self.get_html(
             client,

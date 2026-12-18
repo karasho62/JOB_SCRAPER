@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 import re
 from typing import Any
 
@@ -84,12 +85,14 @@ def _format_currency_prefix(raw_ccy: Any) -> str:
 
 
 def _format_number(value: Any) -> str | None:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         num = float(value)
     except (TypeError, ValueError):
         return clean_text(value)
+    if not math.isfinite(num) or num <= 0:
+        return None
     if num.is_integer():
         return f"{int(num):,}"
     return f"{num:,.2f}".rstrip("0").rstrip(".")
@@ -406,6 +409,7 @@ class GovCSBConnector(BaseSourceConnector):
 
     source_site = "gov_csb"
     payload_hydrates_detail = True
+    allowed_hosts = ("csb.gov.hk",)
 
     def categories(self) -> tuple[ConnectorCategory, ...]:
         return tuple(

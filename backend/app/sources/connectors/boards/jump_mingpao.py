@@ -260,6 +260,12 @@ def parse_jump_mingpao_listing_html(
             if job_id in seen_ids:
                 continue
             seen_ids.add(job_id)
+            fallback_cls = merge_classification_paths(
+                "jump_mingpao", base_id=classification_id, base_name=classification_name
+            )
+            fallback_raw: dict[str, Any] = {"href": href}
+            if fallback_cls:
+                fallback_raw["source_classifications"] = fallback_cls
             cards.append(
                 ListingCard(
                     source_job_id=job_id,
@@ -268,7 +274,7 @@ def parse_jump_mingpao_listing_html(
                     location="Hong Kong",
                     source_classification_id=classification_id,
                     source_classification_name=classification_name,
-                    raw_data={"href": href},
+                    raw_data=fallback_raw,
                     has_full_detail=False,
                 )
             )
@@ -529,6 +535,7 @@ class JumpMingPaoConnector(BaseSourceConnector):
     """
 
     source_site = "jump_mingpao"
+    allowed_hosts = ("mingpao.com",)
 
     def __init__(self) -> None:
         self._last_page: WeakKeyDictionary[
@@ -582,7 +589,7 @@ class JumpMingPaoConnector(BaseSourceConnector):
         page_num = max(1, int(page))
         wait_selector = "a[href*='/job/detail/']"
 
-        base_url = self._build_listing_url(target, 1)
+        base_url = self.validate_request_url(self._build_listing_url(target, 1))
         click = getattr(browser_runner, "click_pagination_item", None)
 
         async def click_page():
@@ -646,6 +653,7 @@ class JumpMingPaoConnector(BaseSourceConnector):
         ).strip()
         if not source_url:
             raise ValueError("jump_mingpao card is missing source_url")
+        source_url = self.validate_request_url(source_url)
         raw_html, final_url = await self.get_html(
             client,
             source_url,
