@@ -1,27 +1,42 @@
 export const APP_MONITOR_PREFIX = 'APP_MONITOR';
-let registeredGlobalHandlers = null;
+
+export type MonitorLogLevel = 'info' | 'warn' | 'error';
+export type MonitoringFields = Record<string, unknown>;
+
+interface RegisteredGlobalHandlers {
+  handleWindowError: (event: ErrorEvent) => void;
+  handleUnhandledRejection: (event: PromiseRejectionEvent) => void;
+}
+
+let registeredGlobalHandlers: RegisteredGlobalHandlers | null = null;
 let globalHandlerRefCount = 0;
 
-function stringifyField(value) {
+function stringifyField(value: unknown): unknown {
   if (value instanceof Error) {
     return value.stack || `${value.name}: ${value.message}`;
   }
-  if (typeof value === 'string') {
-    return value;
-  }
-  if (value == null) {
+  if (typeof value === 'string' || value == null) {
     return value;
   }
 
   try {
-    return JSON.parse(JSON.stringify(value));
+    return JSON.parse(JSON.stringify(value)) as unknown;
   } catch {
     return String(value);
   }
 }
 
-function emit(level, event, fields = {}) {
-  const logger = level === 'error' ? console.error : level === 'warn' ? console.warn : console.info;
+function emit(
+  level: MonitorLogLevel,
+  event: string,
+  fields: MonitoringFields = {},
+): void {
+  const logger =
+    level === 'error'
+      ? console.error
+      : level === 'warn'
+        ? console.warn
+        : console.info;
   const normalized = Object.fromEntries(
     Object.entries(fields).map(([key, value]) => [key, stringifyField(value)]),
   );
@@ -29,29 +44,32 @@ function emit(level, event, fields = {}) {
   logger(`${APP_MONITOR_PREFIX} ${event}`, normalized);
 }
 
-export function createMonitoringId(prefix = 'req') {
-  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+export function createMonitoringId(prefix = 'req'): string {
+  if (
+    globalThis.crypto &&
+    typeof globalThis.crypto.randomUUID === 'function'
+  ) {
     return `${prefix}-${globalThis.crypto.randomUUID()}`;
   }
 
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function logInfo(event, fields = {}) {
+export function logInfo(event: string, fields: MonitoringFields = {}): void {
   emit('info', event, fields);
 }
 
-export function logWarn(event, fields = {}) {
+export function logWarn(event: string, fields: MonitoringFields = {}): void {
   emit('warn', event, fields);
 }
 
-export function logError(event, fields = {}) {
+export function logError(event: string, fields: MonitoringFields = {}): void {
   emit('error', event, fields);
 }
 
-export function registerGlobalMonitoringHandlers() {
+export function registerGlobalMonitoringHandlers(): () => void {
   if (!registeredGlobalHandlers) {
-    const handleWindowError = (event) => {
+    const handleWindowError = (event: ErrorEvent): void => {
       logError('window.error', {
         message: event.message,
         filename: event.filename,
@@ -61,7 +79,9 @@ export function registerGlobalMonitoringHandlers() {
       });
     };
 
-    const handleUnhandledRejection = (event) => {
+    const handleUnhandledRejection = (
+      event: PromiseRejectionEvent,
+    ): void => {
       logError('window.unhandledrejection', {
         reason: event.reason,
       });
@@ -87,8 +107,14 @@ export function registerGlobalMonitoringHandlers() {
     globalHandlerRefCount = Math.max(0, globalHandlerRefCount - 1);
 
     if (globalHandlerRefCount === 0 && registeredGlobalHandlers) {
-      window.removeEventListener('error', registeredGlobalHandlers.handleWindowError);
-      window.removeEventListener('unhandledrejection', registeredGlobalHandlers.handleUnhandledRejection);
+      window.removeEventListener(
+        'error',
+        registeredGlobalHandlers.handleWindowError,
+      );
+      window.removeEventListener(
+        'unhandledrejection',
+        registeredGlobalHandlers.handleUnhandledRejection,
+      );
       registeredGlobalHandlers = null;
     }
   };

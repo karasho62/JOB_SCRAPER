@@ -6,7 +6,7 @@ import {
   registerGlobalMonitoringHandlers,
 } from './monitoring';
 
-function dispatchWindowError(message) {
+function dispatchWindowError(message: string): void {
   const errorEvent = new Event('error');
   Object.defineProperties(errorEvent, {
     message: { value: message },
@@ -40,7 +40,9 @@ describe('monitoring helpers', () => {
     deniedError.stack = 'Error: denied\n    at denied-stack';
     const unregister = registerGlobalMonitoringHandlers();
 
-    window.dispatchEvent(new ErrorEvent('error', { message: 'boom', error: boomError }));
+    window.dispatchEvent(
+      new ErrorEvent('error', { message: 'boom', error: boomError }),
+    );
     const rejectionEvent = new Event('unhandledrejection');
     Object.defineProperty(rejectionEvent, 'reason', { value: deniedError });
     window.dispatchEvent(rejectionEvent);
