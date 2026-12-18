@@ -9,7 +9,7 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from playwright.async_api import (
@@ -696,10 +696,13 @@ class CategoryListScraper:
                     page=page,
                     sort_by_date=True,
                 )
-                return await client.fetch_category_page(
-                    classification_id=classification_id,
-                    page=page,
-                    page_url=page_url,
+                return cast(
+                    dict[str, Any],
+                    await client.fetch_category_page(
+                        classification_id=classification_id,
+                        page=page,
+                        page_url=page_url,
+                    ),
                 )
             proxy_runtime = self._resolve_proxy_runtime()
             max_retries = max(int(settings.scraper_max_retries), 0)
@@ -809,7 +812,7 @@ class CategoryListScraper:
                     stage="listing_page",
                     lease=active_lease,
                 )
-            return payload
+            return cast(dict[str, Any], payload)
         finally:
             if should_close and managed_client is not None:
                 await managed_client.__aexit__(None, None, None)
