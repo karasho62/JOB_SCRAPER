@@ -19,6 +19,8 @@ from app.services import ai_runtime_settings_service as runtime_service
 from tests.e2e.settings_readiness_smoke_api import seed_ready_profiles
 from tests.e2e.settings_readiness_smoke_api import DeterministicProfileClient
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture()
 def database(monkeypatch):

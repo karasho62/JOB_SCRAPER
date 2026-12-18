@@ -829,6 +829,8 @@ def test_enrichment_run_service_case_short_circuit_and_dedup_filter_options() ->
 
 
 def test_db_pool_settings_and_docker_compose_limits(monkeypatch) -> None:
+    monkeypatch.delenv("DB_POOL_SIZE", raising=False)
+    monkeypatch.delenv("DB_MAX_OVERFLOW", raising=False)
     default_cfg = Settings()
     assert default_cfg.db_pool_size == 10
     assert default_cfg.db_max_overflow == 20

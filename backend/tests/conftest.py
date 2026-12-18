@@ -1,9 +1,176 @@
 from __future__ import annotations
 
+import inspect
+import os
 from pathlib import Path
 import sys
+from typing import Any
+import urllib.request
+
+import pytest
 
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
+TESTS_ROOT = Path(__file__).resolve().parent
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
+
+# Prevent unit tests from reading a developer's local repo_root/.env via app.config.Settings().
+os.environ.setdefault("JOB_SCRAPER_ENV_FILE", "")
+
+PROXY_ENV_VARS = (
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+)
+
+_HOST_PROXY_ENV: dict[str, str] = {}
+_HAS_CAPTURED_HOST_PROXY_ENV = False
+
+_EXTERNAL_SERVICE_MARKERS = (
+    "JOB_INTELLIGENCE_TEST_DATABASE_URL",
+    "SCHEMA_BOOTSTRAP_POSTGRES_TEST_URL",
+    "CRAWL_CONTROL_POSTGRES_TEST_URL",
+    "SANDBOX_CUTOVER_TEST_DATABASE_URL",
+    "Requires PostgreSQL",
+    "Requires a dedicated PostgreSQL database",
+    "Live Meilisearch is not reachable",
+)
+
+
+def _capture_and_scrub_host_proxy_env() -> None:
+    global _HAS_CAPTURED_HOST_PROXY_ENV
+    if not _HAS_CAPTURED_HOST_PROXY_ENV:
+        for key in PROXY_ENV_VARS:
+            value = os.environ.get(key)
+            if value is not None:
+                _HOST_PROXY_ENV[key] = value
+        _HAS_CAPTURED_HOST_PROXY_ENV = True
+    for key in PROXY_ENV_VARS:
+        os.environ.pop(key, None)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    os.environ.setdefault("JOB_SCRAPER_ENV_FILE", "")
+    _capture_and_scrub_host_proxy_env()
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    for key, value in _HOST_PROXY_ENV.items():
+        os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
+def _isolate_proxy_env(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Isolate tests from host shell and OS proxy settings unless opted in."""
+    has_marker = request.node.get_closest_marker("allow_proxy_env") is not None
+    if has_marker or "host_proxy_env" in request.fixturenames:
+        if has_marker and "host_proxy_env" not in request.fixturenames:
+            for key, value in _HOST_PROXY_ENV.items():
+                monkeypatch.setenv(key, value)
+        return
+
+    for key in PROXY_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    if hasattr(urllib.request, "getproxies_macosx_sysconf"):
+        monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", lambda: {})
+    if hasattr(urllib.request, "getproxies_registry"):
+        monkeypatch.setattr(urllib.request, "getproxies_registry", lambda: {})
+
+
+@pytest.fixture
+def host_proxy_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    """Opt-in fixture restoring host shell proxy env vars for tests of proxy reading."""
+    for key, value in _HOST_PROXY_ENV.items():
+        monkeypatch.setenv(key, value)
+    return dict(_HOST_PROXY_ENV)
+
+
+def _source_requires_external_service(func: Any, cache: dict[Any, bool]) -> bool:
+    if func is None:
+        return False
+    try:
+        cached = cache.get(func)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
+
+    try:
+        source = inspect.getsource(func)
+    except (OSError, TypeError):
+        result = False
+    else:
+        result = "pytest.skip" in source and any(
+            marker in source for marker in _EXTERNAL_SERVICE_MARKERS
+        )
+
+    try:
+        cache[func] = result
+    except TypeError:
+        pass
+    return result
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Classify external-service tests as integration/e2e before -m filtering."""
+    source_cache: dict[Any, bool] = {}
+
+    for item in items:
+        try:
+            rel_parts = Path(item.path).resolve().relative_to(TESTS_ROOT).parts
+        except ValueError:
+            rel_parts = ()
+        if "integration" in rel_parts and item.get_closest_marker("integration") is None:
+            item.add_marker(pytest.mark.integration)
+        if "e2e" in rel_parts and item.get_closest_marker("e2e") is None:
+            item.add_marker(pytest.mark.e2e)
+
+        if (
+            item.get_closest_marker("integration") is not None
+            or item.get_closest_marker("e2e") is not None
+        ):
+            continue
+
+        if "index_factory" in getattr(item, "fixturenames", ()):
+            callspec = getattr(item, "callspec", None)
+            if callspec is not None and callspec.params.get("index_factory") == "postgresql":
+                item.add_marker(pytest.mark.integration)
+                continue
+
+        obj = getattr(item, "obj", None)
+        if _source_requires_external_service(obj, source_cache):
+            item.add_marker(pytest.mark.integration)
+            continue
+
+        fixtureinfo = getattr(item, "_fixtureinfo", None)
+        name2fixturedefs = getattr(fixtureinfo, "name2fixturedefs", None) or {}
+        if any(
+            _source_requires_external_service(getattr(fixturedef, "func", None), source_cache)
+            for fixture_name in getattr(item, "fixturenames", ())
+            for fixturedef in name2fixturedefs.get(fixture_name, ())
+        ):
+            item.add_marker(pytest.mark.integration)
+            continue
+
+        # Also inspect dynamic fixtures requested via request.getfixturevalue(<param>).
+        callspec = getattr(item, "callspec", None)
+        fixturemanager = getattr(getattr(item, "session", None), "_fixturemanager", None)
+        if callspec is not None and fixturemanager is not None:
+            dynamic_fixturedefs = [
+                fixturedef
+                for param_value in callspec.params.values()
+                if isinstance(param_value, str)
+                for fixturedef in (fixturemanager.getfixturedefs(param_value, item) or ())
+            ]
+            if any(
+                _source_requires_external_service(getattr(fixturedef, "func", None), source_cache)
+                for fixturedef in dynamic_fixturedefs
+            ):
+                item.add_marker(pytest.mark.integration)
