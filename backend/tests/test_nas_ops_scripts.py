@@ -940,6 +940,7 @@ def test_non_root_images_exclude_host_state_and_bound_default_pools() -> None:
     assert services["prefect-worker-crawler"]["mem_limit"]
 
 
+@pytest.mark.integration
 def test_compose_overlay_resolves_real_mounts_and_rejects_missing_secrets(tmp_path: Path) -> None:
     # Only the local Compose parser runs here. Keep all host secrets and Docker
     # contexts out of both the working directory and test inputs.
