@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import os
 import threading
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -462,7 +463,7 @@ def _staging_row(
     detail_status: str = "pending",
 ) -> CrawlJobListing:
     return CrawlJobListing(
-        crawl_job_id=crawl_job_id,
+        crawl_job_id=cast(Any, crawl_job_id),
         source_site="jobsdb",
         source_job_id=source_job_id,
         source_url=f"https://example.test/jobs/{source_job_id}",

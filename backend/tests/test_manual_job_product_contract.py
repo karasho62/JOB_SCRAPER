@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -115,7 +116,7 @@ def test_manual_job_http_contract_accepts_governed_structured_input(
     monkeypatch,
 ) -> None:
     db = _FakeSession()
-    captured = {}
+    captured: dict[str, Any] = {}
     client = _client(monkeypatch, db, captured)
 
     response = client.post(
@@ -149,7 +150,7 @@ def test_manual_job_http_contract_keeps_new_company_as_one_command(
     monkeypatch,
 ) -> None:
     db = _FakeSession()
-    captured = {}
+    captured: dict[str, Any] = {}
     client = _client(monkeypatch, db, captured)
 
     response = client.post(
@@ -220,7 +221,7 @@ def test_manual_job_http_contract_routes_manual_update_through_same_command(
     monkeypatch,
 ) -> None:
     db = _FakeSession()
-    captured = {}
+    captured: dict[str, Any] = {}
     client = _client(monkeypatch, db, captured)
     job_id = uuid4()
 

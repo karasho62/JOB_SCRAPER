@@ -37,8 +37,8 @@ from app.sources.offertoday.listing_contract import OfferTodayListingTransportRe
 from app.sources.offertoday.response_policy import OfferTodayTransportError
 from scripts import offertoday_standalone_crawl as crawl
 from tests.db_test_helpers import bootstrap_database
-from test_crawl_read_responsiveness import crawl_read_state
-from test_dispatch_plan_service import _ready
+from tests.test_crawl_read_responsiveness import crawl_read_state
+from tests.test_dispatch_plan_service import _ready
 
 pytestmark = pytest.mark.integration
 

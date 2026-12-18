@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -169,7 +170,7 @@ def _seed_run(
         db.add(
             EnrichmentRunItem(
                 run_id=run.id,
-                job_id=job.id,
+                job_id=cast(Any, job.id),
                 position=pos,
                 status=item_status,
                 started_at=datetime(2026, 12, 6, 5, 1, 0)

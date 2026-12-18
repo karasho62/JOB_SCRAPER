@@ -838,7 +838,7 @@ async def test_jobsdb_sparse_reverse_resume_retains_counts_and_only_fetches_gaps
     from app.scraper.category_scraper import CategoryListScraper
     from app.services.crawl_runtime.listing_pages import ListingPageProgress
     from scripts import jobsdb_standalone_crawl as jobsdb
-    from test_listing_runtime import _runtime_plan
+    from tests.test_listing_runtime import _runtime_plan
 
     _, _, job, published = _published_candidates(listing_factory, count=1)
     runtime = CrawlJobRuntime(db_session_factory=listing_factory)
@@ -895,7 +895,7 @@ async def test_ctgoodjobs_resume_skips_terminal_empty_category_and_committed_pre
 
     from app.services.crawl_runtime.listing_pages import ListingPageProgress
     from scripts import ctgoodjobs_standalone_crawl as ct
-    from test_listing_runtime import _runtime_plan
+    from tests.test_listing_runtime import _runtime_plan
 
     job = _create_job(listing_factory, "ctgoodjobs")
     runtime = CrawlJobRuntime(db_session_factory=listing_factory)
@@ -940,7 +940,7 @@ async def test_jobsdb_empty_positive_probe_cannot_become_a_successful_resume(lis
     from app.scraper.category_scraper import CategoryListScraper, JobsDBListingPaginationInconsistentError
     from app.services.crawl_runtime.listing_pages import ListingPageProgress
     from scripts import jobsdb_standalone_crawl as jobsdb
-    from test_listing_runtime import _runtime_plan
+    from tests.test_listing_runtime import _runtime_plan
 
     job = _create_job(listing_factory, "jobsdb")
     runtime = CrawlJobRuntime(db_session_factory=listing_factory)
@@ -990,7 +990,7 @@ async def test_jobsdb_drifted_tail_continues_only_below_corrected_limit(listing_
     from app.scraper.category_scraper import CategoryListScraper
     from app.services.crawl_runtime.listing_pages import ListingPageProgress
     from scripts import jobsdb_standalone_crawl as jobsdb
-    from test_listing_runtime import _runtime_plan
+    from tests.test_listing_runtime import _runtime_plan
 
     job = _create_job(listing_factory, "jobsdb")
     runtime = CrawlJobRuntime(db_session_factory=listing_factory)

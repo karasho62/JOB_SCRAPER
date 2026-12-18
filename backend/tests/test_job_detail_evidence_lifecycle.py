@@ -23,7 +23,7 @@ from app.models.company import Company
 from app.models.job import Job
 from app.models.source_job_attributes import JobSourceAttributeProjection
 from app.services.job_detail_read_service import compose_current_job_detail
-from e2e.job_detail_evidence_smoke_api import (
+from tests.e2e.job_detail_evidence_smoke_api import (
     evidence,
     evidence_snapshot,
     manual_command,

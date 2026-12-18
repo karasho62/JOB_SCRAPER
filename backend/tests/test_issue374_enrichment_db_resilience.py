@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -109,7 +110,7 @@ def _seed_manual_jobs(db, count: int) -> tuple[Company, list[Job]]:
     jobs: list[Job] = []
     for idx in range(count):
         job = Job(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             job_id=f"manual-res-{suffix}-{idx}",
             source_site="manual",
             source_job_id=f"manual-res-{suffix}-{idx}",

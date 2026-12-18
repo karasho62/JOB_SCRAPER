@@ -8,6 +8,7 @@ import io
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from types import SimpleNamespace
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -854,7 +855,7 @@ def test_task_control_board_only_hydrates_selected_source_and_aggregates_others(
 
 
 def _seed_consumed_listing_job(db, *, source_site: str, status: str, now: datetime) -> CrawlJob:
-    from test_dispatch_plan_service import _classification_fixture, _listing_content, _ready
+    from tests.test_dispatch_plan_service import _classification_fixture, _listing_content, _ready
 
     content = _listing_content(_classification_fixture())
     if source_site != "jobsdb":
@@ -924,7 +925,7 @@ def _seed_consumed_listing_job(db, *, source_site: str, status: str, now: dateti
     )
     plan_svc.consume(
         prep.plan.plan_id,
-        crawl_job_id=job.id,
+        crawl_job_id=cast(Any, job.id),
         confirmation_token=prep.confirmation_token,
         expected_plan_fingerprint=prep.plan.plan_fingerprint,
     )

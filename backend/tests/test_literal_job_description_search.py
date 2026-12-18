@@ -17,7 +17,7 @@ from app.models.source_job_attributes import JobSourceAttributeProjection
 from app.schemas.job_search import JobSearchRequestSchema
 from app.services.retrieval_service import RetrievalService
 from tests.db_test_helpers import bootstrap_database
-from test_legacy_skill_search_scope import ControlledQueryVector, snapshot
+from tests.test_legacy_skill_search_scope import ControlledQueryVector, snapshot
 
 pytestmark = pytest.mark.integration
 

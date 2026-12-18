@@ -25,7 +25,7 @@ from app.models.crawl_run import CrawlRun
 from app.repositories.crawl_job_repository import CrawlJobRepository
 from app.repositories.crawl_job_execution_repository import CrawlJobExecutionRepository
 from tests.db_test_helpers import bootstrap_database
-from test_dispatch_plan_service import _classification_fixture, _listing_content, _ready
+from tests.test_dispatch_plan_service import _classification_fixture, _listing_content, _ready
 
 pytestmark = pytest.mark.integration
 
@@ -100,7 +100,7 @@ def seed_crawl_reads(db):
 
 
 def crawl_read_state(db):
-    from e2e.job_detail_evidence_smoke_api import evidence_snapshot
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
 
     return evidence_snapshot(
         db,

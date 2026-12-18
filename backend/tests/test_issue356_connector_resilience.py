@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import json
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import httpx
@@ -279,14 +279,14 @@ def test_generic_flow_closed_verification_browser_on_resume_stays_manual_action(
 ) -> None:
     db = issue356_session_factory()
     cj_listing = CrawlJob(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         source_site="robert_walters",
         request_payload={"crawl_phase": "listing"},
         status="manual_action_required",
         trigger_type="manual",
     )
     cj_detail = CrawlJob(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         source_site="robert_walters",
         request_payload={"crawl_phase": "detail"},
         status="manual_action_required",
@@ -296,7 +296,7 @@ def test_generic_flow_closed_verification_browser_on_resume_stays_manual_action(
     db.flush()
     db.add(
         CrawlJobListing(
-            id=uuid4(),
+            id=cast(Any, uuid4()),
             crawl_job_id=cj_detail.id,
             source_site="robert_walters",
             source_job_id="RW-999",
@@ -446,7 +446,7 @@ def test_generic_flow_404_410_resilience_and_deduped_listings_staged(
 
     db = issue356_session_factory()
     cj = CrawlJob(
-        id=uuid4(),
+        id=cast(Any, uuid4()),
         source_site="morgan_philips",
         request_payload={"crawl_phase": "listing"},
         status="running",

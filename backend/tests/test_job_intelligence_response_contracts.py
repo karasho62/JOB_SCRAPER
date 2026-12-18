@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -107,7 +108,7 @@ def product_contract_db():
         engine.dispose()
 
 
-def _seed_summary_state(db) -> dict[str, object]:
+def _seed_summary_state(db) -> dict[str, Any]:
     now = datetime(2026, 7, 19, 12, 0, tzinfo=UTC)
     company_one = Company(
         company_id="product-company-1",
@@ -159,7 +160,7 @@ def _seed_summary_state(db) -> dict[str, object]:
     }
 
 
-def _seed_rich_job_detail_state(db) -> dict[str, object]:
+def _seed_rich_job_detail_state(db) -> dict[str, Any]:
     state = _seed_summary_state(db)
     now = state["now"]
     company = Company(
@@ -206,7 +207,7 @@ def _seed_rich_job_detail_state(db) -> dict[str, object]:
             captured_at=now,
         ),
     )
-    SourceJobAttributes(db).project(job.id, source_evidence)
+    SourceJobAttributes(db).project(cast(Any, job.id), source_evidence)
 
     current_skill_category_code = "programming"
     current_skill_technology_code = "programming.python-ecosystem"
@@ -258,7 +259,7 @@ def _seed_rich_job_detail_state(db) -> dict[str, object]:
     db.flush()
 
     current_matching_mention = CurrentJobSkillMention(
-        job_id=job.id,
+        job_id=cast(Any, job.id),
         taxonomy="skill",
         raw_name="Python",
         normalized_key="python",
@@ -266,14 +267,14 @@ def _seed_rich_job_detail_state(db) -> dict[str, object]:
         status="active",
         skill_code=current_skill_code,
         source="ai-extraction",
-        confidence=0.95,
+        confidence=cast(Any, 0.95),
         provenance={"method": "ai-extraction"},
         evidence_hash="6" * 64,
         created_at=now,
         updated_at=now,
     )
     current_candidate_mention = CurrentJobSkillMention(
-        job_id=job.id,
+        job_id=cast(Any, job.id),
         taxonomy="skill",
         raw_name="Rust",
         normalized_key="rust",
@@ -281,18 +282,18 @@ def _seed_rich_job_detail_state(db) -> dict[str, object]:
         status="active",
         candidate_id=state["skill_candidate_id"],
         source="ai-extraction",
-        confidence=0.8,
+        confidence=cast(Any, 0.8),
         provenance={"method": "ai-extraction"},
         evidence_hash="7" * 64,
         created_at=now,
         updated_at=now,
     )
     current_skill_projection = CurrentJobSkillAssignment(
-        job_id=job.id,
+        job_id=cast(Any, job.id),
         skill_code=current_skill_code,
         taxonomy="skill",
         source="ai-extraction",
-        confidence=0.95,
+        confidence=cast(Any, 0.95),
         provenance={"method": "ai-extraction"},
         mention_count=1,
         updated_at=now,
@@ -313,10 +314,11 @@ def _seed_rich_job_detail_state(db) -> dict[str, object]:
     }
 
 
-def _seed_related_job_recommendation_state(db) -> dict[str, object]:
+def _seed_related_job_recommendation_state(db) -> dict[str, Any]:
     state = _seed_rich_job_detail_state(db)
     now = state["now"]
     source_job = db.get(Job, state["job_id"])
+    assert source_job is not None
 
     candidates: list[Job] = []
     for index, (title, employment_label, _embedding_prefix) in enumerate(
@@ -344,7 +346,7 @@ def _seed_related_job_recommendation_state(db) -> dict[str, object]:
         db.add(candidate)
         db.flush()
         SourceJobAttributes(db).project(
-            candidate.id,
+            cast(Any, candidate.id),
             JobsDBSourceEvidenceAdapter().extract(
                 {"workTypes": [employment_label]},
                 provenance=Provenance(
@@ -353,7 +355,7 @@ def _seed_related_job_recommendation_state(db) -> dict[str, object]:
                     evidence_refs=(
                         {
                             "kind": "listing-payload",
-                            "source_job_id": candidate.job_id,
+                            "source_job_id": candidate.job_id or "",
                         },
                     ),
                     captured_at=now,
@@ -362,11 +364,11 @@ def _seed_related_job_recommendation_state(db) -> dict[str, object]:
         )
         db.add(
             CurrentJobSkillAssignment(
-                job_id=candidate.id,
+                job_id=cast(Any, candidate.id),
                 skill_code=state["current_skill_code"],
                 taxonomy="skill",
                 source="ai-extraction",
-                confidence=0.9,
+                confidence=cast(Any, 0.9),
                 provenance={"method": "ai-extraction"},
                 mention_count=1,
                 updated_at=now,
