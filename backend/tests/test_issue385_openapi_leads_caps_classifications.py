@@ -203,61 +203,61 @@ def test_leads_capabilities_and_classifications_runtime_payloads_preserved(
     runtime_capabilities_service.reset_capabilities_cache()
     app.dependency_overrides[get_db] = override_get_db
     try:
-        with TestClient(app) as client:
-            prov_resp = client.get("/api/leads/providers")
-            assert prov_resp.status_code == 200
-            prov_body = prov_resp.json()
-            assert "status" not in prov_body["providers"]["serper"]
-            assert prov_body["providers"]["linkedin_cdp"]["status"] == "browser_closed"
+        client = TestClient(app)
+        prov_resp = client.get("/api/leads/providers")
+        assert prov_resp.status_code == 200
+        prov_body = prov_resp.json()
+        assert "status" not in prov_body["providers"]["serper"]
+        assert prov_body["providers"]["linkedin_cdp"]["status"] == "browser_closed"
 
-            disc_resp = client.get("/api/leads/discovery-status")
-            assert disc_resp.status_code == 200
-            assert disc_resp.json() == prov_body
+        disc_resp = client.get("/api/leads/discovery-status")
+        assert disc_resp.status_code == 200
+        assert disc_resp.json() == prov_body
 
-            triage_resp = client.post("/api/leads/triage", json={"include_pending": True})
-            assert triage_resp.status_code == 200
-            triage_body = triage_resp.json()
-            assert triage_body["status"] == "completed"
-            assert triage_body["execution"] == "inline"
-            assert triage_body["posts_processed"] == 1
-            assert triage_body["results"][0]["reason"] == "job_seeker_post"
+        triage_resp = client.post("/api/leads/triage", json={"include_pending": True})
+        assert triage_resp.status_code == 200
+        triage_body = triage_resp.json()
+        assert triage_body["status"] == "completed"
+        assert triage_body["execution"] == "inline"
+        assert triage_body["posts_processed"] == 1
+        assert triage_body["results"][0]["reason"] == "job_seeker_post"
 
-            ingest_resp = client.post(
-                "/api/leads/ingest-posts",
-                json={
-                    "posts": [
-                        {
-                            "post_url": "https://www.linkedin.com/posts/hiring-activity-9999002-Aa",
-                            "raw_text": "#OpenToWork seeking backend role",
-                        }
-                    ],
-                    "run_triage": True,
-                },
-            )
-            assert ingest_resp.status_code == 200
-            ingest_body = ingest_resp.json()
-            assert ingest_body["ingested_count"] == 1
-            assert ingest_body["triage_results"][0]["triage_status"] == "dismissed_non_hiring"
-
-            cls_resp = client.get("/api/source-classifications/jobsdb")
-            assert cls_resp.status_code == 200
-            assert cls_resp.json() == {
-                "source_site": "jobsdb",
-                "classifications": [
+        ingest_resp = client.post(
+            "/api/leads/ingest-posts",
+            json={
+                "posts": [
                     {
-                        "id": "jobsdb:it",
-                        "label": "Information Technology",
-                        "native_id": "it",
-                        "active": True,
+                        "post_url": "https://www.linkedin.com/posts/hiring-activity-9999002-Aa",
+                        "raw_text": "#OpenToWork seeking backend role",
                     }
                 ],
-            }
+                "run_triage": True,
+            },
+        )
+        assert ingest_resp.status_code == 200
+        ingest_body = ingest_resp.json()
+        assert ingest_body["ingested_count"] == 1
+        assert ingest_body["triage_results"][0]["triage_status"] == "dismissed_non_hiring"
 
-            caps_resp = client.get("/api/capabilities")
-            assert caps_resp.status_code == 200
-            caps_body = caps_resp.json()
-            assert caps_body == runtime_capabilities_service.build_runtime_capabilities(use_cache=False)
-            assert len(caps_body["sources"]) == 30
+        cls_resp = client.get("/api/source-classifications/jobsdb")
+        assert cls_resp.status_code == 200
+        assert cls_resp.json() == {
+            "source_site": "jobsdb",
+            "classifications": [
+                {
+                    "id": "jobsdb:it",
+                    "label": "Information Technology",
+                    "native_id": "it",
+                    "active": True,
+                }
+            ],
+        }
+
+        caps_resp = client.get("/api/capabilities")
+        assert caps_resp.status_code == 200
+        caps_body = caps_resp.json()
+        assert caps_body == runtime_capabilities_service.build_runtime_capabilities(use_cache=False)
+        assert len(caps_body["sources"]) == 30
     finally:
         app.dependency_overrides.clear()
         runtime_capabilities_service.reset_capabilities_cache()

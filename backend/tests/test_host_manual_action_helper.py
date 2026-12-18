@@ -127,7 +127,17 @@ def test_chromium_process_name_matches_profile() -> None:
     ) == [42]
 
 
-def test_open_browser_runs_sync_launcher_outside_async_event_loop() -> None:
+def test_open_browser_runs_sync_launcher_outside_async_event_loop(monkeypatch) -> None:
+    orig_wait = helper_module._wait_for_live_browser_session_ready
+    monkeypatch.setattr(
+        helper_module,
+        "_wait_for_live_browser_session_ready",
+        lambda **kwargs: orig_wait(
+            **kwargs,
+            timeout_seconds=0.02,
+            poll_interval_seconds=0.01,
+        ),
+    )
     launcher_threads: list[int] = []
     main_thread = threading.get_ident()
     crawl_job_id = UUID("a7abf015-dffc-415a-80b4-aca43114daad")

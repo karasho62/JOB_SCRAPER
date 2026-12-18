@@ -926,15 +926,15 @@ def test_settings_proxy_policy_and_capabilities_redact_embedded_url_credentials(
         raising=False,
     )
 
-    with TestClient(app) as client:
-        resp = client.get("/api/settings/proxy-policy")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["sources"]["linkedin"]["endpoint"] == "http://***@res.example.com:9000"
-        serialized_policy = str(body)
-        assert "li_user" not in serialized_policy
-        assert "pa/ss" not in serialized_policy
-        assert "leak_secret" not in serialized_policy
+    client = TestClient(app)
+    resp = client.get("/api/settings/proxy-policy")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["sources"]["linkedin"]["endpoint"] == "http://***@res.example.com:9000"
+    serialized_policy = str(body)
+    assert "li_user" not in serialized_policy
+    assert "pa/ss" not in serialized_policy
+    assert "leak_secret" not in serialized_policy
 
     from app.search import meilisearch_service
 
