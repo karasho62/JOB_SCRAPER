@@ -752,18 +752,21 @@ def _list_browser_processes(
             )
         return processes
 
+    psutil_mod: Any
     try:
-        import psutil
+        import psutil as _psutil
+
+        psutil_mod = _psutil
     except ImportError:
-        psutil = None
+        psutil_mod = None
 
     processes = []
-    if psutil is not None:
+    if psutil_mod is not None:
         psutil_incomplete = False
-        for process in psutil.process_iter(["pid", "name", "cmdline"]):
+        for process in psutil_mod.process_iter(["pid", "name", "cmdline"]):
             try:
                 info = process.info
-            except (psutil.AccessDenied, psutil.NoSuchProcess):
+            except (psutil_mod.AccessDenied, psutil_mod.NoSuchProcess):
                 psutil_incomplete = True
                 continue
             name = str(info.get("name") or "")
@@ -775,10 +778,13 @@ def _list_browser_processes(
                 # an empty/None cmdline via psutil; skip them rather than crashing.
                 psutil_incomplete = True
                 continue
+            raw_pid = info.get("pid")
+            if raw_pid is None:
+                continue
             cmdline_tokens = [str(item) for item in command_line]
             processes.append(
                 {
-                    "pid": int(info.get("pid")),
+                    "pid": int(raw_pid),
                     "name": name,
                     "cmdline": cmdline_tokens,
                     "command_line": shlex.join(cmdline_tokens),
