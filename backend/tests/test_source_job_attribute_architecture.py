@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -41,8 +42,13 @@ DIRECT_JOB_CONSTRUCTORS = {
 }
 
 
+@lru_cache(maxsize=None)
+def _parse_ast(path: Path) -> ast.Module:
+    return ast.parse(path.read_text(encoding="utf-8"))
+
+
 def _function(path: Path, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+    tree = _parse_ast(path)
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name == name:
@@ -66,6 +72,14 @@ def _attribute_call_lines(
 def _source_files() -> list[Path]:
     return sorted((BACKEND_ROOT / "app").rglob("*.py")) + sorted(
         (BACKEND_ROOT / "scripts").glob("*.py")
+    )
+
+
+@lru_cache(maxsize=1)
+def _parsed_source_files() -> tuple[tuple[str, ast.Module], ...]:
+    return tuple(
+        (path.relative_to(BACKEND_ROOT).as_posix(), _parse_ast(path))
+        for path in _source_files()
     )
 
 
@@ -110,8 +124,7 @@ def test_offertoday_repair_projects_in_the_same_unit_of_work_as_job_upsert():
 
 def test_authoritative_source_writer_inventory_requires_module_projection():
     actual_writers: set[tuple[str, str, str]] = set()
-    for path in _source_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+    for relative_path, tree in _parsed_source_files():
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -122,7 +135,6 @@ def test_authoritative_source_writer_inventory_requires_module_projection():
                 for method in ("project", "project_source_attributes")
                 if _attribute_call_lines(function, method)
             ]
-            relative_path = path.relative_to(BACKEND_ROOT).as_posix()
             assert projection_methods, (
                 f"{relative_path}:{function.name} writes a collected Job "
                 "without Source Job Attribute projection"
@@ -139,8 +151,7 @@ def test_authoritative_source_writer_inventory_requires_module_projection():
 
 def test_direct_job_constructor_inventory_has_no_collected_writer_bypass():
     actual_constructors: set[tuple[str, str]] = set()
-    for path in _source_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+    for relative_path, tree in _parsed_source_files():
         for function in ast.walk(tree):
             if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -151,9 +162,7 @@ def test_direct_job_constructor_inventory_has_no_collected_writer_bypass():
                 for node in ast.walk(function)
             )
             if constructs_job:
-                actual_constructors.add(
-                    (path.relative_to(BACKEND_ROOT).as_posix(), function.name)
-                )
+                actual_constructors.add((relative_path, function.name))
 
     assert actual_constructors == DIRECT_JOB_CONSTRUCTORS
 
@@ -174,7 +183,7 @@ def test_automated_source_attribute_modules_cannot_reach_human_decision_interfac
     ]
 
     for path in scoped_paths:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+        tree = _parse_ast(path)
         referenced_names = {
             node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
         } | {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}

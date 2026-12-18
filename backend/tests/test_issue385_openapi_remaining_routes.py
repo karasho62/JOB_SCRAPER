@@ -85,39 +85,39 @@ def test_remaining_routes_preserve_runtime_payloads(monkeypatch):
 
     app.dependency_overrides[get_db] = override_get_db
     try:
-        with TestClient(app) as client:
-            root_res = client.get("/")
-            assert root_res.status_code == 200
-            assert root_res.json() == {"message": "JobsDB Scraper API", "docs": "/docs"}
+        client = TestClient(app)
+        root_res = client.get("/")
+        assert root_res.status_code == 200
+        assert root_res.json() == {"message": "JobsDB Scraper API", "docs": "/docs"}
 
-            health_res = client.get("/health")
-            assert health_res.status_code == 200
-            assert health_res.json() == {"status": "healthy", "service": "backend-api"}
+        health_res = client.get("/health")
+        assert health_res.status_code == 200
+        assert health_res.json() == {"status": "healthy", "service": "backend-api"}
 
-            cats_res = client.get("/api/categories")
-            assert cats_res.status_code == 200
-            assert cats_res.json() == {
-                "source_site": "jobsdb",
-                "total": 1,
-                "categories": fake_categories,
-            }
+        cats_res = client.get("/api/categories")
+        assert cats_res.status_code == 200
+        assert cats_res.json() == {
+            "source_site": "jobsdb",
+            "total": 1,
+            "categories": fake_categories,
+        }
 
-            cat_res = client.get("/api/categories/6281")
-            assert cat_res.status_code == 200
-            assert cat_res.json() == fake_categories[0]
+        cat_res = client.get("/api/categories/6281")
+        assert cat_res.status_code == 200
+        assert cat_res.json() == fake_categories[0]
 
-            proxy_res = client.get("/api/settings/proxy-policy")
-            assert proxy_res.status_code == 200
-            proxy_body = proxy_res.json()
-            assert "sources" in proxy_body and "offertoday" in proxy_body["sources"]
+        proxy_res = client.get("/api/settings/proxy-policy")
+        assert proxy_res.status_code == 200
+        proxy_body = proxy_res.json()
+        assert "sources" in proxy_body and "offertoday" in proxy_body["sources"]
 
-            ot_csv = client.get("/api/offertoday-keyword-packs/csv")
-            assert ot_csv.status_code == 200
-            assert "text/csv" in ot_csv.headers["content-type"]
+        ot_csv = client.get("/api/offertoday-keyword-packs/csv")
+        assert ot_csv.status_code == 200
+        assert "text/csv" in ot_csv.headers["content-type"]
 
-            li_csv = client.get("/api/linkedin-keyword-packs/csv")
-            assert li_csv.status_code == 200
-            assert "text/csv" in li_csv.headers["content-type"]
+        li_csv = client.get("/api/linkedin-keyword-packs/csv")
+        assert li_csv.status_code == 200
+        assert "text/csv" in li_csv.headers["content-type"]
     finally:
         app.dependency_overrides.clear()
         health.reset_health_cache()
