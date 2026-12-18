@@ -372,7 +372,7 @@ def _sort_ranked_hits(
         key_parts: list[Any] = []
         for attr, is_desc in parsed:
             raw = hit.get(attr)
-            if raw is None:
+            if raw is None or isinstance(raw, bool):
                 key_parts.append((1, 0.0))
             else:
                 try:
@@ -380,7 +380,10 @@ def _sort_ranked_hits(
                 except (TypeError, ValueError):
                     key_parts.append((1, 0.0))
                 else:
-                    key_parts.append((0, -num if is_desc else num))
+                    if not math.isfinite(num):
+                        key_parts.append((1, 0.0))
+                    else:
+                        key_parts.append((0, -num if is_desc else num))
         key_parts.append(original_idx)
         return tuple(key_parts)
 
@@ -664,8 +667,27 @@ def _is_sqlite_session(db: Session | None) -> bool:
     return getattr(dialect, "name", None) == "sqlite"
 
 
-def _escape_filter_string(value: str) -> str:
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+_FILTER_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_FILTER_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
+
+
+def _optional_non_bool_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value)
+
+
+def _escape_filter_string(value: Any) -> str:
+    cleaned = _FILTER_CONTROL_CHARS_RE.sub("", str(value))
+    escaped = (
+        cleaned.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
     return f'"{escaped}"'
 
 
@@ -688,8 +710,11 @@ def sanitize_finite_vector(vector: Sequence[Any] | None) -> list[float] | None:
 
 
 def _build_in_filter(field: str, values: Sequence[str]) -> str:
+    clean_field = str(field).strip()
+    if not _FILTER_FIELD_RE.fullmatch(clean_field):
+        raise ValueError(f"Invalid Meilisearch filter field name: {field!r}")
     quoted = ", ".join(_escape_filter_string(v) for v in values)
-    return f"{field} IN [{quoted}]"
+    return f"{clean_field} IN [{quoted}]"
 
 
 def _membership_filter(hits: Sequence[Mapping[str, Any]]) -> str | None:
@@ -1359,23 +1384,22 @@ def _experience_filter_expression(
     experience_years_to: int | None,
 ) -> str:
     """Translate `_experience_windows_overlap_clause` semantics to Meilisearch filter syntax."""
+    exp_from = _optional_non_bool_int(experience_years_from)
+    exp_to = _optional_non_bool_int(experience_years_to)
     explicit_clauses = [
         "(experience_min_years IS NOT NULL OR experience_max_years IS NOT NULL)"
     ]
-    if experience_years_from is not None:
+    if exp_from is not None:
         explicit_clauses.append(
-            f"(experience_max_years IS NULL OR experience_max_years >= {int(experience_years_from)})"
+            f"(experience_max_years IS NULL OR experience_max_years >= {exp_from})"
         )
-    if experience_years_to is not None:
+    if exp_to is not None:
         explicit_clauses.append(
-            f"(experience_min_years IS NULL OR experience_min_years <= {int(experience_years_to)})"
+            f"(experience_min_years IS NULL OR experience_min_years <= {exp_to})"
         )
     explicit_branch = f"({' AND '.join(explicit_clauses)})"
 
-    matching_levels = experience_levels_matching_window(
-        experience_years_from,
-        experience_years_to,
-    )
+    matching_levels = experience_levels_matching_window(exp_from, exp_to)
     if not matching_levels:
         return explicit_branch
 
@@ -1457,12 +1481,12 @@ def build_meilisearch_filter(
 
     for layer in effective_scope.layers:
         filters = layer.structured_filters
-        if filters.source_site:
-            clauses.append(
-                f"source_site = {_escape_filter_string(filters.source_site)}"
-            )
-        if filters.source_sites:
-            clauses.append(_build_in_filter("source_site", filters.source_sites))
+        source_site = str(filters.source_site or "").strip()
+        if source_site:
+            clauses.append(f"source_site = {_escape_filter_string(source_site)}")
+        source_sites = _normalize_code_list(filters.source_sites)
+        if source_sites:
+            clauses.append(_build_in_filter("source_site", source_sites))
         if filters.canonical_employer_id is not None:
             clauses.append(
                 "canonical_employer_id = "
@@ -1479,14 +1503,12 @@ def build_meilisearch_filter(
                 clauses.append(
                     f"company_id = {_escape_filter_string(str(filters.company_id))}"
                 )
-        if filters.country_code:
-            clauses.append(
-                f"country_code = {_escape_filter_string(filters.country_code)}"
-            )
-        if filters.employer_kind:
-            clauses.append(
-                f"employer_kind = {_escape_filter_string(filters.employer_kind)}"
-            )
+        country_code = str(filters.country_code or "").strip().upper()
+        if country_code:
+            clauses.append(f"country_code = {_escape_filter_string(country_code)}")
+        employer_kind = str(filters.employer_kind or "").strip()
+        if employer_kind:
+            clauses.append(f"employer_kind = {_escape_filter_string(employer_kind)}")
         requested_industries = _normalize_code_list(
             ([filters.company_industry_code] if filters.company_industry_code else [])
             + list(filters.company_industry_codes or [])
@@ -1498,19 +1520,15 @@ def build_meilisearch_filter(
                 f"{_build_in_filter('company_industry_codes', expanded_industries)})"
             )
             clauses.append('employer_kind != "agency"')
-        if filters.source_classification_ids:
+        classification_ids = _normalize_code_list(filters.source_classification_ids)
+        if classification_ids:
             clauses.append(
-                _build_in_filter(
-                    "source_classification_ids",
-                    filters.source_classification_ids,
-                )
+                _build_in_filter("source_classification_ids", classification_ids)
             )
-        if filters.employment_type_codes:
+        employment_type_codes = _normalize_code_list(filters.employment_type_codes)
+        if employment_type_codes:
             clauses.append(
-                _build_in_filter(
-                    "employment_type_codes",
-                    filters.employment_type_codes,
-                )
+                _build_in_filter("employment_type_codes", employment_type_codes)
             )
         if filters.posted_date_from is not None:
             from_ts = int(
@@ -1532,16 +1550,10 @@ def build_meilisearch_filter(
                 clauses.append(
                     f"(posted_date_ts IS NOT NULL AND posted_date_ts < {to_exclusive_ts})"
                 )
-        if (
-            filters.experience_years_from is not None
-            or filters.experience_years_to is not None
-        ):
-            clauses.append(
-                _experience_filter_expression(
-                    filters.experience_years_from,
-                    filters.experience_years_to,
-                )
-            )
+        exp_from = _optional_non_bool_int(filters.experience_years_from)
+        exp_to = _optional_non_bool_int(filters.experience_years_to)
+        if exp_from is not None or exp_to is not None:
+            clauses.append(_experience_filter_expression(exp_from, exp_to))
 
         resolved_skills = _resolve_skill_codes_for_filter(db, filters)
         if resolved_skills is not None:
@@ -1549,30 +1561,36 @@ def build_meilisearch_filter(
                 return None, True
             clauses.append(_build_in_filter("governed_skill_codes", resolved_skills))
 
-        if filters.district:
-            clauses.append(f"district = {_escape_filter_string(filters.district)}")
-        if filters.region:
-            clauses.append(f"region = {_escape_filter_string(filters.region)}")
+        district = str(filters.district or "").strip()
+        if district:
+            clauses.append(f"district = {_escape_filter_string(district)}")
+        region = str(filters.region or "").strip()
+        if region:
+            clauses.append(f"region = {_escape_filter_string(region)}")
+        location = str(filters.location or "").strip()
         if (
-            filters.location
-            and not filters.region
-            and not filters.district
+            location
+            and not region
+            and not district
             and db is not None
         ):
-            if filters.location not in locations:
-                locations[filters.location] = _location_filter(db, filters.location)
-            location_clause = locations[filters.location]
+            if location not in locations:
+                locations[location] = _location_filter(db, location)
+            location_clause = locations[location]
             if not location_clause:
                 return None, True
             clauses.append(location_clause)
 
-        if filters.effective_salary_currency:
+        salary_min = _optional_non_bool_int(filters.salary_min)
+        salary_max = _optional_non_bool_int(filters.salary_max)
+        salary_currency = str(filters.effective_salary_currency or "").strip().upper()
+        if salary_currency:
             clauses.append(
                 "effective_salary_currency = "
-                f"{_escape_filter_string(str(filters.effective_salary_currency).strip().upper())}"
+                f"{_escape_filter_string(salary_currency)}"
             )
         elif (
-            (filters.salary_min is not None or filters.salary_max is not None)
+            (salary_min is not None or salary_max is not None)
             and scope_currency is not None
             and not emitted_inferred_currency
         ):
@@ -1581,19 +1599,17 @@ def build_meilisearch_filter(
             )
             emitted_inferred_currency = True
 
-        if filters.salary_min is not None:
-            min_val = int(filters.salary_min)
+        if salary_min is not None:
             clauses.append(
-                f"(normalized_monthly_salary_max >= {min_val} OR "
+                f"(normalized_monthly_salary_max >= {salary_min} OR "
                 f"(normalized_monthly_salary_max IS NULL AND "
-                f"normalized_monthly_salary_min >= {min_val}))"
+                f"normalized_monthly_salary_min >= {salary_min}))"
             )
-        if filters.salary_max is not None:
-            max_val = int(filters.salary_max)
+        if salary_max is not None:
             clauses.append(
-                f"(normalized_monthly_salary_min <= {max_val} OR "
+                f"(normalized_monthly_salary_min <= {salary_max} OR "
                 f"(normalized_monthly_salary_min IS NULL AND "
-                f"normalized_monthly_salary_max <= {max_val}))"
+                f"normalized_monthly_salary_max <= {salary_max}))"
             )
 
     expression = " AND ".join(dict.fromkeys(clauses))
