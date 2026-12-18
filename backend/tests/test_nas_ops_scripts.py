@@ -107,7 +107,12 @@ case "$cmd" in
           echo "${{REVISION:-0012_crawl_perf_indexes}}"
         elif [[ "$query" == *"social_capture_runs"* ]]; then
           if [[ -n "${{GUARD_QUERY:-}}" ]]; then printf '%s' "$query" > "$GUARD_QUERY"; fi
-          if [[ -e .became_busy ]]; then
+          count_file="${{GUARD_COUNT_FILE:-.guard_calls}}"
+          calls=0
+          if [[ -f "$count_file" ]]; then calls="$(cat "$count_file")"; fi
+          calls=$((calls + 1))
+          printf '%s' "$calls" > "$count_file"
+          if [[ -e .became_busy ]] || [[ -n "${{BUSY_ON_CALL:-}}" && "$calls" -ge "${{BUSY_ON_CALL}}" ]]; then
             echo "0|0|1|0|0|0"
           else
             echo "${{DB_COUNTS-{active_crawl}|{manual_action}|0|0|{active_social}|0}}"
@@ -125,7 +130,10 @@ case "$cmd" in
         exit 0
         ;;
       caddy) exit 0 ;;
-      sh) exit 0 ;;
+      sh)
+        if [[ -n "${{RUNTIME_WRITE_RC:-}}" ]]; then exit "$RUNTIME_WRITE_RC"; fi
+        exit 0
+        ;;
     esac
     ;;
   inspect)
@@ -217,6 +225,12 @@ elif [[ "$url" == *":4200/api/work_pools/filter"* ]]; then
 elif [[ "$url" == *":4200/api/flow_runs/filter"* ]]; then
   if [[ -n "${{PREFECT_RC:-}}" ]]; then exit "$PREFECT_RC"; fi
   if [[ -n "${{PREFECT_PAYLOAD:-}}" ]]; then printf '%s' "$PREFECT_PAYLOAD"; else printf '{prefect_runs}'; fi
+elif [[ "$url" == *":8000/health"* ]]; then
+  if [[ -n "${{HEALTH_PAYLOAD:-}}" ]]; then
+    printf '%s' "$HEALTH_PAYLOAD"
+  else
+    printf '{{"status":"healthy","service":"backend-api"}}'
+  fi
 else
   printf '{{}}'
 fi
@@ -1015,3 +1029,117 @@ def test_postgres_task_guard_counts_queues_and_only_live_browser_leases(tmp_path
             assert tuple(db.exec_driver_sql(guard).one()) == (4, 1, 4, 2, 2, 2)
     finally:
         engine.dispose()
+
+
+def test_deploy_and_rollback_force_recreate_web_gateway_on_caddyfile_or_redeploy(
+    tmp_path: Path,
+) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    (repo / "deploy/nas/Caddyfile").write_text(":8080 {\n\trespond 200\n}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "deploy/nas/Caddyfile"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "add caddyfile"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "push", "origin", "feat/platform-upgrade-2026"], check=True, capture_output=True)
+
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    assert _run_nas(repo, fake).returncode == 0
+    v1_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    # --redeploy without commit change must still force-recreate web-gateway (e.g., auth.caddy rotation)
+    log.unlink()
+    redeploy = _run_nas(repo, fake, "--redeploy")
+    assert redeploy.returncode == 0, redeploy.stderr
+    assert "--force-recreate web-gateway" in log.read_text()
+
+    # Updating deploy/nas/Caddyfile without frontend/ changes must force-recreate web-gateway on deploy & rollback
+    dev = tmp_path / "dev_caddy"
+    subprocess.run(["git", "clone", str(origin), str(dev)], check=True, capture_output=True)
+    (dev / "deploy/nas/Caddyfile").write_text(":8080 {\n\theader -Server\n}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(dev), "add", "deploy/nas/Caddyfile"], check=True)
+    subprocess.run(
+        ["git", "-C", str(dev), "-c", "user.email=dev@example.com", "-c", "user.name=dev", "commit", "-m", "caddy"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "-C", str(dev), "push", "origin", "HEAD"], check=True, capture_output=True)
+
+    log.unlink()
+    deploy_caddy = _run_nas(repo, fake)
+    assert deploy_caddy.returncode == 0, deploy_caddy.stderr
+    assert "--force-recreate web-gateway" in log.read_text()
+
+    log.unlink()
+    rb_caddy = _run_nas(repo, fake, "--commit", v1_sha, script="rollback")
+    assert rb_caddy.returncode == 0, rb_caddy.stderr
+    assert "--force-recreate web-gateway" in log.read_text()
+
+
+def test_rollback_creates_runtime_dir_and_aborts_before_checkout_on_late_task(
+    tmp_path: Path,
+) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    _new_remote_version(origin, tmp_path)
+    log = tmp_path / "calls"
+    fake = _make_fake_bin(tmp_path, call_log=log)
+    assert _run_nas(repo, fake).returncode == 0
+    v2_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    runtime_dir = repo / "backend" / "runtime"
+    if runtime_dir.exists():
+        shutil.rmtree(runtime_dir)
+
+    # Late active task on the final guard right before checkout must abort WITHOUT mutating HEAD
+    (repo / ".guard_calls").unlink(missing_ok=True)
+    late = _run_nas(repo, fake, "--no-build", script="rollback", BUSY_ON_CALL="2")
+    assert late.returncode == 2
+    assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v2_sha
+    assert (repo / "app.txt").read_text() == "v2\n"
+    assert runtime_dir.is_dir()
+
+    # Deploy --no-build also must never mutate HEAD if active task appears on final pre-merge guard
+    shutil.rmtree(tmp_path / "dev")
+    _new_remote_version(origin, tmp_path, path="backend/app_only.py")
+    (repo / ".guard_calls").unlink(missing_ok=True)
+    late_deploy = _run_nas(repo, fake, "--no-build", BUSY_ON_CALL="2")
+    assert late_deploy.returncode == 2
+    assert subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip() == v2_sha
+    assert not (repo / "backend/app_only.py").exists()
+
+
+def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: Path) -> None:
+    _, repo = _init_git_pair(tmp_path)
+    fake = _make_fake_bin(tmp_path)
+    smoke_cmd = ["bash", str(repo / "deploy/nas/smoke.sh"), "--repo-dir", str(repo)]
+    base_env = _env_with_bin(fake)
+
+    res_ok = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "SMOKE_BASIC_AUTH": "family:dummy-pass"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_ok.returncode == 0, f"smoke failed:\n{res_ok.stdout}\n{res_ok.stderr}"
+    assert "gateway authenticated GET /api/jobs/search?limit=1 -> HTTP 200" in res_ok.stdout
+    assert "backend-api has write access to /app/runtime and /cache/huggingface" in res_ok.stdout
+    assert "backend /health JSON payload valid" in res_ok.stdout
+
+    res_unwritable = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "RUNTIME_WRITE_RC": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_unwritable.returncode != 0
+    assert "lacks write access to /app/runtime or /cache/huggingface" in res_unwritable.stderr
+
+    res_bad_health = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "HEALTH_PAYLOAD": "<html>502</html>"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_bad_health.returncode != 0
+    assert "backend /health JSON payload invalid" in res_bad_health.stderr

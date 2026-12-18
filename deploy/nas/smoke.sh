@@ -15,6 +15,9 @@ source "${SCRIPT_DIR}/_common.sh"
 
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SKIP_PORT_CHECK=0
+PG_CONTAINER="${NAS_PG_CONTAINER:-postgres-db}"
+PG_USER="${NAS_PG_USER:-admin}"
+PG_DB="${NAS_PG_DB:-jobsdb}"
 
 usage() {
   cat <<'EOF'
@@ -55,6 +58,9 @@ done
 
 REPO_DIR="$(nas_canonical_path "$REPO_DIR")"
 COMPOSE_ARGS=(-f "${REPO_DIR}/docker-compose.yml" -f "${REPO_DIR}/docker-compose.nas.yml")
+if [[ -f "${REPO_DIR}/.env" ]]; then
+  COMPOSE_ARGS=(--env-file "${REPO_DIR}/.env" "${COMPOSE_ARGS[@]}")
+fi
 PASS_COUNT=0
 FAIL_COUNT=0
 
@@ -94,12 +100,19 @@ done
 
 # 2. Worker containers healthy and polling
 for svc in prefect-worker-default prefect-worker-crawler; do
-  if nas_worker_ready "$svc"; then
+  if nas_worker_ready "$svc" "$REPO_DIR"; then
     pass "worker service $svc is ready"
   else
     fail "worker service $svc is missing, stopped or unhealthy"
   fi
 done
+
+# 2b. Non-root runtime write access on bind-mounted runtime & HF cache
+if docker exec backend-api sh -c 'test -w /app/runtime && test -w /cache/huggingface' >/dev/null 2>&1; then
+  pass "backend-api has write access to /app/runtime and /cache/huggingface"
+else
+  fail "backend-api lacks write access to /app/runtime or /cache/huggingface"
+fi
 
 # 3. One-shot init containers exited 0
 for svc in db-migrate prefect-deploy; do
@@ -147,9 +160,11 @@ fi
 
 if [[ -n "${SMOKE_BASIC_AUTH:-}" ]]; then
   code_root="$(http_code_with_basic_auth "http://127.0.0.1:8080/" "$SMOKE_BASIC_AUTH")"
+  code_api="$(http_code_with_basic_auth "http://127.0.0.1:8080/api/jobs/search?limit=1" "$SMOKE_BASIC_AUTH")"
   code_docs="$(http_code_with_basic_auth "http://127.0.0.1:8080/docs" "$SMOKE_BASIC_AUTH")"
   code_openapi="$(http_code_with_basic_auth "http://127.0.0.1:8080/openapi.json" "$SMOKE_BASIC_AUTH")"
   [[ "$code_root" == "200" ]] && pass "gateway authenticated GET / -> HTTP 200" || fail "gateway authenticated GET / -> HTTP ${code_root} (expected 200)"
+  [[ "$code_api" == "200" ]] && pass "gateway authenticated GET /api/jobs/search?limit=1 -> HTTP 200" || fail "gateway authenticated GET /api/jobs/search?limit=1 -> HTTP ${code_api} (expected 200)"
   [[ "$code_docs" == "404" ]] && pass "gateway blocked GET /docs -> HTTP 404" || fail "gateway GET /docs -> HTTP ${code_docs} (expected 404)"
   [[ "$code_openapi" == "404" ]] && pass "gateway blocked GET /openapi.json -> HTTP 404" || fail "gateway GET /openapi.json -> HTTP ${code_openapi} (expected 404)"
 fi
@@ -163,6 +178,19 @@ for ep in "/health" "/api/jobs/search?limit=1" "/api/settings/ai" "/api/capabili
     fail "backend GET ${ep} -> HTTP ${code} (expected 200)"
   fi
 done
+
+health_body="$(curl -sS --max-time 10 "http://127.0.0.1:8000/health" 2>/dev/null || true)"
+if [[ -n "$health_body" ]] && python3 - "$health_body" <<'PY' 2>/dev/null
+import json, sys
+data = json.loads(sys.argv[1])
+if not isinstance(data, dict) or data.get("status") not in ("healthy", "degraded") or data.get("service") != "backend-api":
+    sys.exit(1)
+PY
+then
+  pass "backend /health JSON payload valid"
+else
+  fail "backend /health JSON payload invalid: '${health_body}'"
+fi
 
 # 6. Meilisearch health
 meili_body="$(curl -sS --max-time 10 http://127.0.0.1:7700/health 2>/dev/null || true)"
@@ -199,8 +227,8 @@ else
 fi
 
 # 8. Postgres readiness & Alembic version
-if docker exec postgres-db pg_isready -U admin -d jobsdb >/dev/null 2>&1; then
-  alembic_ver="$(docker exec postgres-db psql -U admin -d jobsdb -tAc "SELECT version_num FROM alembic_version;" 2>/dev/null | tr -d '[:space:]' || true)"
+if docker exec "$PG_CONTAINER" pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+  alembic_ver="$(docker exec "$PG_CONTAINER" psql -U "$PG_USER" -d "$PG_DB" -tAc "SELECT version_num FROM alembic_version;" 2>/dev/null | tr -d '[:space:]' || true)"
   if [[ -n "$alembic_ver" ]]; then
     pass "postgres ready (alembic_version=${alembic_ver})"
   else

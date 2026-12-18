@@ -13,6 +13,9 @@ source "${SCRIPT_DIR}/_common.sh"
 
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BACKUP_ROOT="${NAS_BACKUP_ROOT:-$HOME/backups}"
+PG_CONTAINER="${NAS_PG_CONTAINER:-postgres-db}"
+PG_USER="${NAS_PG_USER:-admin}"
+PG_DB="${NAS_PG_DB:-jobsdb}"
 TARGET_COMMIT=""
 RESTORE_DB=""
 ASSUME_YES=0
@@ -140,13 +143,13 @@ if [[ -n "$RESTORE_DB" ]]; then
     exit 1
   fi
   echo "[rollback] Validating dump archive integrity before touching live database..."
-  if ! docker exec -i postgres-db pg_restore -l < "$RESTORE_DB" >/dev/null 2>&1; then
+  if ! docker exec -i "$PG_CONTAINER" pg_restore -l < "$RESTORE_DB" >/dev/null 2>&1; then
     echo "ERROR: Dump archive '${RESTORE_DB}' failed pg_restore -l integrity check." >&2
     exit 1
   fi
   if [[ "$ASSUME_YES" -ne 1 ]]; then
     if [[ -t 0 ]]; then
-      read -r -p "WARNING: This will overwrite live 'jobsdb' with '${RESTORE_DB}'. Continue? [y/N] " reply
+      read -r -p "WARNING: This will overwrite live '${PG_DB}' with '${RESTORE_DB}'. Continue? [y/N] " reply
       if [[ ! "$reply" =~ ^[Yy]$ ]]; then
         echo "[rollback] Aborted by user."
         exit 1
@@ -160,6 +163,7 @@ fi
 
 nas_require_idle "$FORCE"
 nas_validate_secrets "$REPO_DIR"
+mkdir -p "$REPO_DIR/backend/runtime"
 COMPOSE_CMD=(docker compose -f "$REPO_DIR/docker-compose.yml" -f "$REPO_DIR/docker-compose.nas.yml")
 OLD_REF="${OLD_BRANCH:-$OLD_COMMIT}"
 if [[ "$NO_BUILD" == 1 ]]; then
@@ -170,7 +174,7 @@ fi
 # the target checkout. Check the staged restore too, before stopping writers.
 check_revision() {
   local revision
-  if ! revision="$(docker exec postgres-db psql -X -v ON_ERROR_STOP=1 -U admin -d "$1" \
+  if ! revision="$(docker exec "$PG_CONTAINER" psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$1" \
       -tAc 'SELECT version_num FROM alembic_version;')" ||
       [[ ! "$revision" =~ ^[a-zA-Z0-9_]+$ ]] ||
       ! git cat-file -e "$RESOLVED_COMMIT:backend/alembic/versions/$revision.py" 2>/dev/null; then
@@ -180,7 +184,7 @@ check_revision() {
 }
 
 stage=""
-fallback="jobsdb_before_rollback_$(date -u +%Y%m%d%H%M%S)_$$"
+fallback="${PG_DB}_before_rollback_$(date -u +%Y%m%d%H%M%S)_$$"
 stopped=0
 swapped=0
 rollback_cleanup() {
@@ -194,7 +198,7 @@ rollback_cleanup() {
       echo "ERROR: Could not restart previous application containers." >&2
   fi
   if [[ -n "$stage" && "$swapped" == 0 ]]; then
-    docker exec postgres-db dropdb -U admin --if-exists "$stage" ||
+    docker exec "$PG_CONTAINER" dropdb -U "$PG_USER" --if-exists "$stage" ||
       echo "WARNING: Unable to remove staging database $stage." >&2
   fi
   nas_release_lock
@@ -204,22 +208,22 @@ if [[ -n "$RESTORE_DB" ]]; then
   # Use a dedicated 'pre-rollback' bucket so safety backup can NEVER prune a dump inside 'pre-deploy' or 'daily'
   if [[ "$SKIP_SAFETY_BACKUP" -eq 0 ]]; then
     echo "[rollback] Taking safety backup into dedicated 'pre-rollback' bucket before restore..."
-    NAS_PRESERVE_DUMP="$RESTORE_DB" "${SCRIPT_DIR}/backup.sh" --bucket pre-rollback --keep 3 --backup-root "$BACKUP_ROOT"
+    NAS_PRESERVE_DUMP="$RESTORE_DB" "${SCRIPT_DIR}/backup.sh" --bucket pre-rollback --keep 3 --backup-root "$BACKUP_ROOT" --container "$PG_CONTAINER" --db-user "$PG_USER" --db-name "$PG_DB"
   fi
   if [[ ! -s "$RESTORE_DB" ]]; then
     echo "ERROR: Target dump '${RESTORE_DB}' disappeared before restore; aborting without stopping stack." >&2
     exit 1
   fi
 
-  new_db="jobsdb_restore_$(date -u +%Y%m%d%H%M%S)_$$"
+  new_db="${PG_DB}_restore_$(date -u +%Y%m%d%H%M%S)_$$"
   echo "[rollback] Restoring into temporary database $new_db while the application stays online..."
-  docker exec postgres-db createdb -U admin -T template0 "$new_db"
+  docker exec "$PG_CONTAINER" createdb -U "$PG_USER" -T template0 "$new_db"
   stage="$new_db"
-  docker exec -i postgres-db pg_restore --exit-on-error --no-owner --no-privileges -U admin -d "$stage" < "$RESTORE_DB"
-  docker exec postgres-db psql -X -U admin -d "$stage" -v ON_ERROR_STOP=1 -c "ANALYZE;" >/dev/null
+  docker exec -i "$PG_CONTAINER" pg_restore --exit-on-error --no-owner --no-privileges -U "$PG_USER" -d "$stage" < "$RESTORE_DB"
+  docker exec "$PG_CONTAINER" psql -X -U "$PG_USER" -d "$stage" -v ON_ERROR_STOP=1 -c "ANALYZE;" >/dev/null
   check_revision "$stage"
 else
-  check_revision jobsdb
+  check_revision "$PG_DB"
 fi
 
 if [[ "$NO_BUILD" == 0 ]]; then
@@ -229,17 +233,15 @@ nas_confirm_checkout "$OLD_COMMIT" "$OLD_BRANCH"
 nas_require_idle "$FORCE"
 echo "[rollback] Checking out commit ${RESOLVED_COMMIT:0:8} (detached HEAD)..."
 git checkout --detach "$RESOLVED_COMMIT"
-nas_validate_secrets "$REPO_DIR"
-nas_require_idle "$FORCE"
 if [[ -n "$RESTORE_DB" ]]; then
   stopped=1
   "${COMPOSE_CMD[@]}" stop backend-api prefect-worker-default prefect-worker-crawler
   # PostgreSQL 15 rolls both renames back together if either fails (including
   # any unexpected open client connections). Never drop the live database.
-  docker exec postgres-db psql -X -U admin -d postgres -v ON_ERROR_STOP=1 -c "
+  docker exec "$PG_CONTAINER" psql -X -U "$PG_USER" -d postgres -v ON_ERROR_STOP=1 -c "
     BEGIN;
-    ALTER DATABASE jobsdb RENAME TO $fallback;
-    ALTER DATABASE $stage RENAME TO jobsdb;
+    ALTER DATABASE ${PG_DB} RENAME TO $fallback;
+    ALTER DATABASE $stage RENAME TO ${PG_DB};
     COMMIT;"
   swapped=1
   echo "[rollback] Original database retained as $fallback."
@@ -249,16 +251,23 @@ if [[ -n "$RESTORE_DB" ]]; then
   "${COMPOSE_CMD[@]}" up --no-deps --no-build --force-recreate --exit-code-from prefect-deploy prefect-deploy
   "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate backend-api prefect-worker-default prefect-worker-crawler
   if [[ "$NO_BUILD" == 0 ]]; then
-    "${COMPOSE_CMD[@]}" up -d --no-deps --no-build web-gateway
+    if ! git diff --quiet "$OLD_COMMIT" "$RESOLVED_COMMIT" -- deploy/nas/Caddyfile; then
+      "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate web-gateway
+    else
+      "${COMPOSE_CMD[@]}" up -d --no-deps --no-build web-gateway
+    fi
   fi
 elif [[ "$NO_BUILD" == 1 ]]; then
   nas_reload_apps "${COMPOSE_CMD[@]}"
 else
   "${COMPOSE_CMD[@]}" up -d --no-build
+  if ! git diff --quiet "$OLD_COMMIT" "$RESOLVED_COMMIT" -- deploy/nas/Caddyfile; then
+    "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate web-gateway
+  fi
 fi
 
 echo "[rollback] Waiting for core containers healthy and Prefect work pools READY (timeout ${HEALTH_WAIT_SECONDS}s)..."
-if ! nas_wait_for_stack_ready "$HEALTH_WAIT_SECONDS"; then
+if ! nas_wait_for_stack_ready "$HEALTH_WAIT_SECONDS" "$REPO_DIR"; then
   echo "WARNING: Timed out waiting for stack/work pools readiness; proceeding to smoke diagnostics." >&2
   "${COMPOSE_CMD[@]}" ps -a >&2 || true
 fi
