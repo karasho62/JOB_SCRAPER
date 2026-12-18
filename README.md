@@ -20,7 +20,7 @@ The declarative Source registry ([`backend/app/sources/registry.py`](backend/app
 |-------|------------|
 | **Frontend** | React 19, TypeScript (strict), Vite, Tailwind CSS v4, `shadcn/ui` (Radix UI), TanStack Query, TanStack Router (hash history + legacy redirects), TanStack Table, TanStack Virtual, Recharts, OpenAPI codegen (`openapi-typescript` / `openapi-fetch`) |
 | **Backend** | Python 3.12 (`>=3.12,<3.14`), FastAPI, SQLAlchemy, Pydantic v2 |
-| **Database & Migrations** | PostgreSQL 15 (`pgvector/pgvector:pg15`), Alembic (`0001_initial` through `0015_listing_page_progress`, 15 migrations) |
+| **Database & Migrations** | PostgreSQL 15 (`pgvector/pgvector:pg15`), Alembic (`0001_initial` through `0016_ai_pending_perf_indexes`, 16 migrations) |
 | **Search** | Meilisearch `v1.13` (`127.0.0.1:7700`) — instant lexical, semantic, and hybrid search across Title, Company, and Description with faceted filtering and cross-source duplicate folding |
 | **AI Gateway** | LiteLLM + PydanticAI (Anthropic, Google Gemini, Zhipu, OpenAI-compatible custom providers) supporting interactive runs and **50%-cheaper Batch API** execution |
 | **Orchestration** | Prefect 3 (`prefect-server` Web UI at `http://127.0.0.1:4200`, `default` and `crawler` work pools) |
@@ -74,7 +74,7 @@ Tip: Before running large multi-source sweeps, open **Collection -> Pacing & Pro
 
 ## Database Migrations & Search Indexing
 
-Schema upgrades are managed by **Alembic** (`backend/alembic/versions/0001_initial.py` through `0015_listing_page_progress.py`). The `db-migrate` service runs `python /app/scripts/migrate_db.py` automatically on `docker compose up`.
+Schema upgrades are managed by **Alembic** (`backend/alembic/versions/0001_initial.py` through `0016_ai_pending_perf_indexes.py`). The `db-migrate` service runs `python /app/scripts/migrate_db.py` automatically on `docker compose up`.
 
 ```bash
 # Run migrations explicitly against the configured DATABASE_URL

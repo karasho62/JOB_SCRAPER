@@ -1516,7 +1516,7 @@ def test_board_salary_formatters_drop_zero_inverted_and_negotiable_sentinels() -
     assert efc_zero.cards[0].salary_range is None
 
     recruit_neg = parse_recruit_hk_detail_html(
-        '<script type="application/ld+json">{"@type":"JobPosting","title":"Analyst","baseSalary":{"@type":"MonetaryAmount","currency":"HKD","value":{"value":"Negotiable","unitText":"MONTH"}}}</script>',
+        '<script type="application/ld+json">{"@type":"JobPosting","title":"Analyst","description":"Financial analyst role in Hong Kong.","baseSalary":{"@type":"MonetaryAmount","currency":"HKD","value":{"value":"Negotiable","unitText":"MONTH"}}}</script>',
         source_url="https://www.recruit.com.hk/job-detail/co/analyst/L123",
         fallback_card={"source_job_id": "L123", "title": "Analyst"},
     )

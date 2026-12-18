@@ -1278,7 +1278,7 @@ def test_migrations_offline_sql_and_0004_backfill_fixes():
         # Deleted company skipped; 2 active siblings grouped into 1 CanonicalEmployer with merged metadata!
         assert len(ce_rows) == 1
         assert ce_rows[0][0] == "Acme Corp (Hong Kong)"
-        assert ce_rows[0][2] == "technology_software"
+        assert ce_rows[0][2] == "tech_enterprise_saas"
         assert ce_rows[0][3] == "Merged sibling description"
 
         job_row = conn.execute(
