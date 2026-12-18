@@ -156,16 +156,45 @@ export function PacingProxyPanel() {
   const [sourceFeedback, setSourceFeedback] = React.useState<
     Record<string, { kind: 'success' | 'error'; text: string }>
   >({});
+  const [busySources, setBusySources] = React.useState<
+    Record<string, 'save' | 'reset' | 'polite' | 'balanced'>
+  >({});
+  const busySourcesRef = React.useRef<Set<string>>(new Set());
+  const budgetLockRef = React.useRef(false);
+  const globalPresetLockRef = React.useRef(false);
+
+  const beginSourceAction = (
+    sourceSite: string,
+    kind: 'save' | 'reset' | 'polite' | 'balanced',
+  ): boolean => {
+    if (busySourcesRef.current.has(sourceSite)) return false;
+    busySourcesRef.current.add(sourceSite);
+    setBusySources((prev) => ({ ...prev, [sourceSite]: kind }));
+    return true;
+  };
+
+  const endSourceAction = (sourceSite: string) => {
+    busySourcesRef.current.delete(sourceSite);
+    setBusySources((prev) => {
+      if (!(sourceSite in prev)) return prev;
+      const next = { ...prev };
+      delete next[sourceSite];
+      return next;
+    });
+  };
 
   // Each mutation captures the edits present at submission. A later edit on
   // another card (or in a request still in flight) belongs to the next save.
-  const clearSubmittedEdits = (sources: string[]) => {
+  const clearSubmittedEdits = (
+    sources: string[],
+    snapshot: Record<string, Partial<PacingDraft>> = edits,
+  ) => {
     setEdits((current) => {
       const next = { ...current };
       for (const key of sources) {
         const remaining = { ...current[key] };
-        for (const field of Object.keys(edits[key] ?? {}) as (keyof PacingDraft)[]) {
-          if (remaining[field] === edits[key][field]) delete remaining[field];
+        for (const field of Object.keys(snapshot[key] ?? {}) as (keyof PacingDraft)[]) {
+          if (remaining[field] === snapshot[key][field]) delete remaining[field];
         }
         if (Object.keys(remaining).length) next[key] = remaining;
         else delete next[key];
@@ -192,6 +221,7 @@ export function PacingProxyPanel() {
   };
 
   const handleSaveBrowserBudget = async () => {
+    if (budgetLockRef.current || updateBrowserBudgetMutation.isPending) return;
     setBudgetFeedback(null);
     const trimmed = browserBudgetDraft.trim();
     const parsed = Number(trimmed);
@@ -208,6 +238,7 @@ export function PacingProxyPanel() {
       return;
     }
 
+    budgetLockRef.current = true;
     try {
       const saved = await updateBrowserBudgetMutation.mutateAsync({
         global_browser_worker_budget: parsed,
@@ -222,6 +253,8 @@ export function PacingProxyPanel() {
         kind: 'error',
         text: extractErrorInfo(error).message,
       });
+    } finally {
+      budgetLockRef.current = false;
     }
   };
 
@@ -410,6 +443,8 @@ export function PacingProxyPanel() {
       return;
     }
 
+    if (!beginSourceAction(sourceSite, 'save')) return;
+    const submittedEdits = { [sourceSite]: edits[sourceSite] };
     try {
       await updatePacingMutation.mutateAsync({
         sourceSite,
@@ -429,7 +464,7 @@ export function PacingProxyPanel() {
             : false,
         },
       });
-      clearSubmittedEdits([sourceSite]);
+      clearSubmittedEdits([sourceSite], submittedEdits);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: { kind: 'success', text: 'Pacing saved.' },
@@ -439,14 +474,18 @@ export function PacingProxyPanel() {
         ...prev,
         [sourceSite]: { kind: 'error', text: extractErrorInfo(error).message },
       }));
+    } finally {
+      endSourceAction(sourceSite);
     }
   };
 
   const handleResetPacing = async (sourceSite: string) => {
+    if (!beginSourceAction(sourceSite, 'reset')) return;
+    const submittedEdits = { [sourceSite]: edits[sourceSite] };
     setSectionFeedback(null);
     try {
       await resetPacingMutation.mutateAsync(sourceSite);
-      clearSubmittedEdits([sourceSite]);
+      clearSubmittedEdits([sourceSite], submittedEdits);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: { kind: 'success', text: 'Reset to defaults.' },
@@ -456,15 +495,29 @@ export function PacingProxyPanel() {
         ...prev,
         [sourceSite]: { kind: 'error', text: extractErrorInfo(error).message },
       }));
+    } finally {
+      endSourceAction(sourceSite);
     }
   };
 
   const handleApplyAllPolitePreset = async () => {
+    if (
+      globalPresetLockRef.current ||
+      applyAllPoliteMutation.isPending ||
+      applyAllBalancedMutation.isPending
+    ) {
+      return;
+    }
+    globalPresetLockRef.current = true;
+    const submittedEdits = { ...edits };
     setSectionFeedback(null);
     setSourceFeedback({});
     try {
       const result = await applyAllPoliteMutation.mutateAsync();
-      clearSubmittedEdits(result.items.map((item) => item.source_site.trim().toLowerCase()));
+      clearSubmittedEdits(
+        result.items.map((item) => item.source_site.trim().toLowerCase()),
+        submittedEdits,
+      );
       setSectionFeedback({
         kind: 'success',
         text: 'Polite anti-rate-limit preset applied.',
@@ -474,14 +527,18 @@ export function PacingProxyPanel() {
         kind: 'error',
         text: extractErrorInfo(error).message,
       });
+    } finally {
+      globalPresetLockRef.current = false;
     }
   };
 
   const handleApplySourcePolitePreset = async (sourceSite: string) => {
+    if (!beginSourceAction(sourceSite, 'polite')) return;
+    const submittedEdits = { [sourceSite]: edits[sourceSite] };
     setSectionFeedback(null);
     try {
       await applySourcePoliteMutation.mutateAsync(sourceSite);
-      clearSubmittedEdits([sourceSite]);
+      clearSubmittedEdits([sourceSite], submittedEdits);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: {
@@ -494,15 +551,29 @@ export function PacingProxyPanel() {
         ...prev,
         [sourceSite]: { kind: 'error', text: extractErrorInfo(error).message },
       }));
+    } finally {
+      endSourceAction(sourceSite);
     }
   };
 
   const handleApplyAllBalancedPreset = async () => {
+    if (
+      globalPresetLockRef.current ||
+      applyAllBalancedMutation.isPending ||
+      applyAllPoliteMutation.isPending
+    ) {
+      return;
+    }
+    globalPresetLockRef.current = true;
+    const submittedEdits = { ...edits };
     setSectionFeedback(null);
     setSourceFeedback({});
     try {
       const result = await applyAllBalancedMutation.mutateAsync();
-      clearSubmittedEdits(result.items.map((item) => item.source_site.trim().toLowerCase()));
+      clearSubmittedEdits(
+        result.items.map((item) => item.source_site.trim().toLowerCase()),
+        submittedEdits,
+      );
       setSectionFeedback({
         kind: 'success',
         text: 'Balanced throughput preset applied.',
@@ -512,14 +583,18 @@ export function PacingProxyPanel() {
         kind: 'error',
         text: extractErrorInfo(error).message,
       });
+    } finally {
+      globalPresetLockRef.current = false;
     }
   };
 
   const handleApplySourceBalancedPreset = async (sourceSite: string) => {
+    if (!beginSourceAction(sourceSite, 'balanced')) return;
+    const submittedEdits = { [sourceSite]: edits[sourceSite] };
     setSectionFeedback(null);
     try {
       await applySourceBalancedMutation.mutateAsync(sourceSite);
-      clearSubmittedEdits([sourceSite]);
+      clearSubmittedEdits([sourceSite], submittedEdits);
       setSourceFeedback((prev) => ({
         ...prev,
         [sourceSite]: {
@@ -532,6 +607,8 @@ export function PacingProxyPanel() {
         ...prev,
         [sourceSite]: { kind: 'error', text: extractErrorInfo(error).message },
       }));
+    } finally {
+      endSourceAction(sourceSite);
     }
   };
 
@@ -597,7 +674,7 @@ export function PacingProxyPanel() {
               disabled={
                 applyAllBalancedMutation.isPending ||
                 applyAllPoliteMutation.isPending ||
-                (pacingQuery.isLoading && !pacingQuery.data)
+                !pacingQuery.data
               }
             >
               {applyAllBalancedMutation.isPending ? (
@@ -620,7 +697,7 @@ export function PacingProxyPanel() {
               disabled={
                 applyAllPoliteMutation.isPending ||
                 applyAllBalancedMutation.isPending ||
-                (pacingQuery.isLoading && !pacingQuery.data)
+                !pacingQuery.data
               }
             >
               {applyAllPoliteMutation.isPending ? (
@@ -706,7 +783,9 @@ export function PacingProxyPanel() {
                 size="sm"
                 variant="primary"
                 aria-label="Save Global Browser Worker Budget"
-                disabled={updateBrowserBudgetMutation.isPending}
+                disabled={
+                  updateBrowserBudgetMutation.isPending || !pacingQuery.data
+                }
                 onClick={() => void handleSaveBrowserBudget()}
               >
                 {updateBrowserBudgetMutation.isPending ? (
@@ -854,7 +933,7 @@ export function PacingProxyPanel() {
             <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             <span>Loading scraper pacing settings…</span>
           </div>
-        ) : visibleCatalogSources.length === 0 ? (
+        ) : pacingQuery.isError && !pacingQuery.data ? null : visibleCatalogSources.length === 0 ? (
           <div className="rounded-lg border border-border-subtle bg-surface-1 p-5 text-sm text-ink-secondary">
             No Sources match “{sourceSearch}”.
           </div>
@@ -873,20 +952,13 @@ export function PacingProxyPanel() {
               const balancedSummary = formatPacingPresetSummary(balancedPreset);
               const balancedListingSummary =
                 formatListingPacingPresetSummary(balancedPreset);
-              const isSaving =
-                updatePacingMutation.isPending &&
-                updatePacingMutation.variables?.sourceSite === source.value;
-              const isResetting =
-                resetPacingMutation.isPending &&
-                resetPacingMutation.variables === source.value;
+              const busyKind = busySources[source.value];
+              const isSaving = busyKind === 'save';
+              const isResetting = busyKind === 'reset';
               const isApplyingPolite =
-                applyAllPoliteMutation.isPending ||
-                (applySourcePoliteMutation.isPending &&
-                  applySourcePoliteMutation.variables === source.value);
+                applyAllPoliteMutation.isPending || busyKind === 'polite';
               const isApplyingBalanced =
-                applyAllBalancedMutation.isPending ||
-                (applySourceBalancedMutation.isPending &&
-                  applySourceBalancedMutation.variables === source.value);
+                applyAllBalancedMutation.isPending || busyKind === 'balanced';
               const isCardBusy =
                 isSaving ||
                 isResetting ||

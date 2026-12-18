@@ -328,7 +328,7 @@ export function ProxyPolicySection() {
                 <dt className="text-ink-muted">
                   {formatSourceDisplayLabel(sourceKey, sourceCatalog)} endpoint
                 </dt>
-                <dd className="font-mono text-ink-primary">
+                <dd className="min-w-0 break-all font-mono text-ink-primary">
                   {entry.endpoint || 'Direct / none'}
                 </dd>
               </div>

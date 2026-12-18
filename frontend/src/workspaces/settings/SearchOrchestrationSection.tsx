@@ -210,7 +210,7 @@ export function SearchOrchestrationSection() {
               {prefectApiUrl && (
                 <>
                   <dt className="text-ink-muted">Prefect API URL</dt>
-                  <dd className="font-mono text-ink-primary">
+                  <dd className="min-w-0 break-all font-mono text-ink-primary">
                     {prefectApiUrl}
                   </dd>
                 </>
@@ -218,7 +218,9 @@ export function SearchOrchestrationSection() {
               {prefectUiUrl && (
                 <>
                   <dt className="text-ink-muted">Prefect UI URL</dt>
-                  <dd className="font-mono text-ink-primary">{prefectUiUrl}</dd>
+                  <dd className="min-w-0 break-all font-mono text-ink-primary">
+                    {prefectUiUrl}
+                  </dd>
                 </>
               )}
             </dl>

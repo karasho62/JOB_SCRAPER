@@ -516,4 +516,97 @@ describe('SettingsWorkspace', () => {
     await waitFor(() => expect(leadsInvalidated).toBe(true));
     invalidateSpy.mockRestore();
   });
+
+  it('validates LLM concurrency bounds and blocks synchronous double-submit across Save, Test Connection, and Lead Policy toggle', async () => {
+    const user = userEvent.setup();
+    let resolveSave!: (res: Response) => void;
+    let resolveTest!: (res: Response) => void;
+    let resolveToggle!: (res: Response) => void;
+    let saveCalls = 0;
+    let testCalls = 0;
+    let toggleCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input.toString(),
+        'http://localhost',
+      );
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.pathname === '/api/capabilities') {
+        return jsonResponse(makeSampleCapabilities());
+      }
+      if (url.pathname === '/api/settings/ai' && method === 'GET') {
+        return jsonResponse(makeSampleAiSettings(false));
+      }
+      if (url.pathname === '/api/settings/ai' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        if ('auto_promote_high_confidence_leads' in body) {
+          toggleCalls += 1;
+          return new Promise<Response>((resolve) => {
+            resolveToggle = resolve;
+          });
+        }
+        saveCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        });
+      }
+      if (url.pathname === '/api/settings/ai/test' && method === 'POST') {
+        testCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveTest = resolve;
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderSettingsWorkspace({ initialSection: 'llm' });
+    const jobsForm = await screen.findByRole('form', {
+      name: /Jobs AI Profile Configuration/i,
+    });
+    const concurrencyInput = within(jobsForm).getByLabelText(/Concurrency/i);
+    const saveBtn = within(jobsForm).getByRole('button', { name: /^Save$/i });
+    const testBtn = within(jobsForm).getByRole('button', { name: /Test Connection/i });
+
+    // Out-of-bounds concurrency shows validation error without PUT
+    fireEvent.change(concurrencyInput, { target: { value: '99' } });
+    await user.click(saveBtn);
+    expect(
+      await within(jobsForm).findByText(/whole number between 1 and 32/i),
+    ).toBeInTheDocument();
+    expect(saveCalls).toBe(0);
+
+    // Valid concurrency -> double-click Save sends only 1 PUT and disables Test Connection
+    fireEvent.change(concurrencyInput, { target: { value: '4' } });
+    await user.dblClick(saveBtn);
+    expect(saveCalls).toBe(1);
+    expect(testBtn).toBeDisabled();
+    await act(async () => {
+      resolveSave(jsonResponse(makeSampleAiSettings(false)));
+    });
+    await within(jobsForm).findByText(/Jobs AI Profile settings saved/i);
+
+    // Double-click Test Connection sends only 1 POST
+    await user.dblClick(testBtn);
+    expect(testCalls).toBe(1);
+    expect(saveBtn).toBeDisabled();
+    await act(async () => {
+      resolveTest(
+        jsonResponse({ ok: true, scope: 'jobs', model: 'claude-3-5-sonnet-latest', latency_ms: 50 }),
+      );
+    });
+    await within(jobsForm).findByText(/Connection verified/i);
+
+    // Lead Policy toggle synchronous double-click sends only 1 PUT
+    await user.click(screen.getByRole('tab', { name: /Lead Inbox Policy/i }));
+    const toggle = await screen.findByRole('switch', {
+      name: /Auto-Promote High-Confidence Leads/i,
+    });
+    await user.dblClick(toggle);
+    expect(toggleCalls).toBe(1);
+    await act(async () => {
+      resolveToggle(jsonResponse(makeSampleAiSettings(true)));
+    });
+    await screen.findByText(/Auto-promote enabled/i);
+  });
 });
