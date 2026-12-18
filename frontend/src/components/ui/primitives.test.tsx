@@ -212,4 +212,56 @@ describe('shadcn/ui primitives', () => {
       'max-w-[calc(100vw-1.5rem)]',
     );
   });
+
+  it('supports Button asChild/disabled, Badge danger/outline, defaultOpen TechnicalDetails, left Sheet, and disabled NativeSelect', async () => {
+    const user = userEvent.setup();
+    const onDisabledClick = vi.fn();
+
+    render(
+      <div>
+        <Button asChild variant="ghost" size="lg">
+          <a href="#/jobs">Browse Jobs</a>
+        </Button>
+        <Button variant="outline" size="icon" disabled onClick={onDisabledClick}>
+          X
+        </Button>
+        <Badge variant="danger">Failed</Badge>
+        <Badge variant="outline">Draft</Badge>
+        <NativeSelect aria-label="Disabled Scope" disabled defaultValue="hk">
+          <option value="hk">Hong Kong</option>
+        </NativeSelect>
+        <TechnicalDetails defaultOpen label="Diagnostics">
+          <code>req-open-default</code>
+        </TechnicalDetails>
+      </div>,
+    );
+
+    const link = screen.getByRole('link', { name: 'Browse Jobs' });
+    expect(link).toHaveAttribute('href', '#/jobs');
+    expect(link).not.toHaveAttribute('type', 'button');
+
+    const disabledBtn = screen.getByRole('button', { name: 'X' });
+    expect(disabledBtn).toBeDisabled();
+    await user.click(disabledBtn);
+    expect(onDisabledClick).not.toHaveBeenCalled();
+
+    expect(screen.getByText('Failed')).toHaveClass('text-status-danger');
+    expect(screen.getByText('Draft')).toHaveClass('border-border-strong');
+    expect(screen.getByLabelText('Disabled Scope')).toBeDisabled();
+
+    expect(screen.getByText('req-open-default')).toBeInTheDocument();
+    const diagBtn = screen.getByRole('button', { name: 'Diagnostics' });
+    expect(diagBtn.querySelector('svg')).toHaveClass('rotate-90');
+
+    render(
+      <Sheet open>
+        <SheetContent side="left" data-testid="left-sheet">
+          <SheetTitle>Navigation Drawer</SheetTitle>
+          <SheetDescription>Left side drawer</SheetDescription>
+        </SheetContent>
+      </Sheet>,
+    );
+    expect(screen.getByTestId('left-sheet').className).toContain('left-0');
+    expect(screen.getByTestId('left-sheet').className).toContain('border-r');
+  });
 });
