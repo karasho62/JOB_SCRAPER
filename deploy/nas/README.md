@@ -27,7 +27,7 @@ Merge the keys from `deploy/nas/.env.nas.example` into the NAS-only `.env`. Set 
 
 Set `NAS_UID` and `NAS_GID` to the account that owns that file and `backend/runtime` (defaults 1000 and 1000). During the first non-root upgrade, verify write access to existing runtime data and the Hugging Face cache volume for that account. Preserve browser profiles and cached models; once the ONNX model is cached in `hf_cache`, you can set `HF_HUB_OFFLINE=1` to forbid Hugging Face network checks. Python and migration sources are mounted read-only. The gateway must be able to read its authentication file. Set `NAS_DEPLOY_HEALTH_WAIT_SECONDS` (default `180`) if the host needs a different post-deploy readiness window.
 
-Run `docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet` to check interpolation without printing secrets. The first rollout of these scripts starts with the previous checkout's deployment code. Verify the settings and permissions before that rollout.
+Run `docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet` to check interpolation without printing secrets, `for f in deploy/nas/*.sh; do bash -n "$f"; done` to verify shell syntax, `caddy validate --config /etc/caddy/Caddyfile` (using the container mounts in `.github/workflows/ci.yml`), and `cd backend && .venv/bin/python -m pytest -q -m "not integration and not e2e" tests/test_nas_ops_scripts.py` for offline script contract tests. The first rollout of these scripts starts with the previous checkout's deployment code. Verify the settings and permissions before that rollout.
 
 ### Deployment and recovery
 
