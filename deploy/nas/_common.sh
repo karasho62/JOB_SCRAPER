@@ -67,24 +67,23 @@ nas_check_active_tasks() {
   local pg_container="${NAS_PG_CONTAINER:-postgres-db}"
   local pg_user="${NAS_PG_USER:-admin}"
   local pg_db="${NAS_PG_DB:-jobsdb}"
-  local has_active=0 prefect_count counts
-  if ! prefect_count="$(curl -fsS --max-time 5 -X POST http://127.0.0.1:4200/api/flow_runs/filter \
+  local has_active=0 prefect_json prefect_count counts
+  if ! prefect_json="$(curl -fsS --max-time 5 -X POST http://127.0.0.1:4200/api/flow_runs/filter \
     -H 'Content-Type: application/json' \
-    -d '{"flow_runs":{"state":{"type":{"any_":["RUNNING","PENDING","CANCELLING"]}}},"limit":20}' |
-    python3 -c 'import json, sys
+    -d '{"flow_runs":{"state":{"type":{"any_":["RUNNING","PENDING","CANCELLING"]}}},"limit":20}')" ||
+    ! prefect_count="$(python3 - "$prefect_json" <<'PY'
+import json, sys
 try:
-    runs = json.load(sys.stdin)
+    runs = json.load(open(0)) if sys.argv[1] == "-" else json.loads(sys.argv[1])
 except ValueError:
     sys.exit(1)
 if not isinstance(runs, list):
     sys.exit(1)
-print(len(runs))')"; then
+print(len(runs))
+PY
+)"; then
     echo "ERROR: Unable to verify Prefect task state." >&2
     return 2
-  fi
-  if [[ "$prefect_count" != 0 ]]; then
-    echo "Prefect active flow runs: $prefect_count" >&2
-    has_active=1
   fi
 
   # A single statement gives a consistent snapshot of all application queues.
@@ -103,10 +102,97 @@ print(len(runs))')"; then
   fi
   local crawl manual enrich company social browsers
   IFS='|' read -r crawl manual enrich company social browsers <<< "$counts"
+
+  if [[ "$prefect_count" != 0 ]]; then
+    local deployments_json="[]" prefect_rc=0
+    if [[ "$enrich" == 0 && "$company" == 0 ]]; then
+      deployments_json="$(curl -fsS --max-time 5 -X POST http://127.0.0.1:4200/api/deployments/filter \
+        -H 'Content-Type: application/json' \
+        -d '{"deployments":{"name":{"any_":["poll-batch-enrichment-runs"]}}}' 2>/dev/null || echo '[]')"
+    fi
+    python3 - "$prefect_json" "$deployments_json" "$enrich" "$company" <<'PY' || prefect_rc=$?
+import json, sys
+
+try:
+    runs = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(2)
+if not isinstance(runs, list):
+    sys.exit(2)
+
+try:
+    deps = json.loads(sys.argv[2])
+except ValueError:
+    deps = []
+if not isinstance(deps, list):
+    deps = []
+
+poll_dep_ids = {
+    d.get("id")
+    for d in deps
+    if isinstance(d, dict) and d.get("name") == "poll-batch-enrichment-runs" and d.get("id")
+}
+enrichment_idle = int(sys.argv[3]) == 0 and int(sys.argv[4]) == 0
+
+blocking = []
+idle_poller = 0
+for r in runs:
+    if not isinstance(r, dict):
+        blocking.append(r)
+        continue
+    state_obj = r.get("state")
+    state_type = str(
+        r.get("state_type")
+        or (state_obj.get("type") if isinstance(state_obj, dict) else "")
+        or "UNKNOWN"
+    ).upper()
+    dep_id = r.get("deployment_id")
+    if (
+        enrichment_idle
+        and state_type in {"RUNNING", "PENDING"}
+        and dep_id
+        and dep_id in poll_dep_ids
+    ):
+        idle_poller += 1
+    else:
+        blocking.append(r)
+
+if idle_poller:
+    print(
+        f"[nas-ops] Note: {idle_poller} idle poll-batch-enrichment-runs Prefect tick(s) ignored (no active Postgres enrichment runs).",
+        file=sys.stderr,
+    )
+
+if blocking:
+    print(f"Prefect active flow runs: {len(blocking)}", file=sys.stderr)
+    for r in blocking[:10]:
+        if not isinstance(r, dict):
+            print(f"  - Prefect UNKNOWN: {r!r}", file=sys.stderr)
+            continue
+        state_obj = r.get("state")
+        st = (
+            r.get("state_type")
+            or (state_obj.get("type") if isinstance(state_obj, dict) else None)
+            or "UNKNOWN"
+        )
+        name = r.get("name") or "<unnamed>"
+        rid = r.get("id") or "<unknown>"
+        dep = f" deployment={r['deployment_id']}" if r.get("deployment_id") else ""
+        print(f"  - Prefect {st}: {name} ({rid}){dep}", file=sys.stderr)
+    sys.exit(1)
+PY
+    if [[ "$prefect_rc" == 2 ]]; then
+      echo "ERROR: Unable to verify Prefect task state." >&2
+      return 2
+    elif [[ "$prefect_rc" == 1 ]]; then
+      has_active=1
+    fi
+  fi
+
   if [[ "$manual" != 0 ]]; then
     echo "[nas-ops] Note: $manual crawl_jobs waiting in manual_action_required (non-blocking)." >&2
   fi
-  if [[ "$crawl|$enrich|$company|$social|$browsers" != "0|0|0|0|0" ]]; then
+  if [[ "$crawl|$enrich|${company}|$social|$browsers" != "0|0|0|0|0" ]]; then
     echo "Postgres active tasks: crawl_jobs=$crawl, enrichment_runs=$enrich, company_enrichment_runs=$company, social_capture_runs=$social, browser_workers=$browsers" >&2
     has_active=1
   fi
