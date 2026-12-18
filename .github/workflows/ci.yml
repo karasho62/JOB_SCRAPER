@@ -53,3 +53,19 @@ jobs:
         run: npm test
       - name: Build
         run: npm run build
+
+  infra:
+    name: Infra & Compose Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check NAS ops shell syntax
+        run: for f in deploy/nas/*.sh; do bash -n "$f"; done
+      - name: Validate Docker Compose configs
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config --quiet
+          POSTGRES_PASSWORD=ci-dummy-pg-pass \
+          MEILISEARCH_MASTER_KEY=ci-dummy-meili-key-16chars \
+          APP_SECRET_KEY=ci-dummy-app-secret-key \
+            docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet

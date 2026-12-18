@@ -15,45 +15,48 @@
 :8080 {
 	encode zstd gzip
 
-	# Protect 100% of public gateway routes with Basic Auth
-	import /etc/caddy/auth.caddy
+	# Enforce header ordering before Basic Auth so 401 responses also strip Server: Caddy
+	route {
+		header {
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+			Referrer-Policy "strict-origin-when-cross-origin"
+			X-Robots-Tag "noindex, nofollow"
+			-Server
+		}
 
-	header {
-		X-Content-Type-Options "nosniff"
-		X-Frame-Options "DENY"
-		Referrer-Policy "strict-origin-when-cross-origin"
-		X-Robots-Tag "noindex, nofollow"
-		-Server
-	}
+		# Protect 100% of public gateway routes with Basic Auth
+		import /etc/caddy/auth.caddy
 
-	# Block interactive API docs on the public gateway
-	@blocked_docs path /docs /docs/* /redoc /redoc/* /openapi.json
-	handle @blocked_docs {
-		respond "Not Found" 404
-	}
+		# Block interactive API docs on the public gateway
+		@blocked_docs path /docs /docs/* /redoc /redoc/* /openapi.json
+		handle @blocked_docs {
+			respond "Not Found" 404
+		}
 
-	# Proxy all backend API requests to FastAPI; strip gateway Basic Auth header
-	handle /api/* {
-		reverse_proxy backend-api:8000 {
-			header_up -Authorization
-			transport http {
-				read_timeout 300s
-				write_timeout 300s
+		# Proxy all backend API requests to FastAPI; strip gateway Basic Auth header
+		handle /api/* {
+			reverse_proxy backend-api:8000 {
+				header_up -Authorization
+				transport http {
+					read_timeout 300s
+					write_timeout 300s
+				}
 			}
 		}
-	}
 
-	# Serve production React SPA with TanStack Router history fallback
-	handle {
-		root * /srv/www
+		# Serve production React SPA with TanStack Router history fallback
+		handle {
+			root * /srv/www
 
-		route {
-			@hashed_assets path /assets/*
-			header @hashed_assets Cache-Control "public, max-age=31536000, immutable"
+			route {
+				@hashed_assets path /assets/*
+				header @hashed_assets Cache-Control "public, max-age=31536000, immutable"
 
-			try_files {path} /index.html
-			header /index.html Cache-Control "no-cache"
-			file_server
+				try_files {path} /index.html
+				header /index.html Cache-Control "no-cache"
+				file_server
+			}
 		}
 	}
 }
