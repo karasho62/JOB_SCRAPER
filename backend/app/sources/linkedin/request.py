@@ -198,6 +198,8 @@ def resolve_linkedin_time_range(time_range: str | None) -> str | None:
 def clamp_linkedin_start_offset(start: int) -> int:
     """Strictly cap LinkedIn guest pagination offset at <= LINKEDIN_MAX_START_OFFSET (975)."""
 
+    if isinstance(start, bool):
+        raise ValueError("LinkedIn start offset must not be boolean")
     offset = int(start)
     if offset < 0:
         raise ValueError("LinkedIn start offset cannot be negative")
@@ -212,6 +214,8 @@ def iter_linkedin_start_offsets(
 ) -> list[int]:
     """Generate deterministic LinkedIn guest pagination offsets strictly capped <= 975."""
 
+    if isinstance(max_pages, bool) or isinstance(start_offset, bool) or isinstance(page_size, bool):
+        raise ValueError("LinkedIn pagination bounds must not be boolean")
     if max_pages < 1:
         return []
     if start_offset < 0:

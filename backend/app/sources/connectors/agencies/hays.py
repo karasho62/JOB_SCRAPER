@@ -33,6 +33,7 @@ from app.sources.connectors.base import (
     extract_main_description,
     format_json_ld_salary,
     html_to_text,
+    normalize_listing_page,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
@@ -842,10 +843,17 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         *,
         browser_runner: GenericBrowserSourceRunner | None = None,
     ) -> ListingPageResult:
+        target_page = normalize_listing_page(page)
         native_id, label, specialism_id = self._resolve_target(target)
-        cursor = self._page_state.get(client)
-        if cursor is None or cursor.specialism != specialism_id or cursor.page >= page:
-            self._page_state.pop(client, None)
+        try:
+            cursor = self._page_state.get(client)
+        except TypeError:
+            cursor = None
+        if cursor is None or cursor.specialism != specialism_id or cursor.page >= target_page:
+            try:
+                self._page_state.pop(client, None)
+            except TypeError:
+                pass
             html = await self._fetch_ssr_page(
                 client, specialism_id=specialism_id, browser_runner=browser_runner,
             )
@@ -854,13 +862,20 @@ class HaysHKConnector(RecruitmentAgencyConnector):
                 self.parse_listing_html, html, classification_native_id=native_id,
                 classification_label=label, page=1, cursor=cursor,
             )
-            self._page_state[client] = cursor
-            if page <= 1:
+            try:
+                self._page_state[client] = cursor
+            except TypeError:
+                pass
+            if target_page <= 1:
                 return first
 
         # A fresh worker has only page 2's token, even if the durable checkpoint
         # requests a later page. Traverse preceding pages without publishing them.
+        steps = 0
         while True:
+            steps += 1
+            if steps > target_page:
+                raise ValueError("Hays pagination exceeded target page limit")
             page_token = cursor.next_token
             if not page_token:
                 return ListingPageResult(cards=[], has_more=False, next_page=None)
@@ -870,9 +885,11 @@ class HaysHKConnector(RecruitmentAgencyConnector):
                 client, cursor=cursor, page_token=page_token, native_id=native_id, label=label,
             )
             cursor.used_tokens.add(page_token)
+            if page_result.has_more and next_token == page_token:
+                raise ValueError("Hays pagination did not advance")
             cursor.next_token = next_token if page_result.has_more else None
             cursor.page += 1
-            if cursor.page == page:
+            if cursor.page >= target_page:
                 return page_result
 
     async def _fetch_cursor_page(

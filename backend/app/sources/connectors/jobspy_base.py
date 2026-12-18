@@ -18,6 +18,7 @@ from app.sources.connectors.base import (
     ListingPageResult,
     SourceBlockedError,
     clean_text,
+    normalize_listing_page,
     stable_slug_id,
 )
 
@@ -254,7 +255,10 @@ class JobSpySourceConnector(BaseSourceConnector):
             target.get("classification_id") or f"{self.source_site}:{native_id}"
         )
         classification_name = str(target.get("classification_name") or native_id)
-        offset = max(0, (page - 1) * self.results_per_page)
+        if isinstance(self.results_per_page, bool) or self.results_per_page <= 0:
+            raise ValueError("results_per_page must be positive")
+        page_num = normalize_listing_page(page)
+        offset = (page_num - 1) * self.results_per_page
 
         proxies: list[str] | None = None
         if target.get("proxy_url"):
@@ -280,7 +284,7 @@ class JobSpySourceConnector(BaseSourceConnector):
             return ListingPageResult(
                 cards=cards,
                 has_more=has_more,
-                next_page=(page + 1) if has_more else None,
+                next_page=(page_num + 1) if has_more else None,
             )
 
         return await run_worker_io(fetch_and_parse)

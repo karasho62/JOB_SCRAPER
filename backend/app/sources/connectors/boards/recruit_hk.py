@@ -24,6 +24,7 @@ from app.sources.connectors.base import (
     detect_waf_or_block,
     extract_main_description,
     html_to_text,
+    normalize_listing_page,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
@@ -584,7 +585,7 @@ class RecruitHKConnector(BaseSourceConnector):
             target.get("classification_id") or f"{self.source_site}:{native_id}"
         )
         classification_name = str(target.get("classification_name") or native_id)
-        page_num = max(1, int(page))
+        page_num = normalize_listing_page(page)
         url = self.validate_request_url(self._resolve_listing_url(target))
 
         try:
@@ -598,7 +599,11 @@ class RecruitHKConnector(BaseSourceConnector):
                 pass
             cursor = None
 
+        steps = 0
         while True:
+            steps += 1
+            if steps > page_num:
+                raise ValueError("RecruitHK pagination exceeded target page limit")
             if cursor is None:
                 current = 1
                 html, final_url = await self.get_html(client, url)
@@ -612,6 +617,8 @@ class RecruitHKConnector(BaseSourceConnector):
                     payload = cursor.pager.payload(current) or cursor.pager.payload(None)
                 if payload is None:
                     return ListingPageResult(cards=[], has_more=False, next_page=None)
+                if current <= cursor.page:
+                    raise ValueError("RecruitHK pagination did not advance")
                 html, final_url = await self._post_webforms(client, cursor.final_url, payload)
 
             # Some error responses silently replay the previous form without a CurrentPage.
