@@ -561,9 +561,12 @@ class SourceJobAttributeRebuildInspector:
             captured_at=observed_at,
         )
         adapter = _RAW_EVIDENCE_ADAPTERS_BY_SOURCE[source_site]()
-        return adapter.extract(
-            raw_payload,
-            provenance=provenance,
+        return cast(
+            SourceJobAttributeEvidence | None,
+            adapter.extract(
+                raw_payload,
+                provenance=provenance,
+            ),
         )
 
     @classmethod

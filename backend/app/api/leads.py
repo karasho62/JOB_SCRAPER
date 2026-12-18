@@ -606,7 +606,7 @@ async def trigger_social_capture_run(
 
     dispatched_response, service, run = await run_sync_step(_prepare_and_dispatch)
     if dispatched_response is not None:
-        return dispatched_response
+        return cast(SocialCaptureTriggerResponseSchema, dispatched_response)
 
     # Prefect disabled: execute inline cleanly.
     await service.execute_capture_run(run.id)
@@ -619,7 +619,10 @@ async def trigger_social_capture_run(
             triggered=False,
         )
 
-    return await run_sync_step(_serialize_inline)
+    return cast(
+        SocialCaptureTriggerResponseSchema,
+        await run_sync_step(_serialize_inline),
+    )
 
 
 @router.post(
@@ -802,7 +805,7 @@ async def trigger_leads_triage(
         _prepare_or_dispatch_triage
     )
     if dispatched is not None:
-        return dispatched
+        return cast(dict[str, Any], dispatched)
 
     if capture_service is not None and capture_run is not None:
         summary = await capture_service.execute_capture_run(capture_run.id)

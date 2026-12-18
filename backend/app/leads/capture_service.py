@@ -663,7 +663,7 @@ class SocialCaptureService:
     ) -> dict[str, Any]:
         claimed = False
 
-        def claim():
+        def claim() -> tuple[dict[str, Any] | None, dict[str, Any]]:
             nonlocal claimed
             snapshot, state = self._claim_capture(run_id)
             claimed = snapshot is not None
@@ -672,7 +672,7 @@ class SocialCaptureService:
         try:
             snapshot, state = await run_sync_step(claim)
             if snapshot is None:
-                return state
+                return cast(dict[str, Any], state)
             return await self._execute_claimed_capture(
                 run_id, snapshot, provider_instance=provider_instance,
                 intent_client=intent_client, extraction_client=extraction_client,
@@ -753,14 +753,20 @@ class SocialCaptureService:
                 status = "paused_auth_required"
             else:
                 status = "rate_limited"
-            return await run_sync_step(
-                self._finish_capture, run_id, status, reason=exc.reason, error=str(exc),
+            return cast(
+                dict[str, Any],
+                await run_sync_step(
+                    self._finish_capture, run_id, status, reason=exc.reason, error=str(exc),
+                ),
             )
         except Exception as exc:
             logger.exception("Social capture run %s failed during discovery", run_id)
-            return await run_sync_step(
-                self._finish_capture, run_id, "failed", reason=type(exc).__name__,
-                error=safe_llm_error_message(exc),
+            return cast(
+                dict[str, Any],
+                await run_sync_step(
+                    self._finish_capture, run_id, "failed", reason=type(exc).__name__,
+                    error=safe_llm_error_message(exc),
+                ),
             )
 
         triage_service = SocialHiringTriageService(
@@ -852,18 +858,21 @@ class SocialCaptureService:
             stop_reason = None
             error_message = None
 
-        return await run_sync_step(
-            self._finish_capture, run_id, final_status,
-            reason=stop_reason,
-            error=error_message,
-            queries_executed=int(stats.queries_executed),
-            cards_scanned=int(stats.cards_scanned),
-            skipped_promoted=int(stats.skipped_promoted),
-            skipped_duplicate=int(stats.skipped_duplicate) + duplicate_during_ingest,
-            skipped_prefilter=int(stats.skipped_prefilter),
-            posts_ingested=len(urn_by_post_id),
-            leads_created=total_leads_created,
-            auto_promoted_count=total_auto_promoted,
+        return cast(
+            dict[str, Any],
+            await run_sync_step(
+                self._finish_capture, run_id, final_status,
+                reason=stop_reason,
+                error=error_message,
+                queries_executed=int(stats.queries_executed),
+                cards_scanned=int(stats.cards_scanned),
+                skipped_promoted=int(stats.skipped_promoted),
+                skipped_duplicate=int(stats.skipped_duplicate) + duplicate_during_ingest,
+                skipped_prefilter=int(stats.skipped_prefilter),
+                posts_ingested=len(urn_by_post_id),
+                leads_created=total_leads_created,
+                auto_promoted_count=total_auto_promoted,
+            ),
         )
 
 
