@@ -19,9 +19,9 @@ POSTINGS = {
 
 
 def create_app():
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from job_detail_evidence_smoke_api import create_app as create_evidence_app
-    from job_detail_evidence_smoke_api import evidence_snapshot
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tests.e2e.job_detail_evidence_smoke_api import create_app as create_evidence_app
+    from tests.e2e.job_detail_evidence_smoke_api import evidence_snapshot
 
     # The reused app checks parsed *_test identity and empty schema before writes.
     app = create_evidence_app()

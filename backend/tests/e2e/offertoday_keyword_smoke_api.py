@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import os
 from pathlib import Path
 import sys
+from typing import Any, cast
 
 from sqlalchemy import delete, inspect, select
 from sqlalchemy.engine import make_url
@@ -112,7 +113,7 @@ def reset() -> dict:
                     created_by="seed",
                     updated_by="seed",
                     last_new_job_ids=7,
-                    last_duplicate_rate=0.25,
+                    last_duplicate_rate=cast(Any, 0.25),
                     last_run_at=datetime(2026, 7, 29, tzinfo=UTC),
                 )
             )

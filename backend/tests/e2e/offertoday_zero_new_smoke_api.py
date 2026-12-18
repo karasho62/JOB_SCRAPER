@@ -9,7 +9,7 @@ from sqlalchemy.engine import make_url
 
 
 def create_app():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from app.config import settings
 
     if not (make_url(settings.database_url).database or "").endswith("_test"):
@@ -18,8 +18,8 @@ def create_app():
     from app.database import engine
     from tests.db_test_helpers import bootstrap_database
     from sqlalchemy.orm import sessionmaker
-    from test_crawl_read_responsiveness import crawl_read_state
-    from test_offertoday_listing_completion import seed_listing_completion
+    from tests.test_crawl_read_responsiveness import crawl_read_state
+    from tests.test_offertoday_listing_completion import seed_listing_completion
 
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 

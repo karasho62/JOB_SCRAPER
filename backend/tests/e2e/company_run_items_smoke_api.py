@@ -2,6 +2,8 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+from typing import Any, cast
+from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy.engine import make_url
@@ -12,7 +14,7 @@ def create_app():
 
     if not (make_url(settings.database_url).database or "").endswith("_test"):
         raise RuntimeError("Company item evidence requires a dedicated *_test database")
-    from e2e.company_description_update_smoke_api import create_app as company_app
+    from tests.e2e.company_description_update_smoke_api import create_app as company_app
     from app.database import SessionLocal
     from app.models import Company, CompanyEnrichmentRun, CompanyEnrichmentRunItem
 
@@ -57,7 +59,7 @@ def create_app():
                     [
                         CompanyEnrichmentRunItem(
                             run_id=run.id,
-                            company_id=company.id,
+                            company_id=cast(Any, UUID(str(company.id))),
                             position=index,
                             status="failed" if index % 10 == 0 else "completed",
                             error_message=f"Saved item failure {index:05d}." if index % 10 == 0 else None,

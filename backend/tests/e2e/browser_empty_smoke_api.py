@@ -1,6 +1,6 @@
 """Empty owned PostgreSQL evidence app; no provider, worker or Redis calls."""
 
-from e2e.job_detail_evidence_smoke_api import create_app as create_evidence_app
+from tests.e2e.job_detail_evidence_smoke_api import create_app as create_evidence_app
 
 
 def create_app():

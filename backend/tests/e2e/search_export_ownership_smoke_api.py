@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import os
 from threading import Event, get_ident
+from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -15,6 +16,8 @@ from sqlalchemy.orm import sessionmaker
 
 def create_app():
     database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("Search evidence requires a dedicated *_test database")
     if not (make_url(database_url).database or "").endswith("_test"):
         raise RuntimeError("Search evidence requires a dedicated *_test database")
     engine = create_engine(database_url)
@@ -25,9 +28,9 @@ def create_app():
     from tests.test_search_export_worker_ownership import seed, snapshot
 
     entered, released, expired, finished = Event(), Event(), Event(), Event()
-    request_path = ContextVar("owned_search_path", default=None)
-    request_owner = ContextVar("owned_search_request", default=None)
-    state = {"path": None, "owner": None, "sql_thread": None, "loop_thread": None}
+    request_path: ContextVar[str | None] = ContextVar("owned_search_path", default=None)
+    request_owner: ContextVar[str | None] = ContextVar("owned_search_request", default=None)
+    state: dict[str, Any] = {"path": None, "owner": None, "sql_thread": None, "loop_thread": None}
     requests = []
 
     def hold(_connection, _cursor, statement, _params, _context, _many):
