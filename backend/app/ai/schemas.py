@@ -17,6 +17,10 @@ from pydantic import (
 )
 
 from app.data.company_industries import is_valid_industry_code
+from app.search.experience_bounds import (
+    SENIORITY_DEFAULT_EXPERIENCE_BOUNDS,
+    normalize_experience_level,
+)
 from app.utils.company_descriptions import (
     COMPANY_DESCRIPTION_WHITESPACE,
     has_company_description,
@@ -63,34 +67,45 @@ _PROCESS_NARRATION_RE = re.compile(r"\bthen i(?:'| a)?ll\b|\bcondense\b|\bdistil
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _COMPANY_WHITESPACE_RE = re.compile(f"[{re.escape(COMPANY_DESCRIPTION_WHITESPACE)}]+")
 
-SENIORITY_DEFAULT_EXPERIENCE_BOUNDS: dict[str, tuple[int, int | None]] = {
-    "internship": (0, 1),
-    "entry_level": (0, 2),
-    "junior_level": (1, 3),
-    "mid_level": (3, 5),
-    "senior_level": (5, None),
-    "lead_level": (7, None),
-    "manager_level": (5, None),
-    "director_level": (8, None),
-    "executive_level": (10, None),
-}
-
 _MAX_CAREER_YEARS = 30
-_NON_CAREER_YEAR_CONTEXT_RE = re.compile(
-    r"\b(?:history|founded|established|anniversary|degree|bachelor|master|diploma|old|age|copyright|since)\b"
-    r"|(?<!\d)(?:19|20)\d{2}(?!\d)",
+_CALENDAR_YEAR_RE = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_NON_CAREER_AFTER_RE = re.compile(
+    r"^\s*(?:of\s+)?(?:university\s+|college\s+)?(?:bachelor(?:'s)?|master(?:'s)?|diploma|degree|history|anniversary)\b",
+    re.IGNORECASE,
+)
+_NON_CAREER_WINDOW_RE = re.compile(
+    r"\b(?:history|founded|established|anniversary|old|age|copyright)\b",
+    re.IGNORECASE,
+)
+_NON_CAREER_BEFORE_RE = re.compile(r"\bsince\b", re.IGNORECASE)
+_UPPER_BOUND_PREFIX_RE = re.compile(
+    r"(?:up\s+to|less\s+than|under|below|within|max(?:imum)?(?:\s+of)?|no\s+more\s+than)\s*$",
     re.IGNORECASE,
 )
 _EXPERIENCE_SENTENCE_HINT_RE = re.compile(
-    r"(?:\b(?:experience|exp|requirement|requirements|qualification|qualifications|background)\b|經驗|年資)",
+    r"(?:\b(?:experience|exp|requirement|requirements|qualification|qualifications|background)\b|經驗|年資|经验|年资)",
+    re.IGNORECASE,
+)
+_EXPERIENCE_SECTION_HEADING_RE = re.compile(
+    r"(?:\b(?:requirements?|qualifications?|experience|background|your\s+profile|what\s+you\s+bring|what\s+we(?:'re|\s+are)\s+looking\s+for)\b|入職要求|職位要求|职位要求|工作經驗|工作经验)",
+    re.IGNORECASE,
+)
+_NON_EXPERIENCE_SECTION_HEADING_RE = re.compile(
+    r"(?:\b(?:about\s+us|company\s+overview|who\s+we\s+are|benefits?|perks|what\s+we\s+offer|responsibilities|duties|role\s+overview|job\s+description)\b|公司簡介|公司简介|工作職責|工作职责|福利)",
     re.IGNORECASE,
 )
 _YEAR_RANGE_PATTERNS = (
     re.compile(
-        r"\b(\d{1,2})\s*(?:-|–|—|~|\bto\b)\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b",
+        r"\b(\d{1,2})\s*\+?\s*(?:-|–|—|~|\bto\b)\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b",
         re.IGNORECASE,
     ),
-    re.compile(r"(\d{1,2})\s*(?:-|–|~|至|到)\s*(\d{1,2})\s*年"),
+    re.compile(r"(\d{1,2})\s*(?:-|–|—|~|至|到)\s*(\d{1,2})\s*年"),
+)
+_YEAR_MAX_ONLY_PATTERNS = (
+    re.compile(
+        r"\b(?:up\s+to|max(?:imum)?(?:\s+of)?|no\s+more\s+than)\s*(\d{1,2})\s*(?:years?|yrs?)(?:['’]\s*|\s+)(?:of\s+)?(?:[A-Za-z0-9/+&.,-]+\s+){0,5}?(?:experience|exp\.?)\b",
+        re.IGNORECASE,
+    ),
 )
 _YEAR_MIN_PATTERNS = (
     re.compile(
@@ -98,22 +113,41 @@ _YEAR_MIN_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(r"\b(\d{1,2})\s*\+\s*(?:years?|yrs?)\b", re.IGNORECASE),
+    re.compile(r"\b(\d{1,2})\s*(?:years?|yrs?)\s*\+", re.IGNORECASE),
     re.compile(
         r"\b(\d{1,2})\s*(?:or\s+more|and\s+above|above)\s*(?:years?|yrs?)\b",
         re.IGNORECASE,
     ),
     re.compile(r"(?:至少|最少|不少於|不少于)\s*(\d{1,2})\s*年"),
-    re.compile(r"(\d{1,2})\s*年(?:或以上|以上)"),
+    re.compile(r"(\d{1,2})\s*\+\s*年"),
+    re.compile(r"(\d{1,2})\s*年\s*\+"),
+    re.compile(r"(\d{1,2})\s*年\s*(?:或以上|以上)"),
     re.compile(
-        r"\b(\d{1,2})\s*(?:years?|yrs?)\s*(?:of\s+)?(?:relevant\s+|working\s+|work\s+|practical\s+|hands[- ]on\s+|related\s+)?(?:experience|exp\.?)\b",
+        r"\b(\d{1,2})\s*(?:years?|yrs?)(?:['’]\s*|\s+)(?:of\s+)?(?:[A-Za-z0-9/+&.,-]+\s+){0,5}?(?:experience|exp\.?)\b",
         re.IGNORECASE,
     ),
 )
 
 
 def _has_non_career_year_context(text: str, start: int, end: int) -> bool:
+    matched_span = text[max(0, start - 2) : min(len(text), end + 2)]
+    if _CALENDAR_YEAR_RE.search(matched_span):
+        return True
+    before = text[max(0, start - 25) : start]
+    after = text[end : min(len(text), end + 35)]
+    if _NON_CAREER_AFTER_RE.search(after):
+        return True
+    if _NON_CAREER_BEFORE_RE.search(before):
+        return True
     window = text[max(0, start - 35) : min(len(text), end + 35)]
-    return _NON_CAREER_YEAR_CONTEXT_RE.search(window) is not None
+    return _NON_CAREER_WINDOW_RE.search(window) is not None
+
+
+def _is_section_heading_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("-", "*", "•", "·")):
+        return False
+    return stripped.endswith((":", "：")) or (len(stripped.split()) <= 6 and not any(ch.isdigit() for ch in stripped))
 
 
 def extract_explicit_experience_years(text: str | None) -> tuple[int, int | None] | None:
@@ -129,9 +163,19 @@ def extract_explicit_experience_years(text: str | None) -> tuple[int, int | None
             high = int(match.group(2))
             if 0 <= low <= high <= _MAX_CAREER_YEARS:
                 return (low, high)
+    for pattern in _YEAR_MAX_ONLY_PATTERNS:
+        for match in pattern.finditer(cleaned):
+            if _has_non_career_year_context(cleaned, match.start(), match.end()):
+                continue
+            max_years = int(match.group(1))
+            if 0 <= max_years <= _MAX_CAREER_YEARS:
+                return (0, max_years)
     for pattern in _YEAR_MIN_PATTERNS:
         for match in pattern.finditer(cleaned):
             if _has_non_career_year_context(cleaned, match.start(), match.end()):
+                continue
+            prefix = cleaned[max(0, match.start() - 25) : match.start()]
+            if _UPPER_BOUND_PREFIX_RE.search(prefix):
                 continue
             years = int(match.group(1))
             if 0 <= years <= _MAX_CAREER_YEARS:
@@ -142,13 +186,23 @@ def extract_explicit_experience_years(text: str | None) -> tuple[int, int | None
 def extract_experience_years_from_description(
     description: str | None,
 ) -> tuple[int, int | None] | None:
-    """Scan experience-relevant description lines for explicit year bounds."""
+    """Scan experience-relevant description lines and requirements sections for explicit year bounds."""
     cleaned = str(description or "").strip()
     if not cleaned:
         return None
+    in_experience_section = False
     for raw_line in re.split(r"[\r\n]+|(?<=[.!?。！？])\s+", cleaned):
         line = raw_line.strip()
-        if not line or not _EXPERIENCE_SENTENCE_HINT_RE.search(line):
+        if not line:
+            continue
+        is_heading = _is_section_heading_line(line)
+        if is_heading:
+            if _EXPERIENCE_SECTION_HEADING_RE.search(line):
+                in_experience_section = True
+            elif _NON_EXPERIENCE_SECTION_HEADING_RE.search(line):
+                in_experience_section = False
+        has_hint = _EXPERIENCE_SENTENCE_HINT_RE.search(line) is not None
+        if not has_hint and not (in_experience_section and not is_heading):
             continue
         matched = extract_explicit_experience_years(line)
         if matched is not None:
@@ -166,7 +220,7 @@ def resolve_experience_bounds(
     description: str | None = None,
 ) -> tuple[int | None, int | None, str]:
     """Ensure every specified seniority level resolves to searchable numeric year bounds."""
-    normalized_level = str(level or "not_specified").strip().lower() or "not_specified"
+    normalized_level = normalize_experience_level(level)
     if normalized_level == "not_specified":
         return None, None, "unspecified"
     if min_years is not None or max_years is not None:
@@ -293,10 +347,8 @@ class JobInsightExperienceOutput(BaseModel):
     @field_validator("experience_level", mode="before")
     @classmethod
     def _normalize_level(cls, value: Any) -> Any:
-        if value is None:
-            return "not_specified"
-        if isinstance(value, str):
-            return value.strip().lower() or "not_specified"
+        if value is None or isinstance(value, str):
+            return normalize_experience_level(value)
         return value
 
     @field_validator("experience_min_years", "experience_max_years", mode="before")
@@ -658,5 +710,6 @@ __all__ = [
     "extract_experience_years_from_description",
     "extract_explicit_experience_years",
     "normalize_company_description_text",
+    "normalize_experience_level",
     "resolve_experience_bounds",
 ]

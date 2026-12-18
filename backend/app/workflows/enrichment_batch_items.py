@@ -284,7 +284,6 @@ def publish_job_batch_entry(
             if isinstance(payload, JobInsightOutput)
             else JobInsightOutput.model_validate(payload)
         )
-        insight = validated.to_insight_dict()
     except Exception as exc:  # noqa: BLE001
         return False, "failed", str(exc)
 
@@ -293,6 +292,12 @@ def publish_job_batch_entry(
         job = publish_db.get(Job, job_id)
         if job is None or job.is_deleted:
             return False, "failed", f"Job not found: {job_id}"
+
+        repaired = JobInsightExtractor._repair_output_experience(
+            validated,
+            description=job.description or "",
+        )
+        insight = repaired.to_insight_dict()
 
         if _has_full_job_enrichment_tables(publish_db):
             results: dict[str, Any] = {"job_id": str(job_id), "status": "success"}
