@@ -307,7 +307,7 @@ def publish_job_batch_entry(
 
         repaired = JobInsightExtractor._repair_output_experience(
             validated,
-            description=getattr(job, "description", None),
+            description=getattr(job, "description", None) or "",
         )
         insight = repaired.to_insight_dict()
 
