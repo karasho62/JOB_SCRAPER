@@ -76,7 +76,7 @@ def _format_adecco_salary(record: Mapping[str, Any]) -> str | None:
     currency = (
         clean_text(record.get("salaryCurrency"))
         or clean_text(record.get("salaryCurrencySymbol"))
-        or "HKD"
+        or ""
     )
     raw_scale = (
         clean_text(record.get("salaryTimeScale"))
@@ -102,10 +102,11 @@ def _format_adecco_salary(record: Mapping[str, Any]) -> str | None:
     def _fmt_num(val: float) -> str:
         return f"{int(val):,}" if val.is_integer() else f"{val:,.2f}"
 
+    prefix = f"{currency} " if currency else ""
     if min_val > 0 and max_val > 0:
-        return clean_text(f"{currency} {_fmt_num(min_val)} - {_fmt_num(max_val)}{suffix}")
+        return clean_text(f"{prefix}{_fmt_num(min_val)} - {_fmt_num(max_val)}{suffix}")
     val = min_val if min_val > 0 else max_val
-    return clean_text(f"{currency} {_fmt_num(val)}{suffix}")
+    return clean_text(f"{prefix}{_fmt_num(val)}{suffix}")
 
 
 def _format_adecco_employment_type(record: Mapping[str, Any]) -> str | None:
