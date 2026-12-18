@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -66,7 +66,7 @@ class RecommendationClient:
             raise RecommendationClientResponseError(status_code=response.status_code, detail=detail)
 
         try:
-            return response.json()
+            return cast(dict[str, Any], response.json())
         except ValueError as exc:
             raise RecommendationClientResponseError(
                 status_code=502,

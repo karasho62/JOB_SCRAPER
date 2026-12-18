@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import and_, exists, func, select
-from sqlalchemy.orm import Session, joinedload, undefer
+from sqlalchemy.orm import Query, Session, joinedload, undefer
 
 from app.job_intelligence.source_attributes import (
     SourceJobAttributeEvidence,
@@ -132,9 +132,9 @@ class OfferTodayJobRepairService:
             raise ValueError("OfferTodayJobRepairService requires an active database session")
         return self.db
 
-    def _repair_query(self):
+    def _repair_query(self) -> Query[Job]:
         return (
-            self.db.query(Job)
+            self._require_db().query(Job)
             .options(joinedload(Job.company), undefer(Job.source_site), undefer(Job.source_job_id))
             .filter(Job.source_site == "offertoday", Job.is_deleted.is_(False))
             .filter(stripped_length(Job.description) == 0)
@@ -199,7 +199,9 @@ class OfferTodayJobRepairService:
                 query = self._repair_query().filter(Job.id.in_(ids)).order_by(None).order_by(Job.id)
                 if lock:
                     query = query.with_for_update(of=Job, skip_locked=True)
-                jobs = {job.id: job for job in query}
+                jobs: dict[UUID, Job] = {
+                    UUID(str(job.id)): job for job in query if job.id is not None
+                }
                 blocked = set()
                 if lock:
                     row = CrawlJobListing
