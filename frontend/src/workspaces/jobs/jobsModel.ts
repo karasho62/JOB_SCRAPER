@@ -224,12 +224,16 @@ export function filtersFromRouteSearch(search: JobsRouteSearch): JobsFilterState
     categoryIds: splitCsvParam(search.category),
     currency: normalizeCurrency(search.currency),
     salaryMin:
-      typeof search.min_salary === 'number' && Number.isFinite(search.min_salary)
-        ? String(search.min_salary)
+      typeof search.min_salary === 'number' &&
+      Number.isFinite(search.min_salary) &&
+      search.min_salary >= 0
+        ? String(Math.floor(search.min_salary))
         : '',
     salaryMax:
-      typeof search.max_salary === 'number' && Number.isFinite(search.max_salary)
-        ? String(search.max_salary)
+      typeof search.max_salary === 'number' &&
+      Number.isFinite(search.max_salary) &&
+      search.max_salary >= 0
+        ? String(Math.floor(search.max_salary))
         : '',
   };
 }

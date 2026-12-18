@@ -52,6 +52,58 @@ export interface EmployerDetailSheetProps {
   saveError: ApiErrorInfo | null;
 }
 
+function InlineErrorAlert({
+  error,
+  isRetrying,
+  onRetry,
+  className,
+}: {
+  error: ApiErrorInfo;
+  isRetrying: boolean;
+  onRetry: () => void;
+  className?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className={`flex flex-col gap-2 rounded-md border border-status-danger/35 bg-status-danger/10 p-3 text-xs text-ink-primary${className ? ` ${className}` : ''}`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 break-words">{error.message}</span>
+        <Button
+          variant="danger"
+          size="sm"
+          className="shrink-0"
+          disabled={isRetrying}
+          onClick={onRetry}
+        >
+          Retry
+        </Button>
+      </div>
+      {(error.requestId || error.status) && (
+        <TechnicalDetails label="Technical Details">
+          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+            {error.requestId && (
+              <>
+                <dt className="text-ink-muted">Diagnostic ID</dt>
+                <dd className="min-w-0 break-all font-mono text-ink-primary">
+                  {error.requestId}
+                </dd>
+              </>
+            )}
+            {error.status && (
+              <>
+                <dt className="text-ink-muted">HTTP Status</dt>
+                <dd className="font-mono text-ink-primary">{error.status}</dd>
+              </>
+            )}
+          </dl>
+        </TechnicalDetails>
+      )}
+    </div>
+  );
+}
+
 export function EmployerDetailSheet(props: EmployerDetailSheetProps) {
   const key = props.open ? props.employer?.key : null;
   return <EmployerDetailForm key={key} {...props} />;
@@ -248,7 +300,7 @@ function EmployerDetailForm({
               aria-labelledby="employer-description-heading"
               className="flex flex-col gap-2.5 rounded-lg border border-border-subtle bg-surface-0/50 p-4"
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3
                   id="employer-description-heading"
                   className="text-sm font-semibold text-ink-primary"
@@ -258,6 +310,7 @@ function EmployerDetailForm({
                 <Button
                   variant="secondary"
                   size="sm"
+                  className="shrink-0"
                   disabled={isEnrichingDescription}
                   onClick={() =>
                     void onEnrichDescription(
@@ -292,49 +345,17 @@ function EmployerDetailForm({
               )}
 
               {enrichError && (
-                <div
-                  role="alert"
-                  className="mt-1 flex flex-col gap-2 rounded-md border border-status-danger/35 bg-status-danger/10 p-3 text-xs text-ink-primary"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span>{enrichError.message}</span>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      disabled={isEnrichingDescription}
-                      onClick={() =>
-                        void onEnrichDescription(
-                          employer.primaryCompanyId,
-                          Boolean(employer.aiDescription),
-                        )
-                      }
-                    >
-                      Retry
-                    </Button>
-                  </div>
-                  {(enrichError.requestId || enrichError.status) && (
-                    <TechnicalDetails label="Technical Details">
-                      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-                        {enrichError.requestId && (
-                          <>
-                            <dt className="text-ink-muted">Diagnostic ID</dt>
-                            <dd className="font-mono text-ink-primary">
-                              {enrichError.requestId}
-                            </dd>
-                          </>
-                        )}
-                        {enrichError.status && (
-                          <>
-                            <dt className="text-ink-muted">HTTP Status</dt>
-                            <dd className="font-mono text-ink-primary">
-                              {enrichError.status}
-                            </dd>
-                          </>
-                        )}
-                      </dl>
-                    </TechnicalDetails>
-                  )}
-                </div>
+                <InlineErrorAlert
+                  className="mt-1"
+                  error={enrichError}
+                  isRetrying={isEnrichingDescription}
+                  onRetry={() =>
+                    void onEnrichDescription(
+                      employer.primaryCompanyId,
+                      Boolean(employer.aiDescription),
+                    )
+                  }
+                />
               )}
             </section>
 
@@ -468,44 +489,11 @@ function EmployerDetailForm({
                 </div>
 
                 {saveError && (
-                  <div
-                    role="alert"
-                    className="flex flex-col gap-2 rounded-md border border-status-danger/35 bg-status-danger/10 p-3 text-xs text-ink-primary"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span>{saveError.message}</span>
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        disabled={isSavingClassification}
-                        onClick={() => void submitClassification()}
-                      >
-                        Retry
-                      </Button>
-                    </div>
-                    {(saveError.requestId || saveError.status) && (
-                      <TechnicalDetails label="Technical Details">
-                        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
-                          {saveError.requestId && (
-                            <>
-                              <dt className="text-ink-muted">Diagnostic ID</dt>
-                              <dd className="font-mono text-ink-primary">
-                                {saveError.requestId}
-                              </dd>
-                            </>
-                          )}
-                          {saveError.status && (
-                            <>
-                              <dt className="text-ink-muted">HTTP Status</dt>
-                              <dd className="font-mono text-ink-primary">
-                                {saveError.status}
-                              </dd>
-                            </>
-                          )}
-                        </dl>
-                      </TechnicalDetails>
-                    )}
-                  </div>
+                  <InlineErrorAlert
+                    error={saveError}
+                    isRetrying={isSavingClassification}
+                    onRetry={() => void submitClassification()}
+                  />
                 )}
               </form>
             </section>
@@ -554,14 +542,16 @@ function EmployerDetailForm({
                         )}
                       </div>
                       {sourceCompany.location && (
-                        <span className="inline-flex items-center gap-1 text-ink-muted">
-                          <MapPin className="h-3 w-3" aria-hidden="true" />
-                          {sourceCompany.location}
+                        <span className="inline-flex min-w-0 items-center gap-1 break-words text-ink-muted">
+                          <MapPin className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span className="min-w-0 break-words">
+                            {sourceCompany.location}
+                          </span>
                         </span>
                       )}
                     </div>
                     {sourceCompany.job_count != null && (
-                      <span className="text-ink-secondary">
+                      <span className="shrink-0 text-ink-secondary">
                         {sourceCompany.job_count}{' '}
                         {sourceCompany.job_count === 1 ? 'job' : 'jobs'}
                       </span>
@@ -589,7 +579,7 @@ function EmployerDetailForm({
                 {employer.primaryIndustryCode && (
                   <>
                     <dt className="text-ink-muted">Industry Code</dt>
-                    <dd className="font-mono text-ink-primary">
+                    <dd className="min-w-0 break-all font-mono text-ink-primary">
                       {employer.primaryIndustryCode}
                     </dd>
                   </>
@@ -601,7 +591,7 @@ function EmployerDetailForm({
                     .join(', ')}
                 </dd>
                 <dt className="text-ink-muted">Updated</dt>
-                <dd className="font-mono text-ink-primary">
+                <dd className="min-w-0 break-all font-mono text-ink-primary">
                   {employer.updatedAt}
                 </dd>
               </dl>

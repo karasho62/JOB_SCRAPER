@@ -4,13 +4,25 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   Badge,
   Button,
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogHeader,
   DialogTitle,
   DialogTrigger,
   Input,
   NativeSelect,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   Sheet,
   SheetContent,
   SheetDescription,
@@ -138,5 +150,66 @@ describe('shadcn/ui primitives', () => {
     expect(screen.getByText('Confirm Action')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Close' }));
     expect(screen.queryByText('Confirm Action')).not.toBeInTheDocument();
+  });
+
+  it('provides right-clearance in DialogHeader/CommandDialog and viewport bounds on SelectContent', () => {
+    if (typeof globalThis.ResizeObserver === 'undefined') {
+      globalThis.ResizeObserver = class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      };
+    }
+    if (typeof HTMLElement.prototype.scrollIntoView !== 'function') {
+      HTMLElement.prototype.scrollIntoView = vi.fn();
+    }
+
+    render(
+      <div>
+        <Dialog open>
+          <DialogContent>
+            <DialogHeader data-testid="dialog-header">
+              <DialogTitle>Very Long Dialog Title</DialogTitle>
+              <DialogDescription>Dialog subtitle</DialogDescription>
+            </DialogHeader>
+          </DialogContent>
+        </Dialog>
+
+        <CommandDialog open description="Filter workspace commands">
+          <CommandInput placeholder="Type a command..." />
+          <CommandList>
+            <CommandEmpty>No results.</CommandEmpty>
+            <CommandGroup heading="Actions">
+              <CommandItem>Run Crawl</CommandItem>
+            </CommandGroup>
+          </CommandList>
+        </CommandDialog>
+
+        <Select open defaultValue="hk">
+          <SelectTrigger aria-label="Market">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent data-testid="select-content">
+            <SelectItem value="hk">Hong Kong</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>,
+    );
+
+    expect(screen.getByTestId('dialog-header').className).toContain('pr-8');
+
+    const commandInput = screen.getByPlaceholderText('Type a command...');
+    const commandRoot = commandInput.closest('[cmdk-root]');
+    expect(commandRoot?.className).toContain('[&_[cmdk-input-wrapper]]:pr-12');
+    const commandDialog = commandInput.closest('[role="dialog"]');
+    const describedBy = commandDialog?.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)).toHaveTextContent(
+      'Filter workspace commands',
+    );
+
+    expect(screen.getByTestId('select-content').className).toContain(
+      'max-w-[calc(100vw-1.5rem)]',
+    );
   });
 });

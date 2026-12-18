@@ -87,6 +87,40 @@ export async function fetchCurrentEnrichmentRun(
   }
 }
 
+function mergeOptionalSignals(
+  outerSignal?: AbortSignal,
+  innerSignal?: AbortSignal,
+): { signal?: AbortSignal; cleanup: () => void } {
+  if (!outerSignal) return { signal: innerSignal, cleanup: () => {} };
+  if (!innerSignal) return { signal: outerSignal, cleanup: () => {} };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any([outerSignal, innerSignal]), cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  const forwardAbort = (source: AbortSignal) => {
+    if (!controller.signal.aborted) {
+      controller.abort(source.reason);
+    }
+  };
+  const onOuter = () => forwardAbort(outerSignal);
+  const onInner = () => forwardAbort(innerSignal);
+  if (outerSignal.aborted) {
+    onOuter();
+  } else if (innerSignal.aborted) {
+    onInner();
+  } else {
+    outerSignal.addEventListener('abort', onOuter, { once: true });
+    innerSignal.addEventListener('abort', onInner, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      outerSignal.removeEventListener('abort', onOuter);
+      innerSignal.removeEventListener('abort', onInner);
+    },
+  };
+}
+
 export function useProxyPolicyQuery() {
   const queryClient = useQueryClient();
 
@@ -102,14 +136,34 @@ export function useProxyPolicyQuery() {
           return direct;
         }
       } catch (error) {
-        if (signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+        if (
+          signal.aborted ||
+          (error && typeof error === 'object' && (error as { name?: string }).name === 'AbortError')
+        ) {
           throw error;
         }
-        // Fallback to shared /api/capabilities when /api/settings/proxy-policy is unavailable
+        const status =
+          error && typeof error === 'object' && 'status' in error
+            ? Number((error as { status?: unknown }).status)
+            : null;
+        // Only fall back to /api/capabilities when /api/settings/proxy-policy is absent/unimplemented.
+        if (status !== 404 && status !== 501) {
+          throw error;
+        }
       }
       const capabilities = (await queryClient.fetchQuery({
         queryKey: CAPABILITIES_QUERY_KEY,
-        queryFn: ({ signal: capSignal }) => fetchRuntimeCapabilities(capSignal),
+        queryFn: async ({ signal: capSignal }) => {
+          const { signal: combinedSignal, cleanup } = mergeOptionalSignals(
+            signal,
+            capSignal,
+          );
+          try {
+            return await fetchRuntimeCapabilities(combinedSignal);
+          } finally {
+            cleanup();
+          }
+        },
         staleTime: CAPABILITIES_STALE_TIME_MS,
       })) as CapabilitiesFallbackResponse | null;
       if (capabilities?.proxy_policy && capabilities.proxy_policy.sources) {

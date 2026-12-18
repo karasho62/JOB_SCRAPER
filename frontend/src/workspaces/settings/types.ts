@@ -1,3 +1,4 @@
+import { formatApiErrorDetail } from '@/api/errors';
 import type { components } from '@/api/generated/schema';
 
 export type SettingsSection = 'llm' | 'proxy' | 'search' | 'leads';
@@ -267,14 +268,9 @@ export function extractSettingsError(error: unknown): string {
       message?: unknown;
       detail?: { error_message?: unknown; message?: unknown } | unknown;
     };
-    if (
-      rec.detail &&
-      typeof rec.detail === 'object' &&
-      'error_message' in rec.detail &&
-      typeof (rec.detail as { error_message?: unknown }).error_message ===
-        'string'
-    ) {
-      return (rec.detail as { error_message: string }).error_message;
+    const detailText = formatApiErrorDetail(rec.detail);
+    if (detailText) {
+      return detailText;
     }
     if (typeof rec.message === 'string' && rec.message.trim()) {
       return rec.message.trim();

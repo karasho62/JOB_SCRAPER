@@ -627,7 +627,10 @@ async function postManualActionHelper<T>(
       signal: timeoutController.signal,
     });
   } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') {
+    if (
+      timeoutController.signal.aborted ||
+      (error instanceof DOMException && error.name === 'AbortError')
+    ) {
       throw new Error(
         `Host helper request timed out after ${MANUAL_ACTION_HELPER_ACTION_TIMEOUT_MS / 1000}s. Check the helper terminal and retry.`,
       );

@@ -55,7 +55,10 @@ function mergeAbortSignals(callerSignal, timeoutSignal) {
   const controller = new AbortController();
   const abort = () => {
     if (!controller.signal.aborted) {
-      controller.abort();
+      const reason = callerSignal.aborted
+        ? callerSignal.reason
+        : timeoutSignal.reason;
+      controller.abort(reason);
     }
   };
 
@@ -81,7 +84,11 @@ function waitForRetry(delayMs, signal) {
     const abort = () => {
       clearTimeout(timeout);
       signal?.removeEventListener('abort', abort);
-      reject(new DOMException('The operation was aborted.', 'AbortError'));
+      reject(
+        signal?.reason !== undefined
+          ? signal.reason
+          : new DOMException('The operation was aborted.', 'AbortError'),
+      );
     };
     timeout = setTimeout(() => {
       signal?.removeEventListener('abort', abort);
@@ -93,6 +100,12 @@ function waitForRetry(delayMs, signal) {
     }
     signal?.addEventListener('abort', abort, { once: true });
   });
+}
+
+function isCallerCancellationError(error, callerSignal, timeoutController) {
+  if (!callerSignal?.aborted) return false;
+  if (!timeoutController?.signal.aborted) return true;
+  return error === callerSignal.reason || error?.name === 'AbortError';
 }
 
 async function apiFetch(url, options, bodyType) {
@@ -132,10 +145,19 @@ async function apiFetch(url, options, bodyType) {
           : await response.json().catch((error) => {
             // A cancelled body read is still a cancelled request. Swallowing it
             // would turn a timeout into a successful null payload.
-            if (error?.name === 'AbortError' || signal?.aborted) throw error;
+            if (signal?.aborted) {
+              throw error?.name === 'AbortError' || signal.reason === undefined
+                ? error
+                : signal.reason;
+            }
+            if (error?.name === 'AbortError') throw error;
             return null;
           });
-        if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError');
+        if (signal?.aborted) {
+          throw signal.reason !== undefined
+            ? signal.reason
+            : new DOMException('Request aborted', 'AbortError');
+        }
 
         if (!response.ok) {
           const envelope =
@@ -201,7 +223,11 @@ async function apiFetch(url, options, bodyType) {
         }
         return data;
       } catch (error) {
-        const callerCancelled = error?.name === 'AbortError' && fetchOptions.signal?.aborted;
+        const callerCancelled = isCallerCancellationError(
+          error,
+          fetchOptions.signal,
+          controller,
+        );
         const canRetryNetworkError =
           retryTransient
           && retryableMethod
@@ -218,26 +244,32 @@ async function apiFetch(url, options, bodyType) {
       }
     }
   } catch (error) {
-    const callerCancelled = error?.name === 'AbortError' && fetchOptions.signal?.aborted;
+    const callerCancelled = isCallerCancellationError(
+      error,
+      fetchOptions.signal,
+      controller,
+    );
     const requestTimedOut =
-      error?.name === 'AbortError'
-      && controller?.signal.aborted
-      && !fetchOptions.signal?.aborted;
+      !callerCancelled
+      && Boolean(controller?.signal.aborted)
+      && !fetchOptions.signal?.aborted
+      && (error?.name === 'AbortError' || error === controller?.signal.reason);
     const normalizedError = requestTimedOut
       ? new ApiRequestError(`Request timed out after ${timeoutMs} ms`, {
           code: 'REQUEST_TIMEOUT',
           requestId: effectiveRequestId,
         })
       : error;
-    const propagatedError = normalizedError?.name === 'AbortError'
-      ? normalizedError
-      : normalizedError instanceof ApiRequestError
-        ? (normalizedError.requestId
-          ? normalizedError
-          : Object.assign(normalizedError, { requestId: effectiveRequestId }))
-        : new ApiRequestError(normalizedError?.message || 'Request failed', {
-            requestId: effectiveRequestId,
-          });
+    const propagatedError =
+      callerCancelled || normalizedError?.name === 'AbortError'
+        ? normalizedError
+        : normalizedError instanceof ApiRequestError
+          ? (normalizedError.requestId
+            ? normalizedError
+            : Object.assign(normalizedError, { requestId: effectiveRequestId }))
+          : new ApiRequestError(normalizedError?.message || 'Request failed', {
+              requestId: effectiveRequestId,
+            });
     if (!failureLogged && !callerCancelled) {
       logError('api.request_failed', {
         requestId: effectiveRequestId,
