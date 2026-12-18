@@ -145,6 +145,8 @@ class JobSpySourceConnector(BaseSourceConnector):
         except Exception as exc:
             # Third-party exception text can include the complete proxy address
             # or a signed URL. Keep only the category for operator diagnostics.
+            import requests
+
             msg = str(exc).lower()
             if any(token in msg for token in ("403", "429", "captcha", "cloudflare", "blocked")):
                 raise SourceBlockedError(
@@ -152,6 +154,20 @@ class JobSpySourceConnector(BaseSourceConnector):
                     source_site=self.source_site,
                     classification="waf_challenge",
                     evidence={"error_type": type(exc).__name__},
+                ) from None
+            if isinstance(exc, (requests.exceptions.Timeout, httpx.TimeoutException, TimeoutError)):
+                raise httpx.ReadTimeout(
+                    f"{self.source_site} JobSpy request timed out ({type(exc).__name__})"
+                ) from None
+            if isinstance(exc, requests.exceptions.ProxyError):
+                raise httpx.ProxyError(
+                    f"{self.source_site} JobSpy proxy request failed ({type(exc).__name__})"
+                ) from None
+            if isinstance(
+                exc, (requests.exceptions.ConnectionError, requests.exceptions.RequestException, httpx.HTTPError)
+            ):
+                raise httpx.ConnectError(
+                    f"{self.source_site} JobSpy network request failed ({type(exc).__name__})"
                 ) from None
             raise RuntimeError(
                 f"{self.source_site} JobSpy request failed ({type(exc).__name__})"

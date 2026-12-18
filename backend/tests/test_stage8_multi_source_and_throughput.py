@@ -1191,6 +1191,17 @@ def test_sync_meilisearch_task_handles_dict_return_without_type_error(
     monkeypatch.setattr(
         crawl_flows,
         "sync_job_ids_best_effort",
+        lambda _db, _batch: {"indexed": 2, "deleted": 0},
+    )
+    partial_res = crawl_flows.sync_meilisearch_task.fn(
+        [str(u) for u in uuids],
+        session_factory=stage8_db_factory,
+    )
+    assert partial_res == {"synced_count": 2, "job_ids": []}
+
+    monkeypatch.setattr(
+        crawl_flows,
+        "sync_job_ids_best_effort",
         lambda _db, _batch: {"indexed": 0, "deleted": 0},
     )
     empty_res = crawl_flows.sync_meilisearch_task.fn(

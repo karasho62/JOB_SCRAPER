@@ -4,9 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 from app.data.company_industries import is_valid_industry_code
 from app.utils.company_descriptions import (
@@ -54,6 +62,129 @@ _PROCESS_NARRATION_PREFIXES = (
 _PROCESS_NARRATION_RE = re.compile(r"\bthen i(?:'| a)?ll\b|\bcondense\b|\bdistill\b")
 _MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _COMPANY_WHITESPACE_RE = re.compile(f"[{re.escape(COMPANY_DESCRIPTION_WHITESPACE)}]+")
+
+SENIORITY_DEFAULT_EXPERIENCE_BOUNDS: dict[str, tuple[int, int | None]] = {
+    "internship": (0, 1),
+    "entry_level": (0, 2),
+    "junior_level": (1, 3),
+    "mid_level": (3, 5),
+    "senior_level": (5, None),
+    "lead_level": (7, None),
+    "manager_level": (5, None),
+    "director_level": (8, None),
+    "executive_level": (10, None),
+}
+
+_MAX_CAREER_YEARS = 30
+_NON_CAREER_YEAR_CONTEXT_RE = re.compile(
+    r"\b(?:history|founded|established|anniversary|degree|bachelor|master|diploma|old|age|copyright|since)\b"
+    r"|(?<!\d)(?:19|20)\d{2}(?!\d)",
+    re.IGNORECASE,
+)
+_EXPERIENCE_SENTENCE_HINT_RE = re.compile(
+    r"(?:\b(?:experience|exp|requirement|requirements|qualification|qualifications|background)\b|經驗|年資)",
+    re.IGNORECASE,
+)
+_YEAR_RANGE_PATTERNS = (
+    re.compile(
+        r"\b(\d{1,2})\s*(?:-|–|—|~|\bto\b)\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(\d{1,2})\s*(?:-|–|~|至|到)\s*(\d{1,2})\s*年"),
+)
+_YEAR_MIN_PATTERNS = (
+    re.compile(
+        r"(?:at\s+least|minimum(?:\s+of)?|min\.?|over|more\s+than)\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(\d{1,2})\s*\+\s*(?:years?|yrs?)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(\d{1,2})\s*(?:or\s+more|and\s+above|above)\s*(?:years?|yrs?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:至少|最少|不少於|不少于)\s*(\d{1,2})\s*年"),
+    re.compile(r"(\d{1,2})\s*年(?:或以上|以上)"),
+    re.compile(
+        r"\b(\d{1,2})\s*(?:years?|yrs?)\s*(?:of\s+)?(?:relevant\s+|working\s+|work\s+|practical\s+|hands[- ]on\s+|related\s+)?(?:experience|exp\.?)\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _has_non_career_year_context(text: str, start: int, end: int) -> bool:
+    window = text[max(0, start - 35) : min(len(text), end + 35)]
+    return _NON_CAREER_YEAR_CONTEXT_RE.search(window) is not None
+
+
+def extract_explicit_experience_years(text: str | None) -> tuple[int, int | None] | None:
+    """Extract an explicit career-experience year range or minimum from text."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return None
+    for pattern in _YEAR_RANGE_PATTERNS:
+        for match in pattern.finditer(cleaned):
+            if _has_non_career_year_context(cleaned, match.start(), match.end()):
+                continue
+            low = int(match.group(1))
+            high = int(match.group(2))
+            if 0 <= low <= high <= _MAX_CAREER_YEARS:
+                return (low, high)
+    for pattern in _YEAR_MIN_PATTERNS:
+        for match in pattern.finditer(cleaned):
+            if _has_non_career_year_context(cleaned, match.start(), match.end()):
+                continue
+            years = int(match.group(1))
+            if 0 <= years <= _MAX_CAREER_YEARS:
+                return (years, None)
+    return None
+
+
+def extract_experience_years_from_description(
+    description: str | None,
+) -> tuple[int, int | None] | None:
+    """Scan experience-relevant description lines for explicit year bounds."""
+    cleaned = str(description or "").strip()
+    if not cleaned:
+        return None
+    for raw_line in re.split(r"[\r\n]+|(?<=[.!?。！？])\s+", cleaned):
+        line = raw_line.strip()
+        if not line or not _EXPERIENCE_SENTENCE_HINT_RE.search(line):
+            continue
+        matched = extract_explicit_experience_years(line)
+        if matched is not None:
+            return matched
+    return None
+
+
+def resolve_experience_bounds(
+    level: str,
+    min_years: int | None,
+    max_years: int | None,
+    *,
+    summary: str | None = None,
+    evidence: Sequence[str] = (),
+    description: str | None = None,
+) -> tuple[int | None, int | None, str]:
+    """Ensure every specified seniority level resolves to searchable numeric year bounds."""
+    normalized_level = str(level or "not_specified").strip().lower() or "not_specified"
+    if normalized_level == "not_specified":
+        return None, None, "unspecified"
+    if min_years is not None or max_years is not None:
+        return min_years, max_years, "explicit"
+
+    for snippet in (summary, *evidence):
+        matched = extract_explicit_experience_years(snippet)
+        if matched is not None:
+            return matched[0], matched[1], "text"
+
+    matched_desc = extract_experience_years_from_description(description)
+    if matched_desc is not None:
+        return matched_desc[0], matched_desc[1], "text"
+
+    if normalized_level in SENIORITY_DEFAULT_EXPERIENCE_BOUNDS:
+        default_min, default_max = SENIORITY_DEFAULT_EXPERIENCE_BOUNDS[normalized_level]
+        return default_min, default_max, "seniority_default"
+    return None, None, "unspecified"
 
 
 def normalize_company_description_text(text: str) -> str:
@@ -157,6 +288,7 @@ class JobInsightExperienceOutput(BaseModel):
     experience_max_years: int | None = None
     summary: str | None = None
     evidence: list[str] = Field(default_factory=list, max_length=3)
+    _bounds_source: str = PrivateAttr(default="explicit")
 
     @field_validator("experience_level", mode="before")
     @classmethod
@@ -214,6 +346,24 @@ class JobInsightExperienceOutput(BaseModel):
             raise ValueError(
                 "experience.experience_max_years cannot be below the minimum"
             )
+        if self.experience_level == "not_specified":
+            self.experience_min_years = None
+            self.experience_max_years = None
+            self._bounds_source = "unspecified"
+            return self
+        if self.experience_min_years is None and self.experience_max_years is None:
+            resolved_min, resolved_max, source = resolve_experience_bounds(
+                self.experience_level,
+                None,
+                None,
+                summary=self.summary,
+                evidence=self.evidence,
+            )
+            self.experience_min_years = resolved_min
+            self.experience_max_years = resolved_max
+            self._bounds_source = source
+        else:
+            self._bounds_source = "explicit"
         return self
 
     def to_experience_dict(self) -> dict[str, Any]:
@@ -503,6 +653,10 @@ __all__ = [
     "JobInsightSkillOutput",
     "JobsProbeOutput",
     "RelatedJobSelectionOutput",
+    "SENIORITY_DEFAULT_EXPERIENCE_BOUNDS",
     "SkillDisposition",
+    "extract_experience_years_from_description",
+    "extract_explicit_experience_years",
     "normalize_company_description_text",
+    "resolve_experience_bounds",
 ]

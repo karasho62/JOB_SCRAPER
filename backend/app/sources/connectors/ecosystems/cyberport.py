@@ -24,6 +24,7 @@ from app.sources.connectors.base import (
     JobDetailData,
     ListingCard,
     ListingPageResult,
+    SourceBlockedError,
     clean_text,
     extract_json_ld_job_postings,
     extract_main_description,
@@ -74,6 +75,29 @@ _ERROR_TITLE_RE = re.compile(
     r"service\s+unavailable|temporarily\s+unavailable|access\s+denied)\b",
     re.IGNORECASE,
 )
+
+_CLOUDFLARE_CHALLENGE_MARKERS: tuple[str, ...] = (
+    "/cdn-cgi/challenge-platform",
+    "cf-turnstile",
+    "challenges.cloudflare.com",
+    "attention required! | cloudflare",
+    "enable javascript and cookies to continue",
+)
+
+
+def _raise_if_cyberport_blocked(raw_html: str, *, url: str) -> None:
+    """Catch large (>15KB) Cloudflare challenge pages skipped by detect_waf_or_block."""
+    lowered = raw_html.lower()
+    if (
+        any(marker in lowered for marker in _CLOUDFLARE_CHALLENGE_MARKERS)
+        or ("just a moment..." in lowered and "cloudflare" in lowered)
+    ):
+        raise SourceBlockedError(
+            "Cyberport returned a Cloudflare challenge interstitial",
+            source_site="cyberport",
+            classification="waf_challenge",
+            blocked_url=url,
+        )
 
 
 def _append_page_query(url: str, page: int) -> str:
@@ -463,11 +487,14 @@ def parse_cyberport_detail(
             fallback_url=source_url,
             fallback_title=resolved_fallback_title,
         )
+        resolved_description = detail.description or clean_text(card_map.get("description"))
+        if not resolved_description:
+            raise ValueError("cyberport detail page has empty job description")
         return JobDetailData(
             source_job_id=resolved_id or detail.source_job_id,
             source_url=source_url or detail.source_url,
             title=detail.title or resolved_fallback_title,
-            description=detail.description or clean_text(card_map.get("description")),
+            description=resolved_description,
             company_name=detail.company_name
             or clean_text(card_map.get("company_name"))
             or CYBERPORT_COMPANY_NAME,
@@ -510,6 +537,8 @@ def parse_cyberport_detail(
 
     title = raw_heading or resolved_fallback_title
     description = extracted_desc or clean_text(card_map.get("description"))
+    if not description:
+        raise ValueError("cyberport detail page has empty job description")
 
     company_el = soup.select_one(".company-name, .employer, .hiring-organization")
     loc_el = soup.select_one(".job-location, .location")
@@ -610,6 +639,7 @@ class CyberportConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector=".career-item, .job-item, .job-card, main",
         )
+        _raise_if_cyberport_blocked(html, url=final_url or target_url)
         if page_num > 1 and final_url:
             req_split = urlsplit(target_url)
             fin_split = urlsplit(final_url)
@@ -648,6 +678,14 @@ class CyberportConnector(BaseSourceConnector):
             browser_runner=browser_runner,
             wait_selector="h1, .job-description, .career-detail, main",
         )
+        _raise_if_cyberport_blocked(html, url=final_url or source_url)
+        if final_url:
+            req_path = urlsplit(source_url).path.lower()
+            fin_path = urlsplit(final_url).path.lower()
+            if req_path not in _NAV_PATH_EXCLUSIONS and fin_path in _NAV_PATH_EXCLUSIONS:
+                raise ValueError(
+                    f"cyberport detail redirected to listing hub {final_url!r} when {source_url!r} was requested"
+                )
         return await run_worker_io(
             parse_cyberport_detail,
             html,

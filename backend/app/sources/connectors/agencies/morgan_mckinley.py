@@ -75,6 +75,7 @@ _DISCIPLINE_BY_LABEL: dict[str, str] = {
 
 _RSC_PUSH_RE = re.compile(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', re.S)
 _RSC_TEXT_CHUNK_RE = re.compile(r"^([0-9a-f]+):T[0-9a-f]+,(.*)$", re.S)
+_JOB_URL_ID_RE = re.compile(r"/hk/jobs/[^/]+/[^/]+/(\d+)/?$")
 
 
 def _slugify(value: str | None, fallback: str = "hong-kong") -> str:
@@ -222,10 +223,25 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
 
         if isinstance(jobs_data, Mapping):
             raw_num = jobs_data.get("numFound")
-            total_count = int(raw_num) if isinstance(raw_num, (int, float)) else None
+            total_count = (
+                int(raw_num)
+                if isinstance(raw_num, (int, float)) and not isinstance(raw_num, bool)
+                else None
+            )
             raw_start = jobs_data.get("start")
-            start = int(raw_start) if isinstance(raw_start, (int, float)) else 0
+            start = (
+                int(raw_start)
+                if isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool)
+                else 0
+            )
             docs = jobs_data.get("docs") if isinstance(jobs_data.get("docs"), list) else []
+            if page > 1 and start == 0 and docs:
+                return ListingPageResult(
+                    cards=[],
+                    has_more=False,
+                    next_page=None,
+                    total_count=total_count,
+                )
 
             for doc in docs:
                 if not isinstance(doc, Mapping):
@@ -364,16 +380,18 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         raw_html: str,
         *,
         card: Mapping[str, Any],
+        source_url: str | None = None,
     ) -> JobDetailData:
         soup = BeautifulSoup(raw_html, "html.parser")
         fallback_id = str(card.get("source_job_id") or "").strip()
         fallback_url = str(
             card.get("source_url") or card.get("canonical_job_url") or ""
         ).strip()
+        resolved_url = str(source_url or fallback_url).strip()
         fallback_title = clean_text(card.get("title")) or ""
 
         posting = select_detail_posting(
-            soup, card=card, source_url=fallback_url,
+            soup, card=card, source_url=resolved_url, url_pattern=_JOB_URL_ID_RE,
         )
         ld = posting or {}
         full_rsc, _ = _decode_rsc_stream(raw_html)
@@ -452,8 +470,8 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         )
 
         return self.build_agency_detail(
-            source_job_id=fallback_id or stable_slug_id(self.source_site, fallback_url, title),
-            source_url=clean_text(ld.get("url")) or fallback_url,
+            source_job_id=fallback_id or stable_slug_id(self.source_site, resolved_url, title),
+            source_url=clean_text(ld.get("url")) or resolved_url,
             title=title,
             description=description,
             location=location,
@@ -487,5 +505,6 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             url,
             browser_runner=browser_runner,
         )
-        enriched_card = {**dict(card), "source_url": final_url or url}
-        return await run_worker_io(self.parse_detail_html, raw_html, card=enriched_card)
+        return await run_worker_io(
+            self.parse_detail_html, raw_html, card=card, source_url=final_url or url
+        )

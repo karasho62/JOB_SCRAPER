@@ -52,7 +52,9 @@ class LinkedInSourceClassificationAdapter:
         self._geo_id = resolved_geo
         self._time_range = resolve_linkedin_time_range(time_range)
         self._client_factory = client_factory or (
-            lambda: httpx.AsyncClient(timeout=30.0, follow_redirects=True)
+            lambda: httpx.AsyncClient(
+                timeout=30.0, follow_redirects=True, trust_env=False
+            )
         )
 
     def _build_target_payload(

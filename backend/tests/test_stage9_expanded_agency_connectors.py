@@ -808,3 +808,98 @@ async def test_all_expanded_agencies_raise_source_blocked_on_waf(
         assert exc_info.value.source_site == source_site
         assert exc_info.value.classification == "waf_challenge"
         assert exc_info.value.http_status == 403
+
+
+def test_expanded_agencies_stop_on_repeated_page_one_and_stale_rel_next():
+    ambition_html = """<html><body>
+      <div class="job-details"><div class="job-title"><a href="/job/role-6104373">Role</a></div></div>
+      <nav class="pagination">
+        <span class="active">1</span>
+        <a rel="next" href="/jobs/ambtech?page=2">Next</a>
+      </nav>
+    </body></html>"""
+    amb_res = AmbitionHKConnector().parse_listing_html(
+        ambition_html, page=2, target_native_id="ambtech", target_label="AmbTech"
+    )
+    assert amb_res.has_more is False
+
+    mp_html = """<html><body>
+      <div class="joblistWrapper"><h2><a href="/en-hk/role-155254/">Role</a></h2></div>
+      <ul class="pagination">
+        <li class="active"><span>1</span></li>
+        <li><a href="/en-hk/?jf=it-8801&page=3">3</a></li>
+      </ul>
+    </body></html>"""
+    mp_res = MorganPhilipsHKConnector().parse_listing_html(
+        mp_html, page=2, target_native_id="it-8801", target_label="IT"
+    )
+    assert mp_res.has_more is False
+
+    mm_payload = json.dumps(
+        {
+            "jobsData": {
+                "numFound": 35,
+                "start": 0,
+                "docs": [{"its_nid": 1106637, "ss_title": "IT PM"}],
+            }
+        }
+    )
+    mm_html = "<html><body>" + _wrap_rsc_chunk(f'19:["$","$L1d",null,{mm_payload}]') + "</body></html>"
+    mm_res = MorganMcKinleyHKConnector().parse_listing_html(
+        mm_html, page=2, target_native_id="technology-jobs", target_label="Technology"
+    )
+    assert mm_res.cards == []
+    assert mm_res.has_more is False
+
+
+@pytest.mark.parametrize(
+    ("connector_cls", "requested_url", "final_url"),
+    [
+        (
+            AmbitionHKConnector,
+            "https://www.ambition.com.hk/job/role-a-6104373",
+            "https://www.ambition.com.hk/job/role-b-6109999",
+        ),
+        (
+            MorganMcKinleyHKConnector,
+            "https://www.morganmckinley.com/hk/jobs/hong-kong/role-a/1106637",
+            "https://www.morganmckinley.com/hk/jobs/hong-kong/role-b/2209999",
+        ),
+        (
+            MorganPhilipsHKConnector,
+            "https://jobs2.morganphilips.com/en-hk/role-a-155254/",
+            "https://jobs2.morganphilips.com/en-hk/role-b-999999/",
+        ),
+        (
+            LinksInternationalConnector,
+            "https://jobs.linksinternational.com/job/109070/role-a",
+            "https://jobs.linksinternational.com/job/999999/role-b",
+        ),
+    ],
+)
+async def test_expanded_agencies_reject_detail_redirect_to_different_job_id(
+    connector_cls, requested_url, final_url
+):
+    html = (
+        '<html><head><script type="application/ld+json">'
+        '{"@type":"JobPosting","title":"Other Role"}'
+        "</script></head><body></body></html>"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == requested_url:
+            return httpx.Response(302, headers={"Location": final_url})
+        return httpx.Response(200, text=html)
+
+    connector = connector_cls()
+    async with _make_async_client(handler) as client:
+        with pytest.raises(ValueError, match="redirected to a different job ID"):
+            await connector.fetch_job_detail(
+                client,
+                {
+                    "source_job_id": "1",
+                    "source_url": requested_url,
+                    "canonical_job_url": requested_url,
+                    "title": "Role A",
+                },
+            )

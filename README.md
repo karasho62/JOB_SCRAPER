@@ -4,23 +4,23 @@ A multi-region (**Hong Kong** & **Singapore**), multi-source job intelligence pl
 
 ## Supported Markets & Sources
 
-| Source | Region | Collection & Routing Mode |
-|--------|--------|---------------------------|
-| **JobsDB** | HK | SEEK adapter (`headless` / `headed` recovery), `sticky_session` proxy policy |
-| **JobStreet SG** | SG | Shared SEEK adapter (`headless` / `headed` recovery), `sticky_session` proxy policy |
-| **CTgoodjobs** | HK | Headless / headed crawler, `rotating_request` proxy policy |
-| **OfferToday** | HK | Classification + inline/CSV keyword sweeps, `direct_or_static_only` (rotating pool forbidden) |
-| **LinkedIn Jobs** | HK & SG | 35 `f_F` function sweeps + inline/CSV keyword packs, `rotating_request` with lease quarantine |
-| **LinkedIn Hiring Posts** | HK & SG | Social post discovery & LLM extraction into the **LinkedIn Lead Inbox** (review, match employer, promote/dismiss, or opt-in `>= 0.90` direct-employer auto-promote) |
-| **Manual Jobs** | HK & SG | Slide-over intake & edit drawer (`+ Add Job`) with `Idempotency-Key` protection |
+The declarative Source registry ([`backend/app/sources/registry.py`](backend/app/sources/registry.py)) defines **30 external Job Sources** across three Source Groups (per `ADR-0017`), alongside **LinkedIn Hiring Posts** (`Social Hiring Post` origin) and **Manual Jobs** (`Manual Entry` origin):
+
+| Group / Origin | Scope & Sources | Collection & Routing Mode |
+|----------------|-----------------|---------------------------|
+| **Job Boards (`15`)** | Legacy adapters: **JobsDB** (`HK`, SEEK `headless`/`headed`), **JobStreet SG** (`SG`, SEEK `headless`/`headed`), **CTgoodjobs** (`HK`, `headless`/`headed` `rotating_request`), **OfferToday** (`HK`, classification + keyword sweeps, `direct_or_static_only`), **LinkedIn** (`HK`, 35 `f_F` sweeps + keyword packs, `rotating_request`).<br>Generic HTTP/Browser connectors (`HK`): **Indeed HK**, **Glassdoor HK**, **eFinancialCareers**, **cpjobs**, **JobMarket HK**, **Recruit.com.hk**, **Moovup**, **Wantedly HK**, **JUMP (Ming Pao)** (`browser`), **Wellfound** (`browser`) | Per-Source `transport` (`http` / `browser`), `default_proxy_mode`, and listing/detail pacing (`Collection -> Pacing & Proxy`) |
+| **HK Public & Tech Ecosystems (`5`)** | **HKSTP Park Companies**, **HKSTP Corporate**, **Labour Dept (`jobs.gov.hk`)**, **HKSAR Civil Service (`CSB`)**, **Cyberport Careers** (`browser`) (`HK`) | Generic HTTP / browser connectors (`ADR-0017`) |
+| **Recruitment Agencies (`10`)** | **Michael Page HK**, **Hays HK**, **Randstad HK**, **Robert Half HK**, **Robert Walters HK** (`browser`), **Adecco HK**, **Ambition HK** (`browser`), **Morgan McKinley HK**, **Morgan Philips HK**, **Links International** (`HK`) | Generic HTTP / browser connectors (`is_agency=True`, `ADR-0012` / `ADR-0017`) |
+| **LinkedIn Hiring Posts** (`Social Hiring Post`) | Cookieless discovery (`Serper` / `Brave` / `Apify`) plus **ADR-0018 authenticated CDP capture** via dedicated isolated `linkedin-social-browser-profile` (`crawler` work pool) into the **LinkedIn Lead Inbox** | Review, match employer, promote/dismiss, or opt-in `>= 0.90` direct-employer auto-promote |
+| **Manual Jobs** (`Manual Entry`) | Slide-over intake & edit drawer (`+ Add Job`) across `HK` & `SG` | `Idempotency-Key` protection; isolated from Source taxonomy (`ADR-0003`) |
 
 ## Tech Stack
 
 | Layer | Technology |
 |-------|------------|
 | **Frontend** | React 19, TypeScript (strict), Vite, Tailwind CSS v4, `shadcn/ui` (Radix UI), TanStack Query, TanStack Router (hash history + legacy redirects), TanStack Table, TanStack Virtual, Recharts, OpenAPI codegen (`openapi-typescript` / `openapi-fetch`) |
-| **Backend** | Python 3.12, FastAPI, SQLAlchemy, Pydantic v2 |
-| **Database & Migrations** | PostgreSQL 15 (`pgvector/pgvector:pg15`), Alembic (`0001_initial` through `0009_browser_budget_lightweight`) |
+| **Backend** | Python 3.12 (`>=3.12,<3.14`), FastAPI, SQLAlchemy, Pydantic v2 |
+| **Database & Migrations** | PostgreSQL 15 (`pgvector/pgvector:pg15`), Alembic (`0001_initial` through `0016_ai_pending_perf_indexes`, 16 migrations) |
 | **Search** | Meilisearch `v1.13` (`127.0.0.1:7700`) — instant lexical, semantic, and hybrid search across Title, Company, and Description with faceted filtering and cross-source duplicate folding |
 | **AI Gateway** | LiteLLM + PydanticAI (Anthropic, Google Gemini, Zhipu, OpenAI-compatible custom providers) supporting interactive runs and **50%-cheaper Batch API** execution |
 | **Orchestration** | Prefect 3 (`prefect-server` Web UI at `http://127.0.0.1:4200`, `default` and `crawler` work pools) |
@@ -35,7 +35,7 @@ The SPA is organized into a Dual-Zone 5-Workspace workstation plus Settings:
   - **Companies** (`#/companies`): Global **Canonical Employers** grouped across sources and HK/SG, unlocked search/filters during active AI runs, 1-click links into filtered `Jobs`, and inline operator overrides for 2-level `Company Industry` and `employer_kind` (`direct` | `agency`).
 - **System Ops**
   - **Collection** (`#/collection`): Unified 4-tab control plane — `Automations` (schedules, single-Source one-off dispatch, and **Multi-Source Launch** fan-out dialog with 1-click *Select All Backlogged Sources*, per-Source readiness preview, and concurrent dispatch), `Crawl Runs` (live status, Prefect 3 Web UI run links, frozen-plan indicators, interactive local Host Helper multi-window verification browser recovery controls, collapsible `Technical Details`), `Keywords` (inline toggle/add/edit/delete + bulk CSV preview/confirm for OfferToday & LinkedIn), and `Pacing & Proxy` (live **Global Browser Worker Budget** `1–16` cap per `ADR-0016`, separate per-source **Listing Pacing** and **Detail Pacing** cards, **Isolated Multi-Worker Concurrency** `1–10` per `ADR-0015`, headless-only **Lightweight Page Mode** toggle, 1-click **Balanced** & **Polite** presets, & proxy policy status).
-  - **AI & Leads** (`#/ai-leads`): Unified Job AI Enrichment & Canonical Employer AI consoles (with interactive vs **50% Batch API** mode) plus the **LinkedIn Lead Inbox** (`Review`, `Match Employer`, `Promote to Jobs`, `Dismiss`, and opt-in auto-promote toggle).
+  - **AI & Leads** (`#/ai-leads`): Unified Job AI Enrichment & Canonical Employer AI consoles (with interactive vs **50% Batch API** mode) plus the **LinkedIn Lead Inbox** (`SocialCapturePanel` for ADR-0018 authenticated CDP capture using `linkedin-social-browser-profile`, watchlist presets, `Review`, `Match Employer`, `Promote to Jobs`, `Dismiss`, and opt-in auto-promote toggle).
 - **Footer**
   - **Settings** (`#/settings`): `LLM Providers`, `Proxy Policy`, `Search & Orchestration` (Meilisearch & Prefect 3 status), and `Lead Inbox Policy`.
 
@@ -74,7 +74,7 @@ Tip: Before running large multi-source sweeps, open **Collection -> Pacing & Pro
 
 ## Database Migrations & Search Indexing
 
-Schema upgrades are managed by **Alembic** (`backend/alembic/versions/0001` through `0009`). The `db-migrate` service runs `python /app/scripts/migrate_db.py` automatically on `docker compose up`.
+Schema upgrades are managed by **Alembic** (`backend/alembic/versions/0001_initial.py` through `0016_ai_pending_perf_indexes.py`). The `db-migrate` service runs `python /app/scripts/migrate_db.py` automatically on `docker compose up`.
 
 ```bash
 # Run migrations explicitly against the configured DATABASE_URL
@@ -141,10 +141,20 @@ cd backend && uv sync --all-groups
 
 # Lint & test
 cd backend && .venv/bin/python -m ruff check app tests
-cd backend && .venv/bin/python -m pytest -q tests
+cd backend && .venv/bin/python -m pytest -q -m "not integration and not e2e" tests
 
 # Or run tests inside Docker
-docker compose run --rm backend-api python -m pytest -q tests
+docker compose run --rm backend-api python -m pytest -q -m "not integration and not e2e" tests
+```
+
+## Production NAS Deployment
+
+Production runs on NAS via [`docker-compose.nas.yml`](docker-compose.nas.yml) and the operational scripts documented in [`deploy/nas/README.md`](deploy/nas/README.md) (`deploy.sh`, `backup.sh`, `smoke.sh`, `rollback.sh`):
+
+```bash
+# Validate NAS Compose interpolation locally without printing secrets
+POSTGRES_PASSWORD=... MEILISEARCH_MASTER_KEY=... APP_SECRET_KEY=... \
+  docker compose -f docker-compose.yml -f docker-compose.nas.yml config --quiet
 ```
 
 ## Key API Endpoints
@@ -160,7 +170,7 @@ docker compose run --rm backend-api python -m pytest -q tests
 | `GET /api/{offertoday,linkedin}-keyword-packs`, `POST/PATCH/DELETE .../entries` | Inline & bulk CSV keyword pack management |
 | `GET/PUT /api/settings/scraper-pacing`, `PUT /api/settings/scraper-pacing/browser-budget`, `POST /api/settings/scraper-pacing[/<source>]/{polite-preset,balanced-preset}`, `GET /api/settings/proxy-policy` | Global Browser Worker Budget, per-source pacing/concurrency/lightweight mode, 1-click Polite & Balanced presets & proxy routing status |
 | `POST /api/ai/runs`, `POST /api/companies/enrichment-runs` | Job & Canonical Employer AI enrichment (interactive & 50% Batch API) |
-| `GET /api/leads`, `POST /api/leads/{id}/promote`, `POST /api/leads/{id}/dismiss` | LinkedIn Hiring Posts Lead Inbox triage |
+| `GET /api/leads`, `POST /api/leads/{id}/promote`, `POST /api/leads/{id}/dismiss`, `GET /api/leads/browser-session`, `GET/PUT /api/leads/capture-config`, `GET/POST /api/leads/capture-runs` | LinkedIn Hiring Posts Lead Inbox triage & ADR-0018 isolated CDP social capture |
 | `GET/PUT /api/settings/ai`, `GET /api/capabilities` | LLM providers, auto-promote policy, and runtime health capabilities |
 
 ## License

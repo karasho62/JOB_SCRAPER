@@ -199,6 +199,16 @@ url=""
 for a in "$@"; do
   case "$a" in http://*|https://*) url="$a" ;; esac
 done
+if [[ "$args" == *"-D -"* && "$url" == *":8080/"* ]]; then
+  printf 'HTTP/1.1 401 Unauthorized\\r\\n'
+  printf 'Www-Authenticate: Basic realm="restricted"\\r\\n'
+  printf 'X-Content-Type-Options: nosniff\\r\\n'
+  if [[ -n "${{GATEWAY_LEAK_SERVER:-}}" ]]; then
+    printf 'Server: Caddy\\r\\n'
+  fi
+  printf '\\r\\n'
+  exit 0
+fi
 if [[ "$args" == *"%{{http_code}}"* ]]; then
   if [[ "$url" == *":8080/"* || "$url" == *":8080/api/"* || "$url" == *":8080/_gateway/"* ]]; then
     if [[ "$args" == *"-K -"* ]]; then
@@ -317,10 +327,16 @@ def test_ci_workflow_validates_infra_and_caddyfile_strips_server_before_auth() -
     assert "bash -n" in infra_runs
     assert "docker-compose.nas.yml" in infra_runs
     assert "docker-compose.dev.yml" in infra_runs
+    assert "caddy validate --config /etc/caddy/Caddyfile" in infra_runs
 
     caddyfile = (NAS_DIR / "Caddyfile").read_text(encoding="utf-8")
     assert "route {" in caddyfile
     assert caddyfile.index("-Server") < caddyfile.index("import /etc/caddy/auth.caddy")
+    assert "handle_errors {" in caddyfile
+    err_block = caddyfile.split("handle_errors {", 1)[1]
+    assert "-Server" in err_block
+    assert "defer" in err_block
+    assert "WWW-Authenticate" in err_block
 
 
 def test_backup_rolling_retention_same_second_safety_and_corrupt_archive(tmp_path: Path) -> None:
@@ -964,6 +980,9 @@ def test_compose_overlay_resolves_real_mounts_and_rejects_missing_secrets(tmp_pa
     assert services["backend-api"]["environment"]["HF_HUB_OFFLINE"] == "1"
     assert services["prefect-worker-default"]["environment"]["HF_HUB_DISABLE_TELEMETRY"] == "1"
     assert services["prefect-worker-crawler"]["environment"]["HF_HUB_OFFLINE"] == "1"
+    for svc in ("postgres-db", "prefect-server", "backend-api", "prefect-worker-default"):
+        assert services[svc]["stop_grace_period"] == "30s"
+    assert services["prefect-worker-crawler"]["stop_grace_period"] == "45s"
     assert services["web-gateway"]["build"]["args"]["APP_UID"] == "1432"
 
 
@@ -1142,8 +1161,19 @@ def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: P
     )
     assert res_ok.returncode == 0, f"smoke failed:\n{res_ok.stdout}\n{res_ok.stderr}"
     assert "gateway authenticated GET /api/jobs/search?limit=1 -> HTTP 200" in res_ok.stdout
+    assert "gateway 401 headers omit Server and enforce Basic challenge + nosniff" in res_ok.stdout
     assert "backend-api has write access to /app/runtime and /cache/huggingface" in res_ok.stdout
     assert "backend /health JSON payload valid" in res_ok.stdout
+
+    res_leaked_server = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "GATEWAY_LEAK_SERVER": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_leaked_server.returncode != 0
+    assert "gateway 401 headers invalid" in res_leaked_server.stderr
 
     res_unwritable = subprocess.run(
         smoke_cmd,

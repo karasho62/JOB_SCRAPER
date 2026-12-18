@@ -26,6 +26,8 @@ from app.services import ai_runtime_settings_service as runtime_service
 from app.services.ai_enrichment_service import AIEnrichmentService
 from tests.e2e.settings_readiness_smoke_api import seed_ready_profiles
 
+pytestmark = pytest.mark.integration
+
 
 class RuntimeProvider:
     def __init__(self, model, control, calls):

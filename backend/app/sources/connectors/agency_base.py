@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 from typing import Any
 
 from app.sources.connectors.base import (
@@ -12,6 +13,13 @@ from app.sources.connectors.base import (
     clean_text,
 )
 from app.sources.registry import get_source_spec
+
+
+_SOFT_404_HEADING_RE = re.compile(
+    r"\b(?:404|page not found|job not found|job has expired|no longer available|"
+    r"position has been filled|vacancy has been filled|job expired)\b",
+    re.IGNORECASE,
+)
 
 
 class RecruitmentAgencyConnector(BaseSourceConnector):
@@ -96,6 +104,28 @@ class RecruitmentAgencyConnector(BaseSourceConnector):
             raw_data=raw_data,
             has_full_detail=has_full_detail,
         )
+
+    def validate_agency_detail_document(
+        self,
+        *,
+        soup: Any,
+        has_structured_detail: bool,
+        description: str | None,
+    ) -> None:
+        """Reject soft-404/expired agency pages and empty detail descriptions."""
+        if not has_structured_detail:
+            heading_parts = [
+                clean_text(node.get_text(" ", strip=True))
+                for node in soup.select("title, h1, h2")
+            ]
+            body_text = clean_text(soup.get_text(" ", strip=True)) or ""
+            probe = " ".join(p for p in (*heading_parts, body_text[:600]) if p)
+            if probe and _SOFT_404_HEADING_RE.search(probe):
+                raise ValueError(
+                    f"{self.source_site} detail page unavailable (soft 404/expired)"
+                )
+        if not clean_text(description):
+            raise ValueError(f"{self.source_site} detail page missing job description")
 
     def build_agency_detail(
         self,

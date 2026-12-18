@@ -10,6 +10,19 @@ from bs4 import BeautifulSoup
 from app.sources.connectors.base import clean_text, iter_json_ld_job_postings, normalize_url
 
 
+_LISTING_INDEX_PATHS = frozenset({
+    "/jobs",
+    "/jobs.html",
+    "/job-search",
+    "/find-a-job",
+    "/en-hk",
+    "/en-hk/jobs",
+    "/en-hk/jobs.html",
+    "/hk/en/jobs",
+    "/hk/en/jobs.html",
+})
+
+
 def _url_id(url: str, pattern: re.Pattern[str] | None) -> str | None:
     if url and pattern:
         match = pattern.search(urlsplit(url).path.rstrip("/"))
@@ -49,6 +62,15 @@ def select_detail_posting(
     instead be the recruiter's own reference, so it can confirm but not veto.
     """
     requested = str(card.get("source_url") or card.get("canonical_job_url") or "").strip()
+    requested_key = _url_key(requested)
+    if requested_key is not None and source_url.strip():
+        final_parsed = urlsplit(source_url)
+        final_path = final_parsed.path.rstrip("/").casefold()
+        requested_path = urlsplit(requested).path.rstrip("/").casefold()
+        if (final_parsed.hostname and _url_key(source_url) is None) or (
+            final_path in _LISTING_INDEX_PATHS and requested_path not in _LISTING_INDEX_PATHS
+        ):
+            raise ValueError("Detail redirected off job page")
     requested_id = _url_id(requested, url_pattern)
     final_id = _url_id(source_url, url_pattern)
     if requested_id and final_id and requested_id != final_id:

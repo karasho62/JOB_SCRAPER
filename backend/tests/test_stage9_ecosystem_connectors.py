@@ -1307,3 +1307,396 @@ async def test_cyberport_pagination_url_stability_and_detail_error_rejection() -
             source_url="https://www.cyberport.hk/en/about_cyberport/careers/cp-1",
             card={"source_job_id": "cp-1", "title": "AI Lead"},
         )
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 3 Regressions: Terminal 404/410, >15KB WAF, Soft-404 & Redirects
+# ---------------------------------------------------------------------------
+
+
+def _make_ecosystem_session_factory():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+    from app.job_intelligence.source_attributes import EMPLOYMENT_TYPE_SEEDS
+    from app.models.source_job_attributes import EmploymentType
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    sqlite_safe_tables = [
+        table
+        for table in Base.metadata.sorted_tables
+        if not any("~" in str(getattr(c, "sqltext", "")) for c in table.constraints)
+    ]
+    Base.metadata.create_all(bind=engine, tables=sqlite_safe_tables)
+    factory = sessionmaker(bind=engine, autocommit=False, autoflush=False)
+    with factory() as db:
+        for code, label, sort_order in EMPLOYMENT_TYPE_SEEDS:
+            db.add(EmploymentType(code=code, label=label, sort_order=sort_order))
+        db.commit()
+    return engine, factory
+
+
+@pytest.mark.parametrize(
+    ("source_site", "status_code"),
+    [
+        ("jobs_gov_hk", 404),
+        ("jobs_gov_hk", 410),
+        ("hkstp_careers", 404),
+        ("hkstp_careers", 410),
+    ],
+)
+async def test_ecosystem_http_detail_404_410_terminal_classification(
+    source_site: str,
+    status_code: int,
+) -> None:
+    from uuid import uuid4
+
+    from app.models.crawl_job import CrawlJob
+    from app.models.crawl_job_listing import CrawlJobListing
+    from app.workflows.generic_source_flows import generic_source_crawl_flow
+
+    engine, session_factory = _make_ecosystem_session_factory()
+    try:
+        job_id = uuid4()
+        if source_site == "jobs_gov_hk":
+            connector = JobsGovHKConnector()
+            rows = [
+                (
+                    "99-99-9999404",
+                    "https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order=GONE",
+                    "Expired Role",
+                ),
+                (
+                    "12-26-0019305",
+                    "https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order=LIVE",
+                    "Cloud Support Engineer(EA)",
+                ),
+            ]
+            ok_html = JOBS_GOV_HK_DETAIL_HTML
+        else:
+            connector = HKSTPCareersConnector()
+            rows = [
+                (
+                    "9999404",
+                    "https://careers.hkstp.org/job/gone/9999404/",
+                    "Expired HKSTP Role",
+                ),
+                (
+                    "1371295766",
+                    "https://careers.hkstp.org/job/live/1371295766/",
+                    "Senior Manager, Business Development",
+                ),
+            ]
+            ok_html = HKSTP_CAREERS_DETAIL_HTML
+
+        with session_factory.begin() as db:
+            db.add(
+                CrawlJob(
+                    id=job_id,
+                    source_site=source_site,
+                    status="running",
+                    trigger_type="manual",
+                    request_payload={"crawl_phase": "detail"},
+                )
+            )
+            for rank, (jid, url, title) in enumerate(rows, start=1):
+                db.add(
+                    CrawlJobListing(
+                        id=uuid4(),
+                        crawl_job_id=job_id,
+                        source_site=source_site,
+                        source_job_id=jid,
+                        source_url=url,
+                        listing_page=1,
+                        listing_rank=rank,
+                        detail_status="pending",
+                        listing_payload={
+                            "source_job_id": jid,
+                            "source_url": url,
+                            "title": title,
+                            "has_full_detail": False,
+                        },
+                    )
+                )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            raw_url = str(request.url)
+            if "GONE" in raw_url or "9999404" in raw_url:
+                return httpx.Response(status_code, text="<html><body>Not Found</body></html>")
+            return httpx.Response(200, text=ok_html)
+
+        result = await generic_source_crawl_flow.fn(
+            source_site=source_site,
+            crawl_phase="detail",
+            crawl_job_id=str(job_id),
+            session_factory=session_factory,
+            connector=connector,
+            client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+        assert result["jobs_created"] == 1
+        assert result["jobs_failed"] == 0
+
+        with session_factory() as db:
+            by_id = {
+                row.source_job_id: row
+                for row in db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).all()
+            }
+            assert by_id[rows[0][0]].detail_status == "terminal_unavailable"
+            assert by_id[rows[1][0]].detail_status == "completed"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+async def test_cyberport_browser_detail_404_410_and_large_cloudflare_block(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int,
+) -> None:
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app.models.crawl_job import CrawlJob
+    from app.models.crawl_job_listing import CrawlJobListing
+    from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
+    from app.workflows.generic_source_flows import generic_source_crawl_flow
+
+    engine, session_factory = _make_ecosystem_session_factory()
+    try:
+        job_id = uuid4()
+        gone_url = "https://www.cyberport.hk/en/about_cyberport/careers/cp-gone"
+        live_url = "https://www.cyberport.hk/en/about_cyberport/careers/cp-2026-101"
+        with session_factory.begin() as db:
+            db.add(
+                CrawlJob(
+                    id=job_id,
+                    source_site="cyberport",
+                    status="running",
+                    trigger_type="manual",
+                    request_payload={"crawl_phase": "detail"},
+                )
+            )
+            for rank, (jid, url, title) in enumerate(
+                [("CP-GONE", gone_url, "Removed Role"), ("CP-2026-101", live_url, "AI Ecosystem")],
+                start=1,
+            ):
+                db.add(
+                    CrawlJobListing(
+                        id=uuid4(),
+                        crawl_job_id=job_id,
+                        source_site="cyberport",
+                        source_job_id=jid,
+                        source_url=url,
+                        listing_page=1,
+                        listing_rank=rank,
+                        detail_status="pending",
+                        listing_payload={
+                            "source_job_id": jid,
+                            "source_url": url,
+                            "title": title,
+                            "has_full_detail": False,
+                        },
+                    )
+                )
+
+        class _FakePage:
+            def __init__(self) -> None:
+                self.url = "about:blank"
+
+            def is_closed(self) -> bool:
+                return False
+
+            async def wait_for_selector(self, selector: str, timeout: int = 0) -> None:
+                del selector, timeout
+
+            async def goto(self, url: str, **_kwargs: Any) -> Any:
+                self.url = url
+                if "cp-gone" in url:
+                    return SimpleNamespace(status=status_code, headers={})
+                return SimpleNamespace(status=200, headers={})
+
+            async def content(self) -> str:
+                if "cp-gone" in self.url:
+                    return "<html><body><h1>404 Not Found</h1></body></html>"
+                return CYBERPORT_DETAIL_HTML
+
+            async def close(self) -> None:
+                pass
+
+        class _FakeContext:
+            async def new_page(self) -> _FakePage:
+                return _FakePage()
+
+            async def close(self) -> None:
+                pass
+
+        async def fake_enter(runner: GenericBrowserSourceRunner) -> GenericBrowserSourceRunner:
+            runner._context = _FakeContext()
+            return runner
+
+        monkeypatch.setattr(GenericBrowserSourceRunner, "__aenter__", fake_enter)
+
+        result = await generic_source_crawl_flow.fn(
+            source_site="cyberport",
+            crawl_phase="detail",
+            crawl_job_id=str(job_id),
+            session_factory=session_factory,
+            connector=CyberportConnector(),
+            sync_meilisearch=False,
+            enable_pacing=False,
+        )
+        assert result["jobs_created"] == 1
+        assert result["jobs_failed"] == 0
+        with session_factory() as db:
+            by_id = {
+                row.source_job_id: row
+                for row in db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).all()
+            }
+            assert by_id["CP-GONE"].detail_status == "terminal_unavailable"
+            assert by_id["CP-2026-101"].detail_status == "completed"
+    finally:
+        engine.dispose()
+
+    # >15KB Cloudflare Turnstile interstitial bypasses detect_waf_or_block size cutoff,
+    # so CyberportConnector must still raise SourceBlockedError.
+    large_cf_html = (
+        f"<html><head><script>{'a' * 20000}</script></head>"
+        "<body><div class='cf-turnstile'></div>"
+        "<script src='/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1'></script>"
+        "</body></html>"
+    )
+    large_cf_runner = _StubBrowserRunner(
+        {
+            "https://www.cyberport.hk/en/news/career_opportunities/": BrowserFetchResult(
+                html=large_cf_html,
+                final_url="https://www.cyberport.hk/en/news/career_opportunities/",
+                status_code=200,
+            ),
+            live_url: BrowserFetchResult(
+                html=large_cf_html,
+                final_url=live_url,
+                status_code=200,
+            ),
+        }
+    )
+    connector = CyberportConnector()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500))) as client:
+        with pytest.raises(SourceBlockedError) as list_exc:
+            await connector.fetch_listing_page(
+                client, {"native_id": "all"}, page=1, browser_runner=large_cf_runner
+            )
+        assert list_exc.value.classification == "waf_challenge"
+
+        with pytest.raises(SourceBlockedError) as detail_exc:
+            await connector.fetch_job_detail(
+                client,
+                {"source_job_id": "CP-2026-101", "source_url": live_url, "title": "AI"},
+                browser_runner=large_cf_runner,
+            )
+        assert detail_exc.value.classification == "waf_challenge"
+
+
+async def test_ecosystem_soft_404_hub_redirect_and_empty_description_guards() -> None:
+    hub_url = "https://www.cyberport.hk/en/news/career_opportunities/"
+    detail_url = "https://www.cyberport.hk/en/about_cyberport/careers/cp-expired"
+    redirect_runner = _StubBrowserRunner(
+        {
+            detail_url: BrowserFetchResult(
+                html=CYBERPORT_HTML_CARDS,
+                final_url=hub_url,
+                status_code=200,
+            )
+        }
+    )
+    connector = CyberportConnector()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500))) as client:
+        with pytest.raises(ValueError, match="redirected to listing hub"):
+            await connector.fetch_job_detail(
+                client,
+                {"source_job_id": "cp-expired", "source_url": detail_url, "title": "Expired"},
+                browser_runner=redirect_runner,
+            )
+
+    with pytest.raises(ValueError, match="empty job description"):
+        parse_cyberport_detail(
+            "<html><body><h1>Join Cyberport</h1><p>Explore careers.</p></body></html>",
+            source_url=detail_url,
+            card={"source_job_id": "cp-expired", "title": "Expired"},
+        )
+
+    # HKSTP Careers: error h1 + .jobDisplay soft-404 text must raise even if card has snippet
+    with pytest.raises(ValueError, match="missing job content"):
+        parse_hkstp_careers_detail(
+            "<html><body><h1>404 Not Found</h1><div class='jobDisplay'>Sorry, this job is no longer available.</div></body></html>",
+            source_url="https://careers.hkstp.org/job/dev/999/",
+            card={"source_job_id": "999", "title": "Engineer", "description": "Stale snippet"},
+        )
+
+    with pytest.raises(ValueError, match="empty job description"):
+        parse_hkstp_careers_detail(
+            "<html><body><h1 data-careersite-propertyid='title'>Engineer</h1></body></html>",
+            source_url="https://careers.hkstp.org/job/dev/999/",
+            card={"source_job_id": "999", "title": "Engineer"},
+        )
+
+    # jobs_gov_hk: empty shell table without any populated sections raises ValueError
+    with pytest.raises(ValueError, match="empty job description"):
+        parse_jobs_gov_hk_detail(
+            "<div id='jobOrderTableContainer'><span id='ordNo'>12-26-0019305</span>"
+            "<span id='jobTitle'>Cloud Support</span><span id='jobRemark'>-</span></div>",
+            source_url="https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order=ENC_1",
+            card={"source_job_id": "12-26-0019305", "title": "Cloud Support"},
+        )
+
+
+def test_jobs_gov_hk_explicit_usd_vs_bare_dollar_currency_rules() -> None:
+    from app.utils.data_mapper import parse_salary_range
+    from app.utils.salary_currency import resolve_effective_salary_and_monthly
+
+    explicit_usd_html = JOBS_GOV_HK_DETAIL_HTML.replace(
+        "$18,000 - $22,000 per month",
+        "US$3,000 - US$4,000 per month",
+    )
+    usd_detail = parse_jobs_gov_hk_detail(
+        explicit_usd_html,
+        source_url="https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order=ENC_1",
+        card={"source_job_id": "12-26-0019305", "title": "Cloud Support Engineer(EA)"},
+    )
+    assert usd_detail.salary_range == "US$3,000 - US$4,000 per month"
+    usd_min, usd_max, usd_ccy = parse_salary_range(usd_detail.salary_range)
+    assert (usd_min, usd_max, usd_ccy) == (3000, 4000, "USD")
+
+    usd_proj = resolve_effective_salary_and_monthly(
+        salary_label=usd_detail.salary_range,
+        salary_min=usd_min,
+        salary_max=usd_max,
+        salary_currency=usd_ccy,
+        source_site="jobs_gov_hk",
+    )
+    assert usd_proj.salary_currency == "USD"
+    assert usd_proj.effective_salary_currency == "USD"
+    assert usd_proj.currency_inferred is False
+
+    # Bare $ hourly listing salary preserves None Source Salary Currency and infers HKD Effective
+    listing = parse_jobs_gov_hk_listing(JOBS_GOV_HK_LISTING_HTML, page=1)
+    hourly_card = listing.cards[1]
+    assert hourly_card.salary_range == "$65 per hour"
+    h_min, h_max, h_ccy = parse_salary_range(hourly_card.salary_range)
+    assert (h_min, h_max, h_ccy) == (65, 65, None)
+    h_proj = resolve_effective_salary_and_monthly(
+        salary_label=hourly_card.salary_range,
+        salary_min=h_min,
+        salary_max=h_max,
+        salary_currency=h_ccy,
+        source_site="jobs_gov_hk",
+    )
+    assert h_proj.salary_currency is None
+    assert h_proj.effective_salary_currency == "HKD"
+    assert h_proj.currency_inferred is True

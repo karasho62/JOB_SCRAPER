@@ -6,14 +6,15 @@ from collections.abc import Mapping
 from typing import Any
 
 from app.sources.connectors.base import ListingCard
-from app.sources.connectors.jobspy_base import JobSpySourceConnector
+from app.sources.connectors.boards._jobspy_hk import HKJobSpyConnector
 
 
-class GlassdoorHKConnector(JobSpySourceConnector):
+class GlassdoorHKConnector(HKJobSpyConnector):
     """HTTP-only Glassdoor Hong Kong connector via python-jobspy."""
 
     source_site = "glassdoor_hk"
     jobspy_site = "glassdoor"
+    default_job_url_prefix = "https://www.glassdoor.com.hk/job-listing/j?jl="
     location_query = "Hong Kong"
     country_indeed = "Hong Kong"
     results_per_page = 25

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Optional
 
 from app.utils.salary_currency import resolve_default_country_code
@@ -231,13 +232,20 @@ class NormalizedLocation:
     country_code: str = "HK"
 
 
+_LOCATION_SPLIT_RE = re.compile(r"[,;/]")
+
+
+def _split_location_parts(value: str) -> list[str]:
+    return [part.strip() for part in _LOCATION_SPLIT_RE.split(value) if part.strip()]
+
+
 def _looks_like_singapore_location(value: str) -> bool:
     if not value:
         return False
     lowered = value.casefold()
     if lowered in _UNAMBIGUOUS_SG_MARKERS:
         return True
-    parts = [part.strip().casefold() for part in value.split(",") if part.strip()]
+    parts = [part.casefold() for part in _split_location_parts(value)]
     return any(part in _UNAMBIGUOUS_SG_MARKERS for part in parts)
 
 
@@ -267,7 +275,7 @@ def _normalize_sg_location(value: str) -> NormalizedLocation:
             country_code="SG",
         )
 
-    parts = [part.strip() for part in value.split(",") if part.strip()]
+    parts = _split_location_parts(value)
     matched_district: str | None = None
     matched_region: str | None = None
     for part in parts:
@@ -341,8 +349,8 @@ def normalize_location(
             country_code=resolved_country,
         )
 
-    if "," in value:
-        parts = [part.strip() for part in value.split(",") if part.strip()]
+    parts = _split_location_parts(value)
+    if len(parts) > 1:
         matched_hk_region: str | None = None
         for part in parts:
             part_region = _HK_SPECIAL_LOOKUP.get(part.casefold())
@@ -384,8 +392,8 @@ def _extract_district(value: str) -> Optional[str]:
     if direct:
         return direct
 
-    for part in value.split(","):
-        candidate = _HK_DISTRICT_LOOKUP.get(part.strip().casefold())
+    for part in _split_location_parts(value):
+        candidate = _HK_DISTRICT_LOOKUP.get(part.casefold())
         if candidate:
             return candidate
 

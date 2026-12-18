@@ -168,9 +168,13 @@ def test_assignment_identity_prevents_count_fanout_and_coverage_stays_distinct(s
         "java": 2, "docker": 1, "python": 1,
     }
     assert len(statements) == 1
-    # Per-Skill counts use unique assignment rows; only cross-Skill coverage
-    # retains DISTINCT. This guards the measured redundant aggregate work.
-    assert statements[0].count("count(distinct(governed_skills.job_id))") == 1
+    # Per-Skill counts group assignments directly without materializing a
+    # governed_skills CTE, and cross-Skill coverage uses an EXISTS semi-join
+    # rather than COUNT(DISTINCT job_id) over a materialized assignment relation.
+    lowered_sql = statements[0].lower()
+    assert "governed_skills" not in lowered_sql
+    assert "count(distinct" not in lowered_sql
+    assert "exists" in lowered_sql
 
 
 @pytest.mark.parametrize("change", ["deleted", "unenriched", "assignment", "parent"])

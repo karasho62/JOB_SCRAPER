@@ -145,6 +145,18 @@ def test_social_browser_profile_is_strictly_isolated_from_jobs_profile(
             [{"type": "page", "url": "https://example.com/", "title": "Example"}],
             "open_unverified",
         ),
+        (
+            [{"type": "page", "url": "https://evil-linkedin.com/feed/", "title": "Feed | LinkedIn"}],
+            "open_unverified",
+        ),
+        (
+            [{"type": "page", "url": "https://evil.com/?next=linkedin.com/feed", "title": "Feed | LinkedIn"}],
+            "open_unverified",
+        ),
+        (
+            [{"type": "page", "url": "https://[bad/feed/", "title": "Feed | LinkedIn"}],
+            "open_unverified",
+        ),
     ],
 )
 def test_classify_linkedin_social_tabs(
@@ -1149,6 +1161,31 @@ async def test_capture_runs_counts_failed_posts_and_triage_retry_failed(
         engine.dispose()
 
 
+def test_fetch_cdp_json_bypasses_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    from app.leads import cdp_session
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:9")
+
+    captured_handlers: list[Any] = []
+
+    class _FakeOpener:
+        def open(self, _url: str, timeout: float = 1.5):
+            assert timeout == 1.5
+            return io.BytesIO(b'{"Browser": "Chromium"}')
+
+    def _fake_build_opener(*handlers: Any):
+        captured_handlers.extend(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setattr(cdp_session, "build_opener", _fake_build_opener)
+    payload = cdp_session._fetch_cdp_json("http://127.0.0.1:49222/json/version")
+    assert payload == {"Browser": "Chromium"}
+    assert len(captured_handlers) == 1
+    assert captured_handlers[0].proxies == {}
+
+
 @pytest.mark.asyncio
 async def test_cdp_provider_disconnects_browser_handle_on_exit(
     monkeypatch: pytest.MonkeyPatch,
@@ -1188,3 +1225,87 @@ async def test_cdp_provider_disconnects_browser_handle_on_exit(
     assert exc_info.value.reason == "no_browser_context"
 
     browser.close.assert_awaited_once()
+
+
+def test_dom_parser_rejects_spoofed_linkedin_hosts_malformed_urls_and_overflow_ages() -> None:
+    from app.leads.linkedin_dom_parser import _clean_linkedin_url, _unwrap_linkedin_safety_url
+
+    assert (
+        _unwrap_linkedin_safety_url(
+            "https://evil-linkedin.com/safety/go?url=https%3A%2F%2Fexample.com"
+        )
+        == "https://evil-linkedin.com/safety/go?url=https%3A%2F%2Fexample.com"
+    )
+    assert _unwrap_linkedin_safety_url("https://[bad/safety/go?url=https%3A%2F%2Fx.com") == ""
+    assert _clean_linkedin_url("https://[bad/in/alice") is None
+    assert (
+        _clean_linkedin_url("https://evil-linkedin.com/in/alice?token=1")
+        == "https://evil-linkedin.com/in/alice?token=1"
+    )
+    assert parse_relative_linkedin_timestamp("99999999999d") is None
+
+    post = normalize_dom_card_to_discovered_post(
+        {
+            "data_urn": "urn:li:activity:728910000111222999",
+            "post_url": "https://evil-linkedin.com/posts/spoofed-activity-728910000111222999",
+            "text": "We are hiring a Python engineer in Hong Kong!",
+            "time_label": "99999999999d",
+        },
+        surface="home_feed",
+    )
+    assert post is not None
+    assert post.post_url == "https://www.linkedin.com/feed/update/urn:li:activity:728910000111222999/"
+    assert post.published_at is None
+
+
+def test_leads_triage_prefect_dispatch_failure_records_error_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.workflows.prefect_runtime import PrefectTriggerResult
+
+    engine, factory = _make_sqlite_session_factory()
+    try:
+        monkeypatch.setattr(settings, "prefect_enabled", True)
+        monkeypatch.setattr(
+            leads_api,
+            "_discovery_provider_status",
+            lambda: {
+                "configured_providers": ["linkedin_cdp"],
+                "default_provider": "linkedin_cdp",
+                "providers": {"linkedin_cdp": {"configured": True, "status": "logged_in_ready"}},
+                "linkedin_social_browser": {"status": "logged_in_ready"},
+            },
+        )
+        monkeypatch.setattr(
+            PrefectOrchestrator,
+            "trigger_linkedin_social_capture_flow",
+            lambda *_args, **_kwargs: PrefectTriggerResult(
+                triggered=False, reason="prefect_api_down"
+            ),
+        )
+
+        app = FastAPI()
+        app.include_router(leads_api.router, prefix="/api")
+
+        def _override_db():
+            with factory() as session:
+                yield session
+
+        app.dependency_overrides[get_db] = _override_db
+        client = TestClient(app)
+
+        resp = client.post(
+            "/api/leads/triage",
+            json={"provider": "linkedin_cdp", "queries": ["Python HK"]},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "not_dispatched"
+        with factory() as db:
+            from app.models.social_hiring import SocialCaptureRun
+
+            run = db.query(SocialCaptureRun).one()
+            assert run.status == "failed"
+            assert run.stop_reason == "prefect_api_down"
+            assert run.error_message is not None and "prefect_api_down" in run.error_message
+    finally:
+        engine.dispose()

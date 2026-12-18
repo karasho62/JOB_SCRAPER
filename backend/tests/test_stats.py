@@ -246,3 +246,78 @@ def test_skill_stats_reject_out_of_bounds_limits(stats_db):
 
     assert client.get("/api/stats/skills?limit=0").status_code == 422
     assert client.get("/api/stats/skills?limit=101").status_code == 422
+
+
+def test_skill_stats_single_statement_avoids_governed_cte_and_preserves_coverage(stats_db):
+    from sqlalchemy import event
+
+    company = _company(stats_db)
+    stats_db.add_all(
+        [
+            _node("skill", "backend", "Backend", "skill_category"),
+            _node("skill", "devops", "DevOps", "skill_category"),
+            _node("skill", "languages", "Languages", "technology", parent_code="backend"),
+            _node("skill", "containers", "Containers", "technology", parent_code="devops"),
+            _node("skill", "java", "Java", "skill", parent_code="languages", assignable=True),
+            _node("skill", "python", "Python", "skill", parent_code="languages", assignable=True),
+            _node("skill", "docker", "Docker", "skill", parent_code="containers", assignable=True),
+            _node(
+                "skill",
+                "legacy_inactive",
+                "Legacy Inactive",
+                "skill",
+                parent_code="languages",
+                assignable=True,
+                active=False,
+            ),
+        ]
+    )
+    job_1 = _job(stats_db, company, enriched=True, deleted=False)
+    job_2 = _job(stats_db, company, enriched=True, deleted=False)
+    job_3 = _job(stats_db, company, enriched=True, deleted=False)
+    job_4 = _job(stats_db, company, enriched=False, deleted=False)
+    job_5 = _job(stats_db, company, enriched=True, deleted=True)
+    _assign_skill(stats_db, job_1, "java")
+    _assign_skill(stats_db, job_1, "python")
+    _assign_skill(stats_db, job_1, "docker")
+    _assign_skill(stats_db, job_2, "java")
+    _assign_skill(stats_db, job_3, "legacy_inactive")
+    _assign_skill(stats_db, job_4, "java")
+    _assign_skill(stats_db, job_5, "java")
+    stats_db.commit()
+
+    statements: list[str] = []
+
+    def _capture(_conn, _cursor, sql, _params, _context, _many):
+        statements.append(sql)
+
+    event.listen(stats_db.bind, "before_cursor_execute", _capture)
+    try:
+        full_payload = get_skill_stats(limit=100, category=None, db=stats_db)
+        filtered_payload = get_skill_stats(limit=1, category="Backend", db=stats_db)
+        empty_cat_payload = get_skill_stats(limit=10, category="NonExistent", db=stats_db)
+    finally:
+        event.remove(stats_db.bind, "before_cursor_execute", _capture)
+
+    assert len(statements) == 3
+    for sql in statements:
+        lowered = sql.lower()
+        assert "governed_skills" not in lowered
+        assert "count(distinct" not in lowered
+        assert "exists" in lowered
+
+    # Enriched active corpus = 3 (job_1, job_2, job_3). job_3 only has an inactive skill,
+    # so matched_job_total must stay 2 across unfiltered, category-filtered, and empty views.
+    assert full_payload["processed_total"] == 3
+    assert full_payload["matched_job_total"] == 2
+    assert [(row["code"], row["count"]) for row in full_payload["skills"]] == [
+        ("java", 2),
+        ("docker", 1),
+        ("python", 1),
+    ]
+    assert filtered_payload["processed_total"] == 3
+    assert filtered_payload["matched_job_total"] == 2
+    assert [row["code"] for row in filtered_payload["skills"]] == ["java"]
+    assert empty_cat_payload["processed_total"] == 3
+    assert empty_cat_payload["matched_job_total"] == 2
+    assert empty_cat_payload["skills"] == []

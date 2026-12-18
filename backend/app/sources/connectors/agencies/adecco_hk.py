@@ -76,7 +76,7 @@ def _format_adecco_salary(record: Mapping[str, Any]) -> str | None:
     currency = (
         clean_text(record.get("salaryCurrency"))
         or clean_text(record.get("salaryCurrencySymbol"))
-        or "HKD"
+        or ""
     )
     raw_scale = (
         clean_text(record.get("salaryTimeScale"))
@@ -102,10 +102,11 @@ def _format_adecco_salary(record: Mapping[str, Any]) -> str | None:
     def _fmt_num(val: float) -> str:
         return f"{int(val):,}" if val.is_integer() else f"{val:,.2f}"
 
+    prefix = f"{currency} " if currency else ""
     if min_val > 0 and max_val > 0:
-        return clean_text(f"{currency} {_fmt_num(min_val)} - {_fmt_num(max_val)}{suffix}")
+        return clean_text(f"{prefix}{_fmt_num(min_val)} - {_fmt_num(max_val)}{suffix}")
     val = min_val if min_val > 0 else max_val
-    return clean_text(f"{currency} {_fmt_num(val)}{suffix}")
+    return clean_text(f"{prefix}{_fmt_num(val)}{suffix}")
 
 
 def _format_adecco_employment_type(record: Mapping[str, Any]) -> str | None:
@@ -238,7 +239,11 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
 
         pagination = data.get("pagination") if isinstance(data.get("pagination"), Mapping) else {}
         raw_total = pagination.get("total")
-        total_count = int(raw_total) if isinstance(raw_total, (int, float)) else None
+        total_count = (
+            int(raw_total)
+            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+            else None
+        )
         raw_next_range = pagination.get("nextRange")
         offset = max(0, (max(1, int(page)) - 1) * ADECCO_PAGE_SIZE)
 
@@ -248,7 +253,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             has_more = False
         elif total_count is not None:
             has_more = (offset + len(jobs)) < total_count
-        elif isinstance(raw_next_range, (int, float)):
+        elif isinstance(raw_next_range, (int, float)) and not isinstance(raw_next_range, bool):
             has_more = int(raw_next_range) > offset and len(jobs) >= ADECCO_PAGE_SIZE
         else:
             has_more = len(jobs) >= ADECCO_PAGE_SIZE

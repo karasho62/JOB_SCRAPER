@@ -67,7 +67,7 @@ def _build_job_batch_system_prompt(
         "Do not mention the taxonomy or that you are an AI.\n\n"
         "**3) Experience Extraction Rules**\n"
         "- `experience_level`: one of not_specified, internship, entry_level, junior_level, mid_level, senior_level, lead_level, manager_level, director_level, executive_level.\n"
-        "- `experience_min_years` and `experience_max_years`: non-negative integers or null (max >= min).\n"
+        "- `experience_min_years` and `experience_max_years`: non-negative integers or null (max >= min). If `experience_level != not_specified` and no explicit year count appears, use the seniority defaults (internship=0..1, entry_level=0..2, junior_level=1..3, mid_level=3..5, senior_level=5..null, lead_level=7..null, manager_level=5..null, director_level=8..null, executive_level=10..null).\n"
         "- `summary`: short user-facing sentence or null; `evidence`: 0-3 short supporting snippets.\n\n"
         "**4) Related Jobs Ranking**\n"
         "- Select 0-5 jobs ONLY from the per-job frozen candidate list using exact candidate `id` as `job_id`.\n"
