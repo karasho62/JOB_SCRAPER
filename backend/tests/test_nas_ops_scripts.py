@@ -895,6 +895,7 @@ def test_compose_overlay_resolves_real_mounts_and_rejects_missing_secrets(tmp_pa
         "APP_SECRET_KEY": "synthetic-local-key",
         "LINKEDIN_SOCIAL_BROWSER_CHANNEL": "synthetic",
         "LINKEDIN_SOCIAL_BROWSER_USER_DATA_DIR": "/app/runtime/manual_actions/social",
+        "HF_HUB_OFFLINE": "1",
         "NAS_UID": "1432", "NAS_GID": "1499",
         "LOG_LEVEL": "WARNING", "CORS_ORIGINS": "https://app.example.org",
         **{f"FILTER_{kind}_L{level}_MIN_JOBS": str(20 + level)
@@ -959,6 +960,10 @@ def test_compose_overlay_resolves_real_mounts_and_rejects_missing_secrets(tmp_pa
     assert services["prefect-worker-default"]["environment"]["LOG_LEVEL"] == "WARNING"
     assert services["prefect-worker-crawler"]["environment"]["LOG_LEVEL"] == "WARNING"
     assert services["prefect-server"]["environment"]["PREFECT_SERVER_ANALYTICS_ENABLED"] == "false"
+    assert services["backend-api"]["environment"]["HF_HUB_DISABLE_TELEMETRY"] == "1"
+    assert services["backend-api"]["environment"]["HF_HUB_OFFLINE"] == "1"
+    assert services["prefect-worker-default"]["environment"]["HF_HUB_DISABLE_TELEMETRY"] == "1"
+    assert services["prefect-worker-crawler"]["environment"]["HF_HUB_OFFLINE"] == "1"
     assert services["web-gateway"]["build"]["args"]["APP_UID"] == "1432"
 
 
