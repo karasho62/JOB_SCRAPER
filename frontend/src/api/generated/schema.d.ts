@@ -2084,6 +2084,735 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AICreateRunCreatedCompactResponse */
+        AICreateRunCreatedCompactResponse: {
+            /**
+             * Cancelled Items
+             * @default 0
+             */
+            cancelled_items: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Completed Items */
+            completed_items: number;
+            /** Created At */
+            created_at?: string | null;
+            /** Current Job Title */
+            current_job_title?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Excluded Details */
+            excluded_details?: (components["schemas"]["AIExcludedDetailWithJobsResponse"] | components["schemas"]["AIExcludedDetailCompactResponse"])[];
+            /**
+             * Excluded Items
+             * @default 0
+             */
+            excluded_items: number;
+            /** Execution Dispatched */
+            execution_dispatched: boolean;
+            /**
+             * Execution Mode
+             * @default interactive
+             */
+            execution_mode: string;
+            /** Execution Result */
+            execution_result: string;
+            /** Failed Items */
+            failed_items: number;
+            /** Id */
+            id: string;
+            /**
+             * In Progress Items
+             * @default 0
+             */
+            in_progress_items: number;
+            /** Last Failed Job Title */
+            last_failed_job_title?: string | null;
+            /** Latest Started Job Title */
+            latest_started_job_title?: string | null;
+            /** Pending Gate Crawl Job Status */
+            pending_gate_crawl_job_status?: string | null;
+            pending_gate_progress?: components["schemas"]["AIPendingGateProgressResponse"] | null;
+            /** Pending Gate Reason */
+            pending_gate_reason?: string | null;
+            /** Pending Items */
+            pending_items: number;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Provider Batch Id */
+            provider_batch_id?: string | null;
+            /** Source Type */
+            source_type: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Stop Requested At */
+            stop_requested_at?: string | null;
+            /** Total Items */
+            total_items: number;
+            /** Trigger Crawl Job Id */
+            trigger_crawl_job_id?: string | null;
+        };
+        /** AICreateRunCreatedWithJobIdsResponse */
+        AICreateRunCreatedWithJobIdsResponse: {
+            /**
+             * Cancelled Items
+             * @default 0
+             */
+            cancelled_items: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Completed Items */
+            completed_items: number;
+            /** Created At */
+            created_at?: string | null;
+            /** Current Job Title */
+            current_job_title?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Excluded Details */
+            excluded_details?: (components["schemas"]["AIExcludedDetailWithJobsResponse"] | components["schemas"]["AIExcludedDetailCompactResponse"])[];
+            /**
+             * Excluded Items
+             * @default 0
+             */
+            excluded_items: number;
+            /** Execution Dispatched */
+            execution_dispatched: boolean;
+            /**
+             * Execution Mode
+             * @default interactive
+             */
+            execution_mode: string;
+            /** Execution Result */
+            execution_result: string;
+            /** Failed Items */
+            failed_items: number;
+            /** Id */
+            id: string;
+            /**
+             * In Progress Items
+             * @default 0
+             */
+            in_progress_items: number;
+            /** Job Ids */
+            job_ids: string[];
+            /** Last Failed Job Title */
+            last_failed_job_title?: string | null;
+            /** Latest Started Job Title */
+            latest_started_job_title?: string | null;
+            /** Pending Gate Crawl Job Status */
+            pending_gate_crawl_job_status?: string | null;
+            pending_gate_progress?: components["schemas"]["AIPendingGateProgressResponse"] | null;
+            /** Pending Gate Reason */
+            pending_gate_reason?: string | null;
+            /** Pending Items */
+            pending_items: number;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Provider Batch Id */
+            provider_batch_id?: string | null;
+            /** Source Type */
+            source_type: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Stop Requested At */
+            stop_requested_at?: string | null;
+            /** Total Items */
+            total_items: number;
+            /** Trigger Crawl Job Id */
+            trigger_crawl_job_id?: string | null;
+        };
+        /** AICreateRunEmptyResponse */
+        AICreateRunEmptyResponse: {
+            /** Run */
+            run?: null;
+            /**
+             * Status
+             * @default empty
+             * @constant
+             */
+            status: "empty";
+        };
+        /** AIEnrichNoJobsResponse */
+        AIEnrichNoJobsResponse: {
+            /** Run Id */
+            run_id?: null;
+            /**
+             * Status
+             * @default no_jobs
+             * @constant
+             */
+            status: "no_jobs";
+            /** Task Id */
+            task_id?: null;
+        };
+        /** AIEnrichQueuedResponse */
+        AIEnrichQueuedResponse: {
+            /** Excluded Items */
+            excluded_items: number;
+            /** Execution Mode */
+            execution_mode: string;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Run Status */
+            run_status: string;
+            /** Status */
+            status: string;
+            /** Task Id */
+            task_id: string;
+            /** Total Items */
+            total_items: number;
+        };
+        /** AIEnrichmentRunCompactResponse */
+        AIEnrichmentRunCompactResponse: {
+            /**
+             * Cancelled Items
+             * @default 0
+             */
+            cancelled_items: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Completed Items */
+            completed_items: number;
+            /** Created At */
+            created_at?: string | null;
+            /** Current Job Title */
+            current_job_title?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Excluded Details */
+            excluded_details?: (components["schemas"]["AIExcludedDetailWithJobsResponse"] | components["schemas"]["AIExcludedDetailCompactResponse"])[];
+            /**
+             * Excluded Items
+             * @default 0
+             */
+            excluded_items: number;
+            /**
+             * Execution Mode
+             * @default interactive
+             */
+            execution_mode: string;
+            /** Failed Items */
+            failed_items: number;
+            /** Id */
+            id: string;
+            /**
+             * In Progress Items
+             * @default 0
+             */
+            in_progress_items: number;
+            /** Last Failed Job Title */
+            last_failed_job_title?: string | null;
+            /** Latest Started Job Title */
+            latest_started_job_title?: string | null;
+            /** Pending Gate Crawl Job Status */
+            pending_gate_crawl_job_status?: string | null;
+            pending_gate_progress?: components["schemas"]["AIPendingGateProgressResponse"] | null;
+            /** Pending Gate Reason */
+            pending_gate_reason?: string | null;
+            /** Pending Items */
+            pending_items: number;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Provider Batch Id */
+            provider_batch_id?: string | null;
+            /** Source Type */
+            source_type: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Stop Requested At */
+            stop_requested_at?: string | null;
+            /** Total Items */
+            total_items: number;
+            /** Trigger Crawl Job Id */
+            trigger_crawl_job_id?: string | null;
+        };
+        /** AIEnrichmentRunItemResponse */
+        AIEnrichmentRunItemResponse: {
+            /**
+             * Attempt Count
+             * @default 0
+             */
+            attempt_count: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Created At */
+            created_at?: string | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Id */
+            id: string;
+            /** Job Id */
+            job_id: string;
+            /** Position */
+            position: number;
+            /** Run Id */
+            run_id: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+        };
+        /** AIEnrichmentRunItemsListResponse */
+        AIEnrichmentRunItemsListResponse: {
+            /** Items */
+            items: components["schemas"]["AIEnrichmentRunItemResponse"][];
+        };
+        /** AIEnrichmentRunItemsPageResponse */
+        AIEnrichmentRunItemsPageResponse: {
+            /** Items */
+            items: components["schemas"]["AIEnrichmentRunItemResponse"][];
+            /** Page */
+            page: number;
+            /** Page Size */
+            page_size: number;
+            /** Total */
+            total: number;
+            /** Total Pages */
+            total_pages: number;
+        };
+        /** AIEnrichmentRunStatusCompactResponse */
+        AIEnrichmentRunStatusCompactResponse: {
+            /**
+             * Cancelled Items
+             * @default 0
+             */
+            cancelled_items: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Completed Items */
+            completed_items: number;
+            /** Created At */
+            created_at?: string | null;
+            /** Current Job Title */
+            current_job_title?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Excluded Details */
+            excluded_details?: (components["schemas"]["AIExcludedDetailWithJobsResponse"] | components["schemas"]["AIExcludedDetailCompactResponse"])[];
+            /**
+             * Excluded Items
+             * @default 0
+             */
+            excluded_items: number;
+            /**
+             * Execution Mode
+             * @default interactive
+             */
+            execution_mode: string;
+            /** Failed Items */
+            failed_items: number;
+            /** Id */
+            id: string;
+            /**
+             * In Progress Items
+             * @default 0
+             */
+            in_progress_items: number;
+            /** Last Failed Job Title */
+            last_failed_job_title?: string | null;
+            /** Latest Started Job Title */
+            latest_started_job_title?: string | null;
+            /** Pending Gate Crawl Job Status */
+            pending_gate_crawl_job_status?: string | null;
+            pending_gate_progress?: components["schemas"]["AIPendingGateProgressResponse"] | null;
+            /** Pending Gate Reason */
+            pending_gate_reason?: string | null;
+            /** Pending Items */
+            pending_items: number;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Progress */
+            progress: number;
+            /** Provider Batch Id */
+            provider_batch_id?: string | null;
+            /** Source Type */
+            source_type: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Stop Requested At */
+            stop_requested_at?: string | null;
+            /** Total */
+            total: number;
+            /** Total Items */
+            total_items: number;
+            /** Trigger Crawl Job Id */
+            trigger_crawl_job_id?: string | null;
+        };
+        /** AIEnrichmentRunStatusWithJobIdsResponse */
+        AIEnrichmentRunStatusWithJobIdsResponse: {
+            /**
+             * Cancelled Items
+             * @default 0
+             */
+            cancelled_items: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Completed Items */
+            completed_items: number;
+            /** Created At */
+            created_at?: string | null;
+            /** Current Job Title */
+            current_job_title?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Excluded Details */
+            excluded_details?: (components["schemas"]["AIExcludedDetailWithJobsResponse"] | components["schemas"]["AIExcludedDetailCompactResponse"])[];
+            /**
+             * Excluded Items
+             * @default 0
+             */
+            excluded_items: number;
+            /**
+             * Execution Mode
+             * @default interactive
+             */
+            execution_mode: string;
+            /** Failed Items */
+            failed_items: number;
+            /** Id */
+            id: string;
+            /**
+             * In Progress Items
+             * @default 0
+             */
+            in_progress_items: number;
+            /** Job Ids */
+            job_ids: string[];
+            /** Last Failed Job Title */
+            last_failed_job_title?: string | null;
+            /** Latest Started Job Title */
+            latest_started_job_title?: string | null;
+            /** Pending Gate Crawl Job Status */
+            pending_gate_crawl_job_status?: string | null;
+            pending_gate_progress?: components["schemas"]["AIPendingGateProgressResponse"] | null;
+            /** Pending Gate Reason */
+            pending_gate_reason?: string | null;
+            /** Pending Items */
+            pending_items: number;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Progress */
+            progress: number;
+            /** Provider Batch Id */
+            provider_batch_id?: string | null;
+            /** Source Type */
+            source_type: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Stop Requested At */
+            stop_requested_at?: string | null;
+            /** Total */
+            total: number;
+            /** Total Items */
+            total_items: number;
+            /** Trigger Crawl Job Id */
+            trigger_crawl_job_id?: string | null;
+        };
+        /** AIEnrichmentRunWithJobIdsResponse */
+        AIEnrichmentRunWithJobIdsResponse: {
+            /**
+             * Cancelled Items
+             * @default 0
+             */
+            cancelled_items: number;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Completed Items */
+            completed_items: number;
+            /** Created At */
+            created_at?: string | null;
+            /** Current Job Title */
+            current_job_title?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Excluded Details */
+            excluded_details?: (components["schemas"]["AIExcludedDetailWithJobsResponse"] | components["schemas"]["AIExcludedDetailCompactResponse"])[];
+            /**
+             * Excluded Items
+             * @default 0
+             */
+            excluded_items: number;
+            /**
+             * Execution Mode
+             * @default interactive
+             */
+            execution_mode: string;
+            /** Failed Items */
+            failed_items: number;
+            /** Id */
+            id: string;
+            /**
+             * In Progress Items
+             * @default 0
+             */
+            in_progress_items: number;
+            /** Job Ids */
+            job_ids: string[];
+            /** Last Failed Job Title */
+            last_failed_job_title?: string | null;
+            /** Latest Started Job Title */
+            latest_started_job_title?: string | null;
+            /** Pending Gate Crawl Job Status */
+            pending_gate_crawl_job_status?: string | null;
+            pending_gate_progress?: components["schemas"]["AIPendingGateProgressResponse"] | null;
+            /** Pending Gate Reason */
+            pending_gate_reason?: string | null;
+            /** Pending Items */
+            pending_items: number;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Provider Batch Id */
+            provider_batch_id?: string | null;
+            /** Source Type */
+            source_type: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Stop Requested At */
+            stop_requested_at?: string | null;
+            /** Total Items */
+            total_items: number;
+            /** Trigger Crawl Job Id */
+            trigger_crawl_job_id?: string | null;
+        };
+        /** AIEnrichmentRunsListResponse */
+        AIEnrichmentRunsListResponse: {
+            /** Runs */
+            runs: (components["schemas"]["AIEnrichmentRunWithJobIdsResponse"] | components["schemas"]["AIEnrichmentRunCompactResponse"])[];
+        };
+        /** AIExcludedDetailCompactResponse */
+        AIExcludedDetailCompactResponse: {
+            /** Count */
+            count: number;
+            /** Reason */
+            reason: string;
+            /** Source Classification Id */
+            source_classification_id?: string | null;
+            /** Source Classification Name */
+            source_classification_name?: string | null;
+        };
+        /** AIExcludedDetailWithJobsResponse */
+        AIExcludedDetailWithJobsResponse: {
+            /** Count */
+            count: number;
+            /** Job Ids */
+            job_ids: string[];
+            /** Reason */
+            reason: string;
+            /** Source Classification Id */
+            source_classification_id?: string | null;
+            /** Source Classification Name */
+            source_classification_name?: string | null;
+        };
+        /** AIModelCheckResponse */
+        AIModelCheckResponse: {
+            /** Latency Ms */
+            latency_ms: number;
+            /** Ok */
+            ok: boolean;
+            /** Response Preview */
+            response_preview: string;
+        };
+        /** AIOverviewResponse */
+        AIOverviewResponse: {
+            /** Active Runs */
+            active_runs: number;
+            /** Ai Eligible Jobs */
+            ai_eligible_jobs: number;
+            /** Eligible Enriched Jobs */
+            eligible_enriched_jobs: number;
+            /** Enriched Jobs */
+            enriched_jobs: number;
+            /** Failed Items */
+            failed_items: number;
+            /** Failed Jobs */
+            failed_jobs: number;
+            /** Ineligible Jobs */
+            ineligible_jobs: number;
+            /** Last Completed Run */
+            last_completed_run?: components["schemas"]["AIEnrichmentRunWithJobIdsResponse"] | components["schemas"]["AIEnrichmentRunCompactResponse"] | null;
+            /** Manual Pending Jobs */
+            manual_pending_jobs: number;
+            /** Needs Job Description */
+            needs_job_description: number;
+            /** Pending Jobs */
+            pending_jobs: number;
+            /** Running Runs */
+            running_runs: number;
+            /** Total Jobs */
+            total_jobs: number;
+        };
+        /** AIPendingClassificationPathResponse */
+        AIPendingClassificationPathResponse: {
+            /** Nodes */
+            nodes: components["schemas"]["AIPendingNodeResponse"][];
+        };
+        /** AIPendingClassificationResponse */
+        AIPendingClassificationResponse: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Source Site */
+            source_site: string;
+            /** Subclassification Options */
+            subclassification_options: components["schemas"]["AIPendingSubclassificationOptionResponse"][];
+            /** Subclassifications */
+            subclassifications: string[];
+        };
+        /** AIPendingFilterOptionsResponse */
+        AIPendingFilterOptionsResponse: {
+            /** Sources */
+            sources: components["schemas"]["AIPendingSourceOptionResponse"][];
+        };
+        /** AIPendingGateProgressResponse */
+        AIPendingGateProgressResponse: {
+            /** Emitted Items */
+            emitted_items: number;
+            /** Settled Items */
+            settled_items: number;
+        };
+        /** AIPendingNodeResponse */
+        AIPendingNodeResponse: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Source Position */
+            source_position: number;
+        };
+        /** AIPendingPreviewResponse */
+        AIPendingPreviewResponse: {
+            /** All Pending Acknowledgement Required */
+            all_pending_acknowledgement_required: boolean;
+            /** Effective Item Count */
+            effective_item_count: number;
+            /** Excluded Item Count */
+            excluded_item_count: number;
+            /** Excluded Items */
+            excluded_items: {
+                [key: string]: unknown;
+            }[];
+            /** Filters */
+            filters: {
+                [key: string]: unknown;
+            };
+            /** Matching Pending Count */
+            matching_pending_count: number;
+            /** Selected Item Count */
+            selected_item_count: number;
+        };
+        /** AIPendingSourceOptionResponse */
+        AIPendingSourceOptionResponse: {
+            /** Classification Paths */
+            classification_paths: components["schemas"]["AIPendingClassificationPathResponse"][];
+            /** Classifications */
+            classifications: components["schemas"]["AIPendingClassificationResponse"][];
+            /** Source Site */
+            source_site: string;
+        };
+        /** AIPendingSubclassificationOptionResponse */
+        AIPendingSubclassificationOptionResponse: {
+            /** Breadcrumb */
+            breadcrumb: string;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Source Site */
+            source_site: string;
+        };
+        /** AIProviderCatalogResponse */
+        AIProviderCatalogResponse: {
+            /** Custom Api Format Options */
+            custom_api_format_options: components["schemas"]["CustomApiFormatOption"][];
+            /** Providers */
+            providers: components["schemas"]["ProviderCatalogEntry"][];
+            /** Providers By Key */
+            providers_by_key: {
+                [key: string]: components["schemas"]["ProviderCatalogEntry"];
+            };
+        };
+        /** AISettingsCompaniesTestResponse */
+        AISettingsCompaniesTestResponse: {
+            /** Active Provider */
+            active_provider?: string | null;
+            /** Config Fingerprint */
+            config_fingerprint?: string | null;
+            /** Configured Provider */
+            configured_provider?: string | null;
+            /** Latency Ms */
+            latency_ms: number;
+            /** Model */
+            model?: string | null;
+            model_check: components["schemas"]["AIModelCheckResponse"];
+            /** Ok */
+            ok: boolean;
+            /** Response Preview */
+            response_preview: string;
+            /** Scope */
+            scope: string;
+            /** Web Search Check */
+            web_search_check: components["schemas"]["AIWebSearchCheckWithOutputsResponse"] | components["schemas"]["AIWebSearchCheckBasicResponse"];
+        };
+        /** AISettingsJobsTestResponse */
+        AISettingsJobsTestResponse: {
+            /** Active Provider */
+            active_provider?: string | null;
+            /** Config Fingerprint */
+            config_fingerprint?: string | null;
+            /** Configured Provider */
+            configured_provider?: string | null;
+            /** Latency Ms */
+            latency_ms: number;
+            /** Model */
+            model?: string | null;
+            model_check: components["schemas"]["AIModelCheckResponse"];
+            /** Ok */
+            ok: boolean;
+            /** Response Preview */
+            response_preview: string;
+            /** Scope */
+            scope: string;
+        };
+        /** AISettingsResponse */
+        AISettingsResponse: {
+            company_runtime_status: components["schemas"]["RuntimeProfileStatusResponse"];
+            effective_config: components["schemas"]["EffectiveAISettingsConfig"];
+            persisted_config: components["schemas"]["PersistedAISettingsConfig"];
+            provider_catalog: components["schemas"]["AIProviderCatalogResponse"];
+            runtime_status: components["schemas"]["RuntimeProfileStatusResponse"];
+        };
         /** AISettingsTestRequest */
         AISettingsTestRequest: {
             profile: components["schemas"]["DraftProfilePayload"];
@@ -2143,6 +2872,154 @@ export interface components {
             /** Zhipu Api Key */
             zhipu_api_key?: string | null;
         };
+        /** AISingleJobEnrichNoJobsResponse */
+        AISingleJobEnrichNoJobsResponse: {
+            /** Job Id */
+            job_id: string;
+            /** Run Id */
+            run_id?: null;
+            /**
+             * Status
+             * @default no_jobs
+             * @constant
+             */
+            status: "no_jobs";
+            /** Task Id */
+            task_id?: null;
+        };
+        /** AISingleJobEnrichQueuedResponse */
+        AISingleJobEnrichQueuedResponse: {
+            /** Excluded Items */
+            excluded_items: number;
+            /** Execution Mode */
+            execution_mode: string;
+            /** Job Id */
+            job_id: string;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Run Id */
+            run_id: string;
+            /** Run Status */
+            run_status: string;
+            /** Status */
+            status: string;
+            /** Task Id */
+            task_id: string;
+            /** Total Items */
+            total_items: number;
+        };
+        /** AIStatsResponse */
+        AIStatsResponse: {
+            /** Ai Eligible Jobs */
+            ai_eligible_jobs: number;
+            /** Eligible Enriched Jobs */
+            eligible_enriched_jobs: number;
+            /** Enriched Jobs */
+            enriched_jobs: number;
+            /** Enrichment Rate */
+            enrichment_rate: number;
+            /** Ineligible Jobs */
+            ineligible_jobs: number;
+            /** Pending Jobs */
+            pending_jobs: number;
+            /** Total Jobs */
+            total_jobs: number;
+        };
+        /** AIWebSearchCheckBasicResponse */
+        AIWebSearchCheckBasicResponse: {
+            /** Attempted */
+            attempted: boolean;
+            /** Error Message */
+            error_message?: string | null;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Ok */
+            ok: boolean;
+            /** Supported */
+            supported: boolean;
+        };
+        /** AIWebSearchCheckWithOutputsResponse */
+        AIWebSearchCheckWithOutputsResponse: {
+            /** Attempted */
+            attempted: boolean;
+            /** Error Message */
+            error_message?: string | null;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Ok */
+            ok: boolean;
+            /** Output Types */
+            output_types: string[];
+            /** Supported */
+            supported: boolean;
+        };
+        /** AiProfileRuntimeStatusSchema */
+        AiProfileRuntimeStatusSchema: {
+            /** Active Fingerprint */
+            active_fingerprint?: string | null;
+            /** Available */
+            available: boolean;
+            /**
+             * Is Degraded
+             * @default false
+             */
+            is_degraded: boolean;
+            /**
+             * Is Ready
+             * @default false
+             */
+            is_ready: boolean;
+            /** Last Tested At */
+            last_tested_at?: string | null;
+            /** Last Tested Fingerprint */
+            last_tested_fingerprint?: string | null;
+            /** Model */
+            model?: string | null;
+            /** Provider */
+            provider?: string | null;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Requires Test
+             * @default false
+             */
+            requires_test: boolean;
+            web_search?: components["schemas"]["AiWebSearchCapabilitySchema"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** AiRuntimeCapabilitiesSchema */
+        AiRuntimeCapabilitiesSchema: {
+            companies: components["schemas"]["AiProfileRuntimeStatusSchema"];
+            jobs: components["schemas"]["AiProfileRuntimeStatusSchema"];
+        };
+        /** AiWebSearchCapabilitySchema */
+        AiWebSearchCapabilitySchema: {
+            /**
+             * Available
+             * @default false
+             */
+            available: boolean;
+            /** Last Test Error */
+            last_test_error?: string | null;
+            /** Last Test Fingerprint */
+            last_test_fingerprint?: string | null;
+            /** Last Test Latency Ms */
+            last_test_latency_ms?: number | null;
+            /**
+             * Last Test Status
+             * @default untested
+             */
+            last_test_status: string;
+            /** Last Tested At */
+            last_tested_at?: string | null;
+            /** Reason */
+            reason?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** AlternateJobSourceSchema */
         AlternateJobSourceSchema: {
             /** Country Code */
@@ -2161,6 +3038,20 @@ export interface components {
             source_site: string;
             /** Title */
             title?: string | null;
+        };
+        /** ApiKeyDiscoveryProviderStatusSchema */
+        ApiKeyDiscoveryProviderStatusSchema: {
+            /** Configured */
+            configured: boolean;
+            /** Env Var */
+            env_var: string;
+        };
+        /** ApiRootResponse */
+        ApiRootResponse: {
+            /** Docs */
+            docs: string;
+            /** Message */
+            message: string;
         };
         /** AuthoredCrawlScopeV1 */
         AuthoredCrawlScopeV1: {
@@ -2510,6 +3401,34 @@ export interface components {
             /** Upcoming Count */
             upcoming_count: number;
         };
+        /** BrowserDiscoveryProviderStatusSchema */
+        BrowserDiscoveryProviderStatusSchema: {
+            /** Configured */
+            configured: boolean;
+            /** Env Var */
+            env_var: string;
+            /** Status */
+            status: string;
+        };
+        /** BrowserProfileResetResponseV1 */
+        BrowserProfileResetResponseV1: {
+            /** Crawl Job Id */
+            crawl_job_id: string;
+            /** Liveness */
+            liveness: string;
+            /** Profile Scope */
+            profile_scope: string;
+            /** Recreated */
+            recreated: boolean;
+            /** Removed Lock Markers */
+            removed_lock_markers: string[];
+            /**
+             * Status
+             * @default reset
+             * @constant
+             */
+            status: "reset";
+        };
         /** CTgoodjobsQueryTargetParametersV1 */
         CTgoodjobsQueryTargetParametersV1: {
             /**
@@ -2522,6 +3441,32 @@ export interface components {
             native_id: string;
             /** Url Path */
             url_path: string;
+        };
+        /**
+         * CategoryListResponse
+         * @description Legacy category listing response.
+         */
+        CategoryListResponse: {
+            /** Categories */
+            categories: components["schemas"]["CategorySummaryResponse"][];
+            /** Source Site */
+            source_site: string;
+            /** Total */
+            total: number;
+        };
+        /**
+         * CategorySummaryResponse
+         * @description Legacy category item projected from top-level source classifications.
+         */
+        CategorySummaryResponse: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Slug */
+            slug: string;
+            /** Source Site */
+            source_site: string;
         };
         /**
          * CompanyBatchEnrichmentRequest
@@ -2578,11 +3523,54 @@ export interface components {
         CompanyEnrichmentResult: {
             /** Ai Description */
             ai_description: string;
-            /**
-             * Company Id
-             * Format: uuid
-             */
+            /** Company Id */
             company_id: string;
+        };
+        /**
+         * CompanyEnrichmentRunEmptyResponse
+         * @description Response when no eligible companies remain for a new run.
+         */
+        CompanyEnrichmentRunEmptyResponse: {
+            /** Run */
+            run?: null;
+            /**
+             * Status
+             * @default empty
+             * @constant
+             */
+            status: "empty";
+        };
+        /**
+         * CompanyEnrichmentRunItemSchema
+         * @description Serialized item row for a company enrichment run.
+         */
+        CompanyEnrichmentRunItemSchema: {
+            /** Canonical Employer Id */
+            canonical_employer_id?: string | null;
+            /** Company Id */
+            company_id: string;
+            /** Completed At */
+            completed_at?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /** Id */
+            id: string;
+            /** Position */
+            position: number;
+            /** Run Id */
+            run_id: string;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+        };
+        /**
+         * CompanyEnrichmentRunItemsResponse
+         * @description Item list response for a company enrichment run.
+         */
+        CompanyEnrichmentRunItemsResponse: {
+            /** Items */
+            items: components["schemas"]["CompanyEnrichmentRunItemSchema"][];
         };
         /**
          * CompanyEnrichmentRunRequest
@@ -2607,6 +3595,56 @@ export interface components {
             regenerate_confirmed: boolean;
             /** Requested Limit */
             requested_limit: number;
+            /**
+             * Web Search Enabled
+             * @default false
+             */
+            web_search_enabled: boolean;
+        };
+        /**
+         * CompanyEnrichmentRunSchema
+         * @description Serialized company enrichment run response.
+         */
+        CompanyEnrichmentRunSchema: {
+            /** Completed At */
+            completed_at?: string | null;
+            /** Completed Items */
+            completed_items: number;
+            /** Created At */
+            created_at?: string | null;
+            /** Current Company Id */
+            current_company_id?: string | null;
+            /** Current Company Name */
+            current_company_name?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+            /**
+             * Execution Mode
+             * @default interactive
+             */
+            execution_mode: string;
+            /** Failed Items */
+            failed_items: number;
+            /** Id */
+            id: string;
+            /** Mode */
+            mode: string;
+            /** Pending Items */
+            pending_items: number;
+            /** Prefect Flow Run Id */
+            prefect_flow_run_id?: string | null;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Provider Batch Id */
+            provider_batch_id?: string | null;
+            /** Requested Limit */
+            requested_limit: number;
+            /** Started At */
+            started_at?: string | null;
+            /** Status */
+            status: string;
+            /** Total Items */
+            total_items: number;
             /**
              * Web Search Enabled
              * @default false
@@ -3135,6 +4173,12 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** CrawlWorkersCapabilitySchema */
+        CrawlWorkersCapabilitySchema: {
+            crawler: components["schemas"]["PrefectWorkPoolStatusSchema"];
+            default: components["schemas"]["PrefectWorkPoolStatusSchema"];
+            headed: components["schemas"]["HeadedWorkerCapabilitySchema"];
+        };
         /** CreateRunRequest */
         CreateRunRequest: {
             /**
@@ -3208,6 +4252,28 @@ export interface components {
              * @constant
              */
             taxonomy: "skill";
+        };
+        /** CustomApiFormatOption */
+        CustomApiFormatOption: {
+            /** Label */
+            label: string;
+            /** Value */
+            value: string;
+        };
+        /** DashboardOverviewStatsSchema */
+        DashboardOverviewStatsSchema: {
+            /** Ai Eligible Jobs */
+            ai_eligible_jobs: number;
+            /** Eligible Enriched Jobs */
+            eligible_enriched_jobs: number;
+            /** Enriched Jobs */
+            enriched_jobs: number;
+            /** Ineligible Jobs */
+            ineligible_jobs: number;
+            /** Pending Enrichment */
+            pending_enrichment: number;
+            /** Total Jobs */
+            total_jobs: number;
         };
         /** DashboardSkillItemSchema */
         DashboardSkillItemSchema: {
@@ -3496,6 +4562,99 @@ export interface components {
             /** Zhipu Api Key */
             zhipu_api_key?: string | null;
         };
+        /** EffectiveAISettingsConfig */
+        EffectiveAISettingsConfig: {
+            /** Ai Enrichment Run Concurrency */
+            ai_enrichment_run_concurrency: number;
+            anthropic: components["schemas"]["EffectiveAnthropicConfig"];
+            /** Auto Promote High Confidence Leads */
+            auto_promote_high_confidence_leads: boolean;
+            /** Company Ai Enrichment Run Concurrency */
+            company_ai_enrichment_run_concurrency: number;
+            company_anthropic: components["schemas"]["EffectiveCompanyAnthropicConfig"];
+            company_custom: components["schemas"]["EffectiveCompanyCustomConfig"];
+            company_gemini: components["schemas"]["EffectiveCompanyModelConfig"];
+            /** Company Llm Provider */
+            company_llm_provider?: string | null;
+            company_zhipu: components["schemas"]["EffectiveCompanyProviderConfig"];
+            custom: components["schemas"]["EffectiveCustomConfig"];
+            gemini: components["schemas"]["EffectiveModelProviderConfig"];
+            /** Llm Provider */
+            llm_provider?: string | null;
+            zhipu: components["schemas"]["EffectiveProviderBaseConfig"];
+        };
+        /** EffectiveAnthropicConfig */
+        EffectiveAnthropicConfig: {
+            /** Base Url */
+            base_url?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** EffectiveCompanyAnthropicConfig */
+        EffectiveCompanyAnthropicConfig: {
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Base Url */
+            base_url?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** EffectiveCompanyCustomConfig */
+        EffectiveCompanyCustomConfig: {
+            /** Api Format */
+            api_format?: string | null;
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Base Url */
+            base_url?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** EffectiveCompanyModelConfig */
+        EffectiveCompanyModelConfig: {
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** EffectiveCompanyProviderConfig */
+        EffectiveCompanyProviderConfig: {
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+        };
+        /** EffectiveCustomConfig */
+        EffectiveCustomConfig: {
+            /** Api Format */
+            api_format?: string | null;
+            /** Base Url */
+            base_url?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** EffectiveModelProviderConfig */
+        EffectiveModelProviderConfig: {
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** EffectiveProviderBaseConfig */
+        EffectiveProviderBaseConfig: {
+            /** Has Api Key */
+            has_api_key: boolean;
+        };
         /** EmploymentTypeOption */
         EmploymentTypeOption: {
             /** Code */
@@ -3617,6 +4776,43 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /** HeadedWorkerCapabilitySchema */
+        HeadedWorkerCapabilitySchema: {
+            /** Available */
+            available: boolean;
+            /** Reason */
+            reason?: string | null;
+            /** Start Command */
+            start_command: string;
+            /** Status */
+            status: string;
+            /** Work Pool */
+            work_pool: string;
+        };
+        /** HealthDegradedResponse */
+        HealthDegradedResponse: {
+            /** Issues */
+            issues: string[];
+            /** Service */
+            service: string;
+            /**
+             * Status
+             * @default degraded
+             * @constant
+             */
+            status: "degraded";
+        };
+        /** HealthHealthyResponse */
+        HealthHealthyResponse: {
+            /** Service */
+            service: string;
+            /**
+             * Status
+             * @default healthy
+             * @constant
+             */
+            status: "healthy";
+        };
         /**
          * HiringContactEvidenceSchema
          * @description Structured poster & application-CTA evidence for promoted social_post Jobs (ADR-0013).
@@ -3632,6 +4828,17 @@ export interface components {
             author_profile_url?: string | null;
             /** Post Url */
             post_url?: string | null;
+        };
+        /** InProcessServiceCapabilitySchema */
+        InProcessServiceCapabilitySchema: {
+            /** Available */
+            available: boolean;
+            /** Configured */
+            configured: boolean;
+            /** In Process */
+            in_process: boolean;
+            /** Reason */
+            reason?: string | null;
         };
         /**
          * JobCreateSchema
@@ -4348,6 +5555,264 @@ export interface components {
             /** Operator Authored Fields */
             operator_authored_fields: string[];
         };
+        /** LeadTriageInlineCaptureResponseSchema */
+        LeadTriageInlineCaptureResponseSchema: {
+            /**
+             * Auto Promoted Count
+             * @default 0
+             */
+            auto_promoted_count: number;
+            /**
+             * Cards Scanned
+             * @default 0
+             */
+            cards_scanned: number;
+            /** Error */
+            error?: string | null;
+            /**
+             * Execution
+             * @constant
+             */
+            execution: "inline";
+            /** Include Pending */
+            include_pending: boolean;
+            /**
+             * Leads Created
+             * @default 0
+             */
+            leads_created: number;
+            /**
+             * Posts Ingested
+             * @default 0
+             */
+            posts_ingested: number;
+            /** Provider */
+            provider: string;
+            /** Queries */
+            queries: string[];
+            /**
+             * Queries Executed
+             * @default 0
+             */
+            queries_executed: number;
+            /** Run Id */
+            run_id: string;
+            /**
+             * Skipped Duplicate
+             * @default 0
+             */
+            skipped_duplicate: number;
+            /**
+             * Skipped Prefilter
+             * @default 0
+             */
+            skipped_prefilter: number;
+            /**
+             * Skipped Promoted
+             * @default 0
+             */
+            skipped_promoted: number;
+            /** Status */
+            status: string;
+            /** Stop Reason */
+            stop_reason?: string | null;
+            /**
+             * Triggered
+             * @constant
+             */
+            triggered: false;
+        } & {
+            [key: string]: unknown;
+        };
+        /** LeadTriageInlineFlowResponseSchema */
+        LeadTriageInlineFlowResponseSchema: {
+            /**
+             * Auto Promoted Count
+             * @default 0
+             */
+            auto_promoted_count: number;
+            /**
+             * Execution
+             * @constant
+             */
+            execution: "inline";
+            /** Include Pending */
+            include_pending: boolean;
+            /**
+             * Leads Created
+             * @default 0
+             */
+            leads_created: number;
+            /**
+             * Posts Processed
+             * @default 0
+             */
+            posts_processed: number;
+            /** Provider */
+            provider: string;
+            /** Queries */
+            queries: string[];
+            /** Results */
+            results?: components["schemas"]["LeadTriagePostOutcomeSchema"][];
+            /** Retry Failed */
+            retry_failed: boolean;
+            /** Status */
+            status: string;
+            /**
+             * Triggered
+             * @constant
+             */
+            triggered: false;
+        } & {
+            [key: string]: unknown;
+        };
+        /** LeadTriagePostOutcomeSchema */
+        LeadTriagePostOutcomeSchema: {
+            /**
+             * Auto Promoted Count
+             * @default 0
+             */
+            auto_promoted_count: number;
+            /** Auto Promoted Job Ids */
+            auto_promoted_job_ids?: string[] | null;
+            /** Error */
+            error?: string | null;
+            /** Lead Ids */
+            lead_ids?: string[] | null;
+            /**
+             * Leads Created
+             * @default 0
+             */
+            leads_created: number;
+            /** Outbound Job Urls */
+            outbound_job_urls?: {
+                [key: string]: string;
+            }[] | null;
+            /** Post Id */
+            post_id: string;
+            /** Reason */
+            reason?: string | null;
+            /** Status */
+            status?: string | null;
+            /** Triage Status */
+            triage_status?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** LeadTriagePrefectCaptureNotDispatchedSchema */
+        LeadTriagePrefectCaptureNotDispatchedSchema: {
+            /**
+             * Execution
+             * @constant
+             */
+            execution: "prefect";
+            /** Include Pending */
+            include_pending: boolean;
+            /** Provider */
+            provider: string;
+            /** Queries */
+            queries: string[];
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Status
+             * @constant
+             */
+            status: "not_dispatched";
+            /**
+             * Triggered
+             * @constant
+             */
+            triggered: false;
+        };
+        /** LeadTriagePrefectCaptureQueuedSchema */
+        LeadTriagePrefectCaptureQueuedSchema: {
+            /** Capture Run Id */
+            capture_run_id: string;
+            /**
+             * Execution
+             * @constant
+             */
+            execution: "prefect";
+            /** Flow Run Id */
+            flow_run_id?: string | null;
+            /** Include Pending */
+            include_pending: boolean;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Provider */
+            provider: string;
+            /** Queries */
+            queries: string[];
+            /**
+             * Status
+             * @constant
+             */
+            status: "queued";
+            /**
+             * Triggered
+             * @constant
+             */
+            triggered: true;
+        };
+        /** LeadTriagePrefectNotDispatchedSchema */
+        LeadTriagePrefectNotDispatchedSchema: {
+            /**
+             * Execution
+             * @constant
+             */
+            execution: "prefect";
+            /** Include Pending */
+            include_pending: boolean;
+            /** Provider */
+            provider: string;
+            /** Queries */
+            queries: string[];
+            /** Reason */
+            reason?: string | null;
+            /** Retry Failed */
+            retry_failed: boolean;
+            /**
+             * Status
+             * @constant
+             */
+            status: "not_dispatched";
+            /**
+             * Triggered
+             * @constant
+             */
+            triggered: false;
+        };
+        /** LeadTriagePrefectQueuedSchema */
+        LeadTriagePrefectQueuedSchema: {
+            /**
+             * Execution
+             * @constant
+             */
+            execution: "prefect";
+            /** Flow Run Id */
+            flow_run_id?: string | null;
+            /** Include Pending */
+            include_pending: boolean;
+            /** Prefect Ui Url */
+            prefect_ui_url?: string | null;
+            /** Provider */
+            provider: string;
+            /** Queries */
+            queries: string[];
+            /** Retry Failed */
+            retry_failed: boolean;
+            /**
+             * Status
+             * @constant
+             */
+            status: "queued";
+            /**
+             * Triggered
+             * @constant
+             */
+            triggered: true;
+        };
         /**
          * LeadTriageTriggerRequest
          * @description Trigger LinkedIn Hiring Posts discovery and/or pending post triage.
@@ -4374,6 +5839,30 @@ export interface components {
              * @default false
              */
             retry_failed: boolean;
+        };
+        /** LeadsDiscoveryStatusResponseSchema */
+        LeadsDiscoveryStatusResponseSchema: {
+            /** Configured Providers */
+            configured_providers: string[];
+            /** Default Provider */
+            default_provider: string;
+            linkedin_live_browser: components["schemas"]["LinkedInLiveBrowserStatusSchema"];
+            linkedin_social_browser: components["schemas"]["LinkedInSocialBrowserStatusSchema"];
+            /** Manual Ingest Available */
+            manual_ingest_available: boolean;
+            /** Providers */
+            providers: {
+                [key: string]: components["schemas"]["BrowserDiscoveryProviderStatusSchema"] | components["schemas"]["ApiKeyDiscoveryProviderStatusSchema"];
+            };
+        };
+        /** LexicalSearchCapabilitySchema */
+        LexicalSearchCapabilitySchema: {
+            /** Available */
+            available: boolean;
+            /** Meilisearch Available */
+            meilisearch_available: boolean;
+            /** Reason */
+            reason?: string | null;
         };
         /** LinkedInKeywordCsvConfirmRequestV1 */
         LinkedInKeywordCsvConfirmRequestV1: {
@@ -4519,6 +6008,15 @@ export interface components {
             /** Items */
             items: components["schemas"]["LinkedInKeywordEntryV1"][];
         };
+        /** LinkedInLiveBrowserStatusSchema */
+        LinkedInLiveBrowserStatusSchema: {
+            /** Available */
+            available: boolean;
+            /** Browser Profile Path */
+            browser_profile_path?: string | null;
+            /** Status */
+            status: string;
+        };
         /** LinkedInQueryTargetParametersV1 */
         LinkedInQueryTargetParametersV1: {
             /**
@@ -4610,6 +6108,42 @@ export interface components {
              * Format: uuid
              */
             source_listing_crawl_job_id: string;
+        };
+        /** ListingBatchListResponseV1 */
+        ListingBatchListResponseV1: {
+            /** Batches */
+            batches: components["schemas"]["ListingBatchSummaryV1"][];
+        };
+        /** ListingBatchSummaryV1 */
+        ListingBatchSummaryV1: {
+            /** Category Ids */
+            category_ids?: (string | number)[];
+            /** Completed At */
+            completed_at?: string | null;
+            /** Crawl Job Id */
+            crawl_job_id: string;
+            /** Detail Completed */
+            detail_completed: number;
+            /** Detail Failed */
+            detail_failed: number;
+            /** Detail Identity Conflict */
+            detail_identity_conflict: number;
+            /** Detail Manual Action Required */
+            detail_manual_action_required: number;
+            /** Detail Pending */
+            detail_pending: number;
+            /** Detail Running */
+            detail_running: number;
+            /** Detail Terminal Unavailable */
+            detail_terminal_unavailable: number;
+            /** Listings Staged */
+            listings_staged: number;
+            /** Queued At */
+            queued_at?: string | null;
+            /** Source Site */
+            source_site: string;
+            /** Status */
+            status: string;
         };
         /**
          * ListingRecoveryProjectionV1
@@ -4732,6 +6266,35 @@ export interface components {
             /** Worker Ready */
             worker_ready?: boolean | null;
         };
+        /** ManualActionsHelperCapabilitySchema */
+        ManualActionsHelperCapabilitySchema: {
+            /** Available */
+            available?: boolean | null;
+            /** Close Profile Windows Supported */
+            close_profile_windows_supported: boolean;
+            /** Configured */
+            configured: boolean;
+            /** Health Url */
+            health_url: string;
+            /** Helper Url */
+            helper_url: string;
+            /** Manual Start Command */
+            manual_start_command: string;
+            /** Manual Start Workdir */
+            manual_start_workdir: string;
+            /** Open Browser Supported */
+            open_browser_supported: boolean;
+            /** Quick Start Command */
+            quick_start_command: string;
+            /** Reachable */
+            reachable?: boolean | null;
+            /** Reason */
+            reason?: string | null;
+            /** Reuse Open Browser Supported */
+            reuse_open_browser_supported: boolean;
+            /** Windows Start Command */
+            windows_start_command: string;
+        };
         /**
          * ManualJobCreateSchema
          * @description Atomic Manual Job mutation command used by Add Job and Manual editing.
@@ -4799,6 +6362,42 @@ export interface components {
              * @default true
              */
             run_triage: boolean;
+        };
+        /** ManualSocialPostIngestResponseSchema */
+        ManualSocialPostIngestResponseSchema: {
+            /** Auto Promoted Count */
+            auto_promoted_count: number;
+            /** Duplicate Count */
+            duplicate_count: number;
+            /** Ingested Count */
+            ingested_count: number;
+            /** Leads Created */
+            leads_created: number;
+            /** Post Ids */
+            post_ids: string[];
+            /** Skipped */
+            skipped: components["schemas"]["SkippedSocialPostSchema"][];
+            /** Triage Results */
+            triage_results: components["schemas"]["LeadTriagePostOutcomeSchema"][];
+        };
+        /** MeilisearchCapabilitySchema */
+        MeilisearchCapabilitySchema: {
+            /** Available */
+            available: boolean;
+            /** Configured */
+            configured: boolean;
+            /** Embedding Backend */
+            embedding_backend?: string | null;
+            /** Index Name */
+            index_name?: string | null;
+            /** Reason */
+            reason?: string | null;
+            /** Url */
+            url?: string | null;
+            /** Vector Support */
+            vector_support: boolean;
+        } & {
+            [key: string]: unknown;
         };
         /** MultiSourceBacklogSummaryResponseV1 */
         MultiSourceBacklogSummaryResponseV1: {
@@ -5352,6 +6951,210 @@ export interface components {
             /** Source Subclassification Names */
             source_subclassification_names?: string[];
         };
+        /** PersistedAISettingsConfig */
+        PersistedAISettingsConfig: {
+            /** Ai Enrichment Run Concurrency */
+            ai_enrichment_run_concurrency?: number | null;
+            anthropic: components["schemas"]["PersistedAnthropicConfig"];
+            /** Auto Promote High Confidence Leads */
+            auto_promote_high_confidence_leads: boolean;
+            /** Company Ai Enrichment Run Concurrency */
+            company_ai_enrichment_run_concurrency?: number | null;
+            company_anthropic: components["schemas"]["PersistedAnthropicConfig"];
+            company_custom: components["schemas"]["PersistedCustomConfig"];
+            company_gemini: components["schemas"]["PersistedModelProviderConfig"];
+            /** Company Llm Provider */
+            company_llm_provider?: string | null;
+            company_zhipu: components["schemas"]["PersistedProviderSecretConfig"];
+            custom: components["schemas"]["PersistedCustomConfig"];
+            gemini: components["schemas"]["PersistedModelProviderConfig"];
+            /** Llm Provider */
+            llm_provider?: string | null;
+            zhipu: components["schemas"]["PersistedProviderSecretConfig"];
+        };
+        /** PersistedAnthropicConfig */
+        PersistedAnthropicConfig: {
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Api Key Unreadable */
+            api_key_unreadable: boolean;
+            /** Base Url */
+            base_url?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** PersistedCustomConfig */
+        PersistedCustomConfig: {
+            /** Api Format */
+            api_format?: string | null;
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Api Key Unreadable */
+            api_key_unreadable: boolean;
+            /** Base Url */
+            base_url?: string | null;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** PersistedModelProviderConfig */
+        PersistedModelProviderConfig: {
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Api Key Unreadable */
+            api_key_unreadable: boolean;
+            /** Has Api Key */
+            has_api_key: boolean;
+            /** Model */
+            model?: string | null;
+        };
+        /** PersistedProviderSecretConfig */
+        PersistedProviderSecretConfig: {
+            /** Api Key Preview */
+            api_key_preview?: string | null;
+            /** Api Key Unreadable */
+            api_key_unreadable: boolean;
+            /** Has Api Key */
+            has_api_key: boolean;
+        };
+        /** PrefectOrchestrationCapabilitySchema */
+        PrefectOrchestrationCapabilitySchema: {
+            /** Api Url */
+            api_url?: string | null;
+            /** Available */
+            available: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Engine */
+            engine: string;
+            /** Reason */
+            reason?: string | null;
+            /**
+             * Running
+             * @default false
+             */
+            running: boolean;
+            /**
+             * Status
+             * @default unknown
+             */
+            status: string;
+            /** Ui Url */
+            ui_url?: string | null;
+            /** Work Pools */
+            work_pools?: {
+                [key: string]: components["schemas"]["PrefectWorkPoolStatusSchema"];
+            };
+        } & {
+            [key: string]: unknown;
+        };
+        /** PrefectWorkPoolStatusSchema */
+        PrefectWorkPoolStatusSchema: {
+            /** Available */
+            available: boolean;
+            /** Concurrency Limit */
+            concurrency_limit?: number | null;
+            /** Is Paused */
+            is_paused?: boolean | null;
+            /** Name */
+            name: string;
+            /** Status */
+            status: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** ProviderCatalogEntry */
+        ProviderCatalogEntry: {
+            /** Description */
+            description: string;
+            /** Fields */
+            fields: components["schemas"]["ProviderFieldSpec"][];
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Secret Request Key */
+            secret_request_key?: string | null;
+        };
+        /** ProviderFieldSpec */
+        ProviderFieldSpec: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Request Key */
+            request_key: string;
+        };
+        /** ProxyPolicyCapabilitySchema */
+        ProxyPolicyCapabilitySchema: {
+            /** Quarantine Minutes Challenge */
+            quarantine_minutes_challenge: number;
+            /** Quarantine Minutes Network */
+            quarantine_minutes_network: number;
+            /** Residential Gateway Configured */
+            residential_gateway_configured: boolean;
+            /** Sources */
+            sources: {
+                [key: string]: components["schemas"]["SourceProxyPolicySummarySchema"];
+            };
+            /** Sticky Ttl Minutes */
+            sticky_ttl_minutes: number;
+        };
+        /** ProxyPolicyFallbackBasicSourceSchema */
+        ProxyPolicyFallbackBasicSourceSchema: {
+            /** Configured */
+            configured: boolean;
+            /** Mode */
+            mode: string;
+        };
+        /** ProxyPolicyOfferTodayFallbackSourceSchema */
+        ProxyPolicyOfferTodayFallbackSourceSchema: {
+            /** Configured */
+            configured: boolean;
+            /** Mode */
+            mode: string;
+            /** Rotating Pool Forbidden */
+            rotating_pool_forbidden: boolean;
+        };
+        /** ProxyPolicyRichSourceSchema */
+        ProxyPolicyRichSourceSchema: {
+            /** Active Lease Count */
+            active_lease_count: number;
+            /** Allowed Modes */
+            allowed_modes: string[];
+            /** Configured */
+            configured: boolean;
+            /** Endpoint */
+            endpoint?: string | null;
+            /** Mode */
+            mode: string;
+            /** Quarantined Lease Count */
+            quarantined_lease_count: number;
+            /** Quarantined Total */
+            quarantined_total: number;
+            /** Rotating Pool Forbidden */
+            rotating_pool_forbidden: boolean;
+            /** Source Site */
+            source_site: string;
+        };
+        /** ProxyPolicySettingsResponse */
+        ProxyPolicySettingsResponse: {
+            /** Quarantine Minutes Challenge */
+            quarantine_minutes_challenge: number;
+            /** Quarantine Minutes Network */
+            quarantine_minutes_network: number;
+            /** Residential Gateway Configured */
+            residential_gateway_configured: boolean;
+            /** Sources */
+            sources: {
+                [key: string]: components["schemas"]["ProxyPolicyRichSourceSchema"] | components["schemas"]["ProxyPolicyOfferTodayFallbackSourceSchema"] | components["schemas"]["ProxyPolicyFallbackBasicSourceSchema"];
+            };
+            /** Sticky Ttl Minutes */
+            sticky_ttl_minutes: number;
+        };
         /** QueryTargetSnapshotV1 */
         QueryTargetSnapshotV1: {
             /** Adapter */
@@ -5362,6 +7165,10 @@ export interface components {
             parameters: components["schemas"]["JobsDBQueryTargetParametersV1"] | components["schemas"]["CTgoodjobsQueryTargetParametersV1"] | components["schemas"]["OfferTodayQueryTargetParametersV1"] | components["schemas"]["OfferTodayKeywordQueryTargetParametersV1"] | components["schemas"]["OfferTodayAdaptiveQueryTargetParametersV1"] | components["schemas"]["LinkedInQueryTargetParametersV1"] | components["schemas"]["GenericSourceQueryTargetParametersV1"];
             /** Query Target Fingerprint */
             query_target_fingerprint: string;
+        };
+        /** RecommendationCapabilitiesSchema */
+        RecommendationCapabilitiesSchema: {
+            similar_jobs: components["schemas"]["InProcessServiceCapabilitySchema"];
         };
         /** RecoveryAttemptProjectionV1 */
         RecoveryAttemptProjectionV1: {
@@ -5484,6 +7291,85 @@ export interface components {
             readiness: components["schemas"]["DispatchPlanReadinessV1"];
             resolved_scope: components["schemas"]["ResolvedRunScopeV1"];
         };
+        /** RuntimeCapabilitiesResponse */
+        RuntimeCapabilitiesResponse: {
+            ai?: components["schemas"]["AiRuntimeCapabilitiesSchema"] | null;
+            crawl_workers?: components["schemas"]["CrawlWorkersCapabilitySchema"] | null;
+            manual_actions?: components["schemas"]["ManualActionsHelperCapabilitySchema"] | null;
+            meilisearch?: components["schemas"]["MeilisearchCapabilitySchema"] | null;
+            orchestration?: components["schemas"]["PrefectOrchestrationCapabilitySchema"] | null;
+            proxy_policy?: components["schemas"]["ProxyPolicyCapabilitySchema"] | null;
+            recommendations?: components["schemas"]["RecommendationCapabilitiesSchema"] | null;
+            scheduler?: components["schemas"]["SchedulerRuntimeCapabilitySchema"] | null;
+            search?: components["schemas"]["SearchCapabilitiesSchema"] | null;
+            /** Source Groups */
+            source_groups?: components["schemas"]["SourceGroupCapabilitySchema"][] | null;
+            /** Sources */
+            sources?: {
+                [key: string]: components["schemas"]["SourceCapabilitySchema"];
+            } | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RuntimeProfileStatusResponse */
+        RuntimeProfileStatusResponse: {
+            /** Active Model */
+            active_model?: string | null;
+            /** Active Provider */
+            active_provider?: string | null;
+            /** Configured Provider */
+            configured_provider?: string | null;
+            /** Degradation Reason */
+            degradation_reason?: string | null;
+            /** Is Degraded */
+            is_degraded?: boolean | null;
+            /** Is Ready */
+            is_ready?: boolean | null;
+            /** Last Successful Test Fingerprint */
+            last_successful_test_fingerprint?: string | null;
+            /** Last Test Error */
+            last_test_error?: string | null;
+            /** Last Test Fingerprint */
+            last_test_fingerprint?: string | null;
+            /** Last Test Status */
+            last_test_status?: string | null;
+            /** Last Tested At */
+            last_tested_at?: string | null;
+            /** Model */
+            model?: string | null;
+            /** Model Version */
+            model_version?: string | null;
+            /** Provider */
+            provider?: string | null;
+            /** Ready */
+            ready?: boolean | null;
+            /** Requires Test */
+            requires_test?: boolean | null;
+            /** Scope */
+            scope?: string | null;
+            /** Supports Web Search */
+            supports_web_search?: boolean | null;
+            web_search?: components["schemas"]["RuntimeWebSearchState"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** RuntimeWebSearchState */
+        RuntimeWebSearchState: {
+            /** Available */
+            available: boolean;
+            /** Last Test Error */
+            last_test_error?: string | null;
+            /** Last Test Fingerprint */
+            last_test_fingerprint?: string | null;
+            /** Last Test Latency Ms */
+            last_test_latency_ms?: number | null;
+            /** Last Test Status */
+            last_test_status?: string | null;
+            /** Last Tested At */
+            last_tested_at?: string | null;
+            /** Reason */
+            reason?: string | null;
+        };
         /**
          * SavedAutomationRunV1
          * @description Request to freeze the current configuration of a saved Automation.
@@ -5500,6 +7386,48 @@ export interface components {
              * @constant
              */
             kind: "saved_automation";
+        };
+        /** SchedulerRuntimeCapabilitySchema */
+        SchedulerRuntimeCapabilitySchema: {
+            /** Api Url */
+            api_url?: string | null;
+            /** Available */
+            available: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /** Engine */
+            engine: string;
+            /** Manual Run Available */
+            manual_run_available: boolean;
+            /** Owner */
+            owner: string;
+            /** Reason */
+            reason?: string | null;
+            /** Running */
+            running: boolean;
+            /** Status */
+            status: string;
+            /** Ui Url */
+            ui_url?: string | null;
+        };
+        /** ScrapeProgressResponseV1 */
+        ScrapeProgressResponseV1: {
+            /** Active */
+            active: {
+                [key: string]: components["schemas"]["CrawlTaskListItemSchema"];
+            };
+            /** All */
+            all: {
+                [key: string]: components["schemas"]["CrawlTaskListItemSchema"];
+            };
+            /** Backlog */
+            backlog: {
+                [key: string]: components["schemas"]["CrawlTaskListItemSchema"];
+            };
+            /** Has Active */
+            has_active: boolean;
+            /** Has Backlog */
+            has_backlog: boolean;
         };
         /** ScraperPacingSettingsListResponse */
         ScraperPacingSettingsListResponse: {
@@ -5578,6 +7506,19 @@ export interface components {
             /** Listing Interval Min Seconds */
             listing_interval_min_seconds?: number | null;
         };
+        /** SearchCapabilitiesSchema */
+        SearchCapabilitiesSchema: {
+            export: components["schemas"]["SearchExportCapabilitiesSchema"];
+            hybrid: components["schemas"]["InProcessServiceCapabilitySchema"];
+            lexical: components["schemas"]["LexicalSearchCapabilitySchema"];
+            semantic: components["schemas"]["InProcessServiceCapabilitySchema"];
+        };
+        /** SearchExportCapabilitiesSchema */
+        SearchExportCapabilitiesSchema: {
+            hybrid: components["schemas"]["InProcessServiceCapabilitySchema"];
+            lexical: components["schemas"]["LexicalSearchCapabilitySchema"];
+            semantic: components["schemas"]["InProcessServiceCapabilitySchema"];
+        };
         /** SelectedClassificationSnapshotV1 */
         SelectedClassificationSnapshotV1: {
             /** Classification Id */
@@ -5599,6 +7540,59 @@ export interface components {
              * @enum {string}
              */
             execution_mode: "interactive" | "batch";
+        };
+        /** SkillCategoriesResponseSchema */
+        SkillCategoriesResponseSchema: {
+            /** Categories */
+            categories?: string[];
+        };
+        /** SkillCategoryFilterOptionSchema */
+        SkillCategoryFilterOptionSchema: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /** SkillFilterOptionSchema */
+        SkillFilterOptionSchema: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Technology Id */
+            technology_id?: string | null;
+        };
+        /** SkillSearchItemSchema */
+        SkillSearchItemSchema: {
+            /** Category */
+            category?: string | null;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /** SkillSearchResponseSchema */
+        SkillSearchResponseSchema: {
+            /** Skills */
+            skills?: components["schemas"]["SkillSearchItemSchema"][];
+        };
+        /** SkillTechnologyFilterOptionSchema */
+        SkillTechnologyFilterOptionSchema: {
+            /** Category Id */
+            category_id?: string | null;
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /** SkippedSocialPostSchema */
+        SkippedSocialPostSchema: {
+            /** Message */
+            message: string;
+            /** Post Url */
+            post_url: string;
+            /** Reason */
+            reason: string;
         };
         /** SocialCaptureConfigSchema */
         SocialCaptureConfigSchema: {
@@ -5948,6 +7942,115 @@ export interface components {
              */
             kind: "source_backlog";
         };
+        /** SourceCapabilitySchema */
+        SourceCapabilitySchema: {
+            /** Allowed Proxy Modes */
+            allowed_proxy_modes: string[];
+            /** Available */
+            available: boolean;
+            /** Balanced Detail Concurrency */
+            balanced_detail_concurrency: number;
+            /** Balanced Listing Concurrency */
+            balanced_listing_concurrency: number;
+            /** Balanced Pacing */
+            balanced_pacing: {
+                [key: string]: unknown;
+            };
+            /** Canonical Agency Name */
+            canonical_agency_name?: string | null;
+            /** Category Id Type */
+            category_id_type: string;
+            /** Country Code */
+            country_code: string;
+            /** Default Crawl Mode */
+            default_crawl_mode: string;
+            /** Default Max Pages */
+            default_max_pages: number;
+            /** Default Proxy Mode */
+            default_proxy_mode: string;
+            /** Default Run Page Cap */
+            default_run_page_cap: number;
+            /** Detail Supported */
+            detail_supported: boolean;
+            /** Group */
+            group: string;
+            /** Group Label */
+            group_label: string;
+            /** Headed Runtime Mode */
+            headed_runtime_mode: string;
+            /** Headed Runtime Requires Worker */
+            headed_runtime_requires_worker: boolean;
+            /** Headed Supported */
+            headed_supported: boolean;
+            /** Headless Supported */
+            headless_supported: boolean;
+            /** Is Agency */
+            is_agency: boolean;
+            /** Is Browser Backed */
+            is_browser_backed: boolean;
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+            /** Listing Supported */
+            listing_supported: boolean;
+            /** Manual Action Supported */
+            manual_action_supported: boolean;
+            /** Origin Label */
+            origin_label: string;
+            /** Payload Hydrates Detail */
+            payload_hydrates_detail: boolean;
+            /** Polite Pacing */
+            polite_pacing: {
+                [key: string]: unknown;
+            };
+            /** Proxy Enabled */
+            proxy_enabled?: boolean | null;
+            /** Proxy Modes Supported */
+            proxy_modes_supported?: string[] | null;
+            /** Proxy Supported */
+            proxy_supported?: boolean | null;
+            /** Requires Single Classification */
+            requires_single_classification: boolean;
+            source_classifications: components["schemas"]["SourceClassificationHealthSchema"];
+            /** Supported Crawl Modes */
+            supported_crawl_modes: string[];
+            /** Transport */
+            transport: string;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SourceClassificationHealthSchema */
+        SourceClassificationHealthSchema: {
+            /** Active Top Level Count */
+            active_top_level_count: number;
+            /** Available */
+            available: boolean;
+            /** Error Type */
+            error_type?: string | null;
+            /** Reason */
+            reason?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** SourceClassificationItemSchema */
+        SourceClassificationItemSchema: {
+            /** Active */
+            active: boolean;
+            /** Id */
+            id: string;
+            /** Label */
+            label: string;
+            /** Native Id */
+            native_id: string;
+        };
+        /** SourceClassificationListResponseSchema */
+        SourceClassificationListResponseSchema: {
+            /** Classifications */
+            classifications: components["schemas"]["SourceClassificationItemSchema"][];
+            /** Source Site */
+            source_site: string;
+        };
         /** SourceClassificationNodeSchema */
         SourceClassificationNodeSchema: {
             /** Label */
@@ -6019,6 +8122,39 @@ export interface components {
             source_order: number;
             /** Source Site */
             source_site: string;
+        };
+        /** SourceGroupCapabilitySchema */
+        SourceGroupCapabilitySchema: {
+            /** Key */
+            key: string;
+            /** Label */
+            label: string;
+        };
+        /** SourceProxyPolicySummarySchema */
+        SourceProxyPolicySummarySchema: {
+            /** Active Lease Count */
+            active_lease_count?: number | null;
+            /** Allowed Modes */
+            allowed_modes?: string[] | null;
+            /** Configured */
+            configured: boolean;
+            /** Endpoint */
+            endpoint?: string | null;
+            /** Mode */
+            mode: string;
+            /** Quarantined Lease Count */
+            quarantined_lease_count?: number | null;
+            /** Quarantined Total */
+            quarantined_total?: number | null;
+            /**
+             * Rotating Pool Forbidden
+             * @default false
+             */
+            rotating_pool_forbidden: boolean;
+            /** Source Site */
+            source_site?: string | null;
+        } & {
+            [key: string]: unknown;
         };
         /** StopAfterDetailLimitV1 */
         StopAfterDetailLimitV1: {
@@ -6092,7 +8228,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ApiRootResponse"];
                 };
             };
         };
@@ -6116,7 +8252,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIEnrichQueuedResponse"] | components["schemas"]["AIEnrichNoJobsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6151,7 +8287,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AISingleJobEnrichQueuedResponse"] | components["schemas"]["AISingleJobEnrichNoJobsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6182,7 +8318,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIOverviewResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6211,7 +8347,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIPendingFilterOptionsResponse"];
                 };
             };
         };
@@ -6235,7 +8371,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIPendingPreviewResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6271,7 +8407,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIEnrichmentRunsListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6304,7 +8440,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AICreateRunCreatedWithJobIdsResponse"] | components["schemas"]["AICreateRunCreatedCompactResponse"] | components["schemas"]["AICreateRunEmptyResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6338,7 +8474,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIEnrichmentRunWithJobIdsResponse"] | components["schemas"]["AIEnrichmentRunCompactResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6373,7 +8509,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIEnrichmentRunItemsPageResponse"] | components["schemas"]["AIEnrichmentRunItemsListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6404,7 +8540,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIEnrichmentRunWithJobIdsResponse"] | components["schemas"]["AIEnrichmentRunCompactResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6435,7 +8571,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIEnrichmentRunWithJobIdsResponse"] | components["schemas"]["AIEnrichmentRunCompactResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6464,7 +8600,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIStatsResponse"];
                 };
             };
         };
@@ -6486,7 +8622,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AIEnrichmentRunStatusWithJobIdsResponse"] | components["schemas"]["AIEnrichmentRunStatusCompactResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6875,7 +9011,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["RuntimeCapabilitiesResponse"];
                 };
             };
         };
@@ -6897,7 +9033,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CategoryListResponse"];
                 };
             };
             /** @description Validation Error */
@@ -6928,7 +9064,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CategorySummaryResponse"];
                 };
             };
             /** @description Validation Error */
@@ -7065,7 +9201,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CompanyEnrichmentRunSchema"] | components["schemas"]["CompanyEnrichmentRunEmptyResponse"];
                 };
             };
             /** @description Validation Error */
@@ -7094,7 +9230,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CompanyEnrichmentRunSchema"] | null;
                 };
             };
         };
@@ -7116,7 +9252,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CompanyEnrichmentRunSchema"];
                 };
             };
             /** @description Validation Error */
@@ -7149,7 +9285,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CompanyEnrichmentRunItemsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -7180,7 +9316,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CompanyEnrichmentRunSchema"];
                 };
             };
             /** @description Validation Error */
@@ -7299,7 +9435,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["CompanyEnrichmentResult"];
                 };
             };
             /** @description Validation Error */
@@ -7333,7 +9469,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ListingBatchListResponseV1"];
                 };
             };
             /** @description Validation Error */
@@ -7562,7 +9698,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["BrowserProfileResetResponseV1"];
                 };
             };
             /** @description Validation Error */
@@ -7844,7 +9980,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SkillCategoryFilterOptionSchema"][];
                 };
             };
         };
@@ -7866,7 +10002,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SkillTechnologyFilterOptionSchema"][];
                 };
             };
             /** @description Validation Error */
@@ -7897,7 +10033,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SkillFilterOptionSchema"][];
                 };
             };
             /** @description Validation Error */
@@ -7957,13 +10093,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description CSV export of matching jobs */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "text/csv": string;
                 };
             };
             /** @description Validation Error */
@@ -8402,13 +10538,13 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description CSV export of matching jobs */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "text/csv": string;
                 };
             };
             /** @description Validation Error */
@@ -8709,9 +10845,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["LeadsDiscoveryStatusResponseSchema"];
                 };
             };
         };
@@ -8735,9 +10869,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["ManualSocialPostIngestResponseSchema"];
                 };
             };
             /** @description Validation Error */
@@ -8766,9 +10898,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["LeadsDiscoveryStatusResponseSchema"];
                 };
             };
         };
@@ -8792,9 +10922,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["LeadTriagePrefectCaptureQueuedSchema"] | components["schemas"]["LeadTriagePrefectQueuedSchema"] | components["schemas"]["LeadTriagePrefectCaptureNotDispatchedSchema"] | components["schemas"]["LeadTriagePrefectNotDispatchedSchema"] | components["schemas"]["LeadTriageInlineCaptureResponseSchema"] | components["schemas"]["LeadTriageInlineFlowResponseSchema"];
                 };
             };
             /** @description Validation Error */
@@ -8913,7 +11041,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "text/csv": string;
                 };
             };
         };
@@ -9118,7 +11246,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "text/csv": string;
                 };
             };
         };
@@ -9335,7 +11463,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ScrapeProgressResponseV1"];
                 };
             };
         };
@@ -9351,13 +11479,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Successful Response */
+            /** @description Server-Sent Events stream of scrape progress payloads */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "text/event-stream": string;
                 };
             };
             /** @description Validation Error */
@@ -9386,7 +11514,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AISettingsResponse"];
                 };
             };
         };
@@ -9410,7 +11538,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AISettingsResponse"];
                 };
             };
             /** @description Validation Error */
@@ -9443,7 +11571,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["AISettingsCompaniesTestResponse"] | components["schemas"]["AISettingsJobsTestResponse"];
                 };
             };
             /** @description Validation Error */
@@ -9472,7 +11600,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ProxyPolicySettingsResponse"];
                 };
             };
         };
@@ -9713,7 +11841,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SkillCategoriesResponseSchema"];
                 };
             };
         };
@@ -9736,7 +11864,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SkillSearchResponseSchema"];
                 };
             };
             /** @description Validation Error */
@@ -9769,7 +11897,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["SourceClassificationListResponseSchema"];
                 };
             };
             /** @description Validation Error */
@@ -9798,9 +11926,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["DashboardOverviewStatsSchema"];
                 };
             };
         };
@@ -9884,7 +12010,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["HealthHealthyResponse"] | components["schemas"]["HealthDegradedResponse"];
                 };
             };
         };
