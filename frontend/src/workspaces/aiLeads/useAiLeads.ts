@@ -378,11 +378,37 @@ export function useCurrentCompanyRunQuery(options?: {
 
 export function useCompanyRunItemsQuery(
   runId: string | null,
-  enabled: boolean,
+  enabledOrOptions:
+    | boolean
+    | {
+        enabled?: boolean;
+        isRunActive?: boolean;
+        pollIntervalMs?: number;
+      },
 ) {
+  const queryClient = useQueryClient();
+  const options =
+    typeof enabledOrOptions === 'boolean'
+      ? { enabled: enabledOrOptions }
+      : enabledOrOptions;
+  const enabled = Boolean(runId) && (options.enabled ?? true);
+  const pollIntervalMs =
+    options.pollIntervalMs ?? DEFAULT_AI_POLL_INTERVAL_MS;
+  const isRunActive = options.isRunActive ?? false;
+
+  const wasActiveRef = React.useRef(isRunActive);
+  React.useEffect(() => {
+    if (wasActiveRef.current && !isRunActive && runId && enabled) {
+      void queryClient.invalidateQueries({
+        queryKey: aiLeadsKeys.companyRunItems(runId),
+      });
+    }
+    wasActiveRef.current = isRunActive;
+  }, [enabled, isRunActive, queryClient, runId]);
+
   return useQuery<CompanyEnrichmentRunItemsResponse>({
     queryKey: aiLeadsKeys.companyRunItems(runId ?? ''),
-    enabled: Boolean(runId) && enabled,
+    enabled,
     queryFn: async ({ signal }) => {
       const payload = (await apiFetchJson(
         apiPath(
@@ -394,6 +420,13 @@ export function useCompanyRunItemsQuery(
         items: Array.isArray(payload?.items) ? payload.items : [],
       };
     },
+    refetchInterval: (query) =>
+      resolveAiPollInterval(
+        isRunActive,
+        query.state.status,
+        query.state.errorUpdateCount,
+        pollIntervalMs,
+      ),
     retry: false,
   });
 }

@@ -152,11 +152,17 @@ function WatchlistSettingsSheet({
     config ? configToDraft(config) : null,
   );
   const [localError, setLocalError] = React.useState<string | null>(null);
+  const hydratedForOpenRef = React.useRef(false);
 
   React.useEffect(() => {
-    if (open && config) {
+    if (!open) {
+      hydratedForOpenRef.current = false;
+      return;
+    }
+    if (!hydratedForOpenRef.current && config) {
       setDraft(configToDraft(config));
       setLocalError(null);
+      hydratedForOpenRef.current = true;
     }
   }, [open, config]);
 
