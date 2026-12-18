@@ -27,6 +27,11 @@ import {
 } from '@tanstack/react-router';
 import { appQueryClient } from '@/api/openapiClient';
 import { AppSidebar, type WorkspacePath } from '@/components/layout/AppSidebar';
+import { logError } from '@/monitoring';
+import {
+  WorkspaceErrorBoundary,
+  WorkspaceErrorFallback,
+} from '@/components/ui';
 import {
   ManualJobExitContext,
   type ExitGuardFn,
@@ -505,20 +510,22 @@ function RootLayout(): React.ReactElement {
         tabIndex={-1}
       >
         <div className="mx-auto min-h-full w-full max-w-[1480px] p-4 sm:p-6">
-          <Suspense
-            fallback={
-              <div
-                className="flex min-h-[260px] items-center justify-center gap-3 text-sm text-ink-secondary"
-                role="status"
-                aria-live="polite"
-                aria-label="Loading view"
-              >
-                Loading view...
-              </div>
-            }
-          >
-            <Outlet />
-          </Suspense>
+          <WorkspaceErrorBoundary resetKey={pathname}>
+            <Suspense
+              fallback={
+                <div
+                  className="flex min-h-[260px] items-center justify-center gap-3 text-sm text-ink-secondary"
+                  role="status"
+                  aria-live="polite"
+                  aria-label="Loading view"
+                >
+                  Loading view...
+                </div>
+              }
+            >
+              <Outlet />
+            </Suspense>
+          </WorkspaceErrorBoundary>
         </div>
       </main>
     </div>
@@ -1005,11 +1012,26 @@ export const routeTree = rootRoute.addChildren([
   fallbackRoute,
 ]);
 
+function RouterErrorFallback({
+  error,
+  reset,
+}: {
+  error: unknown;
+  reset: () => void;
+}): React.ReactElement {
+  useEffect(() => {
+    logError('workspace.render_error', { error });
+  }, [error]);
+
+  return <WorkspaceErrorFallback error={error} onReset={reset} />;
+}
+
 export function createAppRouter(history?: RouterHistory) {
   return createRouter({
     routeTree,
     history: history ?? createNormalizedHashHistory(),
     defaultPreload: 'intent',
+    defaultErrorComponent: RouterErrorFallback,
   });
 }
 

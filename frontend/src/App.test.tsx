@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { createMemoryHistory, useSearch } from '@tanstack/react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { WorkspaceErrorBoundary } from './components/ui';
 import { createAppRouter, normalizeLegacyHash } from './router';
 import { ManualJobExitContext } from '@/workspaces/jobs/manualJobExitGuard';
 
@@ -84,8 +85,15 @@ vi.mock('@/workspaces/jobs/JobsWorkspace', () => ({
   },
 }));
 
+let shouldThrowCompaniesError = false;
+
 vi.mock('@/workspaces/companies/CompaniesWorkspace', () => ({
-  default: () => <h2>Companies workspace</h2>,
+  default: () => {
+    if (shouldThrowCompaniesError) {
+      throw new Error('Chunk load interrupted');
+    }
+    return <h2>Companies workspace</h2>;
+  },
 }));
 
 vi.mock('@/workspaces/collection/CollectionWorkspace', () => ({
@@ -155,6 +163,7 @@ vi.mock('@/workspaces/settings/SettingsWorkspace', () => ({
 }));
 
 beforeEach(() => {
+  shouldThrowCompaniesError = false;
   window.sessionStorage.clear();
   window.history.replaceState(null, '', '#');
   document.title = 'frontend';
@@ -487,5 +496,89 @@ describe('App 5-workspace shell', () => {
 
     await screen.findByRole('heading', { name: 'Overview workspace' });
     expect(window.location.hash).toBe('#/overview');
+  });
+
+  it('isolates workspace render errors inside WorkspaceErrorBoundary with Retry view and route-change recovery', async () => {
+    const user = userEvent.setup();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    shouldThrowCompaniesError = true;
+    window.history.replaceState(null, '', '#/companies');
+
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(
+      within(alert).getByRole('heading', { name: 'Unable to render this view' }),
+    ).toBeInTheDocument();
+    expect(
+      errorSpy.mock.calls.some(
+        ([label]) =>
+          typeof label === 'string' &&
+          label.includes('APP_MONITOR workspace.render_error'),
+      ),
+    ).toBe(true);
+
+    // Retry view re-renders the failed workspace once the error clears
+    shouldThrowCompaniesError = false;
+    await user.click(within(alert).getByRole('button', { name: 'Retry view' }));
+    await screen.findByRole('heading', { name: 'Companies workspace' });
+
+    // Navigating away from a failing view resets the error boundary cleanly
+    shouldThrowCompaniesError = true;
+    await user.click(screen.getByRole('link', { name: 'Overview' }));
+    await screen.findByRole('heading', { name: 'Overview workspace' });
+    await user.click(screen.getByRole('link', { name: 'Companies' }));
+    await screen.findByRole('heading', { name: 'Unable to render this view' });
+
+    await user.click(screen.getByRole('link', { name: 'Overview' }));
+    await screen.findByRole('heading', { name: 'Overview workspace' });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('recovers via Retry view and resetKey updates in WorkspaceErrorBoundary directly', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    let shouldFail = true;
+
+    function FlakyChild() {
+      if (shouldFail) {
+        throw new Error('Lazy chunk import error');
+      }
+      return <div>Healthy child view</div>;
+    }
+
+    const { rerender } = render(
+      <WorkspaceErrorBoundary resetKey="/jobs">
+        <FlakyChild />
+      </WorkspaceErrorBoundary>,
+    );
+
+    expect(
+      screen.getByRole('heading', { name: 'Unable to render this view' }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Technical Details' }));
+    expect(screen.getByText('Lazy chunk import error')).toBeInTheDocument();
+
+    shouldFail = false;
+    await user.click(screen.getByRole('button', { name: 'Retry view' }));
+    expect(screen.getByText('Healthy child view')).toBeInTheDocument();
+
+    shouldFail = true;
+    rerender(
+      <WorkspaceErrorBoundary resetKey="/companies">
+        <FlakyChild />
+      </WorkspaceErrorBoundary>,
+    );
+    expect(
+      screen.getByRole('heading', { name: 'Unable to render this view' }),
+    ).toBeInTheDocument();
+
+    shouldFail = false;
+    rerender(
+      <WorkspaceErrorBoundary resetKey="/overview">
+        <FlakyChild />
+      </WorkspaceErrorBoundary>,
+    );
+    expect(screen.getByText('Healthy child view')).toBeInTheDocument();
   });
 });
