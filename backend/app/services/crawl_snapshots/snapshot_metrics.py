@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import math
 from typing import Any
 
 TERMINAL_CRAWL_JOB_STATUSES = {"completed", "failed", "cancelled"}
@@ -49,20 +50,26 @@ RECOVERY_OUTCOME_EVENT_TYPES = {
 }
 
 
-def _elapsed_seconds(reference_time, timestamp) -> int:
-    if timestamp is None:
-        return 0
-
+def _normalize_timestamp_pair(reference_time: Any, timestamp: Any) -> tuple[Any, Any] | None:
+    if reference_time is None or timestamp is None:
+        return None
     effective_reference = reference_time
     effective_timestamp = timestamp
     if effective_reference.tzinfo is not None and effective_timestamp.tzinfo is None:
         effective_timestamp = effective_timestamp.replace(tzinfo=effective_reference.tzinfo)
     elif effective_reference.tzinfo is None and effective_timestamp.tzinfo is not None:
         effective_reference = effective_reference.replace(tzinfo=effective_timestamp.tzinfo)
+    return effective_reference, effective_timestamp
 
+
+def _elapsed_seconds(reference_time: Any, timestamp: Any) -> int:
     try:
+        pair = _normalize_timestamp_pair(reference_time, timestamp)
+        if pair is None:
+            return 0
+        effective_reference, effective_timestamp = pair
         return int((effective_reference - effective_timestamp).total_seconds())
-    except TypeError:
+    except (AttributeError, OverflowError, TypeError, ValueError):
         return 0
 
 
@@ -373,6 +380,32 @@ def _project_distinct_detail_progress(
     }
 
 
+def _optional_non_negative_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return None
+        return int(value)
+    try:
+        parsed_float = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed_float) or parsed_float < 0:
+        return None
+    return int(parsed_float)
+
+
+def _normalize_search_families(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        return list(value)
+    return []
+
+
 def extract_snapshot_metrics(
     *,
     crawl_job,
@@ -400,13 +433,10 @@ def extract_snapshot_metrics(
         metrics.get("listings_staged", 0),
     )
     search_family = event_payload.get("search_family") or metrics.get("search_family")
-    search_families = (
+    raw_search_families = (
         event_payload.get("search_families") or metrics.get("search_families") or []
     )
-    if isinstance(search_families, str):
-        search_families = [search_families]
-    elif not isinstance(search_families, list):
-        search_families = list(search_families)
+    search_families = _normalize_search_families(raw_search_families)
     jobs_scraped = _to_int(
         event_payload.get(
             "jobs_scraped",
@@ -738,15 +768,17 @@ def extract_snapshot_metrics(
         event_payload.get("ai_total_items", metrics.get("ai_total_items", 0))
     )
 
-    detail_job_index = event_payload.get("detail_job_index")
-    if detail_job_index is None:
-        detail_job_index = event_payload.get("detail_index")
+    raw_detail_job_index = event_payload.get("detail_job_index")
+    if raw_detail_job_index is None:
+        raw_detail_job_index = event_payload.get("detail_index")
+    detail_job_index = _optional_non_negative_int(raw_detail_job_index)
 
-    detail_job_total = event_payload.get("detail_job_total")
-    if detail_job_total is None:
-        detail_job_total = event_payload.get("detail_total")
-    if detail_job_total is None:
-        detail_job_total = detail_target_rows or None
+    raw_detail_job_total = event_payload.get("detail_job_total")
+    if raw_detail_job_total is None:
+        raw_detail_job_total = event_payload.get("detail_total")
+    if raw_detail_job_total is None:
+        raw_detail_job_total = detail_target_rows or None
+    detail_job_total = _optional_non_negative_int(raw_detail_job_total)
 
     if detail_distinct_progress is not None:
         detail_distinct_projection: dict[str, Any] = dict(detail_distinct_progress)
@@ -767,11 +799,19 @@ def extract_snapshot_metrics(
             continue
         ev_payload = ev.payload if isinstance(getattr(ev, "payload", None), dict) else {}
         ev_page = ev_payload.get("current_page")
+        ev_category = ev_payload.get("category_id")
         if ev_page is not None:
-            page_event_keys.add((ev_payload.get("category_id"), ev_page))
+            key = (ev_category, ev_page)
+            try:
+                hash(key)
+            except TypeError:
+                page_event_fallback_count += 1
+            else:
+                page_event_keys.add(key)
         else:
             page_event_fallback_count += 1
-    request_summary = getattr(crawl_job, "listing_request_summary", None) or {}
+    raw_request_summary = getattr(crawl_job, "listing_request_summary", None)
+    request_summary = raw_request_summary if isinstance(raw_request_summary, dict) else {}
     listing_pages_requested = _max_count(
         request_summary.get("pages_requested"),
         len(page_event_keys) + page_event_fallback_count,
