@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 import json
 import re
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup, Tag
@@ -81,7 +81,7 @@ def _resolve_apollo_ref(
     if isinstance(node, Mapping):
         ref = node.get("__ref")
         if isinstance(ref, str) and ref in state and isinstance(state[ref], Mapping):
-            return state[ref]
+            return cast(Mapping[str, Any], state[ref])
         return node
     return None
 

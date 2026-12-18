@@ -767,6 +767,8 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
         can_continue = getattr(browser_runner, "can_continue_pagination", None)
 
         async def click_page():
+            if not callable(click):
+                return None
             return await click(
                 base_url=base_url, item_selectors=(".searchResults-pagination-item",),
                 target_page=page, wait_selector=wait_selector,

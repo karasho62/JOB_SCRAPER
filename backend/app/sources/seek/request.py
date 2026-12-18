@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -186,7 +186,7 @@ async def fetch_seek_listing_page(
         )
         raise_if_seek_access_blocked(response, site_config=config, stage="listing")
         response.raise_for_status()
-        return response.json()
+        return cast(dict[str, Any], response.json())
     finally:
         if should_close:
             await active_client.aclose()

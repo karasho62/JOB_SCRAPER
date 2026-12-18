@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib import import_module
+from typing import cast
 
 from app.sources.connectors.base import BaseSourceConnector
 
@@ -97,7 +98,7 @@ def get_connector(source_site: str) -> BaseSourceConnector:
     module_path, class_name = target
     module = import_module(module_path)
     cls = getattr(module, class_name)
-    return cls()
+    return cast(BaseSourceConnector, cls())
 
 
 def list_registered_connector_keys() -> tuple[str, ...]:
