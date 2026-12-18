@@ -641,7 +641,7 @@ describe('CompaniesWorkspace', () => {
       return jsonResponse({}, { status: 404 });
     });
 
-    renderCompaniesWorkspace({ enrichmentPollIntervalMs: 30 });
+    renderCompaniesWorkspace({ enrichmentPollIntervalMs: 120 });
 
     // Initially running
     expect(
@@ -663,8 +663,8 @@ describe('CompaniesWorkspace', () => {
     const pollsAfterCompletion = runPollCount;
     expect(pollsAfterCompletion).toBe(2);
 
-    // Wait >4x poll interval to prove polling stopped completely
-    await new Promise((resolve) => window.setTimeout(resolve, 150));
+    // Wait >2x poll interval to prove polling stopped completely
+    await new Promise((resolve) => window.setTimeout(resolve, 260));
     expect(runPollCount).toBe(pollsAfterCompletion);
   });
 

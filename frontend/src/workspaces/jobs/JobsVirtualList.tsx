@@ -174,7 +174,7 @@ export function JobsVirtualList({
           role="alert"
           className="flex flex-col gap-3 rounded-md border border-status-danger/40 bg-status-danger/10 p-4"
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex flex-wrap items-start gap-2.5">
             <AlertCircle
               className="mt-0.5 h-4 w-4 shrink-0 text-status-danger"
               aria-hidden="true"
@@ -183,9 +183,16 @@ export function JobsVirtualList({
               <p className="m-0 text-sm font-semibold text-ink-primary">
                 Could not load jobs
               </p>
-              <p className="m-0 text-xs text-ink-secondary">{error.message}</p>
+              <p className="m-0 break-words text-xs text-ink-secondary">
+                {error.message}
+              </p>
             </div>
-            <Button variant="secondary" size="sm" onClick={onRetry}>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="shrink-0"
+              onClick={onRetry}
+            >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Retry
             </Button>
@@ -196,7 +203,7 @@ export function JobsVirtualList({
                 {error.requestId && (
                   <>
                     <dt className="text-ink-muted">Diagnostic ID</dt>
-                    <dd className="m-0 font-mono text-ink-primary">
+                    <dd className="m-0 min-w-0 break-all font-mono text-ink-primary">
                       {error.requestId}
                     </dd>
                   </>
@@ -204,7 +211,7 @@ export function JobsVirtualList({
                 {error.status && (
                   <>
                     <dt className="text-ink-muted">HTTP Status</dt>
-                    <dd className="m-0 font-mono text-ink-primary">
+                    <dd className="m-0 min-w-0 break-all font-mono text-ink-primary">
                       {error.status}
                     </dd>
                   </>
@@ -212,7 +219,7 @@ export function JobsVirtualList({
                 {error.code && (
                   <>
                     <dt className="text-ink-muted">Error Code</dt>
-                    <dd className="m-0 font-mono text-ink-primary">
+                    <dd className="m-0 min-w-0 break-all font-mono text-ink-primary">
                       {error.code}
                     </dd>
                   </>
@@ -246,15 +253,24 @@ export function JobsVirtualList({
           role="alert"
           className="mx-3 mt-3 flex flex-col gap-2 rounded-md border border-status-danger/40 bg-status-danger/10 p-3"
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs text-ink-primary">{error.message}</span>
-            <Button variant="secondary" size="sm" onClick={onRetry}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 flex-1 break-words text-xs text-ink-primary">
+              {error.message}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="shrink-0"
+              onClick={onRetry}
+            >
               Retry
             </Button>
           </div>
           {error.requestId && (
             <TechnicalDetails>
-              <span className="font-mono">Diagnostic ID: {error.requestId}</span>
+              <span className="block break-all font-mono">
+                Diagnostic ID: {error.requestId}
+              </span>
             </TechnicalDetails>
           )}
         </div>

@@ -1,3 +1,4 @@
+import type { components } from '@/api/generated/schema';
 import { invalidateJobCatalog } from '@/api/workspaceQueries';
 import {
   keepPreviousData,
@@ -42,21 +43,13 @@ interface TaxonomyTreePayload {
   nodes?: TaxonomyTreeNode[];
 }
 
-interface CompanyLookupPayload {
-  items?: Array<{
-    id: string;
-    name: string;
-    location?: string | null;
-  }>;
-}
+type CompanyLookupPayload = components['schemas']['CompanyLookupListResponse'];
 
-export interface EnrichJobResult {
-  run_id?: string | null;
-  task_id?: string | null;
-  status?: string | null;
-  run_status?: string | null;
-  total_items?: number | null;
-}
+export type EnrichJobResult =
+  | components['schemas']['AIEnrichQueuedResponse']
+  | components['schemas']['AIEnrichNoJobsResponse']
+  | components['schemas']['AICreateRunCreatedCompactResponse']
+  | components['schemas']['AICreateRunEmptyResponse'];
 
 function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
