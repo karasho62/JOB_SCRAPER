@@ -233,10 +233,11 @@ def classify_offertoday_response(
         )
 
     raw_job_id = raw_data.get("jobId") if isinstance(raw_data, Mapping) else None
+    raw_result_list = raw_data.get("resultList") if isinstance(raw_data, Mapping) else None
     valid_shape = isinstance(raw_data, Mapping) and (
         (
-            isinstance(raw_data.get("resultList"), list)
-            and all(isinstance(row, Mapping) for row in raw_data.get("resultList"))
+            isinstance(raw_result_list, list)
+            and all(isinstance(row, Mapping) for row in raw_result_list)
         )
         if operation == "listing"
         else isinstance(raw_job_id, str) and bool(raw_job_id.strip())
@@ -253,6 +254,16 @@ def classify_offertoday_response(
         )
 
     if operation == "detail" and expected_job_id is not None:
+        if not isinstance(raw_job_id, str):
+            return _result(
+                OfferTodayResponseKind.INVALID_PAYLOAD,
+                payload=payload,
+                code=code,
+                message="Success payload has invalid data shape",
+                data=data,
+                retryable=False,
+                stop_batch=False,
+            )
         response_job_id = raw_job_id.strip()
         if response_job_id != str(expected_job_id).strip():
             return _result(

@@ -191,7 +191,7 @@ def _resolve_offertoday_canonical_identity(
     if identity is None:
         return resolve_offertoday_listing_identity(parsed_job)
 
-    owned_identity_payload = {
+    owned_identity_payload: dict[str, Any] = {
         field_name: parsed_job[field_name]
         for field_name in (
             "job_id",
@@ -221,7 +221,7 @@ def _resolve_offertoday_canonical_identity(
         and any(field_name in raw_data for field_name in ("jobId", "encryptJobId"))
     )
     if has_response_identity_evidence:
-        response_identity_payload = {
+        response_identity_payload: dict[str, Any] = {
             field_name: parsed_job[field_name]
             for field_name in ("jobId", "encryptJobId")
             if field_name in parsed_job
@@ -541,7 +541,7 @@ def build_linkedin_canonical_job(
 
     first_fn = None
     for candidate in job_functions or (
-        [parsed_job.get("function_code")]
+        [str(parsed_job.get("function_code"))]
         if parsed_job.get("function_code")
         else []
     ):
@@ -823,6 +823,7 @@ def build_generic_company_data(
     spec = get_source_spec(source_site)
     company_name = str(canonical_job.company_name or "").strip()
 
+    source_company_id: str | None
     if spec is not None and spec.is_agency and spec.canonical_agency_name:
         company_name = spec.canonical_agency_name
         source_company_id = "agency"

@@ -234,6 +234,13 @@ def _v2_page_evidence(
         if cursor_output is not None
         else response_page_size
     )
+    session_continuity: Literal[
+        "not_applicable",
+        "initial",
+        "continued",
+        "violation",
+        "unavailable",
+    ]
     if policy.pagination_mode == "stateless-control":
         session_continuity = "not_applicable"
     elif contract_error is not None:

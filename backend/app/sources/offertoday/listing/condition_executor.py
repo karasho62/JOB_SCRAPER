@@ -200,7 +200,7 @@ async def execute_listing_condition(
                     ),
                 )
                 await run_state.record_attempt(observation_sink, observation)
-                if can_restart:
+                if can_restart and callable(restart_transport):
                     await restart_transport()
                     condition_restart_count += 1
                     session_restart_index += 1

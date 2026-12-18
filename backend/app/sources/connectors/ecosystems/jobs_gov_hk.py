@@ -217,7 +217,7 @@ def _parse_table_rows(
         order_no = _extract_order_no(link.get_text(" ", strip=True))
         if not order_no:
             clip_el = tr.select_one("[data-ordno]")
-            order_no = _extract_order_no(clip_el.get("data-ordno") if clip_el else None)
+            order_no = _extract_order_no(clean_text(clip_el.get("data-ordno")) if clip_el else None)
 
         source_url = normalize_url(str(link["href"]), base_url)
 
@@ -318,8 +318,8 @@ def _parse_quickview_items(
         clip_el = item.select_one("[data-ordno]")
         ord_input = item.select_one("input[id^='ord_no_']")
         order_no = _extract_order_no(
-            (clip_el.get("data-ordno") if clip_el else None)
-            or (ord_input.get("value") if ord_input else None)
+            (clean_text(clip_el.get("data-ordno")) if clip_el else None)
+            or (clean_text(ord_input.get("value")) if ord_input else None)
         )
 
         title_el = item.select_one(".d-flex.justify-content-between > div")

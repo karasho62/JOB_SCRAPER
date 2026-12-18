@@ -245,7 +245,10 @@ def parse_jobmarket_hk_search_payload(
         industry_label = (
             JOBMARKET_HK_INDUSTRY_MAP.get(industry_code) if industry_code else None
         )
-        company_obj = item.get("company") if isinstance(item.get("company"), Mapping) else {}
+        raw_company = item.get("company")
+        company_obj: Mapping[str, Any] = (
+            raw_company if isinstance(raw_company, Mapping) else {}
+        )
         raw_card_data = attach_source_evidence(
             {
                 "job_market_ref": clean_text(item.get("jobMarketRef")),
@@ -323,7 +326,7 @@ def parse_jobmarket_hk_detail_payload(
     requested = clean_text(card.get("source_job_id")) or (url_id.group(1) if url_id else None)
     if requested and requested not in (native_id, short_id):
         raise ValueError("JobMarket detail returned a different job ID")
-    raw_id = requested or native_id or short_id
+    raw_id = str(requested or native_id or short_id)
     resolved_url = (
         source_url
         or str(card.get("source_url") or "").strip()
@@ -334,7 +337,10 @@ def parse_jobmarket_hk_detail_payload(
         (JOBMARKET_HK_INDUSTRY_MAP.get(industry_code) if industry_code else None)
         or clean_text(card.get("source_industry_label"))
     )
-    company_obj = item.get("company") if isinstance(item.get("company"), Mapping) else {}
+    raw_company = item.get("company")
+    company_obj: Mapping[str, Any] = (
+        raw_company if isinstance(raw_company, Mapping) else {}
+    )
     raw_detail_data = attach_source_evidence(
         {
             **dict(card),

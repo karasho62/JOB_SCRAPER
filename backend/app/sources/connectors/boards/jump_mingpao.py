@@ -181,7 +181,7 @@ def parse_jump_mingpao_listing_html(
         if anchor is None:
             continue
         href = str(anchor.get("href") or "").strip()
-        title = clean_text(anchor.get_text(" ", strip=True))
+        title = clean_text(anchor.get_text(" ", strip=True)) or ""
         if not href or not title:
             continue
         job_id = extract_jump_job_id(href)
@@ -253,7 +253,7 @@ def parse_jump_mingpao_listing_html(
     if not cards:
         for anchor in soup.find_all("a", href=_JUMP_JOB_LINK_RE):
             href = str(anchor.get("href") or "").strip()
-            title = clean_text(anchor.get_text(" ", strip=True))
+            title = clean_text(anchor.get_text(" ", strip=True)) or ""
             if not href or not title or len(title) < 3:
                 continue
             job_id = extract_jump_job_id(href)
@@ -287,7 +287,7 @@ def parse_jump_mingpao_listing_html(
         and (
             any(
                 not _is_disabled_next(a)
-                for a in soup.find_all("a", attrs={"rel": lambda v: v and "next" in v})
+                for a in soup.find_all("a", attrs={"rel": lambda v: bool(v and "next" in v)})
             )
             or any(
                 not _is_disabled_next(a)

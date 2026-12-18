@@ -265,7 +265,7 @@ def parse_cpjobs_listing_html(
     active_page = _active_cpjobs_page(soup)
     has_next_rel = any(
         not _is_disabled_anchor(a)
-        for a in soup.find_all("a", attrs={"rel": lambda v: v and "next" in v})
+        for a in soup.find_all("a", attrs={"rel": lambda v: bool(v and "next" in v)})
     )
     next_href_re = re.compile(rf"(?:[?&]|^)page={next_page_num}(?:&|$)")
     has_next_href = any(

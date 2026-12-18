@@ -501,7 +501,8 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         for anchor in soup.select('a[href*="/job-detail/"]'):
             href = normalize_url(str(anchor.get("href") or ""), BASE_URL)
             qs = parse_qs(urlsplit(href).query)
-            apply_id = (qs.get("applyId") or [None])[0]
+            apply_ids = qs.get("applyId")
+            apply_id = apply_ids[0] if apply_ids else None
             if apply_id:
                 parsed = urlsplit(href)
                 html_url_by_apply_id[apply_id] = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
@@ -555,7 +556,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
         # Fallback: parse server-rendered HTML job containers directly.
         cards: list[ListingCard] = []
         seen_ids: set[str] = set()
-        containers = soup.select("div.job-container, li.job-card, article.job-card")
+        containers = list(soup.select("div.job-container, li.job-card, article.job-card"))
         if not containers:
             containers = [
                 a.parent
@@ -575,7 +576,8 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             full_url = normalize_url(href, BASE_URL)
             parsed_u = urlsplit(full_url)
             qs = parse_qs(parsed_u.query)
-            apply_id = (qs.get("applyId") or [None])[0]
+            apply_ids = qs.get("applyId")
+            apply_id = apply_ids[0] if apply_ids else None
             ref_match = _JOB_REF_FROM_URL_RE.search(parsed_u.path)
             job_ref = ref_match.group(1) if ref_match else None
             source_job_id = job_ref or apply_id or stable_slug_id(self.source_site, full_url, title)

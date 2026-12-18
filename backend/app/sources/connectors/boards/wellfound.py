@@ -252,10 +252,10 @@ def parse_wellfound_listing_html(
             locations = job.get("locationNames")
             if isinstance(locations, list):
                 loc_str = ", ".join(
-                    clean_text(loc) for loc in locations if clean_text(loc)
+                    loc_name for loc in locations if (loc_name := clean_text(loc))
                 )
             else:
-                loc_str = clean_text(locations)
+                loc_str = clean_text(locations) or ""
 
             primary_role = clean_text(job.get("primaryRoleTitle"))
             raw_card_data = attach_source_evidence(
@@ -329,7 +329,7 @@ def parse_wellfound_listing_html(
 
     next_page_num = page + 1
     has_next_link = (
-        soup.find("a", attrs={"rel": lambda v: v and "next" in v}) is not None
+        soup.find("a", attrs={"rel": lambda v: bool(v and "next" in v)}) is not None
         or soup.find("a", href=re.compile(rf"[?&]page={next_page_num}(?:&|$)")) is not None
     )
     if apollo_has_next is not None:

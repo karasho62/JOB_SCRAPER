@@ -28,8 +28,12 @@ from app.sources.offertoday.response_policy import (
 )
 
 _MAX_BROWSER_CONTEXT_RESTARTS_PER_CONDITION = 1
-ENVELOPE_TERMINAL_POLICY_ID = "cursor-terminal-empty-confirmation-v1"
-RESULT_TERMINAL_POLICY_ID = "result-transition-confirmation-v1"
+ENVELOPE_TERMINAL_POLICY_ID: Literal["cursor-terminal-empty-confirmation-v1"] = (
+    "cursor-terminal-empty-confirmation-v1"
+)
+RESULT_TERMINAL_POLICY_ID: Literal["result-transition-confirmation-v1"] = (
+    "result-transition-confirmation-v1"
+)
 RESULT_TERMINAL_CONFIRMATION_PAGE_COUNT = 2
 OFFERTODAY_SOURCE_COLLECTION_WINDOW_PAGE = 46
 ListingTerminalPolicy = Literal[

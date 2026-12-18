@@ -368,7 +368,8 @@ def detect_waf_or_block(
     snippet = (body or "")[:12000]
     lower_snippet = snippet.lower()
     title_match = re.search(r"<title[^>]*>(.*?)</title>", snippet, re.IGNORECASE | re.DOTALL)
-    title = clean_text(title_match.group(1)).lower() if title_match and clean_text(title_match.group(1)) else ""
+    cleaned_title = clean_text(title_match.group(1)) if title_match else None
+    title = cleaned_title.lower() if cleaned_title else ""
 
     if lower_headers.get("cf-mitigated") == "challenge":
         return SourceBlockedError(

@@ -241,7 +241,8 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
                 if isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool)
                 else 0
             )
-            docs = jobs_data.get("docs") if isinstance(jobs_data.get("docs"), list) else []
+            raw_docs = jobs_data.get("docs")
+            docs: list[Any] = raw_docs if isinstance(raw_docs, list) else []
             if page > 1 and start == 0 and docs:
                 return ListingPageResult(
                     cards=[],
@@ -403,10 +404,11 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         ld = posting or {}
         full_rsc, _ = _decode_rsc_stream(raw_html)
 
+        h1_node = soup.select_one("h1")
         title = (
             clean_text(ld.get("title"))
             or _extract_rsc_scalar(full_rsc, "ss_title")
-            or clean_text(soup.select_one("h1").get_text(" ") if soup.select_one("h1") else None)
+            or clean_text(h1_node.get_text(" ") if h1_node is not None else None)
             or fallback_title
         )
         dom_description = (

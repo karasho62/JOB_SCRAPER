@@ -158,7 +158,7 @@ def build_csb_description(vacancy: Mapping[str, Any]) -> str:
 
     academic = vacancy.get("academic")
     if isinstance(academic, list):
-        acad_items = [clean_text(x) for x in academic if clean_text(x)]
+        acad_items = [text for x in academic if (text := clean_text(x))]
         if acad_items:
             header_lines.append(f"Academic Level: {', '.join(acad_items)}")
     elif clean_text(academic):
