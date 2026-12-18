@@ -1328,3 +1328,90 @@ def test_python_healthchecks_use_loopback_ip_with_explicit_timeout_and_docs_stay
         "deploy/nas/Caddyfile",
     ):
         assert token in readme, f"deploy/nas/README.md missing documented token: {token}"
+
+
+def test_nas_guard_ignores_idle_batch_poller_tick_and_logs_blocking_prefect_runs(
+    tmp_path: Path,
+) -> None:
+    origin, repo = _init_git_pair(tmp_path)
+    _new_remote_version(origin, tmp_path)
+    fake = _make_fake_bin(tmp_path)
+
+    deployments = json.dumps(
+        [
+            {"id": "dep-crawl", "name": "crawl-dispatch"},
+            {"id": "dep-poll", "name": "poll-batch-enrichment-runs"},
+        ]
+    )
+    poller_running = json.dumps(
+        [
+            {
+                "id": "tick-1",
+                "name": "poll-tick",
+                "state_type": "RUNNING",
+                "deployment_id": "dep-poll",
+            }
+        ]
+    )
+
+    # 1. Idle 300s poller tick with zero active Postgres enrichment runs is non-blocking.
+    idle_tick = _run_nas(
+        repo,
+        fake,
+        "--dry-run",
+        PREFECT_PAYLOAD=poller_running,
+        PREFECT_DEPLOYMENTS_PAYLOAD=deployments,
+        DB_COUNTS="0|0|0|0|0|0",
+    )
+    assert idle_tick.returncode == 0, idle_tick.stderr
+    assert "idle poll-batch-enrichment-runs Prefect tick(s) ignored" in idle_tick.stderr
+
+    # 2. Poller tick while Postgres enrichment_runs=1 remains blocking with per-run details.
+    busy_tick = _run_nas(
+        repo,
+        fake,
+        "--dry-run",
+        PREFECT_PAYLOAD=poller_running,
+        PREFECT_DEPLOYMENTS_PAYLOAD=deployments,
+        DB_COUNTS="0|0|1|0|0|0",
+    )
+    assert busy_tick.returncode == 2
+    assert "Prefect active flow runs: 1" in busy_tick.stderr
+    assert "- Prefect RUNNING: poll-tick (tick-1)" in busy_tick.stderr
+    assert "enrichment_runs=1" in busy_tick.stderr
+
+    # 3. CANCELLING poller or non-poller flow always blocks with diagnostic line.
+    cancelling_tick = json.dumps(
+        [
+            {
+                "id": "tick-2",
+                "name": "poll-cancel",
+                "state_type": "CANCELLING",
+                "deployment_id": "dep-poll",
+            }
+        ]
+    )
+    res_cancel = _run_nas(
+        repo,
+        fake,
+        "--dry-run",
+        PREFECT_PAYLOAD=cancelling_tick,
+        PREFECT_DEPLOYMENTS_PAYLOAD=deployments,
+        DB_COUNTS="0|0|0|0|0|0",
+    )
+    assert res_cancel.returncode == 2
+    assert "Prefect active flow runs: 1" in res_cancel.stderr
+    assert "- Prefect CANCELLING: poll-cancel (tick-2)" in res_cancel.stderr
+
+    # 4. Deployment lookup errors fail closed rather than bypassing Prefect runs.
+    res_bad_dep = _run_nas(
+        repo,
+        fake,
+        "--dry-run",
+        PREFECT_PAYLOAD=poller_running,
+        PREFECT_DEPLOYMENTS_PAYLOAD="not-json",
+        DB_COUNTS="0|0|0|0|0|0",
+    )
+    assert res_bad_dep.returncode == 2
+    assert "Prefect active flow runs: 1" in res_bad_dep.stderr
+    assert "- Prefect RUNNING: poll-tick (tick-1)" in res_bad_dep.stderr
