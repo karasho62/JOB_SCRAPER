@@ -632,6 +632,48 @@ def _build_proxy_policy_summary() -> dict:
     }
 
 
-@router.get("/proxy-policy")
+class ProxyPolicyRichSourceSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_site: str
+    mode: str
+    allowed_modes: list[str]
+    configured: bool
+    rotating_pool_forbidden: bool
+    endpoint: str | None = None
+    active_lease_count: int
+    quarantined_lease_count: int
+    quarantined_total: int
+
+
+class ProxyPolicyOfferTodayFallbackSourceSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str
+    configured: bool
+    rotating_pool_forbidden: bool
+
+
+class ProxyPolicyFallbackBasicSourceSchema(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str
+    configured: bool
+
+
+class ProxyPolicySettingsResponse(BaseModel):
+    residential_gateway_configured: bool
+    sticky_ttl_minutes: int
+    quarantine_minutes_challenge: int
+    quarantine_minutes_network: int
+    sources: dict[
+        str,
+        ProxyPolicyRichSourceSchema
+        | ProxyPolicyOfferTodayFallbackSourceSchema
+        | ProxyPolicyFallbackBasicSourceSchema,
+    ]
+
+
+@router.get("/proxy-policy", response_model=ProxyPolicySettingsResponse)
 def get_proxy_policy_settings():
     return _build_proxy_policy_summary()
