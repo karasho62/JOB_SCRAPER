@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import threading
 import time
 import weakref
@@ -52,7 +53,12 @@ class SourceCategoryRegistry:
         # ctgoodjobs_ttl_s kept for constructor compatibility.
         del ctgoodjobs_ttl_s
         self._session_factory = session_factory
-        self._cache_ttl_s = max(float(cache_ttl_s), 0.0)
+        if isinstance(cache_ttl_s, bool):
+            raise ValueError("cache_ttl_s must be a finite number")
+        parsed_ttl = float(cache_ttl_s)
+        if not math.isfinite(parsed_ttl):
+            raise ValueError("cache_ttl_s must be a finite number")
+        self._cache_ttl_s = max(parsed_ttl, 0.0)
         self._cache_lock = threading.Lock()
         self._cache_by_engine: weakref.WeakKeyDictionary[
             Any, dict[str, tuple[float, list[dict[str, Any]]]]

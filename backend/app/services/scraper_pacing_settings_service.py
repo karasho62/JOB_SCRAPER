@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -102,15 +103,23 @@ def is_browser_backed_source(source_site: str | None) -> bool:
     return normalized in BROWSER_BACKED_SOURCES
 
 
+def _coerce_non_bool_int(value: Any, *, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def clamp_global_browser_worker_budget(
     value: Any,
     *,
     default: int = DEFAULT_GLOBAL_BROWSER_WORKER_BUDGET,
 ) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
+    parsed = _coerce_non_bool_int(value, default=default)
     return max(
         MIN_GLOBAL_BROWSER_WORKER_BUDGET,
         min(parsed, MAX_GLOBAL_BROWSER_WORKER_BUDGET),
@@ -152,10 +161,7 @@ def get_polite_listing_pacing(source_site: str) -> ListingPacingConfig:
 
 
 def clamp_worker_concurrency(value: Any, *, default: int = DEFAULT_WORKER_CONCURRENCY) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
+    parsed = _coerce_non_bool_int(value, default=default)
     return max(1, min(parsed, MAX_WORKER_CONCURRENCY))
 
 
@@ -279,6 +285,11 @@ class ScraperPacingSettingsService:
         return clamp_global_browser_worker_budget(self.db.scalar(self._budget_query()))
 
     def set_global_browser_worker_budget(self, budget: int) -> int:
+        if isinstance(budget, bool):
+            raise ValueError(
+                f"global_browser_worker_budget must be between "
+                f"{MIN_GLOBAL_BROWSER_WORKER_BUDGET} and {MAX_GLOBAL_BROWSER_WORKER_BUDGET}"
+            )
         clamped = clamp_global_browser_worker_budget(budget)
         if int(budget) < MIN_GLOBAL_BROWSER_WORKER_BUDGET or int(budget) > MAX_GLOBAL_BROWSER_WORKER_BUDGET:
             raise ValueError(

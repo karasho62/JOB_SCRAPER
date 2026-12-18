@@ -27,13 +27,19 @@ def validate_cron_expression(
     timezone: str | None = "UTC",
 ) -> ZoneInfo:
     """Validate a 5-field standard cron expression and IANA timezone name."""
-    expr = str(cron_expression or "").strip()
+    if not isinstance(cron_expression, str):
+        raise ValueError(
+            f"Invalid cron expression: expected str, got {type(cron_expression).__name__}"
+        )
+    expr = cron_expression.strip()
     fields = expr.split()
     if len(fields) != 5:
         raise ValueError(
             f"Wrong number of fields in cron expression '{cron_expression}'; expected 5"
         )
-    tz_name = ("UTC" if timezone is None else str(timezone)).strip()
+    if timezone is not None and not isinstance(timezone, str):
+        raise ValueError(f"Invalid timezone '{timezone}'")
+    tz_name = ("UTC" if timezone is None else timezone).strip()
     if not tz_name:
         raise ValueError(f"Invalid timezone '{timezone}'")
     try:
@@ -46,7 +52,7 @@ def validate_cron_expression(
     try:
         iterator = croniter(expr, datetime.now(tz))
         next_dt = iterator.get_next(datetime)
-    except (CroniterBadCronError, CroniterBadDateError, ValueError, KeyError) as exc:
+    except (CroniterBadCronError, CroniterBadDateError, ValueError, KeyError, OverflowError) as exc:
         raise ValueError(f"Invalid cron expression '{cron_expression}': {exc}") from exc
     if next_dt is None:
         raise ValueError(f"Cron expression '{cron_expression}' has no next fire time")
@@ -60,19 +66,21 @@ def compute_next_run_at(
 ) -> datetime:
     """Compute the next timezone-aware execution timestamp using croniter."""
     tz = validate_cron_expression(cron_expression, timezone)
+    if now is not None and not isinstance(now, datetime):
+        raise ValueError("Reference timestamp must be a datetime")
     reference = now if now is not None else datetime.now(UTC)
     if reference.tzinfo is None or reference.utcoffset() is None:
         reference = reference.replace(tzinfo=UTC)
     localized_now = reference.astimezone(tz)
     try:
         next_run = croniter(cron_expression.strip(), localized_now).get_next(datetime)
-    except (CroniterBadCronError, CroniterBadDateError, ValueError) as exc:
+    except (CroniterBadCronError, CroniterBadDateError, ValueError, KeyError, OverflowError) as exc:
         raise ValueError(f"Automation cron expression has no next run: {exc}") from exc
     if next_run is None:
         raise ValueError("Automation cron expression has no next run")
     if next_run.tzinfo is None or next_run.utcoffset() is None:
-        next_run = next_run.replace(tzinfo=tz)
-    return next_run
+        return next_run.replace(tzinfo=tz)
+    return next_run.astimezone(tz)
 
 
 def build_schedule_deployment_name(automation_id: UUID | str) -> str:
