@@ -174,9 +174,11 @@ class NativeSystemOneClient:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
-        post_kwargs: dict[str, object] = {}
-        if self._timeout_seconds is not None:
-            post_kwargs["timeout"] = self._timeout_seconds
+        timeout = (
+            self._timeout_seconds
+            if self._timeout_seconds is not None
+            else httpx.USE_CLIENT_DEFAULT
+        )
 
         max_attempts = len(self._retry_delays) + 1
         response: httpx.Response | None = None
@@ -186,7 +188,7 @@ class NativeSystemOneClient:
                     self._endpoint,
                     headers=headers,
                     json=request_payload,
-                    **post_kwargs,
+                    timeout=timeout,
                 )
             except httpx.TimeoutException:
                 if attempt < max_attempts:
