@@ -14,11 +14,12 @@ source "${SCRIPT_DIR}/_common.sh"
 
 BUCKET="daily"
 KEEP=3
-BACKUP_ROOT="${NAS_BACKUP_ROOT:-$HOME/backups}"
-PG_CONTAINER="${NAS_PG_CONTAINER:-postgres-db}"
-PG_USER="${NAS_PG_USER:-admin}"
-PG_DB="${NAS_PG_DB:-jobsdb}"
+BACKUP_ROOT="${NAS_BACKUP_ROOT-$HOME/backups}"
+PG_CONTAINER="${NAS_PG_CONTAINER-postgres-db}"
+PG_USER="${NAS_PG_USER-admin}"
+PG_DB="${NAS_PG_DB-jobsdb}"
 DUMP_LOCK_WAIT_MS="${NAS_PG_DUMP_LOCK_WAIT_MS:-30000}"
+DRY_RUN=0
 
 usage() {
   cat <<'EOF'
@@ -31,6 +32,7 @@ Options:
   --container <name>    PostgreSQL container name (default: postgres-db)
   --db-user <user>      PostgreSQL user (default: admin)
   --db-name <db>        PostgreSQL database name (default: jobsdb)
+  --dry-run             Validate settings, disk space, and PostgreSQL readiness without creating directories or dumps
   -h, --help            Show this help message
 EOF
 }
@@ -48,24 +50,28 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --backup-root)
-      [[ $# -ge 2 ]] || { echo "ERROR: --backup-root requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --backup-root requires a non-empty value" >&2; exit 2; }
       BACKUP_ROOT="$2"
       shift 2
       ;;
     --container)
-      [[ $# -ge 2 ]] || { echo "ERROR: --container requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --container requires a non-empty value" >&2; exit 2; }
       PG_CONTAINER="$2"
       shift 2
       ;;
     --db-user)
-      [[ $# -ge 2 ]] || { echo "ERROR: --db-user requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --db-user requires a non-empty value" >&2; exit 2; }
       PG_USER="$2"
       shift 2
       ;;
     --db-name)
-      [[ $# -ge 2 ]] || { echo "ERROR: --db-name requires a value" >&2; exit 2; }
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --db-name requires a non-empty value" >&2; exit 2; }
       PG_DB="$2"
       shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
       ;;
     -h|--help)
       usage
@@ -94,8 +100,32 @@ if [[ ! "$DUMP_LOCK_WAIT_MS" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+if [[ -z "$BACKUP_ROOT" ]]; then
+  echo "ERROR: --backup-root / NAS_BACKUP_ROOT must be non-empty" >&2
+  exit 2
+fi
+
+nas_validate_pg_env "$PG_CONTAINER" "$PG_USER" "$PG_DB"
+nas_validate_disk_warn_min_mb
+
 BACKUP_ROOT="$(nas_canonical_path "$BACKUP_ROOT")"
 BUCKET_DIR="${BACKUP_ROOT}/${BUCKET}"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  disk_probe="$BACKUP_ROOT"
+  while [[ ! -d "$disk_probe" && "$disk_probe" != "/" ]]; do
+    disk_probe="$(dirname "$disk_probe")"
+  done
+  nas_report_disk_space "$disk_probe"
+  if ! docker exec "$PG_CONTAINER" pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
+    echo "ERROR: PostgreSQL container '$PG_CONTAINER' is not ready" >&2
+    exit 1
+  fi
+  echo "[backup] Target bucket=${BUCKET}, keep=${KEEP}, backup_root=${BACKUP_ROOT}"
+  echo "[backup] --dry-run enabled: stopping before directory creation, lock, and pg_dump."
+  exit 0
+fi
+
 mkdir -p "$BUCKET_DIR"
 chmod 700 "$BACKUP_ROOT" "$BUCKET_DIR"
 

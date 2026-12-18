@@ -63,13 +63,34 @@ nas_report_release() {
   echo "[nas-ops] Unverified deployment: $pending, unverified image build: $build"
 }
 
-nas_report_disk_space() {
-  local target_path="$1"
-  local warn_min_mb="${2:-${NAS_DISK_WARN_MIN_MB:-1024}}"
+nas_validate_disk_warn_min_mb() {
+  local warn_min_mb="${1:-${NAS_DISK_WARN_MIN_MB:-1024}}"
   if [[ ! "$warn_min_mb" =~ ^[0-9]+$ ]]; then
     echo "ERROR: NAS_DISK_WARN_MIN_MB must be a non-negative integer (got '$warn_min_mb')" >&2
     return 2
   fi
+}
+
+nas_validate_pg_env() {
+  local pg_container="$1" pg_user="$2" pg_db="$3"
+  if [[ ! "$pg_container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+    echo "ERROR: NAS_PG_CONTAINER must be a valid container name (got '$pg_container')" >&2
+    return 2
+  fi
+  if [[ ! "$pg_user" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]]; then
+    echo "ERROR: NAS_PG_USER must be a valid PostgreSQL role name (got '$pg_user')" >&2
+    return 2
+  fi
+  if [[ ! "$pg_db" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    echo "ERROR: NAS_PG_DB must be a valid unquoted PostgreSQL database identifier (got '$pg_db')" >&2
+    return 2
+  fi
+}
+
+nas_report_disk_space() {
+  local target_path="$1"
+  local warn_min_mb="${2:-${NAS_DISK_WARN_MIN_MB:-1024}}"
+  nas_validate_disk_warn_min_mb "$warn_min_mb" || return $?
   local df_out parsed avail_mb used_pct
   if ! df_out="$(df -Pk "$target_path" 2>/dev/null)" ||
      ! parsed="$(python3 - "$df_out" <<'PY' 2>/dev/null
@@ -252,15 +273,18 @@ nas_require_idle() {
 # Parse exactly the values Compose resolves (including environment overrides).
 # Keep the configuration on a pipe, never in logs, command arguments or state.
 nas_validate_secrets() {
-  local repo="$1" config_dir="${2:-$1}"
+  local repo="$1" config_dir="${2:-$1}" compose_json
   if [[ ! -s "$repo/.env" || ! -s "$repo/deploy/nas/auth.caddy" ]]; then
     echo "ERROR: Missing NAS .env or deploy/nas/auth.caddy." >&2
     return 1
   fi
-  docker compose --env-file "$repo/.env" --project-directory "$config_dir" \
-    -f "$config_dir/docker-compose.yml" -f "$config_dir/docker-compose.nas.yml" \
-    config --format json 2>/dev/null |
-    python3 -c 'import json, re, sys
+  if ! compose_json="$(docker compose --env-file "$repo/.env" --project-directory "$config_dir" \
+      -f "$config_dir/docker-compose.yml" -f "$config_dir/docker-compose.nas.yml" \
+      config --format json 2>/dev/null)" || [[ -z "$compose_json" ]]; then
+    echo "ERROR: Failed to resolve NAS Compose config (check docker-compose.yml, docker-compose.nas.yml, and .env)." >&2
+    return 1
+  fi
+  python3 -c 'import json, re, sys
 from pathlib import Path
 try:
     services = json.load(sys.stdin)["services"]
@@ -279,7 +303,7 @@ for key, raw in secrets.items():
         sys.exit(f"ERROR: Supply a non-default production value for {key}.")
 auth = Path(sys.argv[1]).read_text()
 if not re.search(r"(?m)^[ \t]*[^#\s]\S*[ \t]+\$2[aby]\$(?:0[4-9]|[12]\d|3[01])\$[./A-Za-z0-9]{53}[ \t]*$", auth):
-    sys.exit("ERROR: auth.caddy requires a generated bcrypt hash.")' "$repo/deploy/nas/auth.caddy"
+    sys.exit("ERROR: auth.caddy requires a generated bcrypt hash.")' "$repo/deploy/nas/auth.caddy" <<< "$compose_json"
 }
 
 # The live containers read the current checkout through bind mounts. Keep
