@@ -680,7 +680,10 @@ function KeywordCatalog({
               size="sm"
               variant="ghost"
               aria-label="Close add keyword form"
-              onClick={() => setAddFormOpen(false)}
+              onClick={() => {
+                setAddFormOpen(false);
+                setActionError(null);
+              }}
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </Button>
@@ -744,7 +747,10 @@ function KeywordCatalog({
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => setAddFormOpen(false)}
+                onClick={() => {
+                  setAddFormOpen(false);
+                  setActionError(null);
+                }}
               >
                 Cancel
               </Button>

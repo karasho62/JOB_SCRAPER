@@ -220,6 +220,27 @@ export function CrawlRunsPanel({
   const totalTasks = tasksQuery.data?.data.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalTasks / PAGE_SIZE));
 
+  React.useEffect(() => {
+    if (
+      !tasksQuery.isFetching &&
+      !tasksQuery.isPlaceholderData &&
+      !tasksQuery.error &&
+      tasksQuery.data &&
+      page > totalPages &&
+      tasks.length === 0
+    ) {
+      setPage(totalPages);
+    }
+  }, [
+    page,
+    tasks.length,
+    tasksQuery.data,
+    tasksQuery.error,
+    tasksQuery.isFetching,
+    tasksQuery.isPlaceholderData,
+    totalPages,
+  ]);
+
   // A compact list has no background inspector or event polling. On wide
   // screens keep the first run visible until the operator chooses another.
   const [initialRunId, setInitialRunId] = React.useState<string | null>(null);

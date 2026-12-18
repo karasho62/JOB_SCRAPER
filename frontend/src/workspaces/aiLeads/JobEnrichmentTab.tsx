@@ -473,6 +473,7 @@ export function JobEnrichmentTab({
                 setSelectedSource(event.target.value);
                 setSelectedClassificationId('');
                 setSelectedSubclassificationId('');
+                previewMutation.reset();
               }}
             >
               <option value="">All Sources</option>
@@ -498,6 +499,7 @@ export function JobEnrichmentTab({
               onChange={(event) => {
                 setSelectedClassificationId(event.target.value);
                 setSelectedSubclassificationId('');
+                previewMutation.reset();
               }}
             >
               <option value="">All Categories</option>
@@ -523,9 +525,10 @@ export function JobEnrichmentTab({
                 !selectedClassificationId ||
                 subclassificationOptions.length === 0
               }
-              onChange={(event) =>
-                setSelectedSubclassificationId(event.target.value)
-              }
+              onChange={(event) => {
+                setSelectedSubclassificationId(event.target.value);
+                previewMutation.reset();
+              }}
             >
               <option value="">All Subcategories</option>
               {subclassificationOptions.map((item) => (
@@ -549,7 +552,10 @@ export function JobEnrichmentTab({
               min={1}
               max={10000}
               value={limitInput}
-              onChange={(event) => setLimitInput(event.target.value)}
+              onChange={(event) => {
+                setLimitInput(event.target.value);
+                previewMutation.reset();
+              }}
             />
           </div>
         </div>
