@@ -5,7 +5,15 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
+
+if TYPE_CHECKING:
+    from playwright.sync_api import (
+        Browser as SyncBrowser,
+        BrowserContext as SyncBrowserContext,
+        Page as SyncPage,
+        Playwright as SyncPlaywright,
+    )
 
 from app.config import settings
 from app.crawl_modes import resolve_crawl_mode
@@ -146,10 +154,10 @@ class JobsDBBrowserDetailScraper:
         )
         self._executor: ThreadPoolExecutor | None = None
         self._runtime_started = False
-        self._sync_playwright = None
-        self._sync_browser = None
-        self._sync_context = None
-        self._sync_page = None
+        self._sync_playwright: SyncPlaywright | None = None
+        self._sync_browser: SyncBrowser | None = None
+        self._sync_context: SyncBrowserContext | None = None
+        self._sync_page: SyncPage | None = None
         self._owns_cdp_tab = False
         self._last_page_title: str | None = None
         self._last_page_url: str | None = None
@@ -429,10 +437,12 @@ class JobsDBBrowserDetailScraper:
             if proxy_config is not None:
                 launch_kwargs["proxy"] = proxy_config
 
+        playwright = self._sync_playwright
+        assert playwright is not None
         profile_path = self._resolve_user_data_dir()
         try:
             launch_result = launch_persistent_context_with_fallback(
-                self._sync_playwright.chromium,
+                playwright.chromium,
                 user_data_dir=str(profile_path),
                 browser_channel=self.browser_channel,
                 executable_path=self.executable_path,
@@ -447,7 +457,7 @@ class JobsDBBrowserDetailScraper:
             if not self._retry_stale_profile_once(exc, profile_path):
                 raise
             launch_result = launch_persistent_context_with_fallback(
-                self._sync_playwright.chromium,
+                playwright.chromium,
                 user_data_dir=str(profile_path),
                 browser_channel=self.browser_channel,
                 executable_path=self.executable_path,
@@ -465,15 +475,16 @@ class JobsDBBrowserDetailScraper:
                 launch_result.resolved_channel,
                 self.request_payload.get("crawl_job_id"),
             )
-        self._sync_context = launch_result.context
-        self._sync_context.set_default_navigation_timeout(self.navigation_timeout_ms)
+        context = launch_result.context
+        self._sync_context = context
+        context.set_default_navigation_timeout(self.navigation_timeout_ms)
         if should_enable_lightweight_page_mode(
             lightweight_page_mode=self.lightweight_page_mode,
             crawl_mode=self.crawl_mode,
             resume_strategy=self.resume_strategy,
         ):
-            install_sync_lightweight_routes(self._sync_context)
-        self._sync_page = self._sync_context.pages[0] if self._sync_context.pages else self._sync_context.new_page()
+            install_sync_lightweight_routes(context)
+        self._sync_page = context.pages[0] if context.pages else context.new_page()
         self._runtime_started = True
 
     def _attach_to_live_browser(self) -> None:
@@ -497,11 +508,14 @@ class JobsDBBrowserDetailScraper:
                 debug_port=session.debug_port,
             )
         )
+        playwright = self._sync_playwright
+        assert playwright is not None
         try:
             self.cancellation_token.raise_if_cancelled()
-            self._sync_browser = self._sync_playwright.chromium.connect_over_cdp(
+            browser = playwright.chromium.connect_over_cdp(
                 f"http://{cdp_connect_host}:{session.debug_port}"
             )
+            self._sync_browser = browser
         except ManualActionRequiredError:
             raise
         except Exception as exc:
@@ -521,8 +535,9 @@ class JobsDBBrowserDetailScraper:
             raise self._build_reuse_open_browser_unavailable_error(
                 message="The reusable browser session is unavailable. Reopen the manual browser or choose Fresh Profile."
             ) from exc
-        self._sync_context = self._sync_browser.contexts[0] if self._sync_browser.contexts else None
-        if self._sync_context is None:
+        context = browser.contexts[0] if browser.contexts else None
+        self._sync_context = context
+        if context is None:
             logger.info(
                 build_scrape_log_event(
                     "manual_action_attach_failure",
@@ -540,8 +555,8 @@ class JobsDBBrowserDetailScraper:
                 message="The reusable browser session is unavailable. Reopen the manual browser or choose Fresh Profile."
             )
 
-        self._sync_context.set_default_navigation_timeout(self.navigation_timeout_ms)
-        self._sync_page, self._owns_cdp_tab = sync_source_tab(self._sync_context, self.base_url)
+        context.set_default_navigation_timeout(self.navigation_timeout_ms)
+        self._sync_page, self._owns_cdp_tab = sync_source_tab(context, self.base_url)
         self._wait_for_timeout_with_cancellation(1500)
         logger.info(
             build_scrape_log_event(
@@ -599,7 +614,9 @@ class JobsDBBrowserDetailScraper:
         if not self._runtime_started:
             self._start_sync_runtime()
         self.cancellation_token.raise_if_cancelled()
-        response = self._sync_page.goto(url, wait_until="domcontentloaded")
+        page = self._sync_page
+        assert page is not None
+        response = page.goto(url, wait_until="domcontentloaded")
         response_status = getattr(response, "status", None)
         self._last_response_status = (
             response_status
@@ -608,15 +625,15 @@ class JobsDBBrowserDetailScraper:
         )
         if self._last_response_status not in {404, 410}:
             self._wait_until_detail_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
-        self._last_page_title = self._sync_page.title()
-        self._last_page_url = str(getattr(self._sync_page, "url", url) or url)
+        self._last_page_title = page.title()
+        self._last_page_url = str(getattr(page, "url", url) or url)
         all_headers = getattr(response, "all_headers", None)
         self._last_response_headers = (
             {str(key): str(value) for key, value in all_headers().items()}
             if callable(all_headers)
             else None
         )
-        return self._sync_page.content()
+        return page.content()
 
     def _is_detail_page_ready_sync(self) -> bool:
         evaluate_fn = getattr(self._sync_page, "evaluate", None)

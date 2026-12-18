@@ -264,6 +264,8 @@ async def fetch_html_document(
                 request_headers = active_proxy_runtime.merge_request_headers(
                     build_document_headers(referer=referer)
                 )
+                if attempt_client is None:
+                    raise RuntimeError("HTTP client unavailable for ctgoodjobs fetch")
                 response = await attempt_client.get(url, headers=request_headers)
                 response_text = response.text or ""
                 response_url = str(response.url or url)
@@ -291,7 +293,7 @@ async def fetch_html_document(
                 classification = (
                     access_evidence.classification if access_evidence is not None else None
                 )
-                if classification == "ip_blocked":
+                if access_evidence is not None and classification == "ip_blocked":
                     await _report_proxy_access_failure(
                         proxy_runtime=active_proxy_runtime,
                         stage=stage,
@@ -316,7 +318,7 @@ async def fetch_html_document(
                         referer=referer,
                         evidence=access_evidence.to_payload(),
                     )
-                if classification == "source_blocked":
+                if access_evidence is not None and classification == "source_blocked":
                     await _report_proxy_access_failure(
                         proxy_runtime=active_proxy_runtime,
                         stage=stage,
@@ -341,7 +343,7 @@ async def fetch_html_document(
                         referer=referer,
                         evidence=access_evidence.to_payload(),
                     )
-                if classification == "access_denied":
+                if access_evidence is not None and classification == "access_denied":
                     await _report_proxy_access_failure(
                         proxy_runtime=active_proxy_runtime,
                         stage=stage,

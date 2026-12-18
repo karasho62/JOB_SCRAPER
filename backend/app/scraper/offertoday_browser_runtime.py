@@ -8,8 +8,16 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from playwright.async_api import (
+        Browser as AsyncBrowser,
+        BrowserContext as AsyncBrowserContext,
+        Page as AsyncPage,
+        Playwright as AsyncPlaywright,
+    )
 
 from app.config import settings
 from app.utils.async_work import await_owned
@@ -167,10 +175,10 @@ class OfferTodayBrowserRuntime:
         resolved_proxy_runtime.policy.validate_provider(resolved_proxy_runtime.provider)
         self._proxy_runtime: SourceProxyRuntime = resolved_proxy_runtime
         self._proxy_lease: ProxyLease | None = None
-        self._playwright = None
-        self._browser = None
-        self._context = None
-        self._page = None
+        self._playwright: AsyncPlaywright | None = None
+        self._browser: AsyncBrowser | None = None
+        self._context: AsyncBrowserContext | None = None
+        self._page: AsyncPage | None = None
         self._owns_context = False
         self._owns_browser = False
         self._runtime_started = False
@@ -502,6 +510,8 @@ class OfferTodayBrowserRuntime:
                 self._proxy_lease
             )
 
+        playwright = self._playwright
+        assert playwright is not None
         if not self.headed:
             launch_args = ["--no-sandbox", "--disable-dev-shm-usage"]
             headless_launch_kwargs: dict[str, Any] = {
@@ -510,9 +520,10 @@ class OfferTodayBrowserRuntime:
             }
             if proxy_config is not None:
                 headless_launch_kwargs["proxy"] = proxy_config
-            self._browser = await self._playwright.chromium.launch(
+            browser = await playwright.chromium.launch(
                 **headless_launch_kwargs,
             )
+            self._browser = browser
             self._owns_browser = True
             context_kwargs: dict[str, Any] = {
                 "user_agent": (
@@ -525,16 +536,17 @@ class OfferTodayBrowserRuntime:
                 auth_path = Path(self.auth_state_path).resolve()
                 if auth_path.exists():
                     context_kwargs["storage_state"] = str(auth_path)
-            self._context = await self._browser.new_context(**context_kwargs)
+            context = await browser.new_context(**context_kwargs)
+            self._context = context
             self._owns_context = True
-            self._context.set_default_navigation_timeout(self.navigation_timeout_ms)
+            context.set_default_navigation_timeout(self.navigation_timeout_ms)
             if should_enable_lightweight_page_mode(
                 lightweight_page_mode=self.lightweight_page_mode,
                 crawl_mode="headless",
                 resume_strategy=self.resume_strategy,
             ):
-                await install_async_lightweight_routes(self._context)
-            self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+                await install_async_lightweight_routes(context)
+            self._page = context.pages[0] if context.pages else await context.new_page()
             return
 
         launch_kwargs: dict[str, Any] = {"headless": False}
@@ -546,7 +558,7 @@ class OfferTodayBrowserRuntime:
             launch_kwargs["proxy"] = proxy_config
         try:
             launch_result = await launch_persistent_context_with_fallback_async(
-                self._playwright.chromium,
+                playwright.chromium,
                 user_data_dir=str(self._resolve_user_data_dir()),
                 browser_channel=self.browser_channel,
                 executable_path=self.executable_path,
@@ -566,10 +578,11 @@ class OfferTodayBrowserRuntime:
                 launch_result.resolved_channel,
                 str(self._resolve_user_data_dir()),
             )
-        self._context = launch_result.context
+        context = launch_result.context
+        self._context = context
         self._owns_context = True
-        self._context.set_default_navigation_timeout(self.navigation_timeout_ms)
-        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
+        context.set_default_navigation_timeout(self.navigation_timeout_ms)
+        self._page = context.pages[0] if context.pages else await context.new_page()
 
     async def _attach_to_live_browser(self) -> None:
         session = await run_worker_io(
@@ -596,10 +609,13 @@ class OfferTodayBrowserRuntime:
                 "browser_profile_path": str(self._resolve_user_data_dir()),
             },
         )
+        playwright = self._playwright
+        assert playwright is not None
         try:
-            self._browser = await self._playwright.chromium.connect_over_cdp(
+            browser = await playwright.chromium.connect_over_cdp(
                 f"http://{cdp_connect_host}:{session.debug_port}"
             )
+            self._browser = browser
         except Exception as exc:
             logger.info(
                 "manual_action_attach_failure",
@@ -619,7 +635,7 @@ class OfferTodayBrowserRuntime:
                 )
             ) from exc
 
-        self._context = self._browser.contexts[0] if self._browser.contexts else None
+        self._context = browser.contexts[0] if browser.contexts else None
         if self._context is None:
             logger.info(
                 "manual_action_attach_failure",
@@ -781,16 +797,17 @@ class OfferTodayBrowserRuntime:
             )
 
         http_status = result.get("httpStatus")
-        response_url = result.get("responseUrl")
+        raw_response_url = result.get("responseUrl")
         response_text = result.get("text")
         if not isinstance(http_status, int) or isinstance(http_status, bool):
             raise RuntimeError(
                 "OfferToday browser fetch returned an invalid HTTP status"
             )
-        if not isinstance(response_url, str) or not response_url.strip():
+        if not isinstance(raw_response_url, str) or not raw_response_url.strip():
             raise RuntimeError(
                 "OfferToday browser fetch returned an invalid response URL"
             )
+        response_url = raw_response_url
         if not isinstance(response_text, str):
             raise RuntimeError(
                 "OfferToday browser fetch returned an invalid response body"

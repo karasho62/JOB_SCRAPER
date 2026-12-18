@@ -9,7 +9,14 @@ import asyncio
 import logging
 import random
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from playwright.async_api import (
+        Browser as AsyncBrowser,
+        BrowserContext as AsyncBrowserContext,
+        Playwright as AsyncPlaywright,
+    )
 
 from urllib.parse import urlencode
 
@@ -110,9 +117,9 @@ class _VerifiedBrowserCDPListingClient:
             settings.jobsdb_headed_browser_user_data_dir,
         )
         self._registry = registry
-        self._playwright = None
-        self._browser = None
-        self._context = None
+        self._playwright: AsyncPlaywright | None = None
+        self._browser: AsyncBrowser | None = None
+        self._context: AsyncBrowserContext | None = None
 
     def _build_unavailable_error(self, message: str) -> ManualActionRequiredError:
         return ManualActionRequiredError(
@@ -146,12 +153,14 @@ class _VerifiedBrowserCDPListingClient:
         cdp_connect_host = resolve_manual_action_cdp_connect_host(cdp_host)
         from playwright.async_api import async_playwright
 
-        self._playwright = await async_playwright().start()
+        playwright = await async_playwright().start()
+        self._playwright = playwright
         try:
-            self._browser = await self._playwright.chromium.connect_over_cdp(
+            browser = await playwright.chromium.connect_over_cdp(
                 f"http://{cdp_connect_host}:{int(session.debug_port)}"
             )
-            self._context = self._browser.contexts[0] if self._browser.contexts else None
+            self._browser = browser
+            self._context = browser.contexts[0] if browser.contexts else None
             if self._context is None:
                 raise RuntimeError("Attached browser exposes no reusable context")
         except ManualActionRequiredError:

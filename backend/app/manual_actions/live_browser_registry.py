@@ -217,14 +217,14 @@ class LiveBrowserRegistry:
             observations.append((key, state, reachability_probe(session)))
         with self._edit():
             for key, state, reachable in observations:
-                session = self._sessions.get(key)
-                if session is None or state != (
-                    session.debug_port, session.launched_at, session.last_seen_at, session.status
+                current = self._sessions.get(key)
+                if current is None or state != (
+                    current.debug_port, current.launched_at, current.last_seen_at, current.status
                 ):
                     continue
-                session.status = "live" if reachable else "stale"
+                current.status = "live" if reachable else "stale"
                 if reachable:
-                    session.last_seen_at = _utcnow()
+                    current.last_seen_at = _utcnow()
             total = len(self._sessions)
             live = sum(session.status == "live" for session in self._sessions.values())
             return {"total_sessions": total, "live_sessions": live, "stale_sessions": total - live}

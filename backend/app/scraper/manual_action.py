@@ -8,9 +8,9 @@ from typing import Any, Literal
 from app.services.source_sites import SOURCE_LABELS
 from app.sources.registry import ALL_SOURCE_SPECS
 
-RESUME_STRATEGY_FRESH_PROFILE = "fresh_profile"
-RESUME_STRATEGY_REUSE_OPEN_BROWSER = "reuse_open_browser"
 type ResumeStrategy = Literal["fresh_profile", "reuse_open_browser"]
+RESUME_STRATEGY_FRESH_PROFILE: ResumeStrategy = "fresh_profile"
+RESUME_STRATEGY_REUSE_OPEN_BROWSER: ResumeStrategy = "reuse_open_browser"
 SUPPORTED_RESUME_STRATEGIES: tuple[ResumeStrategy, ...] = (
     RESUME_STRATEGY_FRESH_PROFILE,
     RESUME_STRATEGY_REUSE_OPEN_BROWSER,
