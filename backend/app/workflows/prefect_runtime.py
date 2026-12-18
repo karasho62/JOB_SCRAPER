@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -127,7 +128,12 @@ class PrefectOrchestrator:
         self.api_url = (api_url or settings.prefect_api_url or "").rstrip("/")
         self.ui_base_url = (ui_base_url or settings.prefect_ui_base_url or "").rstrip("/")
         self.enabled = settings.prefect_enabled if enabled is None else bool(enabled)
-        self.timeout_seconds = float(timeout_seconds)
+        parsed_timeout = float(timeout_seconds)
+        self.timeout_seconds = (
+            parsed_timeout
+            if math.isfinite(parsed_timeout) and parsed_timeout > 0
+            else 2.0
+        )
         self._http_client = http_client
 
     def _client(self) -> httpx.Client:
@@ -864,8 +870,22 @@ class PrefectOrchestrator:
                         f"{self.api_url}/v2/concurrency_limits/{BROWSER_WORKERS_CONCURRENCY_LIMIT_NAME}",
                         json={"limit": clamped, "active": True},
                     )
-                    return retry_patch.status_code in {200, 204}
+                    if retry_patch.status_code in {200, 204}:
+                        return True
+                    logger.warning(
+                        "Prefect browser-workers concurrency limit retry PATCH failed status=%s",
+                        retry_patch.status_code,
+                    )
+                    return False
+                logger.warning(
+                    "Prefect browser-workers concurrency limit POST failed status=%s",
+                    create_resp.status_code,
+                )
                 return False
+            logger.warning(
+                "Prefect browser-workers concurrency limit PATCH failed status=%s",
+                patch_resp.status_code,
+            )
             return False
         except _PREFECT_CLIENT_ERRORS as exc:
             logger.debug(
