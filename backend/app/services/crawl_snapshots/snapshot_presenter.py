@@ -90,10 +90,13 @@ def _loaded_phase(crawl_job: Any) -> str | None:
     """Use the frozen plan without triggering per-job lazy loads."""
     loaded = getattr(crawl_job, "__dict__", {})
     phase = getattr(loaded.get("dispatch_plan"), "crawl_phase", None)
-    if phase is not None:
+    if isinstance(phase, str):
         return phase
     payload = loaded.get("request_payload")
-    return payload.get("crawl_phase") if isinstance(payload, dict) else None
+    if isinstance(payload, dict):
+        raw_phase = payload.get("crawl_phase")
+        return raw_phase if isinstance(raw_phase, str) else None
+    return None
 
 
 def _saved_listing_summary(job: Any) -> dict[str, int] | None:
@@ -634,7 +637,7 @@ def is_snapshot_backlog_visible(snapshot: dict[str, Any], *, crawl_job, now) -> 
     if updated_at is None:
         return False
 
-    return now - updated_at <= BACKLOG_VISIBLE_WINDOW
+    return bool(now - updated_at <= BACKLOG_VISIBLE_WINDOW)
 
 
 def build_crawl_task_snapshot_with_control_run(

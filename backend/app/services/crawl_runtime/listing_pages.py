@@ -146,7 +146,7 @@ class ListingPageProgress:
                     data["historical_ids"] = list(result.historical_source_job_ids)
                 return data
 
-            result = await run_worker_io(
+            result: ListingBatchPersistResult = await run_worker_io(
                 runtime.stage_listing_batch, crawl_job_id=crawl_job_id, source_site=self.source_site,
                 payloads=payloads, skip_existing=skip_existing, page_event=page_event,
             )

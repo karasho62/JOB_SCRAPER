@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from app.search.csv_export import EXPORT_ROW_COUNT_HEADER, JobSearchCsvExport
@@ -71,7 +71,7 @@ class RetrievalClient:
             raise RetrievalClientResponseError(status_code=response.status_code, detail=detail)
 
         try:
-            return response.json()
+            return cast(dict[str, Any], response.json())
         except ValueError as exc:
             raise RetrievalClientResponseError(
                 status_code=502,
