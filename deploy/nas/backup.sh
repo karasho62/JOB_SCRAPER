@@ -110,6 +110,7 @@ trap cleanup EXIT
 nas_setup_signal_traps
 
 nas_acquire_lock "${BACKUP_ROOT}/.backup"
+nas_report_disk_space "$BACKUP_ROOT"
 
 if ! docker exec "$PG_CONTAINER" pg_isready -U "$PG_USER" -d "$PG_DB" >/dev/null 2>&1; then
   echo "ERROR: PostgreSQL container '$PG_CONTAINER' is not ready" >&2

@@ -145,6 +145,7 @@ PREV_BRANCH="${CURRENT_BRANCH:-DETACHED}"
 
 # 3. Active task guard (Prefect API + PostgreSQL crawl/enrichment tables)
 nas_report_release "$BACKUP_ROOT" "$INITIAL_COMMIT" "$CURRENT_BRANCH"
+nas_report_disk_space "$BACKUP_ROOT"
 echo "[deploy] Requested branch: origin/$TARGET_BRANCH"
 echo "[deploy] Checking for active crawl / AI enrichment / Prefect tasks..."
 nas_require_idle "$FORCE"

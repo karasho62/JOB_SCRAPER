@@ -63,21 +63,60 @@ nas_report_release() {
   echo "[nas-ops] Unverified deployment: $pending, unverified image build: $build"
 }
 
+nas_report_disk_space() {
+  local target_path="$1"
+  local warn_min_mb="${2:-${NAS_DISK_WARN_MIN_MB:-1024}}"
+  if [[ ! "$warn_min_mb" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: NAS_DISK_WARN_MIN_MB must be a non-negative integer (got '$warn_min_mb')" >&2
+    return 2
+  fi
+  local df_out parsed avail_mb used_pct
+  if ! df_out="$(df -Pk "$target_path" 2>/dev/null)" ||
+     ! parsed="$(python3 - "$df_out" <<'PY' 2>/dev/null
+import sys
+lines = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+if len(lines) < 2:
+    sys.exit(1)
+parts = lines[-1].split()
+if len(parts) < 5:
+    sys.exit(1)
+avail_kb = int(parts[3])
+used_pct = parts[4]
+print(f"{avail_kb // 1024}|{used_pct}")
+PY
+)"; then
+    echo "[nas-ops] Note: Unable to inspect disk space at ${target_path}." >&2
+    return 0
+  fi
+  IFS='|' read -r avail_mb used_pct <<< "$parsed"
+  echo "[nas-ops] Free disk space at ${target_path}: ${avail_mb} MiB (${used_pct} used)"
+  if (( warn_min_mb > 0 && avail_mb < warn_min_mb )); then
+    echo "WARNING: Low free disk space at ${target_path}: ${avail_mb} MiB available (< ${warn_min_mb} MiB threshold)." >&2
+  fi
+}
+
 nas_check_active_tasks() {
   local pg_container="${NAS_PG_CONTAINER:-postgres-db}"
   local pg_user="${NAS_PG_USER:-admin}"
   local pg_db="${NAS_PG_DB:-jobsdb}"
-  local has_active=0 prefect_json prefect_count counts
-  if ! prefect_json="$(curl -fsS --max-time 5 -X POST http://127.0.0.1:4200/api/flow_runs/filter \
+  local has_active=0 prefect_curl_rc=0 prefect_json prefect_count counts
+  prefect_json="$(curl -fsS --max-time 5 -X POST http://127.0.0.1:4200/api/flow_runs/filter \
     -H 'Content-Type: application/json' \
-    -d '{"flow_runs":{"state":{"type":{"any_":["RUNNING","PENDING","CANCELLING"]}}},"limit":20}')" ||
-    ! prefect_count="$(python3 - "$prefect_json" <<'PY'
+    -d '{"flow_runs":{"state":{"type":{"any_":["RUNNING","PENDING","CANCELLING"]}}},"limit":20}')" || prefect_curl_rc=$?
+  if [[ "$prefect_curl_rc" -ne 0 ]]; then
+    echo "[nas-ops] Prefect API request failed (http://127.0.0.1:4200/api/flow_runs/filter, rc=${prefect_curl_rc})." >&2
+    echo "ERROR: Unable to verify Prefect task state." >&2
+    return 2
+  fi
+  if ! prefect_count="$(python3 - "$prefect_json" <<'PY'
 import json, sys
 try:
     runs = json.load(open(0)) if sys.argv[1] == "-" else json.loads(sys.argv[1])
-except ValueError:
+except ValueError as exc:
+    print(f"[nas-ops] Invalid Prefect /api/flow_runs/filter payload: {type(exc).__name__}", file=sys.stderr)
     sys.exit(1)
 if not isinstance(runs, list):
+    print(f"[nas-ops] Invalid Prefect /api/flow_runs/filter payload: expected list, got {type(runs).__name__}", file=sys.stderr)
     sys.exit(1)
 print(len(runs))
 PY
