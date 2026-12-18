@@ -150,7 +150,7 @@ def test_enrich_job_atomically_persists_the_unified_result(
     )
     extractor = _UnifiedExtractor(related.id)
     service = AIEnrichmentService()
-    service.insight_extractor = extractor
+    service.insight_extractor = cast(Any, extractor)
 
     result = asyncio.run(service.enrich_job(job, db))
 
@@ -204,7 +204,7 @@ def test_enrich_job_atomically_persists_the_unified_result(
                 # Required related_jobs section is deliberately absent.
             }
 
-    service.insight_extractor = _InvalidExtractor()
+    service.insight_extractor = cast(Any, _InvalidExtractor())
     failed = asyncio.run(service.enrich_job(job, db))
 
     db.refresh(job)
@@ -251,7 +251,7 @@ def test_enrich_job_atomically_persists_the_unified_result(
                 ],
             }
 
-    service.insight_extractor = _SnapshotFailureExtractor()
+    service.insight_extractor = cast(Any, _SnapshotFailureExtractor())
     monkeypatch.setattr(
         "app.services.ai_enrichment_service.RelatedJobsService.replace_snapshot",
         lambda _service, **_kwargs: (_ for _ in ()).throw(
