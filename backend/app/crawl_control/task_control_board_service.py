@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, inspect as sa_inspect, select
 
 from app.config import settings
 from app.workflows.prefect_runtime import build_prefect_flow_run_url
@@ -112,7 +112,11 @@ def _plan_content_from_record(plan) -> DispatchPlanContentV1:
 
 def _pages_requested(crawl_job, normalized: Mapping[str, Any]) -> int:
     metrics = crawl_job.metrics if isinstance(crawl_job.metrics, dict) else {}
-    persisted_runs = getattr(crawl_job, "crawl_runs", None) or ()
+    state = sa_inspect(crawl_job, raiseerr=False)
+    if state is not None and state.detached and "crawl_runs" in state.unloaded:
+        persisted_runs = ()
+    else:
+        persisted_runs = getattr(crawl_job, "crawl_runs", None) or ()
     run_total = sum(_to_int(run.pages_processed) for run in persisted_runs)
     return max(
         run_total,
