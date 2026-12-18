@@ -16,9 +16,9 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-import app.models  # noqa: F401  # Register all 44 ORM tables on Base.metadata.
-from app.config import settings
-from app.database import Base
+import app.models  # noqa: F401, E402  # Register all 44 ORM tables on Base.metadata.
+from app.config import settings  # noqa: E402
+from app.database import Base  # noqa: E402
 
 config = context.config
 
