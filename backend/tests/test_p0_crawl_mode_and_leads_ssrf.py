@@ -1241,3 +1241,97 @@ async def test_serp_and_apify_discovery_canonicalize_non_linkedin_post_urls():
         apify_posts = await apify.discover(["Python HK"])
     assert len(apify_posts) == 1
     assert apify_posts[0].post_url == "https://www.linkedin.com/feed/update/urn:li:activity:755555555555/"
+
+
+@pytest.mark.asyncio
+async def test_json_ld_and_apify_filter_ssrf_urls_and_clients_disable_trust_env(
+    monkeypatch,
+) -> None:
+    from app.leads import discovery as discovery_mod
+    from app.leads.discovery import ApifyCookielessPostsProvider, parse_linkedin_post_json_ld
+    from app.scraper.proxy_rotation import SourceProxyRuntime
+
+    tricky_html = """
+    <html><head>
+      <meta property="og:image" content="http://169.254.169.254/latest/meta-data/" />
+      <script type="application/ld+json">
+      {
+        "@type": "SocialMediaPosting",
+        "url": "https://evil.example.com/posts/hijack",
+        "articleBody": "Hiring Go Engineer",
+        "image": [
+          "http://127.0.0.1:8000/internal.png",
+          "https://postgres-db/secret.png",
+          "https://media.licdn.com/dms/image/safe.png"
+        ],
+        "author": {
+          "name": "Mallory",
+          "url": "http://169.254.169.254/profile"
+        }
+      }
+      </script>
+    </head></html>
+    """
+    parsed = parse_linkedin_post_json_ld(
+        tricky_html,
+        fallback_url="https://www.linkedin.com/feed/update/urn:li:activity:766666666666/",
+    )
+    assert parsed["post_url"] == "https://www.linkedin.com/feed/update/urn:li:activity:766666666666/"
+    assert parsed["author_profile_url"] is None
+    assert parsed["image_urls"] == ["https://media.licdn.com/dms/image/safe.png"]
+
+    def _apify_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "activity_urn": "urn:li:activity:777777777777",
+                    "url": "https://www.linkedin.com/posts/safe-activity-777777777777-Ab",
+                    "text": "Hiring Staff SRE",
+                    "authorProfileUrl": "http://169.254.169.254/latest/meta-data",
+                    "imageUrls": [
+                        "http://127.0.0.1:8000/secret.png",
+                        "https://postgres-db/db.png",
+                        "https://media.licdn.com/dms/image/sre.jpg",
+                    ],
+                }
+            ],
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_apify_handler)) as apify_client:
+        apify = ApifyCookielessPostsProvider(api_token="tok", http_client=apify_client)
+        posts = await apify.discover(["SRE HK"])
+    assert len(posts) == 1
+    assert posts[0].author_profile_url is None
+    assert posts[0].image_urls == ["https://media.licdn.com/dms/image/sre.jpg"]
+
+    recorded_trust_env: list[bool | None] = []
+    real_async_client = httpx.AsyncClient
+
+    def _recording_async_client(*args, **kwargs):
+        recorded_trust_env.append(kwargs.get("trust_env"))
+        return real_async_client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"organic": []})
+            ),
+            **{k: v for k, v in kwargs.items() if k != "transport"},
+        )
+
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setattr(discovery_mod.httpx, "AsyncClient", _recording_async_client)
+
+    serper = SerperBraveSerpProvider(
+        provider="serper",
+        serper_api_key="test-key",
+        proxy_runtime=SourceProxyRuntime(source_site="linkedin", mode="direct", enabled=False),
+    )
+    assert await serper.discover(["Python HK"]) == []
+    await serper.fetch_public_post_json_ld(
+        "https://www.linkedin.com/feed/update/urn:li:activity:788888888888/"
+    )
+    apify_direct = ApifyCookielessPostsProvider(api_token="tok")
+    assert await apify_direct.discover(["Python HK"]) == []
+
+    assert recorded_trust_env == [False, False, False]

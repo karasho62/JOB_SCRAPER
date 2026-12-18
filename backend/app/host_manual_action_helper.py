@@ -20,7 +20,7 @@ import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 from uuid import UUID
 
 from fastapi import Body, FastAPI, HTTPException
@@ -54,6 +54,7 @@ from app.scraper.manual_action import (
 
 
 logger = logging.getLogger(__name__)
+_LOOPBACK_HTTP_OPENER = build_opener(ProxyHandler({}))
 
 
 class ManualActionRequest(BaseModel):
@@ -136,7 +137,10 @@ def probe_live_browser_session(session: Any) -> bool:
         return False
 
     try:
-        with urlopen(f"http://127.0.0.1:{int(debug_port)}/json/version", timeout=1.0) as response:
+        with _LOOPBACK_HTTP_OPENER.open(
+            f"http://127.0.0.1:{int(debug_port)}/json/version",
+            timeout=1.0,
+        ) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except (OSError, URLError, ValueError, TimeoutError):
         return False
@@ -1029,7 +1033,7 @@ def _open_url_in_live_browser_session(
     for method in ("PUT", "GET"):
         try:
             request = Request(endpoint, method=method)
-            with urlopen(request, timeout=2.0) as response:
+            with _LOOPBACK_HTTP_OPENER.open(request, timeout=2.0) as response:
                 response.read()
             return True
         except HTTPError as exc:
