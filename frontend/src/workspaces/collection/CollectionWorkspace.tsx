@@ -12,18 +12,15 @@ export interface CollectionWorkspaceProps {
   onTabChange?: (tab: string) => void;
 }
 
-const VALID_TABS = new Set<CollectionTab>([
+const COLLECTION_TABS: readonly CollectionTab[] = [
   'automations',
   'runs',
   'keywords',
   'pacing',
-]);
+];
 
 function normalizeTab(value: string | undefined): CollectionTab {
-  if (value && VALID_TABS.has(value as CollectionTab)) {
-    return value as CollectionTab;
-  }
-  return 'automations';
+  return COLLECTION_TABS.find((tab) => tab === value) ?? 'automations';
 }
 
 export function CollectionWorkspace({

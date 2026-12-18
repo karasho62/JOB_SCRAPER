@@ -480,6 +480,15 @@ function readOptionalString(value: unknown): string | null {
     : null;
 }
 
+function readOptionalObjectStringField(
+  obj: unknown,
+  key: string,
+): string | null {
+  if (typeof obj !== 'object' || obj === null) return null;
+  const entry = Object.entries(obj).find(([entryKey]) => entryKey === key);
+  return entry ? readOptionalString(entry[1]) : null;
+}
+
 export function extractPrefectLinkInfo(
   task: CrawlTaskListItem | null | undefined,
   detail: CrawlTaskDetailProjection | null | undefined,
@@ -490,17 +499,16 @@ export function extractPrefectLinkInfo(
   prefectUiUrl: string | null;
   resolvedUrl: string | null;
 } {
-  const detailRunRecord = detail?.run as Record<string, unknown> | undefined;
   const prefectFlowRunId =
     readOptionalString(detail?.prefect_flow_run_id) ??
-    readOptionalString(detailRunRecord?.prefect_flow_run_id) ??
+    readOptionalObjectStringField(detail?.run, 'prefect_flow_run_id') ??
     readOptionalString(task?.prefect_flow_run_id) ??
     readOptionalString(jobRecord?.prefect_flow_run_id) ??
     null;
 
   const prefectUiUrl =
     readOptionalString(detail?.prefect_ui_url) ??
-    readOptionalString(detailRunRecord?.prefect_ui_url) ??
+    readOptionalObjectStringField(detail?.run, 'prefect_ui_url') ??
     readOptionalString(task?.prefect_ui_url) ??
     readOptionalString(jobRecord?.prefect_ui_url) ??
     null;

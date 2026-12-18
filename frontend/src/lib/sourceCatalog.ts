@@ -1362,8 +1362,9 @@ export function groupSources<
       catalog.groupLabels[resolvedGroup] ||
       (resolvedGroup === OTHER_ORIGINS_GROUP_KEY
         ? OTHER_ORIGINS_GROUP_LABEL
-        : SOURCE_GROUP_LABELS[resolvedGroup as SourceGroupKey] ??
-          humanizeSlug(resolvedGroup));
+        : Object.entries(SOURCE_GROUP_LABELS).find(
+            ([key]) => key === resolvedGroup,
+          )?.[1] ?? humanizeSlug(resolvedGroup));
 
     let bucket = buckets.get(resolvedGroup);
     if (!bucket) {

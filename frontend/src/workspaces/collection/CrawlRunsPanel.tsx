@@ -163,10 +163,8 @@ export function CrawlRunsPanel({
   const sourceCatalog = useSourceCatalog();
   const capabilitiesQuery = useRuntimeCapabilitiesQuery();
   const orchestrationUiUrl =
-    (capabilitiesQuery.data?.orchestration as { ui_url?: string | null } | undefined)
-      ?.ui_url ??
-    (capabilitiesQuery.data?.scheduler as { ui_url?: string | null } | undefined)
-      ?.ui_url ??
+    capabilitiesQuery.data?.orchestration?.ui_url ??
+    capabilitiesQuery.data?.scheduler?.ui_url ??
     null;
   const groupedSources = React.useMemo(
     () => groupSources(sourceCatalog.sources, sourceCatalog),
@@ -215,8 +213,8 @@ export function CrawlRunsPanel({
     timeRange,
   });
 
-  const tasks = React.useMemo(
-    () => (tasksQuery.data?.data.items ?? []) as CrawlTaskListItem[],
+  const tasks = React.useMemo<CrawlTaskListItem[]>(
+    () => tasksQuery.data?.data.items ?? [],
     [tasksQuery.data],
   );
   const totalTasks = tasksQuery.data?.data.total ?? 0;
@@ -1036,24 +1034,28 @@ export function CrawlRunsPanel({
                 )}
 
                 {canDismissFailed &&
-                  failedAttentionState.failureEventSequence !== null && (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={isMutating}
-                      onClick={() =>
-                        void runAction('Failed run attention dismissed.', () =>
-                          dismissFailedMutation.mutateAsync({
-                            crawlJobId: selectedRunId,
-                            expectedFailureEventSequence:
-                              failedAttentionState.failureEventSequence as number,
-                          }),
-                        )
-                      }
-                    >
-                      Dismiss Failed Attention
-                    </Button>
-                  )}
+                  failedAttentionState.failureEventSequence !== null && (() => {
+                    const failureEventSequence =
+                      failedAttentionState.failureEventSequence;
+                    return (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={isMutating}
+                        onClick={() =>
+                          void runAction('Failed run attention dismissed.', () =>
+                            dismissFailedMutation.mutateAsync({
+                              crawlJobId: selectedRunId,
+                              expectedFailureEventSequence:
+                                failureEventSequence,
+                            }),
+                          )
+                        }
+                      >
+                        Dismiss Failed Attention
+                      </Button>
+                    );
+                  })()}
               </div>
 
               {/* Collapsible Manual Action Recovery — ONLY when status === 'manual_action_required' */}
@@ -1366,9 +1368,14 @@ export function CrawlRunsPanel({
                         <NativeSelect
                           aria-label="Resume Strategy"
                           value={resumeStrategy}
-                          onChange={(e) =>
-                            setResumeStrategy(e.target.value as ResumeStrategy)
-                          }
+                          onChange={(e) => {
+                            const nextStrategy = availableStrategies.find(
+                              (strategy) => strategy === e.target.value,
+                            );
+                            if (nextStrategy) {
+                              setResumeStrategy(nextStrategy);
+                            }
+                          }}
                           className="h-8 text-xs"
                         >
                           {availableStrategies.map((strat) => (

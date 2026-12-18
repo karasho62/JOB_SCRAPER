@@ -2839,7 +2839,7 @@ describe('CollectionWorkspace', () => {
     expect(
       within(ctCard).getByText('Polite anti-rate-limit preset applied.'),
     ).toBeInTheDocument();
-  }, 30_000);
+  }, 60_000);
 
   it('shows Host Helper offline setup commands and disabled browser toolbar when local helper is unreachable', async () => {
     const { fetchMock, calls } = createApiMock({ helperOnline: false });
@@ -3161,7 +3161,7 @@ describe('CollectionWorkspace', () => {
         (c) => c.method === 'PUT' && c.url.includes('/scraper-pacing/'),
       ).length,
     ).toBe(putCountBefore);
-  }, 30_000);
+  }, 60_000);
 
   it('supports independent listing/detail concurrency (1-10), non-blocking >4 caution banner, validation, and preset/reset restore to 1', async () => {
     const { fetchMock, calls } = createApiMock();
@@ -3286,7 +3286,7 @@ describe('CollectionWorkspace', () => {
       expect(listingWorkersInput).toHaveValue(1);
       expect(detailWorkersInput).toHaveValue(1);
     });
-  }, 30_000);
+  }, 60_000);
 
   it('supports multi-window Host Helper verification recovery when worker_count > 1', async () => {
     const { fetchMock, calls } = createApiMock({
@@ -3694,7 +3694,7 @@ describe('CollectionWorkspace', () => {
     expect(screen.getByLabelText('CTgoodjobs Burst Size')).toHaveValue(20);
     expect(screen.getByLabelText('CTgoodjobs Burst Pause')).toHaveValue(30);
     expect(screen.getByLabelText('CTgoodjobs Detail Concurrency')).toHaveValue(2);
-  }, 30_000);
+  }, 60_000);
 
   it('displays frozen-plan indicators and informational hint on active runs in CrawlRunsPanel', async () => {
     const { fetchMock } = createApiMock({

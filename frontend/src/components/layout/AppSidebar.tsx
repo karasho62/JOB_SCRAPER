@@ -172,7 +172,7 @@ export function AppSidebar({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [closeMobileDrawer, mobileOpen]);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!mobileOpen) return undefined;
     const parent = drawerRef.current?.parentElement;
     if (!parent) return undefined;
