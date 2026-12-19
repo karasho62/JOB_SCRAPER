@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -18,6 +19,26 @@ def resolve_default_env_file() -> str | None:
     if override is not None:
         return override or None
     return str(DEFAULT_ENV_FILE)
+
+
+def normalize_searxng_base_url(value: Optional[str]) -> Optional[str]:
+    """Normalize and validate an optional SearXNG base URL."""
+    if value is None:
+        return None
+    normalized = str(value).strip()
+    if not normalized:
+        return None
+    normalized = normalized.rstrip("/")
+    parsed = urlparse(normalized)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("SEARXNG_BASE_URL must be an http:// or https:// URL with a host")
+    return normalized
+
+
+def is_searxng_web_search_enabled(cfg: Optional["Settings"] = None) -> bool:
+    """Return True when SearXNG-backed company web search is enabled."""
+    target = settings if cfg is None else cfg
+    return bool(normalize_searxng_base_url(getattr(target, "searxng_base_url", None)))
 
 
 class Settings(BaseSettings):
@@ -148,6 +169,54 @@ class Settings(BaseSettings):
     custom_model: str = "claude-sonnet-4-5"
     retrieval_api_url: Optional[str] = None
     recommendation_api_url: Optional[str] = None
+
+    # Optional SearXNG web search backend for Company Enrichment
+    searxng_base_url: Optional[str] = None
+    searxng_timeout_seconds: float = 12.0
+    searxng_max_results: int = 5
+    searxng_rate_limit_per_second: float = 1.5
+    searxng_cache_ttl_days: int = 14
+    searxng_cache_db_path: str = str(DEFAULT_RUNTIME_DIR / "searxng_cache.sqlite3")
+    company_web_search_second_pass_confidence_threshold: float = 0.6
+
+    @field_validator("searxng_base_url", mode="before")
+    @classmethod
+    def validate_searxng_base_url(cls, v):
+        return normalize_searxng_base_url(v)
+
+    @field_validator(
+        "searxng_timeout_seconds",
+        "searxng_rate_limit_per_second",
+        mode="after",
+    )
+    @classmethod
+    def validate_searxng_positive_float(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("SearXNG numeric timing/rate settings must be positive")
+        return v
+
+    @field_validator("searxng_cache_ttl_days", mode="after")
+    @classmethod
+    def validate_searxng_positive_int(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("searxng_cache_ttl_days must be positive")
+        return v
+
+    @field_validator("searxng_max_results", mode="after")
+    @classmethod
+    def validate_searxng_max_results(cls, v: int) -> int:
+        if not (1 <= v <= 10):
+            raise ValueError("searxng_max_results must be between 1 and 10")
+        return v
+
+    @field_validator("company_web_search_second_pass_confidence_threshold", mode="after")
+    @classmethod
+    def validate_company_web_search_confidence_threshold(cls, v: float) -> float:
+        if not (0.0 <= v <= 1.0):
+            raise ValueError(
+                "company_web_search_second_pass_confidence_threshold must be between 0.0 and 1.0"
+            )
+        return v
 
     @field_validator(
         "app_secret_key",

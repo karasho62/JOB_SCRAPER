@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.config import settings
+from app.config import normalize_searxng_base_url, settings
 from app.database import SessionLocal
 from app.models.app_runtime_settings import AppRuntimeSettings
 from app.models.source_classification import SourceClassification
@@ -414,6 +414,7 @@ def _capabilities_cache_key() -> tuple[Any, ...]:
         getattr(settings, "proxy_residential_gateway_url", None),
         getattr(settings, "retrieval_api_url", None),
         getattr(settings, "recommendation_api_url", None),
+        normalize_searxng_base_url(getattr(settings, "searxng_base_url", None)),
     )
 
 

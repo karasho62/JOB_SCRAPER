@@ -518,6 +518,10 @@ def safe_llm_error_message(exc: Exception) -> str:
     """Return a bounded error summary safe for logs, APIs, and persistence."""
     if isinstance(exc, LLMUpstreamError):
         return str(exc)
+    from app.ai.searxng_client import SearXNGSearchError
+
+    if isinstance(exc, SearXNGSearchError):
+        return str(exc)
     status_code = _extract_status_code(exc)
     summary = f"LLM operation failed (error_type={type(exc).__name__}"
     if status_code is not None:

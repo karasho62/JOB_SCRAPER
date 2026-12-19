@@ -18,7 +18,9 @@ from app.ai.llm_client import (
     safe_llm_error_message,
 )
 from app.ai.schemas import CompaniesProbeOutput, JobsProbeOutput
-from app.config import settings as app_settings
+from app.ai.searxng_client import SearXNGClient
+from app.config import is_searxng_web_search_enabled, settings as app_settings
+from app.services.runtime_capabilities_service import reset_capabilities_cache
 from app.crawl_cancellation import ACTIVE_MANUAL_DETAIL_STATUSES
 from app.database import get_db
 from app.models.app_runtime_settings import AppRuntimeSettings
@@ -558,6 +560,29 @@ async def _run_model_probe(client, scope: str) -> dict:
 
 
 async def _run_web_search_probe(client) -> dict:
+    if is_searxng_web_search_enabled(app_settings):
+        started_at = time.perf_counter()
+        try:
+            probe_result = await SearXNGClient().probe()
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "attempted": True,
+                "supported": True,
+                "ok": False,
+                "latency_ms": int((time.perf_counter() - started_at) * 1000),
+                "error_message": safe_llm_error_message(exc),
+            }
+
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        return {
+            "attempted": True,
+            "supported": True,
+            "ok": True,
+            "latency_ms": latency_ms,
+            "error_message": None,
+            "output_types": probe_result.get("output_types", []),
+        }
+
     if not bool(getattr(client, "supports_web_search", lambda: False)()):
         return {
             "attempted": False,
@@ -596,6 +621,7 @@ async def _run_web_search_probe(client) -> dict:
 class _ProfileProbe:
     revision: str
     fingerprint: str | None
+    web_search_fingerprint: str | None = None
 
     def lock_current(self, service: AIRuntimeSettingsService, scope: str) -> None:
         row = service.get_or_create(for_update=True)
@@ -620,8 +646,13 @@ def _prepare_profile_probe(
     effective = service._build_effective_settings(draft_values, scope)
     service._validate_effective_settings(scope, effective)
     fingerprint = service.build_config_fingerprint(scope, draft_values)
+    web_search_fingerprint = (
+        service.build_web_search_fingerprint(scope, draft_values)
+        if scope == "companies"
+        else None
+    )
     release_implicit_read(service.db)
-    return draft_values, effective, _ProfileProbe(revision, fingerprint)
+    return draft_values, effective, _ProfileProbe(revision, fingerprint, web_search_fingerprint)
 
 
 async def probe_profile_configuration(
@@ -672,6 +703,7 @@ def update_ai_settings(
             service.update_settings(values)
             db.commit()
             reset_client()
+            reset_capabilities_cache()
     except RuntimeSettingsValidationError as exc:
         db.rollback()
         raise HTTPException(
@@ -746,11 +778,16 @@ def _record_passed_profile_probe(service, db, scope, result, probe):
         service.record_company_web_search_test_result(
             status=web_search_status,
             latency_ms=web_search_check.get("latency_ms"),
-            config_fingerprint=result.get("config_fingerprint"),
+            config_fingerprint=(
+                probe.web_search_fingerprint
+                if getattr(probe, "web_search_fingerprint", None) is not None
+                else result.get("config_fingerprint")
+            ),
             error_message=web_search_check.get("error_message"),
         )
     db.commit()
     reset_client(scope)
+    reset_capabilities_cache()
 
 
 def _record_failed_profile_probe(service, db, request, safe_error, probe):
@@ -772,6 +809,7 @@ def _record_failed_profile_probe(service, db, request, safe_error, probe):
     )
     db.commit()
     reset_client(request.scope)
+    reset_capabilities_cache()
     return fingerprint
 
 

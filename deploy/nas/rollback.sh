@@ -308,6 +308,10 @@ if [[ -n "$RESTORE_DB" ]]; then
     else
       "${COMPOSE_CMD[@]}" up -d --no-deps --no-build web-gateway
     fi
+    if git cat-file -e "${RESOLVED_COMMIT}:deploy/nas/searxng/settings.yml" 2>/dev/null && \
+        ! git diff --quiet "$OLD_COMMIT" "$RESOLVED_COMMIT" -- deploy/nas/searxng/settings.yml; then
+      "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate searxng
+    fi
   fi
 elif [[ "$NO_BUILD" == 1 ]]; then
   nas_reload_apps "${COMPOSE_CMD[@]}"
@@ -315,6 +319,10 @@ else
   "${COMPOSE_CMD[@]}" up -d --no-build
   if ! git diff --quiet "$OLD_COMMIT" "$RESOLVED_COMMIT" -- deploy/nas/Caddyfile; then
     "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate web-gateway
+  fi
+  if git cat-file -e "${RESOLVED_COMMIT}:deploy/nas/searxng/settings.yml" 2>/dev/null && \
+      ! git diff --quiet "$OLD_COMMIT" "$RESOLVED_COMMIT" -- deploy/nas/searxng/settings.yml; then
+    "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate searxng
   fi
 fi
 

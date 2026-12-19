@@ -116,3 +116,30 @@ services:
     cpu_shares: 1024
     networks:
       - jobsdb-network
+
+  # Internal-only SearXNG metasearch service for Company Enrichment web search (no host port).
+  searxng:
+    image: searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-dev-searxng-secret-change-me}
+      GRANIAN_WORKERS: "2"
+      GRANIAN_BLOCKING_THREADS: "4"
+    volumes:
+      - type: bind
+        source: ./deploy/nas/searxng/settings.yml
+        target: /etc/searxng/settings.yml
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    mem_limit: 512m
+    cpu_shares: 512
+    networks:
+      - jobsdb-network

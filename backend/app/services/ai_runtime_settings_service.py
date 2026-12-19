@@ -14,6 +14,7 @@ from app.config import (
     AI_ENRICHMENT_RUN_CONCURRENCY_MAX,
     AI_ENRICHMENT_RUN_CONCURRENCY_MIN,
     SUPPORTED_LLM_PROVIDERS,
+    normalize_searxng_base_url,
     settings,
 )
 from app.database import SessionLocal
@@ -384,8 +385,12 @@ class AIRuntimeSettingsService:
             web_search_fingerprint = values.get(
                 "companies_web_search_last_test_fingerprint"
             )
+            expected_web_search_fingerprint = self.build_web_search_fingerprint(
+                scope, values
+            )
             fingerprint_matches = bool(
-                config_fingerprint and web_search_fingerprint == config_fingerprint
+                expected_web_search_fingerprint
+                and web_search_fingerprint == expected_web_search_fingerprint
             )
             web_search_available = bool(
                 is_ready and web_search_status == "passed" and fingerprint_matches
@@ -746,6 +751,25 @@ class AIRuntimeSettingsService:
             "utf-8"
         )
         return f"{scope}:{hashlib.sha256(encoded).hexdigest()}"
+
+    def build_web_search_fingerprint(
+        self, scope: str, values: dict[str, Any]
+    ) -> Optional[str]:
+        """Return a backend-aware fingerprint for Company web search readiness."""
+        if scope != "companies":
+            return None
+        model_fp = self.build_config_fingerprint(scope, values)
+        if not model_fp:
+            return None
+        searxng_url = normalize_searxng_base_url(
+            getattr(settings, "searxng_base_url", None)
+        )
+        if not searxng_url:
+            return model_fp
+        digest = hashlib.sha256(
+            f"{model_fp}|searxng|{searxng_url}".encode("utf-8")
+        ).hexdigest()
+        return f"companies:{digest}"
 
     @staticmethod
     def profile_probe_revision(scope: str, row: AppRuntimeSettings) -> str:
