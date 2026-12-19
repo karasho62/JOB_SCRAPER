@@ -175,6 +175,9 @@ case "$cmd" in
         if [[ -n "${RUNTIME_WRITE_RC:-}" ]]; then exit "$RUNTIME_WRITE_RC"; fi
         exit 0
         ;;
+      python)
+        exit "${CRAWLER_PROFILE_WRITE_RC:-0}"
+        ;;
     esac
     ;;
   inspect)
@@ -1102,6 +1105,14 @@ def test_compose_overlay_resolves_real_mounts_and_rejects_missing_secrets(tmp_pa
                 if key.startswith(("LINKEDIN_SOCIAL_", "FILTER_")):
                     assert service["environment"][key] == env[key]
     assert services["backend-api"]["environment"]["CORS_ORIGINS"] == env["CORS_ORIGINS"]
+    assert (
+        services["backend-api"]["environment"]["JOBSDB_HEADED_BROWSER_USER_DATA_DIR"]
+        == "/app/runtime/manual_actions/jobsdb-browser-profile"
+    )
+    assert (
+        services["prefect-worker-crawler"]["environment"]["JOBSDB_HEADED_BROWSER_USER_DATA_DIR"]
+        == "/app/runtime/manual_actions/jobsdb-browser-profile"
+    )
     assert services["backend-api"]["environment"]["LOG_LEVEL"] == "WARNING"
     assert services["prefect-worker-default"]["environment"]["LOG_LEVEL"] == "WARNING"
     assert services["prefect-worker-crawler"]["environment"]["LOG_LEVEL"] == "WARNING"
@@ -1299,6 +1310,7 @@ def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: P
     assert "prefect deployments registered (8/8)" in res_ok.stdout
     assert "gateway 401 headers omit Server and enforce Basic challenge + nosniff" in res_ok.stdout
     assert "backend-api has write access to /app/runtime and /cache/huggingface" in res_ok.stdout
+    assert "prefect-worker-crawler has write access to JOBSDB_HEADED_BROWSER_USER_DATA_DIR" in res_ok.stdout
     assert "backend /health JSON payload valid" in res_ok.stdout
 
     res_leaked_server = subprocess.run(
@@ -1320,6 +1332,19 @@ def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: P
     )
     assert res_unwritable.returncode != 0
     assert "lacks write access to /app/runtime or /cache/huggingface" in res_unwritable.stderr
+
+    res_unwritable_profile = subprocess.run(
+        smoke_cmd,
+        env={**base_env, "CRAWLER_PROFILE_WRITE_RC": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res_unwritable_profile.returncode != 0
+    assert (
+        "prefect-worker-crawler lacks write access to JOBSDB_HEADED_BROWSER_USER_DATA_DIR"
+        in res_unwritable_profile.stderr
+    )
 
     res_bad_health = subprocess.run(
         smoke_cmd,
@@ -1400,7 +1425,8 @@ def test_python_healthchecks_use_loopback_ip_with_explicit_timeout_and_docs_stay
 
     readme = (NAS_DIR / "README.md").read_text(encoding="utf-8")
     for token in (
-        "32-check",
+        "33-check",
+        "JOBSDB_HEADED_BROWSER_USER_DATA_DIR",
         "/api/ai/overview",
         "/api/deployments/filter",
         "/app/runtime",
@@ -1413,6 +1439,82 @@ def test_python_healthchecks_use_loopback_ip_with_explicit_timeout_and_docs_stay
         "deploy/nas/Caddyfile",
     ):
         assert token in readme, f"deploy/nas/README.md missing documented token: {token}"
+
+
+def test_nas_overlay_routes_browser_profiles_into_writable_runtime(tmp_path: Path) -> None:
+    class _ComposeLoader(yaml.SafeLoader):
+        pass
+
+    def _passthrough_tag(loader: yaml.SafeLoader, node: yaml.Node) -> object:
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node, deep=True)
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node, deep=True)
+        if isinstance(node, yaml.ScalarNode):
+            return loader.construct_scalar(node)
+        return None
+
+    _ComposeLoader.add_constructor("!override", _passthrough_tag)
+    _ComposeLoader.add_constructor("!reset", _passthrough_tag)
+
+    nas_compose = yaml.load(
+        (REPO_ROOT / "docker-compose.nas.yml").read_text(encoding="utf-8"),
+        Loader=_ComposeLoader,
+    )
+    expected_expr = "${JOBSDB_HEADED_BROWSER_USER_DATA_DIR:-/app/runtime/manual_actions/jobsdb-browser-profile}"
+    for svc_name in ("backend-api", "prefect-worker-crawler"):
+        svc_env = nas_compose["services"][svc_name].get("environment", {})
+        actual = svc_env.get("JOBSDB_HEADED_BROWSER_USER_DATA_DIR", "")
+        assert actual == expected_expr, f"{svc_name} must default browser profile under /app/runtime/"
+        assert "/app/runtime/" in actual
+        assert ".host_browser_profiles" not in actual
+
+    smoke_text = (NAS_DIR / "smoke.sh").read_text(encoding="utf-8")
+    match = re.search(
+        r'docker exec "\$crawler_cid" python -c \'\n(.*?)\n\'',
+        smoke_text,
+        flags=re.DOTALL,
+    )
+    assert match is not None, "Expected crawler profile writeability probe in deploy/nas/smoke.sh"
+    probe_script = match.group(1)
+
+    writable_parent = tmp_path / "writable_runtime"
+    writable_parent.mkdir(mode=0o755)
+    writable_target = writable_parent / "manual_actions" / "jobsdb-browser-profile"
+    res_writable = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        env={**os.environ, "JOBSDB_HEADED_BROWSER_USER_DATA_DIR": str(writable_target)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_writable.returncode == 0, res_writable.stderr
+
+    res_blank = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        env={**os.environ, "JOBSDB_HEADED_BROWSER_USER_DATA_DIR": "   "},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res_blank.returncode != 0
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        ro_parent = tmp_path / "readonly_app"
+        ro_parent.mkdir(mode=0o755)
+        ro_target = ro_parent / ".host_browser_profiles" / "chromium"
+        ro_parent.chmod(0o555)
+        try:
+            res_ro = subprocess.run(
+                [sys.executable, "-c", probe_script],
+                env={**os.environ, "JOBSDB_HEADED_BROWSER_USER_DATA_DIR": str(ro_target)},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            assert res_ro.returncode != 0, "Expected probe to reject missing child under read-only ancestor"
+        finally:
+            ro_parent.chmod(0o755)
 
 
 def test_nas_guard_ignores_idle_batch_poller_tick_and_logs_blocking_prefect_runs(

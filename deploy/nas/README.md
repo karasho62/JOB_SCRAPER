@@ -18,7 +18,7 @@ Develop, test, and run E2E suites on your local development machine and GitHub A
 | :--- | :--- | :--- |
 | `deploy/nas/deploy.sh` | Safe pull, pre-deploy snapshot (keep 3), rebuild/restart, and smoke check | `./deploy/nas/deploy.sh` / `--dry-run` / `--branch main` / `--redeploy` |
 | `deploy/nas/backup.sh` | Atomic compressed `pg_dump`, `pg_restore -l` integrity verification, rolling retention | `./deploy/nas/backup.sh --bucket daily --keep 3` |
-| `deploy/nas/smoke.sh` | Read-only 32-check audit: container/worker health, `/app/runtime` & `/cache/huggingface` writeability, `401` headers (`-Server`, `nosniff`), `/health` & `/api/ai/overview` JSON, `/api/stats/overview`, Prefect pools & `/api/deployments/filter` (8/8), Alembic checkout alignment, and loopback ports (plus 5 authenticated checks when `SMOKE_BASIC_AUTH` is set) | `./deploy/nas/smoke.sh` / `--skip-port-check` |
+| `deploy/nas/smoke.sh` | Read-only 33-check audit: container/worker health, `/app/runtime` & `/cache/huggingface` and crawler `JOBSDB_HEADED_BROWSER_USER_DATA_DIR` writeability, `401` headers (`-Server`, `nosniff`), `/health` & `/api/ai/overview` JSON, `/api/stats/overview`, Prefect pools & `/api/deployments/filter` (8/8), Alembic checkout alignment, and loopback ports (plus 5 authenticated checks when `SMOKE_BASIC_AUTH` is set) | `./deploy/nas/smoke.sh` / `--skip-port-check` |
 | `deploy/nas/rollback.sh` | Detached rollback to previous good commit (optional clean DB restore with `pre-rollback` safety snapshot) | `./deploy/nas/rollback.sh` / `--restore-db <dump> --yes` |
 
 ### Preparing the NAS
@@ -78,6 +78,7 @@ python3 backend/scripts/prepare_headed_crawl_worker_host.py --serve
   sudo ufw allow in from 172.18.0.0/16 to 172.17.0.1 proto tcp port 47800:47899 comment "job-scraper docker cdp bridge"
   ```
   Reopen any pre-existing verification browser running on an ephemeral port via **Close Browser Windows** → **Open Verification Browser** so it binds inside `47800–47899`.
+- **Writable NAS browser profile directory**: `docker-compose.nas.yml` defaults `JOBSDB_HEADED_BROWSER_USER_DATA_DIR` for `backend-api` and `prefect-worker-crawler` to `/app/runtime/manual_actions/jobsdb-browser-profile` so non-root containers write inside the bind-mounted `backend/runtime` directory shared with the host helper. If an older host profile lived under `backend/.host_browser_profiles/chromium`, migrate it to `backend/runtime/manual_actions/jobsdb-browser-profile` or re-login via **Open Verification Browser**.
 
 ## Enabling the Manual GitHub Actions "Deploy to NAS" Button
 

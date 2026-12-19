@@ -56,6 +56,7 @@ services:
       UVICORN_RELOAD: "false"
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://127.0.0.1:8080}
+      JOBSDB_HEADED_BROWSER_USER_DATA_DIR: ${JOBSDB_HEADED_BROWSER_USER_DATA_DIR:-/app/runtime/manual_actions/jobsdb-browser-profile}
     mem_limit: 3g
     cpu_shares: 1024
 
@@ -73,6 +74,8 @@ services:
   prefect-worker-crawler:
     <<: *nas-python
     profiles: !reset []
+    environment:
+      JOBSDB_HEADED_BROWSER_USER_DATA_DIR: ${JOBSDB_HEADED_BROWSER_USER_DATA_DIR:-/app/runtime/manual_actions/jobsdb-browser-profile}
     command:
       - sh
       - -c
