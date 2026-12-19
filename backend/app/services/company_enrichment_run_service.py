@@ -639,7 +639,17 @@ class CompanyEnrichmentRunService:
         )
         db_session_semaphore = asyncio.Semaphore(db_budget)
         try:
+            from app.ai.searxng_client import SearXNGClient
+            from app.config import is_searxng_web_search_enabled
+
             service = enrichment_service or await run_sync_step(CompanyEnrichmentService)
+            shared_searxng_client = None
+            if (
+                context.web_search_enabled
+                and is_searxng_web_search_enabled()
+                and getattr(service, "searxng_client", None) is None
+            ):
+                shared_searxng_client = SearXNGClient()
             cached_llm_client = None
             if getattr(service, "llm", None) is None:
                 try:
@@ -655,6 +665,7 @@ class CompanyEnrichmentRunService:
             supports_employer_id = False
             supports_db_semaphore = False
             supports_llm_client = False
+            supports_searxng_client = False
             if hasattr(service, "enrich_company_id"):
                 try:
                     sig = inspect.signature(service.enrich_company_id)
@@ -662,6 +673,7 @@ class CompanyEnrichmentRunService:
                     supports_employer_id = "canonical_employer_id" in sig.parameters
                     supports_db_semaphore = "db_semaphore" in sig.parameters
                     supports_llm_client = "llm_client" in sig.parameters
+                    supports_searxng_client = "searxng_client" in sig.parameters
                 except (TypeError, ValueError):
                     supports_buffer_on_id = False
 
@@ -693,6 +705,8 @@ class CompanyEnrichmentRunService:
                                     extra["db_semaphore"] = db_session_semaphore
                                 if supports_llm_client and cached_llm_client is not None:
                                     extra["llm_client"] = cached_llm_client
+                                if supports_searxng_client and shared_searxng_client is not None:
+                                    extra["searxng_client"] = shared_searxng_client
                                 if supports_db_semaphore:
                                     await service.enrich_company_id(
                                         item.company_id,
