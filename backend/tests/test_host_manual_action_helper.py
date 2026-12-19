@@ -1257,3 +1257,593 @@ def test_extra_cors_origins_rejects_wildcard_and_malformed_entries(monkeypatch) 
     )
     origins = helper_module._resolve_cors_origins()
     assert origins == ["https://nas.tailnet.ts.net", "http://127.0.0.1:8080"]
+
+
+def test_matching_profile_process_pids_matches_across_chromium_family_channels() -> None:
+    processes = [
+        {
+            "pid": 101,
+            "name": "chrome",
+            "command_line": "/usr/bin/google-chrome --user-data-dir=/tmp/jobsdb-profile",
+        },
+        {
+            "pid": 102,
+            "name": "chromium",
+            "command_line": "/usr/bin/chromium --user-data-dir=/tmp/jobsdb-profile",
+        },
+        {
+            "pid": 103,
+            "name": "msedge",
+            "command_line": "msedge --user-data-dir=/tmp/jobsdb-profile",
+        },
+        {
+            "pid": 104,
+            "name": "chrome",
+            "command_line": "/usr/bin/google-chrome --user-data-dir=/tmp/other-profile",
+        },
+        {
+            "pid": 105,
+            "name": "python3",
+            "command_line": "python3 helper.py --user-data-dir=/tmp/jobsdb-profile",
+        },
+    ]
+
+    assert _matching_profile_process_pids(
+        browser_channel="msedge",
+        browser_profile_path="/tmp/jobsdb-profile",
+        processes=processes,
+    ) == [101, 102, 103]
+    assert _matching_profile_process_pids(
+        browser_channel="chrome",
+        browser_profile_path="/tmp/jobsdb-profile",
+        processes=processes,
+    ) == [101, 102, 103]
+    assert _matching_profile_process_pids(
+        browser_channel="",
+        browser_profile_path="/tmp/jobsdb-profile",
+        processes=processes,
+    ) == [101, 102, 103]
+
+
+@pytest.mark.parametrize(
+    ("command_input", "expected"),
+    [
+        ("/usr/bin/google-chrome --remote-debugging-port=34883", 34883),
+        ('"/usr/bin/google-chrome" "--remote-debugging-port=34883"', 34883),
+        ('/usr/bin/google-chrome --remote-debugging-port="34883"', 34883),
+        (["/usr/bin/google-chrome", "--remote-debugging-port", "34883"], 34883),
+        (["/usr/bin/google-chrome", "--remote-debugging-port=34883"], 34883),
+        ("/usr/bin/google-chrome --remote-debugging-port 34883", 34883),
+        ("/usr/bin/google-chrome --remote-debugging-port=0", None),
+        ("/usr/bin/google-chrome --remote-debugging-port=65536", None),
+        ("/usr/bin/google-chrome --remote-debugging-port=-1", None),
+        ("/usr/bin/google-chrome --remote-debugging-port=abc", None),
+        ("/usr/bin/google-chrome --user-data-dir=/tmp/jobsdb-profile", None),
+    ],
+)
+def test_extract_remote_debugging_port_argument_parses_and_validates_ports(
+    command_input: str | list[str],
+    expected: int | None,
+) -> None:
+    assert helper_module._extract_remote_debugging_port_argument(command_input) == expected
+
+
+def test_discover_running_profile_browser_prefers_main_process_with_valid_port() -> None:
+    profile = "/tmp/jobsdb-profile"
+    assert helper_module._discover_running_profile_browser(
+        "msedge",
+        profile,
+        processes=[
+            {
+                "pid": 200,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    "--type=renderer",
+                    f"--user-data-dir={profile}",
+                    "--remote-debugging-port=34881",
+                ],
+            },
+            {
+                "pid": 201,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    f"--user-data-dir={profile}",
+                    "--remote-debugging-port=34883",
+                ],
+            },
+        ],
+    ) == (201, 34883)
+
+    assert helper_module._discover_running_profile_browser(
+        "msedge",
+        profile,
+        processes=[
+            {
+                "pid": 202,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    "--type=utility",
+                    f"--user-data-dir={profile}",
+                    "--remote-debugging-port=34885",
+                ],
+            }
+        ],
+    ) == (202, 34885)
+
+    assert helper_module._discover_running_profile_browser(
+        "msedge",
+        profile,
+        processes=[
+            {
+                "pid": 203,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    "--type=renderer",
+                    f"--user-data-dir={profile}",
+                ],
+            },
+            {
+                "pid": 204,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    f"--user-data-dir={profile}",
+                ],
+            },
+        ],
+    ) == (204, None)
+
+    assert (
+        helper_module._discover_running_profile_browser(
+            "msedge",
+            profile,
+            processes=[
+                {
+                    "pid": 205,
+                    "name": "chrome",
+                    "cmdline": [
+                        "/usr/bin/google-chrome",
+                        "--user-data-dir=/tmp/other-profile",
+                        "--remote-debugging-port=34889",
+                    ],
+                }
+            ],
+        )
+        is None
+    )
+
+
+def test_close_profile_windows_with_msedge_channel_closes_linux_chrome_and_removes_registry(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    profile_path = tmp_path / "jobsdb-profile"
+    profile_path.mkdir()
+    crawl_job_id = UUID("66666666-6666-6666-6666-666666666666")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        str(profile_path),
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/",
+            "browser_channel": "msedge",
+            "source_site": "jobsdb",
+            "browser_profile_path": str(profile_path),
+        },
+    )
+
+    registry = LiveBrowserRegistry()
+    registry.register(
+        browser_channel="chrome",
+        browser_profile_path=str(profile_path),
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=34883,
+        status="live",
+    )
+    killed_pids: list[int] = []
+    running = [
+        {
+            "pid": 9001,
+            "name": "chrome",
+            "cmdline": [
+                "/usr/bin/google-chrome",
+                f"--user-data-dir={profile_path}",
+                "--remote-debugging-port=34883",
+            ],
+        },
+        {
+            "pid": 9002,
+            "name": "chrome",
+            "cmdline": [
+                "/usr/bin/google-chrome",
+                "--user-data-dir=/tmp/unrelated-profile",
+            ],
+        },
+    ]
+
+    def fake_killer(pid: int) -> bool:
+        killed_pids.append(pid)
+        running[:] = [proc for proc in running if proc["pid"] != pid]
+        return True
+
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        process_lister=lambda: list(running),
+        process_killer=fake_killer,
+        live_browser_registry=registry,
+    )
+    response = TestClient(app).post(
+        "/manual-actions/close-profile-windows",
+        json={"crawl_job_id": str(crawl_job_id)},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {"matched_processes": 1, "closed_processes": 1}
+    assert killed_pids == [9001]
+    assert registry.get(str(profile_path)) is None
+
+
+def test_open_browser_adopts_reachable_running_chrome_without_launching_and_bridges_port(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    profile_path = tmp_path / "jobsdb-profile"
+    profile_path.mkdir()
+    crawl_job_id = UUID("77777777-7777-7777-7777-777777777777")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        str(profile_path),
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/job/999",
+            "browser_channel": "msedge",
+            "source_site": "jobsdb",
+            "browser_profile_path": str(profile_path),
+        },
+    )
+
+    opened_urls: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        helper_module,
+        "_open_url_in_live_browser_session",
+        lambda session, url: (opened_urls.append((int(session.debug_port), url)) or True),
+    )
+
+    allocator = helper_module._PortAllocator()
+    pending_during_bridge: list[set[int]] = []
+    ensured_ports: list[int] = []
+
+    class _TrackingBridge:
+        enabled = True
+        bind_host = "172.17.0.1"
+
+        def ensure_port(self, debug_port: int, *, prebound_sock=None) -> tuple[bool, str | None]:
+            if prebound_sock is not None:
+                prebound_sock.close()
+            ensured_ports.append(debug_port)
+            pending_during_bridge.append(allocator.pending_ports_snapshot())
+            return True, None
+
+        def remove_port(self, _debug_port: int) -> None:
+            return None
+
+        def sync_ports(self, _live_ports, *, keep_ports=()) -> dict[str, Any]:
+            return self.status()
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "bind_host": self.bind_host,
+                "allowed_cidrs": ["172.16.0.0/12"],
+                "active_ports": sorted(ensured_ports),
+                "failed_ports": {},
+            }
+
+    registry = LiveBrowserRegistry()
+    registry.register(
+        browser_channel="msedge",
+        browser_profile_path=str(profile_path),
+        blocked_url="https://hk.jobsdb.com/old",
+        debug_port=34800,
+        status="stale",
+    )
+
+    def forbid_launch(**_kwargs):
+        pytest.fail("browser_launcher must not be called when adopting a reachable browser")
+
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        browser_launcher=forbid_launch,
+        process_lister=lambda: [
+            {
+                "pid": 4321,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    f"--user-data-dir={profile_path}",
+                    "--remote-debugging-port=34883",
+                ],
+            }
+        ],
+        live_browser_registry=registry,
+        session_reachability_probe=lambda s: int(s.debug_port) == 34883,
+        cdp_bridge=cast(Any, _TrackingBridge()),
+        port_allocator=allocator,
+    )
+
+    response = TestClient(app).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(crawl_job_id)},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "live"
+    assert body["debug_port"] == 34883
+    assert body["ready_workers"] == 1
+    assert body["bridge_ready"] is True
+    assert body["bridge_error"] is None
+    assert ensured_ports == [34883]
+    assert pending_during_bridge == [{34883}]
+    assert allocator.pending_ports_snapshot() == set()
+    assert opened_urls == [(34883, "https://hk.jobsdb.com/job/999")]
+    persisted = registry.get(str(profile_path))
+    assert persisted is not None
+    assert persisted.status == "live"
+    assert persisted.debug_port == 34883
+
+
+@pytest.mark.parametrize(
+    ("cmdline_tail", "probe_result"),
+    [
+        ([], False),
+        (["--remote-debugging-port=34883"], False),
+    ],
+)
+def test_open_browser_rejects_running_profile_without_reachable_debug_port_with_409(
+    monkeypatch,
+    tmp_path: Path,
+    cmdline_tail: list[str],
+    probe_result: bool,
+) -> None:
+    profile_path = tmp_path / "jobsdb-profile"
+    profile_path.mkdir()
+    crawl_job_id = UUID("88888888-8888-8888-8888-888888888888")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        str(profile_path),
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/",
+            "browser_channel": "msedge",
+            "source_site": "jobsdb",
+            "browser_profile_path": str(profile_path),
+        },
+    )
+
+    def forbid_launch(**_kwargs):
+        pytest.fail("browser_launcher must not be called when profile is already locked")
+
+    app = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        browser_launcher=forbid_launch,
+        process_lister=lambda: [
+            {
+                "pid": 5678,
+                "name": "chrome",
+                "cmdline": ["/usr/bin/google-chrome", f"--user-data-dir={profile_path}", *cmdline_tail],
+            }
+        ],
+        live_browser_registry=LiveBrowserRegistry(),
+        session_reachability_probe=lambda _s: probe_result,
+    )
+
+    response = TestClient(app).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(crawl_job_id)},
+    )
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "5678" in detail
+    assert "Close Browser Windows" in detail
+
+
+def test_open_browser_adoption_handles_port_conflict_and_bridge_failure(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    profile_path = tmp_path / "jobsdb-profile"
+    profile_path.mkdir()
+    crawl_job_id = UUID("99999999-9999-9999-9999-999999999999")
+    monkeypatch.setattr(
+        helper_module.settings,
+        "jobsdb_headed_browser_user_data_dir",
+        str(profile_path),
+    )
+    monkeypatch.setattr(
+        helper_module,
+        "_load_manual_action_payload",
+        lambda *_args, **_kwargs: {
+            "blocked_url": "https://hk.jobsdb.com/job/777",
+            "browser_channel": "msedge",
+            "source_site": "jobsdb",
+            "browser_profile_path": str(profile_path),
+        },
+    )
+    opened_urls: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        helper_module,
+        "_open_url_in_live_browser_session",
+        lambda session, url: (opened_urls.append((int(session.debug_port), url)) or True),
+    )
+
+    def forbid_launch(**_kwargs):
+        pytest.fail("browser_launcher must not be called on adoption conflict or bridge failure")
+
+    # Case 1: Port 34883 already owned by another live profile -> HTTP 409.
+    reg_conflict = LiveBrowserRegistry()
+    reg_conflict.register(
+        browser_channel="chrome",
+        browser_profile_path=str(tmp_path / "other-profile"),
+        blocked_url="https://hk.jobsdb.com/",
+        debug_port=34883,
+        status="live",
+    )
+    app_conflict = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        browser_launcher=forbid_launch,
+        process_lister=lambda: [
+            {
+                "pid": 6001,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    f"--user-data-dir={profile_path}",
+                    "--remote-debugging-port=34883",
+                ],
+            }
+        ],
+        live_browser_registry=reg_conflict,
+        session_reachability_probe=lambda s: int(s.debug_port) == 34883,
+    )
+    resp_conflict = TestClient(app_conflict).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(crawl_job_id)},
+    )
+    assert resp_conflict.status_code == 409
+    assert opened_urls == []
+
+    # Case 2: Bridge failure marks adopted session stale and returns bridge_ready=False.
+    class _FailBridge:
+        enabled = True
+        bind_host = "172.17.0.1"
+
+        def ensure_port(self, debug_port: int, *, prebound_sock=None) -> tuple[bool, str | None]:
+            if prebound_sock is not None:
+                prebound_sock.close()
+            return False, f"bridge failed on {debug_port}"
+
+        def remove_port(self, _debug_port: int) -> None:
+            return None
+
+        def sync_ports(self, _live_ports, *, keep_ports=()) -> dict[str, Any]:
+            return self.status()
+
+        def status(self) -> dict[str, Any]:
+            return {
+                "enabled": True,
+                "bind_host": self.bind_host,
+                "allowed_cidrs": ["172.16.0.0/12"],
+                "active_ports": [],
+                "failed_ports": {},
+            }
+
+    reg_bridge_fail = LiveBrowserRegistry()
+    app_bridge_fail = helper_module.build_host_manual_action_helper_app(
+        session_factory=cast(Any, lambda: SimpleNamespace(close=lambda: None)),
+        browser_launcher=forbid_launch,
+        process_lister=lambda: [
+            {
+                "pid": 6002,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    f"--user-data-dir={profile_path}",
+                    "--remote-debugging-port=34883",
+                ],
+            }
+        ],
+        live_browser_registry=reg_bridge_fail,
+        session_reachability_probe=lambda s: int(s.debug_port) == 34883,
+        cdp_bridge=cast(Any, _FailBridge()),
+    )
+    resp_bridge_fail = TestClient(app_bridge_fail).post(
+        "/manual-actions/open-browser",
+        json={"crawl_job_id": str(crawl_job_id)},
+    )
+    assert resp_bridge_fail.status_code == 200
+    body = resp_bridge_fail.json()
+    assert body["status"] == "stale"
+    assert body["bridge_ready"] is False
+    assert body["ready_workers"] == 0
+    assert "bridge failed on 34883" in body["bridge_error"]
+    assert opened_urls == []
+    assert reg_bridge_fail.get(str(profile_path)).status == "stale"
+
+
+def test_linkedin_social_open_browser_adopts_reachable_running_chrome_without_launching(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    social_dir = tmp_path / "runtime" / "manual_actions" / "linkedin-social-browser-profile"
+    social_dir.mkdir(parents=True)
+    monkeypatch.setattr(
+        helper_module.settings,
+        "linkedin_social_browser_user_data_dir",
+        str(social_dir),
+    )
+    monkeypatch.setattr(
+        helper_module.settings,
+        "linkedin_social_browser_channel",
+        "msedge",
+    )
+    monkeypatch.setattr(
+        "app.leads.cdp_session._fetch_cdp_json",
+        lambda url, **_kwargs: (
+            {"Browser": "Chrome/130"}
+            if url.endswith("/json/version")
+            else [{"type": "page", "url": "https://www.linkedin.com/feed/", "title": "Feed"}]
+        ),
+    )
+    opened_urls: list[tuple[int, str]] = []
+    monkeypatch.setattr(
+        helper_module,
+        "_open_url_in_live_browser_session",
+        lambda session, url: (opened_urls.append((int(session.debug_port), url)) or True),
+    )
+
+    def forbid_launch(**_kwargs):
+        pytest.fail("browser_launcher must not be called when adopting running social browser")
+
+    registry = LiveBrowserRegistry()
+    app = helper_module.build_host_manual_action_helper_app(
+        browser_launcher=forbid_launch,
+        process_lister=lambda: [
+            {
+                "pid": 7001,
+                "name": "chrome",
+                "cmdline": [
+                    "/usr/bin/google-chrome",
+                    f"--user-data-dir={social_dir}",
+                    "--remote-debugging-port=34884",
+                ],
+            }
+        ],
+        live_browser_registry=registry,
+        session_reachability_probe=lambda s: int(s.debug_port) == 34884,
+    )
+
+    response = TestClient(app).post("/manual-actions/linkedin-social/open-browser")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["available"] is True
+    assert body["debug_port"] == 34884
+    assert body["bridge_ready"] is True
+    assert opened_urls == [(34884, "https://www.linkedin.com/feed/")]

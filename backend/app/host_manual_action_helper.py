@@ -18,6 +18,7 @@ import socket
 import subprocess
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, cast
 from http.client import HTTPException as HTTPClientException
 from urllib.error import HTTPError, URLError
@@ -200,6 +201,14 @@ class _PortAllocator:
             )
             self._pending_ports.add(port)
             return port, bridge_sock
+
+    def hold(self, port: int) -> bool:
+        normalized = int(port)
+        with self._lock:
+            if normalized in self._pending_ports:
+                return False
+            self._pending_ports.add(normalized)
+            return True
 
     def release(self, port: int) -> None:
         with self._lock:
@@ -812,19 +821,22 @@ def capture_manual_action_screenshot(
         playwright.stop()
 
 
+_CHROMIUM_FAMILY_PROCESS_NAMES = frozenset({
+    "chrome",
+    "google chrome",
+    "google chrome for testing",
+    "chromium",
+    "chromium-browser",
+    "msedge",
+    "microsoft edge",
+})
+
+
 def _list_browser_processes(
     *,
     process_runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> list[dict[str, Any]]:
-    browser_names = {
-        "chrome",
-        "google chrome",
-        "google chrome for testing",
-        "chromium",
-        "chromium-browser",
-        "msedge",
-        "microsoft edge",
-    }
+    browser_names = _CHROMIUM_FAMILY_PROCESS_NAMES
     if os.name == "nt":
         try:
             result = process_runner(
@@ -1046,43 +1058,115 @@ def _extract_user_data_dir_argument(command_line: str | Sequence[str]) -> str | 
     return normalized or None
 
 
+def _parse_valid_debug_port(raw_value: str) -> int | None:
+    cleaned = raw_value.strip().strip('"').strip("'")
+    if not cleaned.isascii() or not cleaned.isdigit():
+        return None
+    port = int(cleaned)
+    return port if 1 <= port <= 65535 else None
+
+
+def _extract_remote_debugging_port_argument(command_line: str | Sequence[str]) -> int | None:
+    if isinstance(command_line, (list, tuple)):
+        tokens = [str(item) for item in command_line]
+        for index, token in enumerate(tokens):
+            stripped = token.strip().strip('"').strip("'")
+            if stripped.lower().startswith("--remote-debugging-port="):
+                return _parse_valid_debug_port(stripped.split("=", 1)[1])
+            if stripped.lower() == "--remote-debugging-port" and index + 1 < len(tokens):
+                return _parse_valid_debug_port(tokens[index + 1])
+        return None
+
+    raw = str(command_line or "")
+    match = re.search(
+        r'(?:^|\s)(?:"--remote-debugging-port=([^"]+)"|\'--remote-debugging-port=([^\']+)\'|--remote-debugging-port=(?:"([^"]+)"|\'([^\']+)\'|([^\s"\']+)))',
+        raw,
+        re.IGNORECASE,
+    )
+    if match:
+        raw_value = next(group for group in match.groups() if group is not None)
+        return _parse_valid_debug_port(raw_value)
+    space_match = re.search(
+        r'(?:^|\s)--remote-debugging-port\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s"\']+))',
+        raw,
+        re.IGNORECASE,
+    )
+    if not space_match:
+        return None
+    raw_value = next(group for group in space_match.groups() if group is not None)
+    return _parse_valid_debug_port(raw_value)
+
+
+def _is_chromium_child_process(command_line: str | Sequence[str]) -> bool:
+    if isinstance(command_line, (list, tuple)):
+        for token in command_line:
+            stripped = str(token).strip().strip('"').strip("'").lower()
+            if stripped.startswith("--type=") or stripped == "--type":
+                return True
+        return False
+    return bool(re.search(r'(?:^|\s)["\']?--type=', str(command_line or ""), re.IGNORECASE))
+
+
+def _normalize_process_name(process: dict[str, Any]) -> str:
+    process_name = str(process.get("name") or "").strip().lower()
+    return process_name.removesuffix(".exe").removesuffix(".app")
+
+
 def _matching_profile_process_pids(
     *,
     browser_channel: str,
     browser_profile_path: str,
     processes: list[dict[str, Any]],
 ) -> list[int]:
-    normalized_channel = str(browser_channel or "").strip().lower()
+    _ = _normalize_browser_channel(browser_channel)
     normalized_profile = normalize_browser_profile_path(browser_profile_path)
     if not normalized_profile:
         raise HTTPException(status_code=409, detail="Manual action is missing browser_profile_path")
 
-    chromium_names = {
-        "chromium",
-        "chromium-browser",
-        "chrome",
-        "google chrome",
-        "google chrome for testing",
-    }
-    if os.name == "nt":
-        chromium_names = chromium_names | {"msedge", "microsoft edge"}
-
     matched_pids: list[int] = []
     for process in processes:
-        process_name = str(process.get("name") or "").strip().lower()
-        process_name = process_name.removesuffix(".exe").removesuffix(".app")
-        channel_names = {
-            "msedge": {"msedge", "microsoft edge"},
-            "chrome": {"chrome", "google chrome", "google chrome for testing"},
-            "chromium": chromium_names,
-        }.get(_normalize_browser_channel(normalized_channel))
-        if channel_names is not None and process_name not in channel_names:
+        if _normalize_process_name(process) not in _CHROMIUM_FAMILY_PROCESS_NAMES:
             continue
         command_input = process.get("cmdline") or str(process.get("command_line") or "")
-        user_data_dir = _extract_user_data_dir_argument(command_input)
-        if user_data_dir == normalized_profile:
+        if _extract_user_data_dir_argument(command_input) == normalized_profile:
             matched_pids.append(int(process["pid"]))
     return matched_pids
+
+
+def _discover_running_profile_browser(
+    browser_channel: str,
+    host_profile_path: str,
+    *,
+    processes: list[dict[str, Any]],
+) -> tuple[int, int | None] | None:
+    _ = _normalize_browser_channel(browser_channel)
+    normalized_profile = normalize_browser_profile_path(host_profile_path)
+    if not normalized_profile:
+        return None
+
+    child_with_port: tuple[int, int] | None = None
+    main_without_port: tuple[int, None] | None = None
+    child_without_port: tuple[int, None] | None = None
+    for process in processes:
+        if _normalize_process_name(process) not in _CHROMIUM_FAMILY_PROCESS_NAMES:
+            continue
+        command_input = process.get("cmdline") or str(process.get("command_line") or "")
+        if _extract_user_data_dir_argument(command_input) != normalized_profile:
+            continue
+        pid = int(process["pid"])
+        debug_port = _extract_remote_debugging_port_argument(command_input)
+        is_child = _is_chromium_child_process(command_input)
+        if debug_port is not None:
+            if not is_child:
+                return pid, debug_port
+            if child_with_port is None:
+                child_with_port = (pid, debug_port)
+        elif not is_child:
+            if main_without_port is None:
+                main_without_port = (pid, None)
+        elif child_without_port is None:
+            child_without_port = (pid, None)
+    return child_with_port or main_without_port or child_without_port
 
 
 def close_profile_windows(
@@ -1542,6 +1626,90 @@ def build_host_manual_action_helper_app(
         blocked_url: str,
         source_site: str | None,
     ) -> dict[str, Any]:
+        host_profile_path = _resolve_host_browser_profile_path(slot_profile)
+        active_process_lister = process_lister or _list_browser_processes
+        try:
+            running_processes = active_process_lister()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Unable to inspect running browser processes before launch: %s",
+                type(exc).__name__,
+            )
+            running_processes = []
+        running_browser = _discover_running_profile_browser(
+            browser_channel,
+            str(host_profile_path),
+            processes=running_processes,
+        )
+        if running_browser is not None:
+            running_pid, existing_port = running_browser
+            if existing_port is not None and session_reachability_probe(
+                SimpleNamespace(debug_port=existing_port)
+            ):
+                held_port = existing_port if active_allocator.hold(existing_port) else None
+                try:
+                    try:
+                        adopted_session = live_browser_registry.register(
+                            browser_channel=browser_channel,
+                            browser_profile_path=slot_profile,
+                            blocked_url=blocked_url,
+                            debug_port=existing_port,
+                            status="starting",
+                        )
+                    except ValueError as exc:
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
+                    bridge_ready, bridge_error = _ensure_session_bridge(
+                        adopted_session,
+                        active_bridge,
+                        live_browser_registry,
+                    )
+                    if not bridge_ready:
+                        stale_session = live_browser_registry.get(slot_profile)
+                        payload = (
+                            stale_session.to_dict()
+                            if stale_session is not None
+                            else adopted_session.to_dict()
+                        )
+                        payload["status"] = "stale"
+                        payload["bridge_ready"] = False
+                        payload["bridge_error"] = bridge_error
+                        return payload
+                    live_session = live_browser_registry.touch(slot_profile, status="live")
+                    if live_session is None:
+                        if active_bridge.enabled:
+                            active_bridge.remove_port(int(adopted_session.debug_port))
+                        payload = dict(adopted_session.to_dict())
+                        payload["status"] = "stale"
+                        payload["bridge_ready"] = False
+                        payload["bridge_error"] = "profile_removed_during_launch"
+                        return payload
+                    _open_url_in_live_browser_session(live_session, blocked_url)
+                    logger.info(
+                        build_scrape_log_event(
+                            "manual_action_running_browser_adopted",
+                            source_site=source_site,
+                            browser_channel=browser_channel,
+                            browser_profile_path=slot_profile,
+                            debug_port=existing_port,
+                            pid=running_pid,
+                        )
+                    )
+                    payload = live_session.to_dict()
+                    payload["bridge_ready"] = True
+                    payload["bridge_error"] = None
+                    return payload
+                finally:
+                    if held_port is not None:
+                        active_allocator.release(held_port)
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"An existing browser process (PID {running_pid}) is already using this "
+                    "automation profile without an active remote debugging session. "
+                    "Click Close Browser Windows first, then click Open Verification Browser."
+                ),
+            )
+
         reserved_port: int | None = None
         bridge_sock: socket.socket | None = None
         uses_managed_port = (

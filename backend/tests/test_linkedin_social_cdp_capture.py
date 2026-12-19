@@ -258,9 +258,17 @@ def test_host_manual_action_helper_linkedin_social_endpoints(
         live_browser_registry=registry,
         session_reachability_probe=lambda _session: True,
         process_lister=lambda: (
-            []
-            if 4242 in killed_pids
-            else [{"pid": 4242, "name": "chromium", "command_line": f"chromium --user-data-dir={profile}"}]
+            [
+                {
+                    "pid": 4242,
+                    "name": "chromium",
+                    "command_line": (
+                        f"chromium --user-data-dir={profile} --remote-debugging-port=49222"
+                    ),
+                }
+            ]
+            if launched_calls and 4242 not in killed_pids
+            else []
         ),
         process_killer=_kill_pid,
     )
