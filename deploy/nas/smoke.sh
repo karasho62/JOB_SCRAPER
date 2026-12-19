@@ -89,7 +89,12 @@ http_code_with_basic_auth() {
 echo "=== NAS Production Smoke Check ==="
 
 # 1. Core containers healthy
-for cname in postgres-db meilisearch prefect-server backend-api web-gateway; do
+CORE_CONTAINERS=(postgres-db meilisearch prefect-server backend-api web-gateway)
+SEARXNG_URL="$(nas_searxng_base_url "$REPO_DIR")"
+if [[ -n "$SEARXNG_URL" ]]; then
+  CORE_CONTAINERS+=(searxng)
+fi
+for cname in "${CORE_CONTAINERS[@]}"; do
   status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cname" 2>/dev/null || echo "missing")"
   if [[ "$status" == "healthy" ]]; then
     pass "container ${cname} is healthy"
@@ -118,6 +123,27 @@ if docker exec backend-api sh -c 'test -w /app/runtime && test -w /cache/hugging
   pass "backend-api has write access to /app/runtime and /cache/huggingface"
 else
   fail "backend-api lacks write access to /app/runtime or /cache/huggingface"
+fi
+
+# 2c. Conditional SearXNG JSON search verification (only when SEARXNG_BASE_URL is configured)
+if [[ -n "$SEARXNG_URL" ]]; then
+  for svc in backend-api prefect-worker-default; do
+    if docker compose "${COMPOSE_ARGS[@]}" exec -T "$svc" python3 -c '
+import json, sys, urllib.parse, urllib.request
+base = sys.argv[1].rstrip("/")
+url = f"{base}/search?" + urllib.parse.urlencode({"q": "OpenAI", "format": "json"})
+with urllib.request.urlopen(url, timeout=10) as resp:
+    if resp.status != 200:
+        sys.exit(1)
+    data = json.loads(resp.read().decode("utf-8"))
+if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+    sys.exit(1)
+' "$SEARXNG_URL" >/dev/null 2>&1; then
+      pass "searxng format=json search reachable from ${svc}"
+    else
+      fail "searxng format=json search check failed from ${svc} (${SEARXNG_URL})"
+    fi
+  done
 fi
 
 # 3. One-shot init containers exited 0

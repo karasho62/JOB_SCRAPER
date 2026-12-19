@@ -14,6 +14,22 @@ nas_read_state_var() {
   awk -v k="${key}=" 'index($0, k) == 1 { print substr($0, length(k) + 1) }' "$file" | tail -n 1
 }
 
+nas_searxng_base_url() {
+  local repo="${1:-${REPO_DIR:-}}" raw=""
+  if [[ -n "${SEARXNG_BASE_URL+x}" ]]; then
+    raw="${SEARXNG_BASE_URL}"
+  elif [[ -n "$repo" && -f "$repo/.env" ]]; then
+    raw="$(nas_read_state_var "$repo/.env" SEARXNG_BASE_URL)"
+  fi
+  raw="${raw#\"}"
+  raw="${raw%\"}"
+  raw="${raw#\'}"
+  raw="${raw%\'}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  printf '%s' "${raw%/}"
+}
+
 nas_setup_signal_traps() {
   trap 'exit 129' HUP
   trap 'exit 130' INT
@@ -293,11 +309,16 @@ try:
         "MEILISEARCH_MASTER_KEY": services["meilisearch"]["environment"]["MEILI_MASTER_KEY"],
         "APP_SECRET_KEY": services["backend-api"]["environment"]["APP_SECRET_KEY"],
     }
+    api_env = services["backend-api"].get("environment") or {}
+    searxng_url = str(api_env.get("SEARXNG_BASE_URL") or "").strip()
+    if searxng_url:
+        searxng_env = (services.get("searxng") or {}).get("environment") or {}
+        secrets["SEARXNG_SECRET"] = searxng_env.get("SEARXNG_SECRET")
 except (ValueError, KeyError, TypeError):
     sys.exit("ERROR: Check NAS Compose settings and required POSTGRES_PASSWORD, MEILISEARCH_MASTER_KEY and APP_SECRET_KEY.")
 for key, raw in secrets.items():
     value = str(raw or "").strip()
-    if (not value or value.lower() in {"dev_password", "dev_meili_master_key_change_me", "password", "changeme"}
+    if (not value or value.lower() in {"dev_password", "dev_meili_master_key_change_me", "dev-searxng-secret-change-me", "password", "changeme"}
         or re.search(r"(?i)^(?:<|replace[-_ ]|your[-_ ]|change[-_ ]?me|placeholder)", value)
         or key == "MEILISEARCH_MASTER_KEY" and len(value.encode()) < 16):
         sys.exit(f"ERROR: Supply a non-default production value for {key}.")
@@ -356,7 +377,8 @@ nas_check_no_build() {
     return 1
   fi
   if ! git diff --quiet "$1" "$2" -- frontend/ backend/uv.lock backend/pyproject.toml \
-      'backend/Dockerfile.*' docker-compose.yml docker-compose.nas.yml deploy/nas/Caddyfile; then
+      'backend/Dockerfile.*' docker-compose.yml docker-compose.nas.yml deploy/nas/Caddyfile \
+      deploy/nas/searxng/settings.yml; then
     echo "ERROR: Image or stack inputs changed. Run without --no-build." >&2
     return 1
   fi
@@ -387,9 +409,14 @@ nas_wait_for_stack_ready() {
   local timeout_secs="${1:-180}" repo="${2:-${REPO_DIR:-}}"
   local deadline=$(( $(date +%s) + timeout_secs ))
 
+  local -a core_containers=(postgres-db meilisearch prefect-server backend-api web-gateway)
+  if [[ -n "$(nas_searxng_base_url "$repo")" ]]; then
+    core_containers+=(searxng)
+  fi
+
   while true; do
     local all_ok=1
-    for cname in postgres-db meilisearch prefect-server backend-api web-gateway; do
+    for cname in "${core_containers[@]}"; do
       local st
       st="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cname" 2>/dev/null || echo "missing")"
       if [[ "$st" != "healthy" ]]; then

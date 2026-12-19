@@ -1,0 +1,22 @@
+# Internal-only SearXNG configuration for JOB_SCRAPER Company Enrichment.
+# Mounted read-only into the `searxng` container at /etc/searxng/settings.yml.
+# Provide a random server secret via SEARXNG_SECRET in NAS .env (never commit secrets here).
+use_default_settings: true
+
+server:
+  bind_address: "0.0.0.0"
+  port: 8080
+  # Rate limiting is coordinated in the app via backend/runtime/searxng_cache.sqlite3.
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  formats:
+    - html
+    - json
+
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 8.0

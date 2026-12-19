@@ -259,6 +259,9 @@ if [[ "$NO_BUILD" == 0 ]]; then
   if [[ "$REDEPLOY" -eq 1 ]] || { git cat-file -e "${PREV_COMMIT}^{commit}" 2>/dev/null && ! git diff --quiet "$PREV_COMMIT" "$NEW_COMMIT" -- deploy/nas/Caddyfile; }; then
     "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate web-gateway
   fi
+  if [[ "$REDEPLOY" -eq 1 ]] || { git cat-file -e "${PREV_COMMIT}^{commit}" 2>/dev/null && ! git diff --quiet "$PREV_COMMIT" "$NEW_COMMIT" -- deploy/nas/searxng/settings.yml; }; then
+    "${COMPOSE_CMD[@]}" up -d --no-deps --no-build --force-recreate searxng
+  fi
 else
   nas_reload_apps "${COMPOSE_CMD[@]}"
 fi
