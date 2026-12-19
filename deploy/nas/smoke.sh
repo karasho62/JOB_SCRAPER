@@ -125,6 +125,24 @@ else
   fail "backend-api lacks write access to /app/runtime or /cache/huggingface"
 fi
 
+# 2b-crawler. Non-root crawler worker write access to configured browser profile directory
+crawler_cid="$(docker compose "${COMPOSE_ARGS[@]}" ps -q prefect-worker-crawler 2>/dev/null | head -n 1 || true)"
+if [[ -n "$crawler_cid" ]] && docker exec "$crawler_cid" python -c '
+import os
+from pathlib import Path
+raw = os.environ.get("JOBSDB_HEADED_BROWSER_USER_DATA_DIR", "/app/runtime/manual_actions/jobsdb-browser-profile").strip()
+if not raw:
+    raise SystemExit(1)
+cur = Path(raw).expanduser()
+while not cur.exists() and cur != cur.parent:
+    cur = cur.parent
+raise SystemExit(0 if cur.is_dir() and os.access(cur, os.W_OK) else 1)
+' >/dev/null 2>&1; then
+  pass "prefect-worker-crawler has write access to JOBSDB_HEADED_BROWSER_USER_DATA_DIR"
+else
+  fail "prefect-worker-crawler lacks write access to JOBSDB_HEADED_BROWSER_USER_DATA_DIR"
+fi
+
 # 2c. Conditional SearXNG JSON search verification (only when SEARXNG_BASE_URL is configured)
 if [[ -n "$SEARXNG_URL" ]]; then
   for svc in backend-api prefect-worker-default; do
