@@ -1,6 +1,8 @@
 # Internal-only SearXNG configuration for JOB_SCRAPER Company Enrichment.
 # Mounted read-only into the `searxng` container at /etc/searxng/settings.yml.
 # Provide a random server secret via SEARXNG_SECRET in NAS .env (never commit secrets here).
+# Intentionally inherit SearXNG's default general engines via use_default_settings: true
+# with bounded outgoing timeouts below.
 use_default_settings: true
 
 server:
@@ -18,5 +20,5 @@ search:
     - json
 
 outgoing:
-  request_timeout: 6.0
-  max_request_timeout: 8.0
+  request_timeout: 5.0
+  max_request_timeout: 10.0

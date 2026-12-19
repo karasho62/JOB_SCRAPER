@@ -37,6 +37,8 @@ def test_searxng_settings_yml_contract():
     assert data["server"]["limiter"] is False
     assert data["server"]["image_proxy"] is False
     assert "secret_key" not in data["server"]
+    assert data["outgoing"]["request_timeout"] == 5.0
+    assert data["outgoing"]["max_request_timeout"] == 10.0
 
 
 class _ComposeLoader(yaml.SafeLoader):
@@ -73,6 +75,10 @@ def test_compose_files_wire_internal_only_searxng_service():
     assert mount["target"] == "/etc/searxng/settings.yml"
     assert mount["read_only"] is True
     assert mount["bind"]["create_host_path"] is False
+    assert sx["environment"]["GRANIAN_WORKERS"] == "2"
+    assert sx["environment"]["GRANIAN_BLOCKING_THREADS"] == "4"
+    assert "UWSGI_WORKERS" not in sx["environment"]
+    assert "UWSGI_THREADS" not in sx["environment"]
 
 
 def test_nas_searxng_base_url_resolution(tmp_path):
@@ -89,6 +95,22 @@ def test_nas_searxng_base_url_resolution(tmp_path):
     )
     assert res_override.returncode == 0
     assert res_override.stdout == ""
+
+    # Quoted value with trailing spaces and CRLF line ending
+    (tmp_path / ".env").write_bytes(b'SEARXNG_BASE_URL=  "http://searxng:8080/"  \r\n')
+    res_crlf = _run_bash(
+        f'source "{NAS_DIR}/_common.sh"; nas_searxng_base_url "{tmp_path}"'
+    )
+    assert res_crlf.returncode == 0
+    assert res_crlf.stdout == "http://searxng:8080"
+
+    # Single-quoted value with spaces and CRLF
+    (tmp_path / ".env").write_bytes(b"SEARXNG_BASE_URL=  'http://searxng:8080///' \r\n")
+    res_sq = _run_bash(
+        f'source "{NAS_DIR}/_common.sh"; nas_searxng_base_url "{tmp_path}"'
+    )
+    assert res_sq.returncode == 0
+    assert res_sq.stdout == "http://searxng:8080"
 
 
 def test_nas_validate_secrets_conditionally_enforces_searxng_secret(tmp_path):

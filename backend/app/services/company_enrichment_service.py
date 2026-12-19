@@ -125,9 +125,6 @@ def _build_pass1_query(profile_input: "_ProfileInput") -> str:
         if loc:
             parts.append(loc)
     parts.append("company")
-    domain = _extract_non_aggregator_domain(profile_input.websites)
-    if domain:
-        parts.append(f"site:{domain}")
     return " ".join(parts)
 
 
@@ -135,20 +132,24 @@ def _build_pass2_query(profile_input: "_ProfileInput", pass1_query: str) -> str:
     base_name = _strip_legal_suffixes(profile_input.primary_name)
     if not base_name:
         return ""
-    parts = [base_name]
-    if profile_input.recent_job_titles:
-        top_title = " ".join(profile_input.recent_job_titles[0].split()[:6]).strip()
-        if top_title:
-            parts.append(top_title)
+    domain = _extract_non_aggregator_domain(profile_input.websites)
+    if domain:
+        candidate = f"site:{domain} {base_name}".strip()
+    else:
+        parts = [base_name]
+        if profile_input.recent_job_titles:
+            top_title = " ".join(profile_input.recent_job_titles[0].split()[:6]).strip()
+            if top_title:
+                parts.append(top_title)
+            else:
+                parts.append("official website business")
         else:
             parts.append("official website business")
-    else:
-        parts.append("official website business")
-    if profile_input.locations:
-        loc = profile_input.locations[0].strip()
-        if loc and loc.lower() not in base_name.lower():
-            parts.append(loc)
-    candidate = " ".join(parts).strip()
+        if profile_input.locations:
+            loc = profile_input.locations[0].strip()
+            if loc and loc.lower() not in base_name.lower():
+                parts.append(loc)
+        candidate = " ".join(parts).strip()
     if not candidate or normalize_query(candidate) == normalize_query(pass1_query):
         return ""
     return candidate
@@ -848,15 +849,27 @@ class CompanyEnrichmentService:
 
         pass2_result = await active_searxng.search(pass2_query)
         seen_urls = {normalize_result_url(s.url) for s in pass1_snippets if s.url}
-        new_snippets = [
-            s
-            for s in pass2_result.snippets
-            if not s.url or normalize_result_url(s.url) not in seen_urls
-        ]
+        seen_urlless = {
+            (s.title.lower(), s.snippet.lower()) for s in pass1_snippets if not s.url
+        }
+        new_snippets: list[SearXNGSnippet] = []
+        for s in pass2_result.snippets:
+            if s.url:
+                norm_url = normalize_result_url(s.url)
+                if norm_url in seen_urls:
+                    continue
+                seen_urls.add(norm_url)
+            else:
+                key = (s.title.lower(), s.snippet.lower())
+                if key in seen_urlless:
+                    continue
+                seen_urlless.add(key)
+            new_snippets.append(s)
         if not new_snippets:
             return first
 
-        merged_snippets = (*pass1_snippets, *new_snippets)
+        # Place newly discovered Pass-2 snippets first so bounded evidence truncation never drops them.
+        merged_snippets = (*new_snippets, *pass1_snippets)
         pass2_evidence = format_search_evidence_block(merged_snippets)
         pass2_prompt = self._compose_prompt_with_mode(
             base_body,

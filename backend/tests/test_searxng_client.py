@@ -525,3 +525,62 @@ async def test_searxng_client_rejects_invalid_json_or_missing_results(tmp_path):
 def test_searxng_env_scrubbed_in_unit_tests():
     assert settings.searxng_base_url is None
     assert is_searxng_web_search_enabled(settings) is False
+
+
+@pytest.mark.asyncio
+async def test_searxng_sqlite_cache_and_limiter_errors_degrade_gracefully(tmp_path, monkeypatch):
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"results": [{"title": "Live Hit", "url": "https://live.test", "content": "OK"}]},
+        )
+
+    client = sx.SearXNGClient(
+        base_url="http://searxng:8080",
+        rate_limit_per_second=100.0,
+        cache_db_path=str(tmp_path / "searxng_cache.sqlite3"),
+        max_retries=1,
+        retry_delays=(),
+        transport=httpx.MockTransport(handler),
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk full")
+
+    monkeypatch.setattr(client._store, "_connect", _boom)
+    result = await client.search("resilient query")
+    assert result.cached is False
+    assert result.status == "ok"
+    assert result.snippets[0].title == "Live Hit"
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_searxng_empty_retry_delays_retries_safely(tmp_path):
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(503, text="retry")
+        return httpx.Response(
+            200,
+            json={"results": [{"title": "OK", "url": "https://ok.test", "content": "Recovered"}]},
+        )
+
+    client = sx.SearXNGClient(
+        base_url="http://searxng:8080",
+        rate_limit_per_second=100.0,
+        cache_db_path=str(tmp_path / "searxng_cache.sqlite3"),
+        max_retries=1,
+        retry_delays=(),
+        transport=httpx.MockTransport(handler),
+    )
+    result = await client.search("empty delays")
+    assert calls == 2
+    assert result.snippets[0].title == "OK"

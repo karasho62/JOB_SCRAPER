@@ -21,13 +21,22 @@ nas_searxng_base_url() {
   elif [[ -n "$repo" && -f "$repo/.env" ]]; then
     raw="$(nas_read_state_var "$repo/.env" SEARXNG_BASE_URL)"
   fi
-  raw="${raw#\"}"
-  raw="${raw%\"}"
-  raw="${raw#\'}"
-  raw="${raw%\'}"
-  raw="${raw%"${raw##*[![:space:]]}"}"
+  raw="${raw//$'\r'/}"
   raw="${raw#"${raw%%[![:space:]]*}"}"
-  printf '%s' "${raw%/}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  if [[ "$raw" == \"*\" && ${#raw} -ge 2 ]]; then
+    raw="${raw#\"}"
+    raw="${raw%\"}"
+  elif [[ "$raw" == \'*\' && ${#raw} -ge 2 ]]; then
+    raw="${raw#\'}"
+    raw="${raw%\'}"
+  fi
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  while [[ "$raw" == */ ]]; do
+    raw="${raw%/}"
+  done
+  printf '%s' "$raw"
 }
 
 nas_setup_signal_traps() {

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import json
+import logging
 from pathlib import Path
 import re
 import sqlite3
@@ -19,6 +20,7 @@ import httpx
 
 from app.config import normalize_searxng_base_url, settings
 
+logger = logging.getLogger(__name__)
 DEFAULT_EMPTY_CACHE_TTL_SECONDS = 24 * 60 * 60
 DEFAULT_MAX_TITLE_CHARS = 180
 DEFAULT_MAX_SNIPPET_CHARS = 450
@@ -129,6 +131,23 @@ def format_search_evidence_block(
 
 _STORE_INIT_LOCK = threading.Lock()
 _INITIALIZED_STORE_PATHS: set[str] = set()
+_FALLBACK_RATE_LIMIT_LOCK = threading.Lock()
+_FALLBACK_RATE_LIMIT_NEXT_ALLOWED: dict[str, float] = {}
+
+
+def _reserve_in_process_rate_limit_slot(
+    bucket: str,
+    *,
+    rate_per_second: float,
+    now: Optional[float] = None,
+) -> float:
+    interval = 1.0 / max(0.01, float(rate_per_second))
+    with _FALLBACK_RATE_LIMIT_LOCK:
+        ts = time.time() if now is None else now
+        prev_next = _FALLBACK_RATE_LIMIT_NEXT_ALLOWED.get(bucket, ts)
+        scheduled = max(ts, prev_next)
+        _FALLBACK_RATE_LIMIT_NEXT_ALLOWED[bucket] = scheduled + interval
+        return max(0.0, scheduled - ts)
 
 
 class _SearXNGStore:
@@ -194,7 +213,11 @@ class _SearXNGStore:
 
     def get_cached(self, cache_key: str, *, now: Optional[float] = None) -> Optional[list[dict[str, Any]]]:
         ts = time.time() if now is None else now
-        conn = self._connect()
+        try:
+            conn = self._connect()
+        except sqlite3.Error as exc:
+            logger.warning("SearXNG cache read unavailable (%s); continuing uncached", type(exc).__name__)
+            return None
         try:
             row = conn.execute(
                 "SELECT payload_json, expires_at FROM searxng_cache WHERE cache_key = ?",
@@ -209,6 +232,9 @@ class _SearXNGStore:
             if not isinstance(parsed, list):
                 return None
             return [item for item in parsed if isinstance(item, dict)]
+        except (sqlite3.Error, ValueError, TypeError) as exc:
+            logger.warning("SearXNG cache read failed (%s); continuing uncached", type(exc).__name__)
+            return None
         finally:
             conn.close()
 
@@ -224,7 +250,11 @@ class _SearXNGStore:
         ts = time.time() if now is None else now
         expires_at = ts + max(1.0, ttl_seconds)
         payload_json = json.dumps(snippets, ensure_ascii=False, separators=(",", ":"))
-        conn = self._connect()
+        try:
+            conn = self._connect()
+        except sqlite3.Error as exc:
+            logger.warning("SearXNG cache write unavailable (%s); skipping cache persist", type(exc).__name__)
+            return
         try:
             conn.execute(
                 """
@@ -239,6 +269,8 @@ class _SearXNGStore:
                 (cache_key, query, payload_json, ts, expires_at),
             )
             conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning("SearXNG cache write failed (%s); skipping cache persist", type(exc).__name__)
         finally:
             conn.close()
 
@@ -251,10 +283,20 @@ class _SearXNGStore:
     ) -> float:
         """Reserve the next allowed request slot under BEGIN IMMEDIATE and return wait seconds."""
         interval = 1.0 / max(0.01, float(rate_per_second))
-        ts = time.time() if now is None else now
-        conn = self._connect(isolation_level=None)
+        try:
+            conn = self._connect(isolation_level=None)
+        except sqlite3.Error as exc:
+            logger.warning(
+                "SearXNG SQLite rate limiter unavailable (%s); using in-process fallback",
+                type(exc).__name__,
+            )
+            return _reserve_in_process_rate_limit_slot(
+                bucket, rate_per_second=rate_per_second, now=now
+            )
         try:
             conn.execute("BEGIN IMMEDIATE")
+            # Sample clock after acquiring the write lock so lock-wait time does not skew pacing.
+            ts = time.time() if now is None else now
             row = conn.execute(
                 "SELECT next_allowed_at FROM searxng_rate_limit WHERE bucket = ?",
                 (bucket,),
@@ -272,12 +314,18 @@ class _SearXNGStore:
             )
             conn.execute("COMMIT")
             return max(0.0, scheduled - ts)
-        except Exception:
+        except sqlite3.Error as exc:
             try:
                 conn.execute("ROLLBACK")
             except sqlite3.Error:
                 pass
-            raise
+            logger.warning(
+                "SearXNG SQLite rate limiter failed (%s); using in-process fallback",
+                type(exc).__name__,
+            )
+            return _reserve_in_process_rate_limit_slot(
+                bucket, rate_per_second=rate_per_second, now=now
+            )
         finally:
             conn.close()
 
@@ -391,9 +439,9 @@ class SearXNGClient:
                     )
                     if attempt < self._max_retries:
                         delay = (
-                            self._retry_delays[attempt]
-                            if attempt < len(self._retry_delays)
-                            else self._retry_delays[-1]
+                            self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
+                            if self._retry_delays
+                            else 0.0
                         )
                         if delay > 0:
                             await asyncio.sleep(delay)
@@ -422,9 +470,9 @@ class SearXNGClient:
                 )
                 if status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
                     delay = (
-                        self._retry_delays[attempt]
-                        if attempt < len(self._retry_delays)
-                        else self._retry_delays[-1]
+                        self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
+                        if self._retry_delays
+                        else 0.0
                     )
                     if delay > 0:
                         await asyncio.sleep(delay)

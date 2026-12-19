@@ -124,8 +124,8 @@ services:
     restart: unless-stopped
     environment:
       SEARXNG_SECRET: ${SEARXNG_SECRET:-dev-searxng-secret-change-me}
-      UWSGI_WORKERS: "2"
-      UWSGI_THREADS: "2"
+      GRANIAN_WORKERS: "2"
+      GRANIAN_BLOCKING_THREADS: "4"
     volumes:
       - type: bind
         source: ./deploy/nas/searxng/settings.yml

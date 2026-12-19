@@ -143,7 +143,7 @@ async def test_searxng_pass1_hit_injects_evidence_and_disables_native_web_search
     assert len(sx.queries) == 1
     assert "Acme Holdings Co., Ltd." in sx.queries[0]
     assert "Hong Kong" in sx.queries[0]
-    assert "site:acme.hk" in sx.queries[0]
+    assert "site:" not in sx.queries[0]
 
     assert len(llm.calls) == 1
     assert not llm.calls[0]["kwargs"].get("web_search")
@@ -355,6 +355,106 @@ async def test_searxng_second_pass_on_low_confidence_keeps_higher_score(monkeypa
     assert len(llm.calls) == 2
     assert generated.profile.ai_description == "Pass 1 profile."
     assert generated.profile.confidence == pytest.approx(0.55)
+
+
+@pytest.mark.asyncio
+async def test_searxng_pass2_uses_site_drilldown_and_prioritizes_new_evidence(monkeypatch):
+    monkeypatch.setattr(settings, "searxng_base_url", "http://searxng:8080")
+    sx = _FakeSearXNG(
+        [
+            SearXNGSearchResult(
+                query="p1",
+                snippets=(
+                    SearXNGSnippet(
+                        title="Old Result",
+                        url="https://old.test/1",
+                        snippet="Old snippet " + ("a" * 400),
+                    ),
+                ),
+            ),
+            SearXNGSearchResult(
+                query="p2",
+                snippets=(
+                    SearXNGSnippet(
+                        title="Fresh Official Page",
+                        url="https://acme.hk/about",
+                        snippet="Fresh Pass-2 evidence for Acme.",
+                    ),
+                ),
+            ),
+        ]
+    )
+    llm = _RecordingJSONLLM(
+        [
+            {
+                "ai_description": "Pass 1 unclear.",
+                "employer_kind": "direct",
+                "primary_industry_code": None,
+                "confidence": 0.3,
+            },
+            {
+                "ai_description": "Acme is a fintech company.",
+                "employer_kind": "direct",
+                "primary_industry_code": "fintech_payments",
+                "confidence": 0.9,
+            },
+        ]
+    )
+    service = CompanyEnrichmentService(llm=llm, searxng_client=sx)
+    prepared = service._prepare_company_profile_input(
+        _company(name="Acme Holdings Ltd.", website="https://www.acme.hk"),
+        cast(Any, _FakeJobsDB()),
+        web_search_enabled=True,
+    )
+    await service._generate_with_optional_searxng(prepared, web_search_enabled=True)
+
+    assert len(sx.queries) == 2
+    assert "site:" not in sx.queries[0]
+    assert sx.queries[1] == "site:acme.hk Acme"
+    pass2_prompt = llm.calls[1]["prompt"]
+    assert pass2_prompt.index("Fresh Official Page") < pass2_prompt.index("Old Result")
+
+
+@pytest.mark.asyncio
+async def test_searxng_pass2_dedups_urlless_snippets(monkeypatch):
+    monkeypatch.setattr(settings, "searxng_base_url", "http://searxng:8080")
+    sx = _FakeSearXNG(
+        [
+            SearXNGSearchResult(
+                query="p1",
+                snippets=(
+                    SearXNGSnippet(title="Card", url="", snippet="Same body text."),
+                ),
+            ),
+            SearXNGSearchResult(
+                query="p2",
+                snippets=(
+                    SearXNGSnippet(title="card", url="", snippet="same body text."),
+                ),
+            ),
+        ]
+    )
+    llm = _RecordingJSONLLM(
+        [
+            {
+                "ai_description": "Pass 1 only.",
+                "employer_kind": "direct",
+                "primary_industry_code": None,
+                "confidence": 0.3,
+            }
+        ]
+    )
+    service = CompanyEnrichmentService(llm=llm, searxng_client=sx)
+    prepared = service._prepare_company_profile_input(
+        _company(name="Delta Ltd.", website=None),
+        cast(Any, _FakeJobsDB()),
+        web_search_enabled=True,
+    )
+    generated = await service._generate_with_optional_searxng(prepared, web_search_enabled=True)
+
+    assert len(sx.queries) == 2
+    assert len(llm.calls) == 1
+    assert generated.profile.ai_description == "Pass 1 only."
 
 
 @pytest.mark.asyncio
