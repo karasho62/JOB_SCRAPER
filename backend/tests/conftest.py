@@ -19,6 +19,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 # Prevent unit tests from reading a developer's local repo_root/.env via app.config.Settings().
 os.environ.setdefault("JOB_SCRAPER_ENV_FILE", "")
+os.environ.pop("SEARXNG_BASE_URL", None)
 
 PROXY_ENV_VARS = (
     "ALL_PROXY",
@@ -62,6 +63,7 @@ def _capture_and_scrub_host_proxy_env() -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     os.environ.setdefault("JOB_SCRAPER_ENV_FILE", "")
+    os.environ.pop("SEARXNG_BASE_URL", None)
     _capture_and_scrub_host_proxy_env()
 
 
@@ -86,6 +88,15 @@ def _isolate_proxy_env(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
         monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", lambda: {})
     if hasattr(urllib.request, "getproxies_registry"):
         monkeypatch.setattr(urllib.request, "getproxies_registry", lambda: {})
+
+
+@pytest.fixture(autouse=True)
+def _isolate_searxng_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent host SEARXNG_BASE_URL from leaking into unit tests."""
+    monkeypatch.delenv("SEARXNG_BASE_URL", raising=False)
+    from app.config import settings as app_settings
+
+    monkeypatch.setattr(app_settings, "searxng_base_url", None)
 
 
 @pytest.fixture
