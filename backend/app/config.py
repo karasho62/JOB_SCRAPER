@@ -70,6 +70,7 @@ class Settings(BaseSettings):
     embedding_backend: str = "gemini"  # Options: gemini, onnx, none
     onnx_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     onnx_intra_op_threads: int = Field(default=4, ge=1, le=4)
+    onnx_reuse_indexed_vectors: bool = True
 
     # Prefect orchestration (ADR-0010)
     prefect_api_url: str = "http://127.0.0.1:4200/api"

@@ -22,12 +22,13 @@ Workload = Literal["crawl", "job_ai", "company_ai"]
 Stage = Literal[
     "active", "subprocess", "browser_start", "browser_stop", "navigate", "ready", "parse",
     "http", "pace", "retry_wait", "listing", "detail", "stage", "publish", "index",
-    "selection", "preflight", "prepare", "inference", "search", "followup", "embedding",
+    "selection", "preflight", "prepare", "inference", "search", "followup", "embedding", "vector_lookup",
 ]
 Count = Literal[
     "provider_cooldown_seconds", "provider_blocked", "provider_calls", "input_reports", "output_reports", "reused", "generated", "input_tokens", "output_tokens", "cached_tokens",
     "throttled", "auth_errors", "timeouts", "retries", "unsupported", "cache_hits",
     "second_search", "unchanged_evidence", "failed", "published", "http_attempts",
+    "vectors_computed", "vectors_reused",
 ]
 _STAGES = frozenset(get_args(Stage))
 _COUNTS = frozenset(get_args(Count))

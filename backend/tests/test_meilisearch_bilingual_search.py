@@ -969,3 +969,41 @@ def test_live_batch_removal_is_bounded_and_keeps_unrelated_documents(
     service._delete_db_ids([uuid4() for _ in range(1024)] + [target], wait=True)
     after = {hit["db_id"] for hit in service.index.search("")["hits"]}
     assert after == before - {str(target)}
+
+
+@pytest.mark.integration
+def test_real_search_index_reuses_only_exact_vectors_and_still_publishes_changes(
+    isolated_meili_service, seeded_db, monkeypatch,
+):
+    from app.utils.run_metrics import capture_totals
+
+    db, jobs, _ = seeded_db
+    service = isolated_meili_service
+    job = jobs["csharp_node"]
+    identity = job.id
+    onnx = meili_module.OnnxEmbeddingProvider()
+    monkeypatch.setattr(meili_module.settings, "onnx_reuse_indexed_vectors", True)
+    monkeypatch.setattr(onnx, "index_profile", lambda: b"offline-onnx-1")
+    monkeypatch.setattr(onnx, "embed_texts", MappingVectorProvider().embed_texts)
+    service._vector_provider = onnx
+    with capture_totals() as first:
+        assert service.sync_job_id(db, identity, wait=True)
+    assert first.snapshot()["vectors_computed"] == 1
+    job.location = "New office"
+    db.flush()
+    with capture_totals() as unchanged:
+        assert service.sync_job_ids(db, [identity], wait=True) == {"indexed": 1, "deleted": 0}
+    assert unchanged.snapshot()["vectors_reused"] == 1
+    assert "embedding_calls" not in unchanged.snapshot()
+    doc = service.index.get_documents({"limit": 1}).results[0]
+    assert doc.location == "New office"
+    job.description = "New evidence for this position"
+    db.flush()
+    with capture_totals() as changed:
+        assert service.sync_job_id(db, identity, wait=True)
+    assert changed.snapshot()["vectors_computed"] == 1
+    service.delete_by_db_id(identity, wait=True)
+    with capture_totals() as missing:
+        assert service.sync_job_id(db, identity, wait=True)
+    assert missing.snapshot()["vectors_computed"] == 1
+    assert service.index.get_documents({"limit": 1}).total == 1
