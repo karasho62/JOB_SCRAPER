@@ -128,6 +128,10 @@ Compare submission overhead separately from flow execution. On the NAS, run `pyt
 
 Both NAS workers default to two CPU threads per local ONNX inference session. The default worker has a 1.5 CPU quota and the crawl worker has a 2 CPU quota shared by all their respective processes. Set `NAS_WORKER_ONNX_THREADS` between 1 and 4 before a guarded redeploy to tune these workers. Use 4 to restore the previous ceiling. API search uses its own settings. `embedding_us` measures document vector generation within `index_us`, including lazy model loading. Compare like-sized batches because quantized results can depend on other inputs in a batch.
 
+Incremental updates always publish fresh search documents. They can reuse vectors already stored in Meilisearch when the ordered input texts for an entire ONNX batch, the model and tokenizer files, runtime profile, document identities and float32 vectors match their recorded signatures. Dynamic quantization depends on the other texts in the same batch. One miss recomputes that batch in its original order. A full reindex always recomputes vectors. Existing documents gain signatures on their next normal sync. No reset or backfill is required.
+
+Compare `vectors_reused`, `vectors_computed`, `vector_lookup_us` and `embedding_us` within `index_us`. An unavailable optional read falls back to local computation and backs off for one minute in that process. Set `ONNX_REUSE_INDEXED_VECTORS=false` before a guarded redeploy to turn off reuse. Older workers ignore the signature field.
+
 The failed item count includes the unfinished queue when a run aborts. The interactive report separates failed items with and without a recorded processing attempt. Neither count measures billable model requests. A provider batch uses separate submission and reconciliation steps, so both attempt breakdowns are unavailable for those runs. The `review_required` count identifies items marked `worker_interrupted` at the time of the run. Check saved results and billing records before a manual retry.
 
 ### Automatic Job Enrichment

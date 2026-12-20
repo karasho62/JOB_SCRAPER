@@ -30,7 +30,8 @@ from sqlalchemy import UUID as SA_UUID, and_, case, column, event, func, inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, SessionTransaction, load_only
 
-from app.utils.run_metrics import timed
+from app.utils.run_metrics import increment, timed
+from app.search import indexed_vectors
 from app.config import settings
 from app.database import runtime_table_names
 from app.job_intelligence.current_taxonomies.read_model import CurrentTaxonomyReader
@@ -862,6 +863,8 @@ class OnnxEmbeddingProvider:
         self._tokenizer: Any = None
         self._input_names: frozenset[str] = frozenset()
         self._lock = Lock()
+        self._model_files: tuple[str, str] | None = None
+        self._index_profile: bytes | None = None
 
     @staticmethod
     def _download_hub_file(
@@ -912,6 +915,27 @@ class OnnxEmbeddingProvider:
             f"from candidates {tuple(filenames)}"
         ) from last_error
 
+    def _resolve_model_files(self, download: Callable[..., str]) -> tuple[str, str]:
+        # Caller owns _lock. Pin both paths so the signature and inference
+        # always use the same Hub snapshot files, even across parallel batches.
+        if self._model_files is None:
+            self._model_files = (
+                self._resolve_hub_asset(download, ("tokenizer.json",)),
+                self._resolve_hub_asset(download, self._resolve_model_candidates()),
+            )
+        return self._model_files
+
+    def index_profile(self) -> bytes:
+        """Fingerprint the artifacts once without loading the inference session."""
+        with self._lock:
+            if self._index_profile is None:
+                from huggingface_hub import hf_hub_download
+                self._index_profile = indexed_vectors.profile_key(
+                    *self._resolve_model_files(hf_hub_download), name=self.model_name,
+                    dimensions=self.dimensions, max_length=self.max_length, batch_size=self.batch_size,
+                )
+            return self._index_profile
+
     def warm_up(self) -> None:
         """Eagerly load tokenizer and ONNX Runtime session (used during API startup)."""
         self._ensure_loaded()
@@ -933,10 +957,7 @@ class OnnxEmbeddingProvider:
                         "(onnxruntime, tokenizers, huggingface-hub, numpy)."
                     ) from exc
 
-                tokenizer_path = self._resolve_hub_asset(
-                    hf_hub_download,
-                    ("tokenizer.json",),
-                )
+                tokenizer_path, model_path = self._resolve_model_files(hf_hub_download)
                 tokenizer = Tokenizer.from_file(tokenizer_path)
                 tokenizer.enable_truncation(max_length=self.max_length)
                 pad_token = "<pad>"
@@ -947,9 +968,6 @@ class OnnxEmbeddingProvider:
                 if pad_id is None:
                     pad_id = 0
                 tokenizer.enable_padding(pad_id=pad_id, pad_token=pad_token)
-
-                candidates = self._resolve_model_candidates()
-                model_path = self._resolve_hub_asset(hf_hub_download, candidates)
 
                 session_kwargs: dict[str, Any] = {
                     "providers": ["CPUExecutionProvider"],
@@ -1677,6 +1695,8 @@ class MeilisearchSyncService:
         self._vector_provider = vector_provider
         self.timeout = timeout
         self._client = meilisearch.Client(self.url, self.api_key, timeout=timeout)
+        self._vector_reader: Any = None
+        self._vector_lookup_after = 0.0
         self._settings_applied = False
         self._lock = Lock()
         self._probe_lock = Lock()
@@ -2084,21 +2104,87 @@ class MeilisearchSyncService:
             self._embed_documents(docs)
         return docs
 
-    def _embed_documents(self, docs: list[dict[str, Any]]) -> None:
+    def _lookup_onnx_vectors(
+        self, docs: list[dict[str, Any]], texts: list[str], *, profiles: list[bytes], dimensions: int,
+        batch_size: int,
+    ) -> dict[int, list[float]]:
+        """Never carry forward other document fields. A miss is ordinary inference."""
+        hits: dict[int, list[float]] = {}
+        if self._vector_reader is None:
+            self._vector_reader = meilisearch.Client(
+                self.url, self.api_key, timeout=min(self.timeout, 2),
+            ).index(self.index_name)
+        deadline = time_module.monotonic() + 2
+        for group in batched(range(len(docs)), 64):
+            if time_module.monotonic() >= deadline:
+                break
+            positions = {docs[i]["db_id"]: i for i in group}
+            result = self._vector_reader.get_documents({
+                "filter": _build_in_filter("db_id", list(positions)),
+                "limit": len(group),
+                "fields": ["id", "db_id", indexed_vectors.SIGNATURE, "_vectors"],
+                "retrieveVectors": True,
+            })
+            for row in result.results:
+                position = positions.get(getattr(row, "db_id", None))
+                if position is None:
+                    continue
+                vector = indexed_vectors.verified_vector(
+                    row, doc=docs[position], text=texts[position], profile=profiles[position],
+                    dimensions=dimensions,
+                )
+                if vector is not None:
+                    hits[position] = vector
+        # Never collapse a partial batch into a different quantization context.
+        # A corrupt vector or missing document invalidates its entire ONNX call.
+        for chunk in batched(range(len(docs)), batch_size):
+            if any(i not in hits for i in chunk):
+                for i in chunk:
+                    hits.pop(i, None)
+        return hits
+
+    def _embed_documents(self, docs: list[dict[str, Any]], *, incremental: bool = False) -> None:
         if not docs or not self.uses_user_provided_embedder:
             return
         provider = self.get_vector_provider()
         if provider is None:
             return
-        with timed("embedding"):
-            computed = provider.embed_texts([_build_embedding_source_text(doc) for doc in docs])
-        for doc, vector in zip(docs, computed, strict=True):
+        texts = [_build_embedding_source_text(doc) for doc in docs]
+        profiles: list[bytes] = []
+        vectors: dict[int, list[float]] = {}
+        if type(provider) is OnnxEmbeddingProvider and settings.onnx_reuse_indexed_vectors:
+            try:
+                with timed("vector_lookup"):
+                    profiles = indexed_vectors.group_profiles(
+                        provider.index_profile(), texts, provider.batch_size,
+                    )
+                    if incremental and time_module.monotonic() >= self._vector_lookup_after:
+                        vectors = self._lookup_onnx_vectors(
+                            docs, texts, profiles=profiles, dimensions=provider.dimensions,
+                            batch_size=provider.batch_size,
+                        )
+            except Exception:
+                # An older index, missing model metadata or a read denial must
+                # never suppress a publication. Real inference/write errors propagate.
+                self._vector_lookup_after = time_module.monotonic() + 60
+                logger.debug("Indexed ONNX vectors unavailable, computing this batch")
+        missing = [i for i in range(len(docs)) if i not in vectors]
+        if missing:
+            with timed("embedding"):
+                computed = provider.embed_texts([texts[i] for i in missing])
+            vectors.update(zip(missing, computed, strict=True))
+        increment("vectors_reused", len(docs) - len(missing))
+        increment("vectors_computed", len(missing))
+        for i, doc in enumerate(docs):
+            vector = vectors[i]
             sanitized = sanitize_finite_vector(vector)
             if sanitized is None:
                 raise MeilisearchSyncError(
                     "Embedding provider returned an empty or non-finite vector"
                 )
             doc["_vectors"] = {MEILISEARCH_EMBEDDER_NAME: sanitized}
+            if profiles:
+                doc[indexed_vectors.SIGNATURE] = indexed_vectors.signature(profiles[i], doc, texts[i], sanitized)
 
     @staticmethod
     def _document_query(db: Session):
@@ -2131,7 +2217,7 @@ class MeilisearchSyncService:
             )
         )
 
-    def _read_index_batch(self, db: Session, query):
+    def _read_index_batch(self, db: Session, query, *, incremental: bool = False):
         # A caller with a transaction (e.g. an admin repair) retains control
         # of it. Otherwise release our read connection before ONNX or HTTP.
         with nullcontext() if db.in_transaction() else db.begin():
@@ -2149,18 +2235,20 @@ class MeilisearchSyncService:
             docs = self.build_documents_for_rows(
                 db, active, country_hints=hints, embed=False,
             )
-        self._embed_documents(docs)
+        self._embed_documents(docs, incremental=incremental)
         return docs, deleted, cursor
 
     def _iter_index_batches(
         self, db: Session, *, batch_size: int, job_ids: Sequence[UUID] | None = None,
-        company_id: UUID | None = None,
+        company_id: UUID | None = None, incremental: bool = False,
     ):
         step = max(1, int(batch_size))
         query = self._document_query(db)
         if job_ids is not None:
             for chunk in batched(dict.fromkeys(job_ids), step):
-                docs, deleted, _ = self._read_index_batch(db, query.filter(Job.id.in_(chunk)))
+                docs, deleted, _ = self._read_index_batch(
+                    db, query.filter(Job.id.in_(chunk)), incremental=incremental,
+                )
                 yield docs, deleted
             return
 
@@ -2182,7 +2270,7 @@ class MeilisearchSyncService:
                         tuple_(Job.created_at, Job.id) > (stamp, last_id),
                         Job.created_at.is_(None),
                     ))
-            docs, deleted, cursor = self._read_index_batch(db, page.limit(step))
+            docs, deleted, cursor = self._read_index_batch(db, page.limit(step), incremental=incremental)
             if not docs:
                 return
             yield docs, deleted
@@ -2231,7 +2319,9 @@ class MeilisearchSyncService:
             parsed_uuid = None
 
         predicate = Job.id == parsed_uuid if parsed_uuid is not None else Job.job_id == str(job_id)
-        docs, deleted, _ = self._read_index_batch(db, self._document_query(db).filter(predicate))
+        docs, deleted, _ = self._read_index_batch(
+            db, self._document_query(db).filter(predicate), incremental=True,
+        )
         if docs:
             self.sync_documents(docs, wait=wait)
             return True
@@ -2273,7 +2363,9 @@ class MeilisearchSyncService:
         self._ensure_settings_once()
         indexed = deleted = 0
         confirmed: set[str] = set()
-        for docs, removed in self._iter_index_batches(db, job_ids=unique_ids, batch_size=batch_size):
+        for docs, removed in self._iter_index_batches(
+            db, job_ids=unique_ids, batch_size=batch_size, incremental=True,
+        ):
             indexed += self.sync_documents(docs, wait=wait)
             self._delete_db_ids(removed, wait=wait)
             deleted += len(removed)
@@ -2294,7 +2386,9 @@ class MeilisearchSyncService:
     ) -> dict[str, int]:
         """Stream active jobs of one company without collecting its full ID list."""
         indexed = 0
-        for docs, _ in self._iter_index_batches(db, company_id=company_id, batch_size=batch_size):
+        for docs, _ in self._iter_index_batches(
+            db, company_id=company_id, batch_size=batch_size, incremental=True,
+        ):
             indexed += self.sync_documents(docs, wait=wait)
         return {"indexed": indexed, "deleted": 0}
 
