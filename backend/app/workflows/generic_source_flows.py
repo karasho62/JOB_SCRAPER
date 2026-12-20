@@ -86,7 +86,7 @@ from app.workflows.detail_backlog import (
     record_detail_progress,
     standalone_detail_queue,
 )
-from app.workflows.feed_index import FeedIndexWindow
+from app.workflows.feed_index import FeedIndexWindow, feed_index_layout
 from app.workflows.generic_listing_progress import GenericListingProgress
 from app.workflows.ingest_service import InvalidIngestPayloadError, JobIngestService
 from app.workflows.listing_checkpoint import (
@@ -313,16 +313,17 @@ def _build_proxy_unavailable_manual_action(
     )
 
 
-def _build_meilisearch_sync_buffer(
+def _build_meilisearch_sync_buffers(
     *,
     sync_meilisearch: bool,
     session_factory: Any,
     feed_window: FeedIndexWindow | None = None,
-) -> tuple[BatchedMeilisearchSyncBuffer | None, dict[str, Any]]:
+    count: int = 1,
+) -> tuple[list[BatchedMeilisearchSyncBuffer], dict[str, Any]]:
     summary: dict[str, Any] = {"synced_count": 0, "job_ids": []}
     summary_lock = threading.Lock()
     if not sync_meilisearch:
-        return None, summary
+        return [], summary
 
     def _flush_batch(_db: Any, batch: Sequence[UUID]) -> Any:
         if feed_window is not None:
@@ -339,15 +340,21 @@ def _build_meilisearch_sync_buffer(
                 summary["job_ids"].extend(batch_ids)
         return outcome
 
-    return (
+    buffers = [
         BatchedMeilisearchSyncBuffer(
             batch_size=DEFAULT_BULK_MEILISEARCH_BATCH_SIZE,
             session_factory=session_factory,
             sync_fn=_flush_batch,
             manages_own_session=True,
-        ),
-        summary,
-    )
+        )
+        for _ in range(count)
+    ]
+    return buffers, summary
+
+
+def _drain_index_buffers(buffers: list[BatchedMeilisearchSyncBuffer]) -> None:
+    for buffer in buffers:
+        buffer.flush()
 
 
 def _ingest_generic_detail(
@@ -1281,17 +1288,25 @@ async def generic_source_crawl_flow(
         getattr(resolved_connector, "fetch_job_detail", None), "__func__", None
     ) is BaseSourceConnector.fetch_job_detail
     feed_window = None
+    layout = None
     if (
         feed_only and hydrates_by_spec and sync_meilisearch and effective_concurrency > 1
         and backlog_items.target_count > DEFAULT_BULK_MEILISEARCH_BATCH_SIZE
         and settings.embedding_backend.strip().lower() == "onnx"
         and settings.onnx_reuse_indexed_vectors
     ):
-        feed_window = FeedIndexWindow()
-    sync_buffer, sync_summary = _build_meilisearch_sync_buffer(
+        if resolved_source == "hkstp" and detail_runtime_plan is not None:
+            layout = await run_worker_io(
+                feed_index_layout, resolved_factory, detail_runtime_plan, DEFAULT_BULK_MEILISEARCH_BATCH_SIZE,
+            )
+        if layout is None or not layout.positions:
+            feed_window = FeedIndexWindow()
+    positions = layout.positions if layout is not None else {}
+    sync_buffers, sync_summary = _build_meilisearch_sync_buffers(
         sync_meilisearch=sync_meilisearch,
         session_factory=resolved_factory,
         feed_window=feed_window,
+        count=max(positions.values(), default=0) + 1,
     )
 
     async def _detail_worker(worker_idx: int) -> None:
@@ -1318,8 +1333,8 @@ async def generic_source_crawl_flow(
                 item = await backlog_items.take()
                 if item is None or coordinator.should_stop():
                     break
-                if feed_window is not None and sync_buffer is not None:
-                    await feed_window.acquire(sync_buffer)
+                if feed_window is not None:
+                    await feed_window.acquire(sync_buffers[0])
                 opening = False
                 started = utc_now()
                 try:
@@ -1472,7 +1487,7 @@ async def generic_source_crawl_flow(
                         listing_id=listing_id,
                         listing_ids=listing_ids,
                         session_factory=resolved_factory,
-                        sync_buffer=sync_buffer,
+                        sync_buffer=sync_buffers[positions.get(expected, 0)] if sync_buffers else None,
                     )
                     action = str(outcome.get("action") or "").lower()
                     if action == "created":
@@ -1573,7 +1588,7 @@ async def generic_source_crawl_flow(
                         error_message=crawl_error_message(exc),
                     )
                 finally:
-                    if feed_window is not None and sync_buffer is not None:
+                    if feed_window is not None:
                         feed_window.release()
         finally:
             if transport.client is not None or transport.browser_cm is not None:
@@ -1586,8 +1601,8 @@ async def generic_source_crawl_flow(
             )
             await coordinator.run_workers(_detail_worker, worker_count, cancel_check=cancel_check)
     finally:
-        if sync_buffer is not None:
-            await run_worker_io(sync_buffer.flush)
+        if sync_buffers:
+            await run_worker_io(_drain_index_buffers, sync_buffers)
 
     settled_completed = jobs_created + jobs_updated + jobs_skipped
     detail_snapshot_metrics: dict[str, Any] = {
@@ -1603,6 +1618,14 @@ async def generic_source_crawl_flow(
             )
         )
 
+    layout_hint = {}
+    if (
+        layout is not None and not coordinator.cancelled and coordinator.first_manual_action is None
+        and settled_completed == hydrated_count == sync_summary["synced_count"] == len(layout.order)
+        and detail_snapshot_metrics["detail_run_completed"] == settled_completed
+        and jobs_failed == fetched_count == detail_snapshot_metrics["detail_run_failed"] == 0
+    ):
+        layout_hint = layout.metrics()
     if coordinator.first_manual_action is not None:
         detail_snapshot_metrics["detail_run_manual_action_required"] = max(
             detail_snapshot_metrics["detail_run_manual_action_required"], 1,
@@ -1621,6 +1644,7 @@ async def generic_source_crawl_flow(
             "detail_fetched_count": fetched_count,
             "meilisearch_synced": sync_summary["synced_count"],
             **detail_snapshot_metrics,
+            **layout_hint,
         },
     )
 
