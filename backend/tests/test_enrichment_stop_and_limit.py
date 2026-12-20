@@ -773,3 +773,42 @@ async def test_open_provider_circuit_drains_sibling_publications_without_startin
         items = db.query(EnrichmentRunItem).filter_by(run_id=key).all()
         assert sum(item.attempt_count for item in items) == 2
         assert [item.job_id for item in items if item.status == "completed"] == [calls[1]]
+
+
+@pytest.mark.asyncio
+async def test_fatal_custom_provider_releases_an_unresponsive_peer(sqlite_factory, monkeypatch):
+    from app.services import enrichment_run_service as runs
+
+    monkeypatch.setattr(runs, "EXTERNAL_ABORT_GRACE_SECONDS", 0.02)
+    entered = asyncio.Event()
+    calls, cleaned = [], []
+
+    class Provider:
+        async def enrich_job_id(self, job_id):
+            calls.append(job_id)
+            if len(calls) == 1:
+                await entered.wait()
+                failure = RuntimeError("fatal custom provider")
+                failure.abort_run = True
+                raise failure
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                cleaned.append(job_id)
+
+    with sqlite_factory() as db:
+        key = _seed_run(db, _seed_jobs(db, 4), status="pending").id
+        service = EnrichmentRunService(db)
+        monkeypatch.setattr(service, "_resolve_run_concurrency", lambda: 2)
+        with pytest.raises(RuntimeError, match="fatal custom provider"):
+            async with asyncio.timeout(3):
+                await service.execute_run(key, Provider())
+        assert len(calls) == 2 and cleaned == calls[1:]
+    with sqlite_factory() as db:
+        run = db.get(EnrichmentRun, key)
+        assert run.status == "failed" and run.failed_items == 4 and run.pending_items == 0
+        items = db.query(EnrichmentRunItem).filter_by(run_id=key).all()
+        assert sum(item.attempt_count for item in items) == 2
+        assert all("fatal custom provider" not in (item.error_message or "") for item in items)

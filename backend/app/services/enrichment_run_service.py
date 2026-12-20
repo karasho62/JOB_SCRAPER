@@ -63,6 +63,9 @@ RESERVED_RUN_STATUSES = ("waiting", *ACTIVE_RUN_STATUSES)
 ACTIVE_SLOT_LOCK_KEY = "job_scraper:enrichment_run:active_slot"
 TERMINAL_PREFECT_FLOW_STATES = PREFECT_TERMINAL_STATES | {"NOT_FOUND"}
 ORPHANED_STOPPING_GRACE_SECONDS = 300
+# Only after a fatal error. Custom providers need not have the gateway's
+# request deadlines, so a non-returning peer must not hold the run forever.
+EXTERNAL_ABORT_GRACE_SECONDS = 0.5
 
 logger = logging.getLogger(__name__)
 
@@ -2535,6 +2538,7 @@ class EnrichmentRunService:
         # Drain sibling publications after a provider circuit opens. Cancelling
         # them here could mark an already committed result as a failed retry.
         provider_abort: Exception | None = None
+        external_calls: set[asyncio.Timeout] = set()
 
         async def worker() -> None:
             nonlocal provider_abort
@@ -2575,10 +2579,20 @@ class EnrichmentRunService:
                                         reuse_identical_enrichment=True,
                                     )
                             else:
-                                result = await service.enrich_job_id(job_id)
+                                # Limit only the external call, never the SQL
+                                # settlement or index flush that follows it.
+                                async with asyncio.timeout(None) as deadline:
+                                    external_calls.add(deadline)
+                                    try:
+                                        result = await service.enrich_job_id(job_id)
+                                    finally:
+                                        external_calls.remove(deadline)
                         except Exception as exc:
                             if getattr(exc, "abort_run", False) and provider_abort is None:
                                 provider_abort = exc
+                                cutoff = asyncio.get_running_loop().time() + EXTERNAL_ABORT_GRACE_SECONDS
+                                for peer in external_calls:
+                                    peer.reschedule(cutoff)
                             # The raw message can inform local throttling only.
                             transient_failure = _is_transient_enrichment_error({"error": exc})
                             result = {
