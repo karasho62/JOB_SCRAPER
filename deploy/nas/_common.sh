@@ -195,7 +195,7 @@ PY
     if [[ "$enrich" == 0 && "$company" == 0 ]]; then
       deployments_json="$(curl -fsS --max-time 5 -X POST http://127.0.0.1:4200/api/deployments/filter \
         -H 'Content-Type: application/json' \
-        -d '{"deployments":{"name":{"any_":["poll-batch-enrichment-runs"]}}}' 2>/dev/null || echo '[]')"
+        -d '{"deployments":{"name":{"any_":["poll-batch-enrichment-runs","nas-control"]}}}' 2>/dev/null || echo 'null')"
     fi
     python3 - "$prefect_json" "$deployments_json" "$enrich" "$company" <<'PY' || prefect_rc=$?
 import json, sys
@@ -210,19 +210,22 @@ if not isinstance(runs, list):
 try:
     deps = json.loads(sys.argv[2])
 except ValueError:
-    deps = []
-if not isinstance(deps, list):
-    deps = []
-
-poll_dep_ids = {
-    d.get("id")
-    for d in deps
-    if isinstance(d, dict) and d.get("name") == "poll-batch-enrichment-runs" and d.get("id")
-}
+    deps = None
+valid_deployments = isinstance(deps, list)
+deployment_names = {}
+if valid_deployments:
+    for d in deps:
+        if (not isinstance(d, dict) or not isinstance(d.get("id"), str)
+                or not d["id"].strip() or d["id"] in deployment_names):
+            valid_deployments = False
+            deployment_names.clear()
+            break
+        deployment_names[d["id"]] = d.get("name")
 enrichment_idle = int(sys.argv[3]) == 0 and int(sys.argv[4]) == 0
 
 blocking = []
 idle_poller = 0
+control_ticks = 0
 for r in runs:
     if not isinstance(r, dict):
         blocking.append(r)
@@ -234,15 +237,21 @@ for r in runs:
         or "UNKNOWN"
     ).upper()
     dep_id = r.get("deployment_id")
+    if dep_id is not None and not isinstance(dep_id, str):
+        sys.exit(2)
+    if isinstance(state_obj, dict) and state_obj.get("type") and str(state_obj["type"]).upper() != state_type:
+        sys.exit(2)
+    deployment = deployment_names.get(dep_id)
     if (
         enrichment_idle
         and state_type in {"RUNNING", "PENDING"}
-        and dep_id
-        and dep_id in poll_dep_ids
+        and deployment == "poll-batch-enrichment-runs"
     ):
         idle_poller += 1
     else:
         blocking.append(r)
+        if deployment == "nas-control" and state_type in {"RUNNING", "PENDING"}:
+            control_ticks += 1
 
 if idle_poller:
     print(
@@ -266,13 +275,20 @@ if blocking:
         rid = r.get("id") or "<unknown>"
         dep = f" deployment={r['deployment_id']}" if r.get("deployment_id") else ""
         print(f"  - Prefect {st}: {name} ({rid}){dep}", file=sys.stderr)
-    sys.exit(1)
+    if not valid_deployments:
+        sys.exit(2)
+    # A gated control tick is still active. Signal the caller to wait for a
+    # complete new observation, never to exempt this flow from the guard.
+    sys.exit(3 if control_ticks == len(blocking) else 1)
 PY
     if [[ "$prefect_rc" == 2 ]]; then
       echo "ERROR: Unable to verify Prefect task state." >&2
       return 2
     elif [[ "$prefect_rc" == 1 ]]; then
       has_active=1
+    elif [[ "$prefect_rc" == 3 ]]; then
+      has_active=1
+      if [[ "${1:-}" == gated ]]; then has_active=3; fi
     elif [[ "$prefect_rc" != 0 ]]; then
       echo "ERROR: Cannot validate active Prefect deployments." >&2
       return 2
@@ -290,8 +306,23 @@ PY
 }
 
 nas_require_idle() {
-  local result=0
-  nas_check_active_tasks || result=$?
+  local result=0 retries=0 mode= marker=
+  if [[ -n "${NAS_GATE_DIR:-}" && "$1" == 0 ]]; then
+    marker="$NAS_GATE_DIR/.release-maintenance"
+    mode=gated
+  fi
+  while true; do
+    result=0
+    nas_check_active_tasks "$mode" || result=$?
+    if [[ -n "$marker" && ( ! -f "$marker" || -L "$marker" || "$(cat "$marker")" != nas-release-v1 ) ]]; then
+      echo "ERROR: Maintenance marker changed during the idle check." >&2
+      return 2
+    fi
+    if [[ "$result" != 3 || "$retries" -ge 6 ]]; then break; fi
+    retries=$((retries + 1))
+    echo "[nas-ops] Waiting for nas-control to finish before rechecking all queues ($retries/6)." >&2
+    sleep 2 || return 2
+  done
   if [[ "$result" == 1 && "$1" == 1 ]]; then
     echo "WARNING: Continuing despite active tasks because --force was specified." >&2
   elif [[ "$result" != 0 ]]; then
