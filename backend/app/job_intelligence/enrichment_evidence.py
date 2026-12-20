@@ -4,17 +4,12 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Literal, cast as typing_cast
 from uuid import UUID
 
-from sqlalchemy import Text, cast, func, literal
+from sqlalchemy import Text, cast, func, literal, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import ColumnElement
 
 from app.job_intelligence.foundation.hashing import canonical_json, normalized_content_hash
 
-from app.job_intelligence.source_attributes import (
-    EmploymentTypeView,
-    SourceJobAttributes,
-    SourceJobAttributesView,
-)
 from app.models.job import Job
 from app.models.manual_job import ManualJobEvidence
 from app.models.social_hiring import SocialPostJobEvidence
@@ -34,8 +29,11 @@ _SOURCE_INPUT_EMPTY_FIELDS = (
 
 @dataclass(frozen=True)
 class JobEnrichmentInput:
+    """Immutable publication guard. The LLM prompt is built separately from the locked Job."""
+
     origin: str
-    evidence: SourceJobAttributesView
+    job_id: UUID
+    evidence_hash: str
     operator_authored_fields: frozenset[str]
     input_fingerprint: str
 
@@ -94,7 +92,7 @@ class JobEnrichmentInspection:
 
 
 class JobEnrichmentEvidence:
-    """Resolve Source and Manual facts behind one enrichment boundary."""
+    """Resolve source, manual and social post facts at the enrichment boundary."""
 
     def __init__(self, db: Session) -> None:
         self.db = db
@@ -102,9 +100,15 @@ class JobEnrichmentEvidence:
     def inspect(self, job: Job) -> JobEnrichmentInspection:
         origin = str(job.source_site or "").strip().lower()
         if origin == MANUAL_ORIGIN:
-            return self._inspect_manual(job)
+            return self._inspect_operator_job(
+                job, origin, self.db.get(ManualJobEvidence, job.id, populate_existing=True),
+                "manual_evidence_missing",
+            )
         if origin == SOCIAL_POST_ORIGIN:
-            return self._inspect_social_post(job)
+            return self._inspect_operator_job(
+                job, origin, self.db.get(SocialPostJobEvidence, job.id, populate_existing=True),
+                "social_post_evidence_missing",
+            )
         return self._inspect_source(job)
 
     def _existing_evidence_ids(
@@ -178,81 +182,27 @@ class JobEnrichmentEvidence:
                     results[job_uuid] = (True, None)
         return results
 
-    def _inspect_manual(self, job: Job) -> JobEnrichmentInspection:
-        evidence = self.db.get(ManualJobEvidence, job.id, populate_existing=True)
+    @staticmethod
+    def _inspect_operator_job(
+        job: Job,
+        origin: str,
+        evidence: ManualJobEvidence | SocialPostJobEvidence | None,
+        missing: str,
+    ) -> JobEnrichmentInspection:
         if evidence is None:
-            return JobEnrichmentInspection(
-                status="excluded",
-                reason="manual_evidence_missing",
-            )
+            return JobEnrichmentInspection(status="excluded", reason=missing)
         if not str(job.description or "").strip():
             return JobEnrichmentInspection(
                 status="needs_job_description",
                 reason="needs_job_description",
             )
-        employment_types = tuple(
-            EmploymentTypeView(
-                code=item.code,
-                label=item.label,
-                sort_order=item.sort_order,
-            )
-            for item in job.employment_types
-        )
         evidence_hash = str(evidence.evidence_hash or "")
-        view = SourceJobAttributesView(
-            job_id=typing_cast(UUID, job.id),
-            source_site=MANUAL_ORIGIN,
-            evidence_hash=evidence_hash,
-            source_classification_paths=(),
-            employment_types=employment_types,
-            source_employment_labels=(),
-        )
         return JobEnrichmentInspection(
             status="supported",
             enrichment_input=JobEnrichmentInput(
-                origin=MANUAL_ORIGIN,
-                evidence=view,
-                operator_authored_fields=frozenset(
-                    str(field) for field in (evidence.operator_authored_fields or [])
-                ),
-                input_fingerprint=evidence_hash,
-            ),
-        )
-
-    def _inspect_social_post(self, job: Job) -> JobEnrichmentInspection:
-        evidence = self.db.get(SocialPostJobEvidence, job.id, populate_existing=True)
-        if evidence is None:
-            return JobEnrichmentInspection(
-                status="excluded",
-                reason="social_post_evidence_missing",
-            )
-        if not str(job.description or "").strip():
-            return JobEnrichmentInspection(
-                status="needs_job_description",
-                reason="needs_job_description",
-            )
-        employment_types = tuple(
-            EmploymentTypeView(
-                code=item.code,
-                label=item.label,
-                sort_order=item.sort_order,
-            )
-            for item in job.employment_types
-        )
-        evidence_hash = str(evidence.evidence_hash or "")
-        view = SourceJobAttributesView(
-            job_id=typing_cast(UUID, job.id),
-            source_site=SOCIAL_POST_ORIGIN,
-            evidence_hash=evidence_hash,
-            source_classification_paths=(),
-            employment_types=employment_types,
-            source_employment_labels=(),
-        )
-        return JobEnrichmentInspection(
-            status="supported",
-            enrichment_input=JobEnrichmentInput(
-                origin=SOCIAL_POST_ORIGIN,
-                evidence=view,
+                origin=origin,
+                job_id=typing_cast(UUID, job.id),
+                evidence_hash=evidence_hash,
                 operator_authored_fields=frozenset(
                     str(field) for field in (evidence.operator_authored_fields or [])
                 ),
@@ -261,9 +211,14 @@ class JobEnrichmentEvidence:
         )
 
     def _inspect_source(self, job: Job) -> JobEnrichmentInspection:
-        try:
-            evidence = SourceJobAttributes(self.db).get(typing_cast(UUID, job.id))
-        except ValueError:
+        # SourceJobAttributes.project holds the same Job lock as prepare and
+        # publish. A fresh scalar read sees its current hash without loading
+        # paths, employment labels or types that do not enter the prompt.
+        evidence_hash = self.db.scalar(
+            select(JobSourceAttributeProjection.evidence_hash)
+            .where(JobSourceAttributeProjection.job_id == job.id)
+        )
+        if not evidence_hash:
             return JobEnrichmentInspection(
                 status="excluded",
                 reason="source_attributes_missing",
@@ -272,11 +227,10 @@ class JobEnrichmentEvidence:
             status="supported",
             enrichment_input=JobEnrichmentInput(
                 origin=str(job.source_site or "").strip().lower(),
-                evidence=evidence,
+                job_id=typing_cast(UUID, job.id),
+                evidence_hash=evidence_hash,
                 operator_authored_fields=frozenset(),
-                input_fingerprint=source_enrichment_input_fingerprint(
-                    job, evidence.evidence_hash
-                ),
+                input_fingerprint=source_enrichment_input_fingerprint(job, evidence_hash),
             ),
         )
 

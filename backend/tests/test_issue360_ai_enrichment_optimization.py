@@ -1051,6 +1051,17 @@ def test_enrichment_run_incremental_counters_skip_group_by_per_item() -> None:
                 defer_meilisearch_sync=True,
             )
             svc._update_item_excluded(run.id, items[2].id, "JOB_NOT_FOUND")
+            assert svc._update_item_started(run.id, items[0].id, "duplicate") is None
+            assert svc._update_item_finished(
+                run.id, items[0].id, {"status": "error", "error": "late failure"},
+            ) is None
+            assert svc._update_item_finished(
+                run.id, items[1].id, {"status": "success"}, defer_meilisearch_sync=True,
+            ) is None
+            assert svc._update_item_excluded(run.id, items[2].id, "late") is None
+            assert [(item.status, item.attempt_count) for item in items] == [
+                ("completed", 1), ("failed", 1), ("excluded", 0)
+            ]
 
             assert group_by_queries == []
             refreshed = db.get(EnrichmentRun, run.id)
