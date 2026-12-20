@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 from app.utils.run_metrics import measured_worker, timed
 from app.config import settings
 from app.sources.ctgoodjobs.parsers import CTCategoryDocument, CTDetailDocument
+from app.sources.vacancy_url import VacancyRedirectError, same_vacancy
 from app.crawl_modes import resolve_crawl_mode
 from app.utils.async_work import await_owned
 from app.manual_actions.browser_tabs import has_other_open_tab, sync_source_tab
@@ -245,6 +246,7 @@ class CTGoodJobsBrowserPageScraper:
                     await self.detail_pacing_controller.before_attempt()
                 html = await self._fetch_page_content(url)
                 final_url = self._last_page_url or url
+                changed = stage == "detail_page" and not same_vacancy(url, final_url)
                 status_allows_content_fallback = (
                     self._last_response_status is None
                     or 200 <= self._last_response_status < 300
@@ -257,7 +259,7 @@ class CTGoodJobsBrowserPageScraper:
                         status_code=self._last_response_status,
                         final_url=final_url, title=self._last_page_title, html=html,
                     )
-                    if status_allows_content_fallback and not unavailable_evidence and html:
+                    if status_allows_content_fallback and not unavailable_evidence and html and not changed:
                         with timed("parse"):
                             document = CTDetailDocument.read(html)
                     valid_page = document is not None and document.has_job(final_url)
@@ -401,6 +403,8 @@ class CTGoodJobsBrowserPageScraper:
                     )
                 if unavailable_evidence is not None:
                     raise CTGoodJobsTerminalUnavailableError.from_evidence(unavailable_evidence)
+                if changed:
+                    raise VacancyRedirectError()
                 self._category_document = category
                 self._detail_document = document
                 if self._proxy_runtime.enabled:
@@ -415,6 +419,7 @@ class CTGoodJobsBrowserPageScraper:
             except (
                 CTGoodJobsFetchError,
                 CTGoodJobsTerminalUnavailableError,
+                VacancyRedirectError,
                 CrawlCancellationRequested,
             ):
                 raise

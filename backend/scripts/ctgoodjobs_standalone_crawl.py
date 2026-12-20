@@ -90,6 +90,7 @@ from app.services.detail_pacing import (  # noqa: E402
     resolve_listing_worker_settings,
 )
 from app.sources.contracts import build_ctgoodjobs_canonical_job  # noqa: E402
+from app.sources.vacancy_url import VacancyRedirectError  # noqa: E402
 from app.source_classifications.runtime import load_source_scope_query_plan  # noqa: E402
 from app.workflows.ingest_service import (  # noqa: E402
     InvalidIngestPayloadError,
@@ -1376,6 +1377,12 @@ async def _run_detail_phase(
             raise
         except ManualActionRequiredError as exc:
             return ("manual_action", exc, item_started_at)
+        except VacancyRedirectError as exc:
+            last_content_anomaly_reason = None
+            await record_failure(
+                exc=InvalidIngestPayloadError("listing_identity_mismatch", str(exc)),
+                index=index, target=target, item_started_at=item_started_at,
+            )
         except CTGoodJobsTerminalUnavailableError as exc:
             last_content_anomaly_reason = None
             await run_worker_io(
@@ -1436,7 +1443,9 @@ async def _run_detail_phase(
                     source_classification_slug=category.slug,
                     url=target["source_url"],
                 )
-                if detail_job.get("job_id") and str(detail_job["job_id"]) != str(target["source_job_id"]):
+                if "posting_identity_mismatch" in (detail_job.get("errors") or ()) or (
+                    detail_job.get("job_id") and str(detail_job["job_id"]) != str(target["source_job_id"])
+                ):
                     raise InvalidIngestPayloadError(
                         "listing_identity_mismatch", "CTgoodjobs detail identity differs from requested vacancy"
                     )

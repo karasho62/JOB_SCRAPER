@@ -14,6 +14,7 @@ from app.job_intelligence.source_attributes import (
 )
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL
 from app.sources.connectors.base import _clean_salary_amount_text, format_json_ld_salary
+from app.sources.vacancy_url import vacancy_id
 from app.utils.time import utc_now
 
 
@@ -109,10 +110,16 @@ def _extract_item_list_json(page_html: str) -> dict[str, Any] | None:
 
 
 def _job_id_from_url(url: str) -> str | None:
-    match = re.search(r"/job/(?P<job_id>\d+)(?:/|$)", url)
-    if not match:
-        return None
-    return match.group("job_id")
+    return vacancy_id(_absolute_job_url(url), CTGOODJOBS_BASE_URL)
+
+
+def _absolute_job_url(url: str) -> str:
+    href = url.strip()
+    if href.startswith("/job/"):
+        return CTGOODJOBS_BASE_URL + href
+    if href.startswith("//"):
+        return "https:" + href
+    return href
 
 
 def _extract_job_urls_from_json_ld(item_list_json: dict[str, Any]) -> list[str]:
@@ -127,6 +134,7 @@ def _extract_job_urls_from_json_ld(item_list_json: dict[str, Any]) -> list[str]:
         url = element.get("url")
         if not isinstance(url, str) or not url:
             continue
+        url = _absolute_job_url(url)
         if url in seen:
             continue
         seen.add(url)
@@ -142,19 +150,11 @@ def _extract_job_urls_from_html(page_html: str) -> list[str]:
         page_html,
         re.IGNORECASE | re.DOTALL,
     ):
-        href = match.group("href").strip()
-        if not href:
+        href = html.unescape(match.group("href")).strip()
+        if "/job/" not in href:
             continue
-        normalized: str | None = None
-        if href.startswith("/job/"):
-            normalized = f"{CTGOODJOBS_BASE_URL}{href}"
-        elif href.startswith(f"{CTGOODJOBS_BASE_URL}/job/"):
-            normalized = href
-        if (
-            normalized is None
-            or _job_id_from_url(normalized) is None
-            or normalized in seen
-        ):
+        normalized = _absolute_job_url(href)
+        if normalized in seen:
             continue
         seen.add(normalized)
         urls.append(normalized)
@@ -506,6 +506,7 @@ def _category_fields(page_html: str) -> dict[str, Any]:
     job_ids: list[str] = []
     seen_ids: set[str] = set()
     for job_url in raw_job_urls:
+        # Apply the same origin and path checks to both link sources.
         job_id = _job_id_from_url(job_url)
         if job_id is None or job_id in seen_ids:
             continue
@@ -556,6 +557,16 @@ class CTDetailDocument:
     def read(cls, html: str) -> CTDetailDocument:
         return cls(html, _extract_detail_payload(html), _extract_job_posting_json(html))
 
+    def posting_for(self, url: str) -> dict[str, Any] | None:
+        expected = _job_id_from_url(url)
+        if expected and self.posting:
+            for key in ("url", "@id"):
+                link = self.posting.get(key)
+                actual = _job_id_from_url(link) if isinstance(link, str) else None
+                if actual and actual != expected:
+                    return None
+        return self.posting
+
     def has_job(self, url: str) -> bool:
         content = (self.payload or {}).get("jobContent")
         embedded_id = content.get("jobId") if isinstance(content, dict) else None
@@ -564,7 +575,7 @@ class CTDetailDocument:
             if identity and str(embedded_id) != identity:
                 return False
             identity = str(embedded_id)
-        return bool(identity) and (isinstance(content, dict) or self.posting is not None)
+        return bool(identity) and (isinstance(content, dict) or self.posting_for(url) is not None)
 
 
 def parse_detail_page(
@@ -585,7 +596,9 @@ def parse_detail_page(
         and isinstance(detail_payload.get("jobContent"), dict)
         else None
     )
-    job_posting = document.posting
+    job_posting = document.posting_for(url)
+    if document.posting is not None and job_posting is None:
+        errors.append("posting_identity_mismatch")
     if job_content is None:
         errors.append("missing_job_content")
         job_content = {}
