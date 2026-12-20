@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
@@ -14,15 +14,6 @@ from app.search.source_classification_labels import (
     is_raw_source_classification_label,
     resolve_source_classification_label,
 )
-from app.source_classifications.adapters import (
-    CTgoodjobsSourceClassificationAdapter,
-    GenericSourceClassificationAdapter,
-    JobsDBSourceClassificationAdapter,
-    LinkedInSourceClassificationAdapter,
-    OfferTodaySourceClassificationAdapter,
-    SeekSourceClassificationAdapter,
-    SourceClassificationAdapter,
-)
 from app.sources.registry import GENERIC_SOURCE_KEYS
 from app.source_classifications.domain import (
     DiscoveredCatalog,
@@ -32,6 +23,9 @@ from app.source_classifications.domain import (
 )
 from app.sources.seek.config import JOBSTREET_SG_CONFIG, SEEK_SITES
 from app.utils.time import utc_now
+
+if TYPE_CHECKING:
+    from app.source_classifications.adapters import SourceClassificationAdapter
 
 _REGISTRY_SUPPORTED_SOURCE_SITES = (
     frozenset(SUPPORTED_SOURCE_SITES) | frozenset(SEEK_SITES) | {"linkedin"}
@@ -351,6 +345,14 @@ class SourceClassificationRegistry:
 
 def build_source_classification_adapters() -> dict[str, SourceClassificationAdapter]:
     """Build the discovery/query adapters used by the ordinary registry."""
+    from app.source_classifications.adapters import (
+        CTgoodjobsSourceClassificationAdapter,
+        GenericSourceClassificationAdapter,
+        JobsDBSourceClassificationAdapter,
+        LinkedInSourceClassificationAdapter,
+        OfferTodaySourceClassificationAdapter,
+        SeekSourceClassificationAdapter,
+    )
 
     adapters: tuple[SourceClassificationAdapter, ...] = (
         JobsDBSourceClassificationAdapter(),

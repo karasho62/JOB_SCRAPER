@@ -7,7 +7,6 @@ import math
 
 from sqlalchemy.orm import Session
 
-from app.ai.attempt_window import provider_window
 from app.database import runtime_table_names
 from app.models.unattended import RunMeasurement
 from app.utils.async_work import run_sync_step
@@ -27,6 +26,9 @@ def record_selection(db: Session, workload: Workload, run_id: str, totals: Total
 @asynccontextmanager
 async def measure_execution(db: Session, workload: Workload, run_id: str) -> AsyncIterator[None]:
     """Save aggregate metrics after all transactions and indexing have drained."""
+    # Reservation-only control flows never need the provider SDK.
+    from app.ai.attempt_window import provider_window
+
     with capture_totals() as totals, provider_window() as window:
         try:
             with measure_process(totals), timed("active"):
