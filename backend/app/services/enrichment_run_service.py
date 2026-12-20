@@ -41,6 +41,7 @@ from app.search.posted_date_filters import apply_posted_date_filters
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.enrichment_dispatch import request_job_enrichment
 from app.services.enrichment_metrics import measure_execution, record_selection
+from app.services.job_item_order import JobItemOrder, pending_items
 from app.services.job_reuse import exact_plan, publish_match
 from app.utils.run_metrics import capture_totals, increment, timed
 from app.utils.async_work import await_owned, gather_workers, run_sync_step
@@ -2256,7 +2257,7 @@ class EnrichmentRunService:
             "excluded_items": int(run.excluded_items or 0),
         }
 
-    def _prepare_execution(self, run_id: str, *, claim: bool):
+    def _prepare_execution(self, run_id: str, *, claim: bool, order_copies: bool = False):
         # The claim, frozen item order and runtime settings must agree before
         # committing. A failed preparation cannot leave a run marked running.
         run = self._claim_pending(run_id) if claim else self._lock_run(run_id)
@@ -2267,19 +2268,14 @@ class EnrichmentRunService:
                 raise ValueError(f"Enrichment run not found: {run_id}")
             return existing, None
 
-        items = tuple(
-            (item_id, job_id)
-            for item_id, job_id in self.db.query(EnrichmentRunItem.id, EnrichmentRunItem.job_id)
-            .filter(EnrichmentRunItem.run_id == run_id, EnrichmentRunItem.status == "pending")
-            .order_by(
-                EnrichmentRunItem.position.asc(),
-                EnrichmentRunItem.id.asc(),
-            )
-            .all()
-        )
-        concurrency = min(self._resolve_run_concurrency(), len(items) or 1)
-        fingerprint = None
         reuse_plan = exact_plan(run)
+        maximum = self._resolve_run_concurrency()
+        items, after = pending_items(
+            self.db, run_id,
+            group=order_copies and maximum > 1 and reuse_plan is None and int(run.pending_items or 0) > 1,
+        )
+        concurrency = min(maximum, len(items) or 1)
+        fingerprint = None
         if reuse_plan is not None:
             concurrency = min(2, concurrency)
         elif run.source_type == "automatic_pending":
@@ -2293,7 +2289,7 @@ class EnrichmentRunService:
             fingerprint = str((run.run_snapshot or {})["profile_fingerprint"])
         self._sync_linked_crawl_job_ai_metrics(run)
         self.db.commit()
-        return run, (items, concurrency, fingerprint, reuse_plan)
+        return run, (items, concurrency, fingerprint, reuse_plan, after)
 
     def _prepare_item_execution(self, run_id: str, item_id: str, job_id: uuid.UUID) -> bool:
         # Evidence is fingerprinted under a row lock immediately before the model
@@ -2541,13 +2537,16 @@ class EnrichmentRunService:
                 )
 
         try:
-            existing, context = await db_step(self._prepare_execution, run_id, claim=claim)
+            existing, context = await db_step(
+                self._prepare_execution, run_id, claim=claim,
+                order_copies=enrichment_service is None or isinstance(enrichment_service, AIEnrichmentService),
+            )
         except BaseException:
             await db_step(self.db.rollback)
             raise
         if context is None:
             return typing_cast(EnrichmentRun, existing)
-        items, concurrency, expected_fingerprint, reuse_plan = context
+        items, concurrency, expected_fingerprint, reuse_plan, after = context
         window = current_window()
         if window is not None and expected_fingerprint:
             window.strict_auth = True
@@ -2609,9 +2608,10 @@ class EnrichmentRunService:
         concurrency_controller = AdaptiveConcurrencyController(
             max_concurrency=concurrency
         )
-        item_queue: asyncio.Queue[tuple[Any, Any]] = asyncio.Queue()
-        for item in items:
-            item_queue.put_nowait(item)
+        if not split_builtin_db_phases or concurrency == 1:
+            after = {}
+        item_queue = JobItemOrder(items, after)
+        increment("copies_deferred", len(after))
 
         # Drain sibling publications after a provider circuit opens. Cancelling
         # them here could mark an already committed result as a failed retry.
@@ -2621,11 +2621,12 @@ class EnrichmentRunService:
         async def worker() -> None:
             nonlocal provider_abort
             while provider_abort is None:
-                try:
-                    item_id, job_id = item_queue.get_nowait()
-                except asyncio.QueueEmpty:
+                entry = await item_queue.take()
+                if entry is None:
                     return
+                item_id, job_id = entry
                 result: Dict[str, object] | None = None
+                published = False
                 try:
                     async with concurrency_controller.slot():
                         if provider_abort is not None:
@@ -2710,13 +2711,14 @@ class EnrichmentRunService:
                             ) is not None
                         if committed:
                             if status == "success":
+                                published = True
                                 increment("reused" if result.get("reused_from_job_id") else "generated")
                             elif status == "excluded":
                                 increment("unsupported")
                             else:
                                 increment("failed")
                 finally:
-                    item_queue.task_done()
+                    item_queue.finish(item_id, published=published)
                     # External providers return after publishing. A failed or
                     # cancelled progress write cannot undo their committed job.
                     if not is_builtin_service and result and result.get("status") == "success":
