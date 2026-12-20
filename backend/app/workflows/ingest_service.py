@@ -13,6 +13,7 @@ from typing import Any, overload
 from sqlalchemy.orm import Session, object_session
 
 from app.utils.run_metrics import timed
+from app.job_intelligence.source_attributes.recapture import ConfirmedOrder
 from app.database import SessionLocal
 from app.job_intelligence.source_attributes import (
     SourceJobAttributeEvidence,
@@ -189,11 +190,11 @@ class JobIngestService:
                 )
 
         job_data = self._build_job_data(canonical_job, company.id)
-        board_detail = bool(
-            source_site in {"glassdoor_hk", "recruit_hk", "jump_mingpao"}
-            and prepared_company is not None and normalized_crawl_job_id
+        owned_detail = bool(
+            prepared_company is not None and normalized_crawl_job_id
             and normalized_listing_id and complete_listing_ids
         )
+        board_detail = owned_detail and source_site in {"glassdoor_hk", "recruit_hk", "jump_mingpao"}
         if board_detail:
             from app.sources.connectors.base import html_to_text
 
@@ -223,8 +224,7 @@ class JobIngestService:
         if (
             job_action == "skipped" and effective_skip_existing
             and source_site in {"ambition_hk", "robert_walters", "jump_mingpao"}
-            and prepared_company is not None and normalized_crawl_job_id
-            and normalized_listing_id and complete_listing_ids
+            and owned_detail and prepared_company is not None
             and self._fill_missing_calendar_day(job, prepared_company, job_data)
         ):
             db.flush()
@@ -250,7 +250,24 @@ class JobIngestService:
             if applied_projection:
                 db.flush()
 
-        self.project_source_attributes(db, job, canonical_job)
+        # The staged listing retains its own exact link. For a proven repeat,
+        # compare the current attributes with the preceding observation's link.
+        if (
+            owned_detail and source_site == "jobs_gov_hk" and job_action == "skipped"
+            and effective_skip_existing and not job.is_deleted and isinstance(job.raw_data, dict)
+            and job.source_job_id == job_data["source_job_id"] and job.company_id == company.id
+            and job.source_job_id == job.raw_data.get("source_job_id")
+            and company.source_company_id == job.raw_data.get("source_company_id")
+            and company.name == job.raw_data.get("company_name")
+            and job.title == job_data["title"] == job.raw_data.get("title")
+            and job.description == job_data["description"] == job.raw_data.get("description")
+        ):
+            self.project_source_attributes(
+                db, job, canonical_job,
+                confirmed_order=ConfirmedOrder.compare(job.raw_data, job_data["raw_data"]),
+            )
+        else:
+            self.project_source_attributes(db, job, canonical_job)
         owner = None
         if normalized_crawl_job_id is not None:
             metrics_delta = {
@@ -452,6 +469,8 @@ class JobIngestService:
         db: Session,
         job,
         canonical_job: dict[str, Any],
+        *,
+        confirmed_order: ConfirmedOrder | None = None,
     ):
         source_attribute_payload = _strip_nul_bytes(canonical_job.get("source_attribute_evidence"))
         if source_attribute_payload is None:
@@ -466,6 +485,7 @@ class JobIngestService:
             self._observe_source_classifications(db, job.id, source_attribute_evidence)
             SourceJobAttributes(db).project(
                 job.id, source_attribute_evidence, load_view=False, retain_unchanged=True,
+                confirmed_order=confirmed_order,
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise InvalidIngestPayloadError(

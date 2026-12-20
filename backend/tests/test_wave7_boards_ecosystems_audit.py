@@ -373,6 +373,49 @@ def test_moovup_wantedly_and_csb_reject_bool_and_non_positive_numbers() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_jobs_gov_hk_only_matches_identical_printed_orders_and_exact_portal_links():
+    from app.job_intelligence.source_attributes.recapture import ConfirmedOrder
+
+    order = "32-26-0123456"
+    prefix = "https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order="
+    old_url = prefix + "a" * 59 + "%3D&from=joblist&page=2"
+    new_url = prefix + "b" * 59 + "%3D&from=joblist&page=2"
+    old = {
+        "source_site": "jobs_gov_hk", "order_no": order, "order_no_raw": order + " EN",
+        "source_job_id": order, "source_url": old_url, "canonical_job_url": old_url,
+        "title": "Engineer", "description": "Build software", "company_name": "Office",
+        "source_company_id": "example", "location": "Hong Kong", "salary_range": "$44000",
+    }
+    current = {**old, "source_url": new_url, "canonical_job_url": new_url}
+    match = ConfirmedOrder.compare(old, current)
+    assert match and match.number == order and match.page == "2"
+    for key in old.keys() - {"source_url", "canonical_job_url"}:
+        assert ConfirmedOrder.compare(old, {**current, key: None}) is None
+    for printed in ("", order + " 34-26-9999999", order + "0", "34-26-9999999", {}, True):
+        assert ConfirmedOrder.compare(old, {**current, "order_no_raw": printed}) is None
+    assert ConfirmedOrder.compare(old, {**current, "canonical_job_url": old_url}) is None
+
+    def reference(url):
+        return {
+            "source_site": "jobs_gov_hk", "method": "source_parser", "mapping_id": "jobs_gov_hk-generic-v1",
+            "evidence_refs": [{"kind": "jobs_gov_hk_job_posting", "source_job_id": order, "source_url": url}],
+        }
+
+    assert match.match_reference(reference(new_url), reference(old_url))
+    assert not match.match_reference(reference(old_url), reference(new_url))
+    for address in (
+        old_url + "#extra", old_url + "&order=other", old_url.replace("joblist", "other"),
+        old_url.replace("www1.jobs.gov.hk", "www1.jobs.gov.hk.example.test"),
+        old_url.replace("https://", "http://"), old_url.replace("jobCard/", "jobCard/other/"),
+        old_url.replace("order=", "order=&x="), old_url.replace("%3D", ""),
+    ):
+        assert not match.match_reference(reference(new_url), reference(address))
+        assert ConfirmedOrder.compare(old, {**current, "source_url": address, "canonical_job_url": address}) is None
+    assert not match.match_reference(reference(new_url), reference(old_url.replace("page=2", "page=7")))
+    assert not match.match_reference(reference(new_url), {"evidence_refs": []})
+    assert not match.match_reference({**reference(new_url), "mapping_id": "other"}, reference(old_url))
+
+
 def test_jobs_gov_hk_detail_salary_sentinel_fallback_and_employment_priority() -> None:
     assert _infer_employment_type("Full-time, $65 per hour") == "Full-time"
     assert _infer_employment_type("$65 per hour") == "Part-time"
