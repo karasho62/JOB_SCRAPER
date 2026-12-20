@@ -49,7 +49,7 @@ class FixedModel:
         }
 
 
-def seed(size: int) -> list[str]:
+def seed(size: int, *, configure_runtime: bool = True) -> list[str]:
     from app.data.company_industries import reconcile_company_industry_taxonomy
     from app.database import SessionLocal
     from app.models import CanonicalEmployer, Company
@@ -58,7 +58,8 @@ def seed(size: int) -> list[str]:
     keys = []
     with SessionLocal.begin() as db:
         reconcile_company_industry_taxonomy(db)
-        db.add(AppRuntimeSettings(company_ai_enrichment_run_concurrency=4))
+        if configure_runtime:
+            db.add(AppRuntimeSettings(company_ai_enrichment_run_concurrency=4))
         for i in range(size):
             employer = CanonicalEmployer(
                 canonical_name=f"Example {i}", normalized_key=f"example{i}",
