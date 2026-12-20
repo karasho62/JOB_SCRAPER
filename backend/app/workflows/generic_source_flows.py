@@ -14,7 +14,7 @@ from uuid import UUID
 
 import httpx
 from prefect import flow
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DataError, SQLAlchemyError
 
 from app.utils.run_metrics import increment, timed, timed_async
 from app.config import settings
@@ -472,8 +472,17 @@ def _ingest_generic_detail(
             except ValueError:
                 pass
         return result_dict
-    except Exception:
+    except Exception as exc:
         db.rollback()
+        if isinstance(exc, DataError) and not exc.connection_invalidated:
+            # PostgreSQL string_data_right_truncation is specific to the
+            # vacancy. Keep the original staging evidence and let the next
+            # item proceed. Do not swallow other database or ownership faults.
+            state = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if state == "22001":
+                raise InvalidIngestPayloadError(
+                    "oversized_source_field", "A source field exceeds its supported length",
+                ) from None
         raise
     finally:
         db.close()

@@ -3131,3 +3131,67 @@ async def test_explicit_cyberport_closure_settles_only_that_vacancy(
     with stage9_session_factory() as db:
         states = {r.source_job_id: r.detail_status for r in db.query(CrawlJobListing)}
         assert states == {"CP-2026-101": "terminal_unavailable", "CP-2026-102": "completed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state,invalidated", [("22001", False), ("22003", False), ("22001", True)])
+async def test_feed_rejects_only_one_oversized_record_and_propagates_other_db_faults(
+    stage9_session_factory, monkeypatch, state, invalidated,
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import DataError
+
+    from app.workflows.generic_source_flows import JobIngestService
+
+    class TwoRecords(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, *args, **kwargs):
+            result = await super().fetch_listing_page(*args, **kwargs)
+            first = result.cards[0]
+            return replace(result, cards=[first, replace(
+                first, source_job_id="HKSTP-002", source_url="https://www.hkstp.org/jobs/HKSTP-002",
+            )])
+
+    connector = TwoRecords()
+    with stage9_session_factory.begin() as db:
+        crawl = CrawlJob(source_site="hkstp", request_payload={"crawl_phase": "listing"},
+                         status="running", trigger_type="manual")
+        db.add(crawl)
+        db.flush()
+        run_id = str(crawl.id)
+    common = dict(
+        source_site="hkstp", crawl_job_id=run_id, session_factory=stage9_session_factory,
+        connector=connector, concurrency=1, sync_meilisearch=False, enable_pacing=False,
+    )
+    page = await generic_source_crawl_flow.fn(
+        **common, crawl_phase="listing", query_targets=[{"native_id": "all"}], max_pages=1,
+    )
+    assert page["listings_staged"] == 2
+    original = JobIngestService.ingest_canonical_job
+    calls = 0
+
+    def reject_first(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise DataError("private statement", None, SimpleNamespace(sqlstate=state),
+                            connection_invalidated=invalidated)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(JobIngestService, "ingest_canonical_job", reject_first)
+    detail = generic_source_crawl_flow.fn(**common, crawl_phase="detail", detail_run_cap=2)
+    if state != "22001" or invalidated:
+        with pytest.raises(DataError):
+            await detail
+        assert calls == 1
+        return
+    result = await detail
+    assert (result["jobs_failed"], result["jobs_created"], result["detail_fetched_count"]) == (1, 1, 0)
+    with stage9_session_factory() as db:
+        rows = db.query(CrawlJobListing).all()
+        assert sorted(r.detail_status for r in rows) == ["completed", "failed"]
+        failure = next(r for r in rows if r.detail_status == "failed")
+        assert failure.listing_payload
+        assert "private" not in failure.detail_error_message
+        assert db.query(Job).count() == 1

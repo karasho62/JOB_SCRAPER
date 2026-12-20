@@ -2020,3 +2020,44 @@ def test_rebuild_inspection_cli_emits_a_deterministic_human_summary(
         '"parser_discarded_to_legacy_scalars":1}\n'
     )
     assert db.closed is True
+
+
+@pytest.mark.integration
+def test_long_appointment_terms_round_trip_without_changing_employment_mapping(source_attribute_db):
+    from app.job_intelligence.source_attributes.adapters import GenericSourceEvidenceAdapter
+    from app.models.source_job_attributes import JobSourceEmploymentLabel
+
+    db = source_attribute_db
+    job = Job(
+        job_id="gov_csb:long", source_site="gov_csb", source_job_id="long", title="Example",
+        company=Company(company_id="gov_csb:office", source_site="gov_csb",
+                        source_company_id="office", name="Example Department"),
+    )
+    db.add(job)
+    db.flush()
+    values = ["Full-time", "聘" * 255, "A" * 305, "A" * 304 + "B", "ß" * 200]
+    provenance = Provenance(
+        method="vacancy-feed", source_site="gov_csb",
+        evidence_refs=({"kind": "listing-payload", "source_job_id": "long"},),
+        captured_at=datetime(2026, 7, 18, 10, 0, tzinfo=timezone.utc),
+    )
+    evidence = GenericSourceEvidenceAdapter("gov_csb").extract(
+        {"employment_types": values}, provenance=provenance,
+    )
+    service = SourceJobAttributes(db)
+    assert service.project(job.id, evidence).changed
+    db.commit()
+    db.expire_all()
+    replay = service.project(job.id, evidence)
+    assert not replay.changed
+    labels = replay.view.source_employment_labels
+    assert [item.raw_label for item in labels] == values
+    assert [item.normalized_lookup_key for item in labels] == [v.casefold() for v in values]
+    assert [item.source_order for item in labels] == list(range(len(values)))
+    assert all(item.provenance == provenance.to_payload() for item in labels)
+    assert [item.mapped_type_code for item in labels] == ["full_time", None, None, None, None]
+    rows = db.query(JobSourceEmploymentLabel).order_by(JobSourceEmploymentLabel.source_order).all()
+    assert len(rows) == len(values)
+    assert rows[1].raw_label == values[1]
+    assert rows[2].normalized_lookup_key != rows[3].normalized_lookup_key
+    assert rows[4].raw_label == values[4]
