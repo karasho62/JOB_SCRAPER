@@ -66,6 +66,7 @@ from app.sources.connectors.base import (
     JobDetailData,
     ListingCard,
     SourceBlockedError,
+    VacancyExpiredError,
 )
 from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
 from app.sources.contracts import (
@@ -889,7 +890,12 @@ async def generic_source_crawl_flow(
     # LISTING PHASE
     # ------------------------------------------------------------------
     if crawl_phase == "listing":
+        from app.sources.connectors.ecosystems.feed import PublicFeedConnector
+
         targets = _normalize_query_targets(resolved_source, query_targets, resolved_connector)
+        if (len(targets) > 1 and not resolved_proxy.enabled
+                and isinstance(resolved_connector, PublicFeedConnector)):
+            resolved_connector = resolved_connector.for_listing_run()
         effective_page_cap = (
             max(1, int(run_page_cap))
             if run_page_cap is not None
@@ -1401,19 +1407,20 @@ async def generic_source_crawl_flow(
                         jobs_updated += 1
                     else:
                         jobs_skipped += 1
-                except httpx.HTTPStatusError as exc:
+                except (httpx.HTTPStatusError, VacancyExpiredError) as exc:
                     if opening:
                         raise
-                    status_code = (
-                        exc.response.status_code if exc.response is not None else None
+                    terminal_status = (
+                        exc.response.status_code
+                        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None else None
                     )
                     listing_ids = item.get("listing_ids") or [item["listing_id"]]
-                    if status_code in {404, 410}:
+                    if isinstance(exc, VacancyExpiredError) or terminal_status in {404, 410}:
                         logger.info(
                             "Detail target terminal unavailable source=%s job=%s status=%s",
                             resolved_source,
                             item.get("source_job_id"),
-                            status_code,
+                            terminal_status,
                         )
                         await run_worker_io(
                             mark_listing_detail_status,

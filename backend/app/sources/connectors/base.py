@@ -57,6 +57,10 @@ _WAF_BODY_MARKERS = (
 )
 
 
+class VacancyExpiredError(ValueError):
+    """Explicit removal notice on an otherwise successful HTTP detail response."""
+
+
 class SourceBlockedError(RuntimeError):
     """Raised when a Source presents a WAF/Cloudflare/Turnstile/403 access challenge."""
 

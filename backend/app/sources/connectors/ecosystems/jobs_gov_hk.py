@@ -8,7 +8,7 @@ import re
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 import httpx
 
 from app.scraper.isolated_worker_pool import run_worker_io
@@ -174,29 +174,19 @@ def _parse_results_bounds(soup: BeautifulSoup) -> tuple[int | None, int | None, 
     return start_idx, end_idx, total_count
 
 
-def _parse_max_page(soup: BeautifulSoup) -> int | None:
-    goto = soup.find("select", id="GoToPage")
-    if goto is not None:
-        nums: list[int] = []
-        for opt in goto.find_all("option"):
-            val = clean_text(opt.get("value"))
-            if val and val.isdigit():
-                nums.append(int(val))
-        if nums:
-            return max(nums)
-    return None
-
-
-def _parse_selected_page(soup: BeautifulSoup) -> int | None:
+def _page_selector(soup: BeautifulSoup) -> tuple[int | None, int | None]:
     goto = soup.find("select", id="GoToPage")
     if goto is None:
-        return None
+        return None, None
+    highest = selected = None
     for opt in goto.find_all("option"):
-        if opt.has_attr("selected"):
-            val = clean_text(opt.get("value")) or clean_text(opt.get_text(" ", strip=True))
-            if val and val.isdigit():
-                return int(val)
-    return None
+        value = clean_text(opt.get("value")) or clean_text(opt.get_text(" ", strip=True))
+        if value and value.isdigit() and int(value) > 0:
+            number = int(value)
+            highest = max(highest or 0, number)
+            if opt.has_attr("selected") and selected is None:
+                selected = number
+    return highest, selected
 
 
 def _parse_table_rows(
@@ -209,9 +199,9 @@ def _parse_table_rows(
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
 
-    for tr in soup.select("table tr"):
-        link = tr.select_one("a[href*='jobCard']")
-        if link is None:
+    for tr in soup.find_all("tr"):
+        link = tr.find("a", href=re.compile("jobCard"))
+        if link is None or tr.find_parent("table") is None:
             continue
 
         order_no = _extract_order_no(link.get_text(" ", strip=True))
@@ -224,9 +214,9 @@ def _parse_table_rows(
         title: str | None = None
         cols = tr.select(".row > .col")
         if cols:
-            first_col_spans = cols[0].select("span.d-flex > span")
-            if first_col_spans:
-                title = clean_text(first_col_spans[0].get_text(" ", strip=True))
+            first_span = cols[0].select_one("span.d-flex > span")
+            if first_span:
+                title = clean_text(first_span.get_text(" ", strip=True))
         if not title:
             title_container = link.find_parent("span", class_=re.compile(r"d-flex"))
             if title_container:
@@ -309,7 +299,7 @@ def _parse_quickview_items(
     cards: list[ListingCard] = []
     seen_ids: set[str] = set()
 
-    for item in soup.select("div.row.item[data-jobcard], [data-jobcard]"):
+    for item in soup.find_all(True, attrs={"data-jobcard": True}):
         raw_href = clean_text(item.get("data-jobcard"))
         if not raw_href or "jobcard" not in raw_href.lower():
             continue
@@ -393,16 +383,31 @@ def parse_jobs_gov_hk_listing(
             classification_name=classification_name,
         )
 
-    _start_idx, end_idx, total_count = _parse_results_bounds(soup)
-    max_page = _parse_max_page(soup)
-    observed_page = _parse_selected_page(soup)
+    start_idx, end_idx, total_count = _parse_results_bounds(soup)
+    max_page, observed_page = _page_selector(soup)
+    # GoToPage sometimes has no selected option. Use the reported range
+    # before treating a repeated first page as new or a short last page as full.
+    if cards and start_idx and end_idx and total_count:
+        span = end_idx - start_idx + 1
+        if span < 1 or end_idx > total_count:
+            raise ValueError("jobs_gov_hk returned inconsistent result bounds")
+        inferred = None
+        if start_idx == 1:
+            inferred = 1
+        elif end_idx == total_count:
+            inferred = max_page
+        elif (start_idx - 1) % span == 0:
+            inferred = 1 + (start_idx - 1) // span
+        if observed_page and inferred and observed_page != inferred:
+            raise ValueError("jobs_gov_hk range disagrees with the selected page")
+        observed_page = observed_page or inferred
 
     if not cards:
         has_more = False
-    elif max_page is not None:
-        has_more = page < max_page
     elif end_idx is not None and total_count is not None:
         has_more = end_idx < total_count
+    elif max_page is not None:
+        has_more = page < max_page
     else:
         next_page_re = re.compile(rf"(?:[?&]|^)page={page + 1}(?:&|$)")
         has_more = any(
@@ -439,8 +444,14 @@ def parse_jobs_gov_hk_detail(
     card_map = dict(card or {})
     soup = BeautifulSoup(raw_html, "html.parser")
 
+    # One traversal for the order number and detail fields. Preserve the
+    # first occurrence as BeautifulSoup.find did for a repeated ID.
+    by_id: dict[str, Tag] = {}
+    for element in soup.find_all(id=True):
+        by_id.setdefault(str(element.get("id")), element)
+
     def _by_id(elem_id: str) -> str | None:
-        node = soup.find(id=elem_id)
+        node = by_id.get(elem_id)
         if node is None:
             return None
         return clean_text(node.get_text(" ", strip=True))
@@ -448,7 +459,7 @@ def parse_jobs_gov_hk_detail(
     raw_ord = _by_id("ordNo")
     parsed_title = _by_id("jobTitle")
     if (
-        soup.find(id="jobOrderTableContainer") is None
+        "jobOrderTableContainer" not in by_id
         and parsed_title is None
         and raw_ord is None
     ):

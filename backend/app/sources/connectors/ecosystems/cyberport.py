@@ -25,6 +25,7 @@ from app.sources.connectors.base import (
     ListingCard,
     ListingPageResult,
     SourceBlockedError,
+    VacancyExpiredError,
     clean_text,
     extract_json_ld_job_postings,
     extract_main_description,
@@ -575,6 +576,12 @@ def parse_cyberport_detail(
     soup = BeautifulSoup(raw_html, "html.parser")
     title_el = soup.select_one("h1.job-title, h1.career-title, .vacancy-title, h1")
     raw_heading = clean_text(title_el.get_text(" ", strip=True)) if title_el else None
+    if raw_heading and re.fullmatch(
+        r"(?:(?:this )?(?:job|job posting|vacancy|position) (?:is |has )?"
+        r"(?:expired|closed|no longer available)|此職位已過期)[.!。]?",
+        raw_heading, re.I,
+    ):
+        raise VacancyExpiredError("cyberport vacancy explicitly closed")
     if raw_heading and _ERROR_TITLE_RE.search(raw_heading):
         raw_heading = None
     body_text = clean_text(soup.get_text(" ", strip=True))
@@ -731,6 +738,13 @@ class CyberportConnector(BaseSourceConnector):
             classification_id=classification_id,
             classification_name=classification_name,
         )
+
+    def hydrate_detail_from_listing(self, card: Mapping[str, Any]) -> JobDetailData | None:
+        description = clean_text(card.get("description"))
+        if (not card.get("has_full_detail") or not description or len(description) < 60
+                or description.endswith(("...", "…"))):
+            return None
+        return super().hydrate_detail_from_listing(card)
 
     async def fetch_job_detail(
         self,
