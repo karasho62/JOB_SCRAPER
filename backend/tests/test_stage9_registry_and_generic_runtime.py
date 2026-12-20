@@ -3195,3 +3195,97 @@ async def test_feed_rejects_only_one_oversized_record_and_propagates_other_db_fa
         assert failure.listing_payload
         assert "private" not in failure.detail_error_message
         assert db.query(Job).count() == 1
+
+
+@pytest.mark.parametrize("site", ["glassdoor_hk", "recruit_hk", "jump_mingpao"])
+def test_owned_detail_can_fill_only_a_verified_missing_body(stage9_session_factory, site):
+    from sqlalchemy.orm.exc import StaleDataError
+
+    from app.workflows.generic_source_flows import _ingest_generic_detail
+    from app.workflows.ingest_service import InvalidIngestPayloadError
+
+    def observe(text, *, mismatch=None, wrong_owner=False):
+        batch, owner, listing = uuid4(), uuid4(), uuid4()
+        url = "https://example.test/job/150"
+        with stage9_session_factory.begin() as db:
+            db.add_all([
+                CrawlJob(
+                    id=batch, source_site=site, status="completed", trigger_type="manual",
+                    request_payload={"crawl_phase": "listing"},
+                ),
+                CrawlJob(
+                    id=owner, source_site=site, status="running", trigger_type="manual",
+                    request_payload={"crawl_phase": "detail", "skip_existing": True},
+                ),
+                CrawlJobListing(
+                    id=listing, crawl_job_id=batch, source_site=site, source_job_id="150",
+                    source_url=url, detail_status="running", last_detail_crawl_job_id=batch if wrong_owner else owner,
+                    listing_payload={"source_job_id": "150", "title": "Programmer"},
+                ),
+            ])
+        record = _ingest_generic_detail(
+            source_site=site,
+            detail=JobDetailData(
+                source_job_id="150", source_url=url if mismatch != "url" else url + "/new",
+                title="Programmer" if mismatch != "title" else "Analyst",
+                description=text,
+                company_name="QA Company" if mismatch != "company" else "Other Company",
+                salary_range="HKD 20000 per month" if text == "First observation" else "HKD 30000 per month",
+                posted_date="2026-08-09" if mismatch != "day" else "2026-09-23",
+            ),
+            crawl_job_id=str(owner), listing_id=str(listing), listing_ids=[str(listing)],
+            session_factory=stage9_session_factory, sync_buffer=None,
+        )
+        with stage9_session_factory() as db:
+            row = db.get(CrawlJobListing, listing)
+            assert row.detail_status == "completed" and str(row.published_job_id) == record["job_id"]
+        return record["action"]
+
+    for empty in (None, "<p>&nbsp;</p>", "<script>var i = 1</script>", " NaN "):
+        with pytest.raises(InvalidIngestPayloadError, match="confirmed job description"):
+            observe(empty)
+    with stage9_session_factory() as db:
+        assert db.query(Job).count() == 0
+    assert observe("First observation") == "created"
+    with stage9_session_factory.begin() as db:
+        job = db.query(Job).one()
+        original = job.id
+        # Missing in both the legacy publication and its source evidence.
+        job.ai_summary = "Existing reviewed result"
+        job.description = None
+        job.raw_data = {**job.raw_data, "description": None, "retained_field": "observed"}
+        raw = dict(job.raw_data)
+        salary = job.salary_range
+
+    body = "Develop and maintain Python web services for our engineering team."
+    with pytest.raises(StaleDataError, match="belongs to another crawl job"):
+        observe(body, wrong_owner=True)
+    for mismatch in ("url", "title", "company", "day"):
+        with pytest.raises(InvalidIngestPayloadError, match="identity"):
+            observe(body, mismatch=mismatch)
+    with pytest.raises(InvalidIngestPayloadError, match="confirmed job description"):
+        observe("  ")
+    with stage9_session_factory() as db:
+        job = db.query(Job).one()
+        assert not job.description and job.raw_data == raw
+    # No silent loss of an old body or repair across unverified source evidence.
+    for conflict in (
+        {"description_html": "<p>Operator evidence</p>"}, {"description_text": 0},
+        {"description": False}, {"company_name": ""}, {"posted_date": None}, {"source_url": None},
+    ):
+        with stage9_session_factory.begin() as db:
+            db.get(Job, original).raw_data = {**raw, **conflict}
+        with pytest.raises(InvalidIngestPayloadError, match="identity"):
+            observe(body)
+        with stage9_session_factory() as db:
+            job = db.get(Job, original)
+            assert not job.description and job.raw_data == {**raw, **conflict}
+    with stage9_session_factory.begin() as db:
+        db.get(Job, original).raw_data = raw
+    assert observe(body) == "updated"
+    assert observe("Do not overwrite existing text.") == "skipped"
+    with stage9_session_factory() as db:
+        job = db.query(Job).one()
+        assert job.id == original and job.description == body
+        assert job.ai_summary == "Existing reviewed result" and job.salary_range == salary
+        assert job.raw_data == {**raw, "description": body}
