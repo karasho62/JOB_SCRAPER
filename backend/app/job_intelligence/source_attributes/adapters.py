@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import hashlib
 import re
 from typing import Any
 
@@ -862,6 +863,16 @@ class GenericSourceEvidenceAdapter:
                 return None
             if raw_label is None:
                 raw_label = raw_native
+            # eFC sends full sector paths (including repeated leaf names such
+            # as OTHER). Keep source evidence intact, including staged cards
+            # from older runs. Only the registry token must be URL-safe.
+            if (
+                self.source_site == "efinancialcareers"
+                and "/" in raw_native
+                and raw_cls_id == f"{self.source_site}:{raw_native}"
+            ):
+                digest = hashlib.sha256(raw_native.encode("utf-8")).hexdigest()
+                raw_cls_id = f"{self.source_site}:sector-{digest}"
             return SourceClassificationNodeEvidence(
                 source_position=source_position,
                 native_depth=native_depth,
