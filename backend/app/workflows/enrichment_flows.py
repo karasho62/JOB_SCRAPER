@@ -12,6 +12,7 @@ from functools import partial
 from typing import Any
 
 from prefect import flow, task
+from prefect.context import FlowRunContext
 from sqlalchemy.orm import load_only
 
 from app.ai.gateway import LLMUpstreamError, safe_llm_error_message
@@ -439,6 +440,9 @@ async def job_enrichment_run_flow(
     db = resolved_factory()
     try:
         service = EnrichmentRunService(db)
+        context = FlowRunContext.get()
+        if context is not None and context.flow_run is not None:
+            service.execution_flow_run_id = str(context.flow_run.id)
         try:
             sig = inspect.signature(service.execute_run)
             accepts_buffer = "meilisearch_sync_buffer" in sig.parameters or any(

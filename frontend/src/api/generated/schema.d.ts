@@ -24,6 +24,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ai/automation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Job Automation */
+        get: operations["get_job_automation_api_ai_automation_get"];
+        /** Configure Job Automation */
+        put: operations["configure_job_automation_api_ai_automation_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/ai/automation/{action}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause Or Resume Job Automation */
+        post: operations["pause_or_resume_job_automation_api_ai_automation__action__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ai/enrich": {
         parameters: {
             query?: never;
@@ -3301,6 +3336,19 @@ export interface components {
             /** Timezone */
             timezone: string;
         };
+        /** AutomationSettings */
+        AutomationSettings: {
+            /** Batch Size */
+            batch_size: number;
+            /** Concurrency */
+            concurrency: number;
+            /** Daily Limit */
+            daily_limit: number;
+            /** Enabled */
+            enabled: boolean;
+            /** Source Sites */
+            source_sites: string[];
+        };
         /** AutomationSnapshotV1 */
         AutomationSnapshotV1: {
             /** Archived At */
@@ -3317,6 +3365,42 @@ export interface components {
              */
             lifecycle_state: "active" | "paused" | "archived" | "scope_review_required";
             scope_review_reason?: components["schemas"]["CrawlScopeErrorPayloadV1"] | null;
+        };
+        /** AutomationStatus */
+        AutomationStatus: {
+            /** Batch Size */
+            batch_size: number;
+            /** Blocked Reason */
+            blocked_reason: string | null;
+            /** Concurrency */
+            concurrency: number;
+            /** Daily Limit */
+            daily_limit: number;
+            /** Enabled */
+            enabled: boolean;
+            /** Last Outcome */
+            last_outcome: string | null;
+            /** Last Tick At */
+            last_tick_at: string | null;
+            /** Next Check At */
+            next_check_at: string | null;
+            /** Paused */
+            paused: boolean;
+            /**
+             * Quota Date
+             * Format: date
+             */
+            quota_date: string;
+            /** Recent Reserved */
+            recent_reserved: number;
+            /** Remaining */
+            remaining: number;
+            /** Reserved */
+            reserved: number;
+            /** Source Options */
+            source_options: string[];
+            /** Source Sites */
+            source_sites: string[];
         };
         /** AutomationUpdateRequestV1 */
         AutomationUpdateRequestV1: {
@@ -8247,6 +8331,90 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiRootResponse"];
+                };
+            };
+        };
+    };
+    get_job_automation_api_ai_automation_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationStatus"];
+                };
+            };
+        };
+    };
+    configure_job_automation_api_ai_automation_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutomationSettings"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    pause_or_resume_job_automation_api_ai_automation__action__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                action: "pause" | "resume";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutomationStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

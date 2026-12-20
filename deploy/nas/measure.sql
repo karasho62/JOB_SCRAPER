@@ -170,5 +170,32 @@ SELECT created_at, source_type, status, done,
   CASE WHEN stats->>'output_reports'=stats->>'provider_calls'
        THEN round(100*(stats->>'output_tokens')::numeric/nullif(done,0),1) END AS output_tokens_per_100
 FROM usage ORDER BY created_at;
+
+-- A reservation belongs to its Hong Kong admission day. Attribute completions
+-- to the day of publication. Deduplicate generated and reused jobs together.
+WITH completed AS (
+  SELECT DISTINCT ON (i.job_id, ((i.completed_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Hong_Kong')::date)
+         i.job_id, ((i.completed_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Hong_Kong')::date AS completed_hk,
+         j.created_at >= (q.created_at AT TIME ZONE 'UTC') - interval '24 hours' AS recent,
+         extract(epoch FROM i.completed_at - j.created_at) / 60 AS minutes_to_publish
+  FROM job_reservations q JOIN enrichment_run_items i ON i.run_id=q.run_id
+  JOIN jobs j ON j.id=i.job_id
+  WHERE i.status='completed' AND i.completed_at >= :'window_start'::timestamptz
+    AND i.completed_at < :'window_end'::timestamptz
+  ORDER BY i.job_id, ((i.completed_at AT TIME ZONE 'UTC') AT TIME ZONE 'Asia/Hong_Kong')::date, i.completed_at, i.id
+)
+SELECT completed_hk, count(*) AS unique_completed,
+       count(*) FILTER (WHERE recent) AS recent_completed,
+       count(*) FILTER (WHERE NOT recent) AS older_completed,
+       round((percentile_cont(0.5) WITHIN GROUP (ORDER BY minutes_to_publish)
+           FILTER (WHERE recent))::numeric,1) AS recent_wait_p50_minutes,
+       round((percentile_cont(0.95) WITHIN GROUP (ORDER BY minutes_to_publish)
+           FILTER (WHERE recent))::numeric,1) AS recent_wait_p95_minutes
+FROM completed GROUP BY completed_hk ORDER BY completed_hk;
+SELECT quota_date, sum(reserved) AS automatic_jobs_reserved, sum(recent) AS recent_reserved,
+       sum(reserved - recent) AS older_reserved
+FROM job_reservations WHERE created_at >= :'window_start'::timestamptz
+  AND created_at < :'window_end'::timestamptz
+GROUP BY quota_date ORDER BY quota_date;
 \endif
 ROLLBACK;

@@ -43,6 +43,7 @@ class AttemptWindow:
 
     next_attempt: float = 0.0
     failures: int = 0
+    strict_auth: bool = False
     blocked: str | None = None
     retry_after: float = 0.0
 
@@ -55,7 +56,9 @@ class AttemptWindow:
 
     def failed(self, reason: str) -> None:
         self.failures += 1
-        if self.failures >= 3 and not self.blocked:
+        if self.strict_auth and reason == "authentication":
+            self.blocked = reason
+        elif self.failures >= 3 and not self.blocked:
             self.blocked = reason
 
     async def wait(self) -> None:

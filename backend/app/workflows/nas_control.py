@@ -12,6 +12,7 @@ from app.database import SessionLocal
 from app.services.crawl_job_dispatch_service import CrawlJobDispatchService
 from app.services.deferred_schedules import catch_up_one
 from app.services.dispatch_gate import dispatch_permit
+from app.services.job_automation import tick
 from app.services.source_verification import recover_one
 
 logger = logging.getLogger(__name__)
@@ -46,4 +47,5 @@ def nas_control_flow(*, session_factory: Any = None) -> dict[str, str]:
             if recovery == "resumed" or delivery == "dispatched"
             else _check("catch_up", catch_up_one, factory, dispatch)
         )
-        return {"delivery": delivery, "recovery": recovery, "catch_up": catch_up}
+        jobs = _check("jobs", tick, factory)
+        return {"delivery": delivery, "recovery": recovery, "catch_up": catch_up, "jobs": jobs}

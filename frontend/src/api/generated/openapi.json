@@ -4121,6 +4121,50 @@
         "title": "AutomationScheduleSummaryV1",
         "type": "object"
       },
+      "AutomationSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "batch_size": {
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Batch Size",
+            "type": "integer"
+          },
+          "concurrency": {
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Concurrency",
+            "type": "integer"
+          },
+          "daily_limit": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Daily Limit",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "source_sites": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 30,
+            "title": "Source Sites",
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled",
+          "source_sites",
+          "daily_limit",
+          "batch_size",
+          "concurrency"
+        ],
+        "title": "AutomationSettings",
+        "type": "object"
+      },
       "AutomationSnapshotV1": {
         "additionalProperties": false,
         "properties": {
@@ -4171,6 +4215,134 @@
           "configuration"
         ],
         "title": "AutomationSnapshotV1",
+        "type": "object"
+      },
+      "AutomationStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "batch_size": {
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Batch Size",
+            "type": "integer"
+          },
+          "blocked_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Blocked Reason"
+          },
+          "concurrency": {
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Concurrency",
+            "type": "integer"
+          },
+          "daily_limit": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Daily Limit",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "last_outcome": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Outcome"
+          },
+          "last_tick_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Tick At"
+          },
+          "next_check_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Check At"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "quota_date": {
+            "format": "date",
+            "title": "Quota Date",
+            "type": "string"
+          },
+          "recent_reserved": {
+            "title": "Recent Reserved",
+            "type": "integer"
+          },
+          "remaining": {
+            "title": "Remaining",
+            "type": "integer"
+          },
+          "reserved": {
+            "title": "Reserved",
+            "type": "integer"
+          },
+          "source_options": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Source Options",
+            "type": "array"
+          },
+          "source_sites": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 30,
+            "title": "Source Sites",
+            "type": "array"
+          }
+        },
+        "required": [
+          "enabled",
+          "source_sites",
+          "daily_limit",
+          "batch_size",
+          "concurrency",
+          "paused",
+          "quota_date",
+          "reserved",
+          "recent_reserved",
+          "remaining",
+          "blocked_reason",
+          "last_outcome",
+          "last_tick_at",
+          "next_check_at",
+          "source_options"
+        ],
+        "title": "AutomationStatus",
         "type": "object"
       },
       "AutomationUpdateRequestV1": {
@@ -19646,6 +19818,112 @@
           }
         },
         "summary": "Root"
+      }
+    },
+    "/api/ai/automation": {
+      "get": {
+        "operationId": "get_job_automation_api_ai_automation_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomationStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Job Automation",
+        "tags": [
+          "ai"
+        ]
+      },
+      "put": {
+        "operationId": "configure_job_automation_api_ai_automation_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AutomationSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomationStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Configure Job Automation",
+        "tags": [
+          "ai"
+        ]
+      }
+    },
+    "/api/ai/automation/{action}": {
+      "post": {
+        "operationId": "pause_or_resume_job_automation_api_ai_automation__action__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "enum": [
+                "pause",
+                "resume"
+              ],
+              "title": "Action",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomationStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pause Or Resume Job Automation",
+        "tags": [
+          "ai"
+        ]
       }
     },
     "/api/ai/enrich": {

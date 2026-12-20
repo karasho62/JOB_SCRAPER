@@ -207,6 +207,18 @@ check_revision() {
 }
 
 guard_control_rollback() {
+  # Keep the append-only reservation ledger. Require an explicit disable before
+  # switching to code that cannot enforce or display an enabled Jobs policy.
+  local enabled
+  if [[ -f backend/app/services/job_automation.py ]] &&
+     ! git cat-file -e "$RESOLVED_COMMIT:backend/app/services/job_automation.py" 2>/dev/null; then
+    if ! enabled="$(docker exec -e PGOPTIONS=-cstatement_timeout=8000 "$PG_CONTAINER" \
+        psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -tAc \
+        'SELECT count(*) FROM job_automation WHERE enabled;')" || [[ "$enabled" != 0 ]]; then
+      echo "ERROR: Disable Jobs automation in the AI console before rolling back to a release without quota support." >&2
+      return 1
+    fi
+  fi
   # A pre-control checkout cannot protect indefinite waits or pending debt.
   if [[ ! -f backend/app/workflows/nas_control.py ]] ||
      git cat-file -e "$RESOLVED_COMMIT:backend/app/workflows/nas_control.py" 2>/dev/null; then

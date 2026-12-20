@@ -301,6 +301,7 @@ class EnrichmentRunService:
         self.db = db
         self.crawl_job_repository = CrawlJobRepository()
         self.prefect_orchestrator = prefect_orchestrator or PrefectOrchestrator()
+        self.execution_flow_run_id: str | None = None
 
     def _has_social_post_evidence_table(self) -> bool:
         return SocialPostJobEvidence.__tablename__ in runtime_table_names(self.db)
@@ -1442,6 +1443,14 @@ class EnrichmentRunService:
         run = self._lock_run(run_id)
         if run is None or run.status != "pending":
             return None
+        if run.source_type == "automatic_pending" and self.execution_flow_run_id:
+            # A worker can start while the dispatcher is still waiting for
+            # Prefect's receipt. Establish ownership in the claim transaction.
+            if (
+                run.prefect_flow_run_id and run.prefect_flow_run_id != self.execution_flow_run_id
+            ) or (run.run_snapshot or {}).get("previous_owner") == self.execution_flow_run_id:
+                return None
+            run.prefect_flow_run_id = self.execution_flow_run_id
 
         run.status = "running"
         run.started_at = run.started_at or utc_now_naive()
@@ -2121,6 +2130,14 @@ class EnrichmentRunService:
                 result.get("error") or "missing result for run item"
             )
             item.error_code = str(result.get("error_code") or "enrichment_failed")
+            if run.source_type == "automatic_pending":
+                from app.services.job_automation import persist_failure
+
+                wait = result.get("retry_after")
+                persist_failure(
+                    self.db, run, str(item.error_code),
+                    float(wait) if isinstance(wait, (int, float)) else 0,
+                )
 
         item.completed_at = timestamp
 
@@ -2228,9 +2245,19 @@ class EnrichmentRunService:
             .all()
         )
         concurrency = min(self._resolve_run_concurrency(), len(items) or 1)
+        fingerprint = None
+        if run.source_type == "automatic_pending":
+            from app.services.job_automation import allowed_concurrency
+
+            concurrency = min(concurrency, allowed_concurrency(self.db, run))
+            if concurrency <= 0:
+                self._finalize_stopping_run(run, error_message="Automatic authorization changed")
+                self.db.commit()
+                return run, None
+            fingerprint = str((run.run_snapshot or {})["profile_fingerprint"])
         self._sync_linked_crawl_job_ai_metrics(run)
         self.db.commit()
-        return run, (items, concurrency)
+        return run, (items, concurrency, fingerprint)
 
     def _prepare_item_execution(self, run_id: str, item_id: str, job_id: uuid.UUID) -> bool:
         # Full evidence is hydrated under a row lock immediately before the model
@@ -2458,7 +2485,10 @@ class EnrichmentRunService:
             raise
         if context is None:
             return typing_cast(EnrichmentRun, existing)
-        items, concurrency = context
+        items, concurrency, expected_fingerprint = context
+        window = current_window()
+        if window is not None and expected_fingerprint:
+            window.strict_auth = True
         service = enrichment_service or get_ai_enrichment_service()
         is_builtin_service = isinstance(service, AIEnrichmentService)
         split_builtin_db_phases = (
@@ -2477,10 +2507,18 @@ class EnrichmentRunService:
             and service.insight_extractor.llm is None
         ):
             try:
-                cached_llm_client, cached_llm_runtime_status = await run_sync_step(
-                    resolve_current_llm_runtime, "jobs"
-                )
+                if expected_fingerprint:
+                    cached_llm_client, cached_llm_runtime_status = await run_sync_step(
+                        resolve_current_llm_runtime, "jobs", expected_fingerprint=expected_fingerprint,
+                    )
+                else:
+                    cached_llm_client, cached_llm_runtime_status = await run_sync_step(
+                        resolve_current_llm_runtime, "jobs"
+                    )
             except Exception:
+                if expected_fingerprint:
+                    await db_step(self._fail_execution, run_id, "Jobs profile unavailable")
+                    raise
                 cached_llm_client = None
                 cached_llm_runtime_status = None
 
@@ -2569,6 +2607,7 @@ class EnrichmentRunService:
                             window = current_window()
                             if window is not None and window.blocked:
                                 result["error_code"] = window.blocked
+                                result["retry_after"] = window.retry_after
                         status = result.get("status")
                         if status == "success":
                             concurrency_controller.record_success()

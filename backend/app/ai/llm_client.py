@@ -182,11 +182,20 @@ def _mark_degraded(scope: str, provider_name: str, reason: str, code: str) -> No
     raise LLMProfileNotReadyError(scope, reason, code=code)
 
 
-def resolve_current_llm_runtime(scope: str = "jobs") -> tuple[LLMClient, dict[str, Any]]:
+def resolve_current_llm_runtime(
+    scope: str = "jobs", *, expected_fingerprint: str | None = None,
+) -> tuple[LLMClient, dict[str, Any]]:
     """Select a saved, ready profile for one generation, independent of caches."""
     db = SessionLocal()
     try:
-        runtime_settings = AIRuntimeSettingsService(db).ensure_profile_runtime_ready(scope)
+        service = AIRuntimeSettingsService(db)
+        if expected_fingerprint is not None:
+            # Keep the saved row in the identity map until both metadata and
+            # settings have been read, before constructing a provider client.
+            row = service.get_or_create()
+            if service.get_profile_runtime_metadata(scope, row).config_fingerprint != expected_fingerprint:
+                raise LLMProfileNotReadyError(scope, "Jobs profile changed", code="profile_changed")
+        runtime_settings = service.ensure_profile_runtime_ready(scope)
     finally:
         db.close()
     provider = (runtime_settings.llm_provider or "").lower()

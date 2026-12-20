@@ -335,6 +335,7 @@ class PrefectOrchestrator:
         run_id: str,
         *,
         execution_mode: str = "interactive",
+        recovery: int = 0,
     ) -> PrefectTriggerResult:
         """Trigger Prefect job enrichment one-way for a persisted EnrichmentRun."""
         normalized_mode = (
@@ -349,7 +350,7 @@ class PrefectOrchestrator:
             },
             tags=["enrichment", "jobs", f"mode:{normalized_mode}"],
             run_name=f"job-enrichment-{str(run_id)[:8]}",
-            idempotency_key=f"enrichment-run:{run_id}:{normalized_mode}",
+            idempotency_key=f"enrichment-run:{run_id}:{normalized_mode}" + (f":recovery-{recovery}" if recovery else ""),
         )
 
     def trigger_company_enrichment_flow(

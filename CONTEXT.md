@@ -283,3 +283,6 @@ The single active operator alert for a Source. Its original listing and detail r
 
 **Deferred Schedule**:
 The most recent missed scheduled trigger for one automation, Source and crawl phase. After original work drains, an eligible automation can run once with its current configuration. A disabled, deleted or repurposed rule relinquishes its pending trigger.
+
+**Automatic Job Reservation**:
+The immutable number of jobs admitted for one automatic enrichment run on a Hong Kong calendar day. The reservation includes items later completed by reuse or left unfinished. Manual Job Enrichment and Company Enrichment remain independent of this item limit.
