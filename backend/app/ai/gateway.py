@@ -113,6 +113,7 @@ RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
 CUSTOM_RETRY_DELAYS_SECONDS = (1.0, 2.0)
 RATE_LIMIT_RETRY_DELAYS_SECONDS = (2.0, 5.0, 10.0)
 DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS = 300.0
+ENRICHMENT_CONNECT_TIMEOUT_SECONDS = 10.0
 WEB_SEARCH_CUSTOM_RESPONSE_TIMEOUT_SECONDS = 300.0
 DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS = 4096
 MAX_OUTPUT_TOKEN_BUDGET = 65536
@@ -1591,6 +1592,19 @@ class GatewayLLMClient(LLMClient):
             return CUSTOM_RETRY_DELAYS_SECONDS
         return RETRY_DELAYS_SECONDS
 
+    def _request_timeout(self, value: Any, default: float) -> Any:
+        """A stalled connection must not occupy a whole inference allowance."""
+        seconds = _resolve_positive_timeout(value, default)
+        if (
+            current_window() is None or self.provider != "custom"
+            or self.api_format not in {"openai_chat_completions", "openai_chat", "openai_responses"}
+            or seconds <= ENRICHMENT_CONNECT_TIMEOUT_SECONDS
+        ):
+            return seconds
+        import httpx
+
+        return httpx.Timeout(seconds, connect=ENRICHMENT_CONNECT_TIMEOUT_SECONDS)
+
     async def _request_responses_text(self, prompt: str, **kwargs) -> str:
         httpx = _import_httpx()
         web_search = _consume_web_search_flag(
@@ -1642,7 +1656,7 @@ class GatewayLLMClient(LLMClient):
             if web_search
             else DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS
         )
-        timeout_seconds = _resolve_positive_timeout(
+        timeout_seconds = self._request_timeout(
             kwargs.get("timeout"),
             default_timeout,
         )
@@ -1814,7 +1828,7 @@ class GatewayLLMClient(LLMClient):
                     kwargs.get("max_tokens"),
                     DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS,
                 ),
-                "timeout": _resolve_positive_timeout(
+                "timeout": self._request_timeout(
                     kwargs.get("timeout"),
                     DEFAULT_CUSTOM_RESPONSE_TIMEOUT_SECONDS,
                 ),
