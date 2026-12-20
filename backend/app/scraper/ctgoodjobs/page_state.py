@@ -32,6 +32,8 @@ _UNAVAILABLE_STATE_TOKENS = (
 class _TopLevelPageStateParser(HTMLParser):
     """Collect text only from elements explicitly labelled as page state."""
 
+    _VOID = frozenset("area base br col embed hr img input link meta param source track wbr".split())
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._capture_depth = 0
@@ -42,6 +44,8 @@ class _TopLevelPageStateParser(HTMLParser):
         tag: str,
         attrs: list[tuple[str, str | None]],
     ) -> None:
+        if tag in self._VOID:
+            return
         if self._capture_depth:
             self._capture_depth += 1
             return
@@ -59,8 +63,8 @@ class _TopLevelPageStateParser(HTMLParser):
         if is_explicit_state or is_alert_state:
             self._capture_depth = 1
 
-    def handle_endtag(self, _tag: str) -> None:
-        if self._capture_depth:
+    def handle_endtag(self, tag: str) -> None:
+        if tag not in self._VOID and self._capture_depth:
             self._capture_depth -= 1
 
     def handle_data(self, data: str) -> None:

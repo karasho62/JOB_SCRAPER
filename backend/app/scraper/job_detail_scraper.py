@@ -33,6 +33,7 @@ from app.scraper.proxy_rotation import (
 )
 from app.sources.seek.config import SeekSiteConfig, get_seek_site_config
 from app.sources.seek.parsers import parse_seek_detail_page
+from app.sources.vacancy_url import same_vacancy
 from app.utils.anti_detection import USER_AGENTS as STANDARD_USER_AGENTS
 from app.utils.anti_detection import get_document_headers
 
@@ -130,7 +131,8 @@ class JobDetailScraper:
                 else None
             )
             detail: dict[str, Any] | None = None
-            if header_or_url_evidence is None and is_non_error_status:
+            changed = not same_vacancy(url, str(response.url))
+            if header_or_url_evidence is None and is_non_error_status and not changed:
                 detail = parse_seek_detail_page(
                     response.text, job_id=job_id, site_config=self.site_config
                 )
@@ -204,12 +206,12 @@ class JobDetailScraper:
             if proxy_runtime.enabled:
                 await proxy_runtime.report_success(stage="detail_page", lease=lease)
 
-            logger.debug(
+            logger.warning(
                 build_scrape_log_event(
-                    "SCRAPE_DETAIL_OK",
+                    "SCRAPE_DETAIL_FAIL",
                     source=self.source_site,
                     source_job_id=job_id,
-                    url=url,
+                    reason="redirect_identity_mismatch" if changed else "missing_detail_payload",
                 )
             )
             return None

@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app.utils.run_metrics import timed
+from app.sources.vacancy_url import VacancyRedirectError, same_vacancy
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL
 from app.scraper.ctgoodjobs.page_state import is_valid_ctgoodjobs_page
@@ -271,8 +272,9 @@ async def fetch_html_document(
                     response = await attempt_client.get(url, headers=request_headers)
                 response_text = response.text or ""
                 response_url = str(response.url or url)
+                changed = stage == "detail_page" and not same_vacancy(url, response_url)
                 valid_page = (
-                    200 <= response.status_code < 300
+                    200 <= response.status_code < 300 and not changed
                 ) and is_valid_ctgoodjobs_page(
                     stage=stage,
                     html=response_text,
@@ -395,6 +397,8 @@ async def fetch_html_document(
                         evidence=challenge_evidence,
                     )
                 response.raise_for_status()
+                if changed:
+                    raise VacancyRedirectError()
                 if active_proxy_runtime.enabled:
                     await active_proxy_runtime.report_success(
                         stage=stage,

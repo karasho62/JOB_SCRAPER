@@ -25,6 +25,7 @@ from app.scraper.manual_action import (
     build_session_recovery_manual_action,
 )
 from app.scraper.ctgoodjobs.page_state import CTGoodJobsTerminalUnavailableError
+from app.sources.vacancy_url import VacancyRedirectError
 from app.scraper.ctgoodjobs_browser_page_scraper import CTGoodJobsBrowserPageScraper
 from app.workflows.ingest_service import InvalidIngestPayloadError
 from app.sources.offertoday.listing_runner import (
@@ -1583,8 +1584,9 @@ async def test_ctgoodjobs_success_resets_content_anomaly_guard(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["terminal_unavailable", "redirect", "posting_mismatch"])
 async def test_ctgoodjobs_terminal_unavailable_continues_to_next_target(
-    monkeypatch,
+    monkeypatch, first,
 ) -> None:
     runtime = _OneTargetRuntime(source_site="ctgoodjobs")
     runtime.add_second_target()
@@ -1594,7 +1596,10 @@ async def test_ctgoodjobs_terminal_unavailable_continues_to_next_target(
         slug="information-technology",
     )
     monkeypatch.setattr(ctgoodjobs_crawl, "_categories_by_id", lambda: {"ct-it": category})
-    monkeypatch.setattr(ctgoodjobs_crawl, "parse_detail_page", lambda *_args, **_kwargs: {})
+    def parsed(body, **kwargs):
+        return {"errors": ["posting_identity_mismatch"]} if body == "mismatched" else {}
+
+    monkeypatch.setattr(ctgoodjobs_crawl, "parse_detail_page", parsed)
     monkeypatch.setattr(ctgoodjobs_crawl, "merge_ctgoodjobs_job", lambda **_kwargs: {})
     monkeypatch.setattr(
         ctgoodjobs_crawl,
@@ -1615,6 +1620,10 @@ async def test_ctgoodjobs_terminal_unavailable_continues_to_next_target(
         async def fetch_page_html(self, url, **_kwargs):
             self.calls += 1
             if self.calls == 1:
+                if first == "redirect":
+                    raise VacancyRedirectError()
+                if first == "posting_mismatch":
+                    return "mismatched"
                 raise CTGoodJobsTerminalUnavailableError(
                     reason="http_status_410",
                     url=url,
@@ -1640,11 +1649,13 @@ async def test_ctgoodjobs_terminal_unavailable_continues_to_next_target(
     )
 
     assert browser.calls == 2
-    assert result["terminal_unavailable"] == 1
+    terminal = first == "terminal_unavailable"
+    assert result["terminal_unavailable"] == int(terminal)
+    assert result["failed"] == int(not terminal)
     assert result["completed"] == 1
     assert runtime.detail_transitions == [
         "running",
-        "terminal_unavailable",
+        "terminal_unavailable" if terminal else "failed",
         "running",
         "completed",
     ]

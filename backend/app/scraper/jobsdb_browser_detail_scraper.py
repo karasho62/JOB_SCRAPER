@@ -57,6 +57,7 @@ from app.scraper.proxy_rotation import (
 from app.sources.connectors.browser_runner import is_target_closed_error
 from app.sources.seek.config import SeekSiteConfig, get_seek_site_config
 from app.sources.seek.parsers import parse_seek_detail_page
+from app.sources.vacancy_url import same_vacancy
 from app.services.crawl_cancellation_token import (
     CrawlCancellationRequested,
     NoopCrawlCancellationToken,
@@ -266,7 +267,8 @@ class JobsDBBrowserDetailScraper:
             else None
         )
         detail: dict[str, Any] | None = None
-        if header_or_url_evidence is None and is_non_error_status:
+        changed = not same_vacancy(url, self._last_page_url or url)
+        if header_or_url_evidence is None and is_non_error_status and not changed:
             detail = parse_seek_detail_page(
                 html, job_id=job_id, site_config=self.site_config
             )
@@ -369,13 +371,13 @@ class JobsDBBrowserDetailScraper:
                 status_code=self._last_response_status,
                 reason="page_not_found_or_expired",
             )
-        logger.debug(
+        logger.warning(
             build_scrape_log_event(
-                "SCRAPE_DETAIL_OK",
+                "SCRAPE_DETAIL_FAIL",
                 source=self.source_site,
                 crawl_job_id=self.request_payload.get("crawl_job_id"),
                 source_job_id=job_id,
-                url=url,
+                reason="redirect_identity_mismatch" if changed else "missing_detail_payload",
             )
         )
         return None

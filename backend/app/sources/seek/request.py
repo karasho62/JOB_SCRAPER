@@ -8,6 +8,7 @@ import httpx
 
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.manual_action import build_session_recovery_manual_action
+from app.sources.vacancy_url import VacancyRedirectError, same_vacancy
 from app.sources.seek.config import (
     JOBSDB_HK_CONFIG,
     SeekSiteConfig,
@@ -212,6 +213,8 @@ async def fetch_seek_detail_html(
         response = await active_client.get(url, headers=headers)
         raise_if_seek_access_blocked(response, site_config=config, stage="detail")
         response.raise_for_status()
+        if not same_vacancy(url, str(response.url)):
+            raise VacancyRedirectError()
         return response.text
     finally:
         if should_close:
