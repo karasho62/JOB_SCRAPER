@@ -2149,6 +2149,14 @@ class MeilisearchSyncService:
         provider = self.get_vector_provider()
         if provider is None:
             return
+        if (
+            incremental and type(provider) is OnnxEmbeddingProvider
+            and 1 < len(docs) <= provider.batch_size
+        ):
+            # SQL can return the very same IDs in another order after updates.
+            # Canonicalize one encoder call before both signing and computing.
+            # A private list preserves publication order and batch membership.
+            docs = sorted(docs, key=lambda doc: str(doc.get("db_id", "")))
         texts = [_build_embedding_source_text(doc) for doc in docs]
         profiles: list[bytes] = []
         vectors: dict[int, list[float]] = {}
