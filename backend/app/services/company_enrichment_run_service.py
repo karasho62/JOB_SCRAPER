@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 import logging
 import uuid
 from types import SimpleNamespace
@@ -31,6 +32,32 @@ logger = logging.getLogger(__name__)
 
 ACTIVE_RUN_STATUSES = ("pending", "running")
 TERMINAL_RUN_STATUSES = ("completed", "completed_with_failures", "failed")
+
+
+@dataclass(frozen=True)
+class _CompanyItem:
+    id: str
+    company_id: uuid.UUID
+    canonical_employer_id: uuid.UUID | None
+
+
+@dataclass
+class _RunPublication:
+    """Bind one immutable work item to the publisher's short-lived transaction."""
+
+    run_id: str
+    item: _CompanyItem
+    names: dict[uuid.UUID, str]
+    orchestrator: PrefectOrchestrator
+    staged: bool = False
+
+    def __call__(self, db: Session) -> None:
+        writer = CompanyEnrichmentRunService(db, prefect_orchestrator=self.orchestrator)
+        writer._update_item_finished(
+            self.run_id, self.item.id, error_message=None, company_names_by_id=self.names,
+            publication_identity=(self.item.company_id, self.item.canonical_employer_id),
+        )
+        self.staged = True
 
 
 class CompanyEnrichmentRunService:
@@ -348,60 +375,32 @@ class CompanyEnrichmentRunService:
             counts[str(status)] = int(count)
         return counts
 
-    def _resolve_latest_running_company_id(self, run_id: str):
-        row = (
-            self.db.query(CompanyEnrichmentRunItem.company_id)
-            .filter(
-                CompanyEnrichmentRunItem.run_id == run_id,
-                CompanyEnrichmentRunItem.status == "running",
-            )
-            .order_by(
-                CompanyEnrichmentRunItem.started_at.desc(),
-                CompanyEnrichmentRunItem.position.desc(),
-                CompanyEnrichmentRunItem.id.desc(),
-            )
-            .first()
-        )
-        return row[0] if row else None
-
     def _resolve_run_concurrency(self) -> int:
         return AIRuntimeSettingsService(self.db).get_effective_concurrency("companies")
-
-    def _transition_item(
-        self, run_id: str, item_id: str, *, expected: str, **values,
-    ) -> CompanyEnrichmentRun | None:
-        """Lock parent first, then change one owned item exactly once."""
-        run = self._lock_run(run_id)
-        if run is None or run.status != "running":
-            self.db.commit()
-            return None
-        changed = self.db.scalar(
-            update(CompanyEnrichmentRunItem)
-            .where(
-                CompanyEnrichmentRunItem.run_id == run_id,
-                CompanyEnrichmentRunItem.id == item_id,
-                CompanyEnrichmentRunItem.status == expected,
-            )
-            .values(**values)
-            .returning(CompanyEnrichmentRunItem.id)
-        )
-        if changed is None:
-            self.db.commit()
-            return None
-        return run
 
     def _update_item_started(
         self, run_id: str, item_id: str, company_name: str | None,
     ) -> bool:
-        run = self._transition_item(
-            run_id, item_id, expected="pending",
-            status="running", started_at=utc_now_naive(), completed_at=None, error_message=None,
+        # This short run-owned transaction takes the parent lock in the counter
+        # update itself. A stale or duplicate item rolls the counter back too.
+        parent = CompanyEnrichmentRun
+        item = CompanyEnrichmentRunItem
+        active = self.db.scalar(
+            update(parent)
+            .where(parent.id == run_id, parent.status == "running", parent.pending_items > 0)
+            .values(
+                pending_items=parent.pending_items - 1, current_company_name=company_name, error_message=None,
+            )
+            .returning(parent.id)
         )
-        if run is None:
+        if active is None or self.db.scalar(
+            update(item)
+            .where(item.run_id == run_id, item.id == item_id, item.status == "pending")
+            .values(status="running", started_at=utc_now_naive(), completed_at=None, error_message=None)
+            .returning(item.id)
+        ) is None:
+            self.db.rollback()
             return False
-        run.pending_items = int(run.pending_items or 0) - 1
-        run.current_company_name = company_name
-        run.error_message = None
         self.db.commit()
         return True
 
@@ -412,21 +411,40 @@ class CompanyEnrichmentRunService:
         *,
         error_message: Optional[str],
         company_names_by_id: dict[uuid.UUID, str],
+        publication_identity: tuple[uuid.UUID, uuid.UUID | None] | None = None,
     ) -> None:
-        run = self._transition_item(
-            run_id, item_id, expected="running",
-            status="completed" if error_message is None else "failed",
-            error_message=error_message, completed_at=utc_now_naive(),
-        )
-        if run is None:
+        run = self._lock_run(run_id)
+        item = CompanyEnrichmentRunItem
+        changed = None
+        if run is not None and run.status == "running":
+            statement = update(item).where(
+                item.run_id == run_id, item.id == item_id, item.status == "running",
+            )
+            if publication_identity is not None:
+                statement = statement.where(
+                    item.company_id == publication_identity[0],
+                    item.canonical_employer_id == publication_identity[1],
+                )
+            # A RETURNING subquery sees the statement snapshot. Exclude the
+            # finishing item explicitly and use the indexed running order.
+            other = (
+                select(item.company_id)
+                .where(item.run_id == run_id, item.status == "running", item.id != item_id)
+                .order_by(item.started_at.desc(), item.position.desc(), item.id.desc())
+                .limit(1).correlate(None).scalar_subquery()
+            )
+            changed = self.db.execute(
+                statement.values(
+                    status="completed" if error_message is None else "failed",
+                    error_message=error_message, completed_at=utc_now_naive(),
+                ).returning(item.id, other)
+            ).first()
+        if run is None or changed is None:
+            if publication_identity is not None:
+                raise NoResultFound("The company enrichment run no longer owns this publication")
+            self.db.commit()
             return
-        running = (
-            int(run.total_items or 0)
-            - int(run.pending_items or 0)
-            - int(run.completed_items or 0)
-            - int(run.failed_items or 0)
-        )
-        current_id = self._resolve_latest_running_company_id(run_id) if running > 1 else None
+        current_id = changed[1]
         if error_message is None:
             run.completed_items = int(run.completed_items or 0) + 1
         else:
@@ -436,8 +454,9 @@ class CompanyEnrichmentRunService:
             if isinstance(current_id, uuid.UUID)
             else None
         )
-        self.db.commit()
-        increment("failed" if error_message is not None else "published")
+        if publication_identity is None:
+            self.db.commit()
+            increment("failed" if error_message is not None else "published")
 
     def create_pending_run(
         self,
@@ -584,9 +603,9 @@ class CompanyEnrichmentRunService:
 
         context = SimpleNamespace(
             items=[
-                SimpleNamespace(
-                    id=item.id, company_id=item.company_id,
-                    canonical_employer_id=item.canonical_employer_id,
+                _CompanyItem(
+                    id=str(item.id), company_id=cast(uuid.UUID, item.company_id),
+                    canonical_employer_id=cast(uuid.UUID | None, item.canonical_employer_id),
                 )
                 for item in items
             ],
@@ -635,7 +654,7 @@ class CompanyEnrichmentRunService:
             raise
         if context is None:
             return cast(CompanyEnrichmentRun, existing)
-        item_queue: asyncio.Queue[CompanyEnrichmentRunItem] = asyncio.Queue()
+        item_queue: asyncio.Queue[_CompanyItem] = asyncio.Queue()
         for item in context.items:
             item_queue.put_nowait(item)
 
@@ -681,6 +700,7 @@ class CompanyEnrichmentRunService:
             supports_db_semaphore = False
             supports_llm_client = False
             supports_searxng_client = False
+            supports_completion = False
             if hasattr(service, "enrich_company_id"):
                 try:
                     sig = inspect.signature(service.enrich_company_id)
@@ -689,6 +709,7 @@ class CompanyEnrichmentRunService:
                     supports_db_semaphore = "db_semaphore" in sig.parameters
                     supports_llm_client = "llm_client" in sig.parameters
                     supports_searxng_client = "searxng_client" in sig.parameters
+                    supports_completion = "stage_completion" in sig.parameters
                 except (TypeError, ValueError):
                     supports_buffer_on_id = False
 
@@ -711,6 +732,7 @@ class CompanyEnrichmentRunService:
                         if abort is not None:
                             return
                         error_message = None
+                        publication: _RunPublication | None = None
                         company = context.companies.get(item.company_id)
                         try:
                             if company is None:
@@ -727,6 +749,11 @@ class CompanyEnrichmentRunService:
                                     extra["llm_client"] = cached_llm_client
                                 if supports_searxng_client and shared_searxng_client is not None:
                                     extra["searxng_client"] = shared_searxng_client
+                                if supports_completion:
+                                    publication = _RunPublication(
+                                        run_id, item, context.names, self.prefect_orchestrator,
+                                    )
+                                    extra["stage_completion"] = publication
                                 if supports_db_semaphore:
                                     await service.enrich_company_id(
                                         item.company_id,
@@ -758,6 +785,9 @@ class CompanyEnrichmentRunService:
                                 # published before reconciling outstanding items.
                                 abort = exc
                             error_message = safe_llm_error_message(exc)
+                        if publication is not None and publication.staged and error_message is None:
+                            increment("published")
+                            continue
                         await db_step(
                             self._update_item_finished,
                             run_id,

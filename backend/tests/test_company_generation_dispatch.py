@@ -218,8 +218,13 @@ async def test_cancel_drains_complete_sql_phase_before_session_close(database, m
     assert order == ["sql-entered", "phase-finished", "close"]
     with factory() as db:
         item = db.query(CompanyEnrichmentRunItem).filter_by(run_id=run_id).one()
-        if phase in {"claim", "prompt", "start", "publish"}:
+        if phase in {"claim", "prompt", "start"}:
             assert item.status != "completed"
+        else:
+            # A cancelled caller still drains an in-progress write. The
+            # profile and its run item now have one commit boundary.
+            assert item.status == "completed"
+            assert db.get(Company, item.company_id).ai_description == "A factual generated Company description."
         assert db.get(CompanyEnrichmentRun, run_id).status == ("completed" if phase == "final" else "running")
 
 
@@ -473,16 +478,22 @@ async def test_company_run_recovers_actual_aborted_sql_transaction(database, mon
         run_id = run.id
         db.commit()
 
-        def fail_write(*_args, **_kwargs):
-            db.execute(text("SELECT 1 / 0"))
+        original = CompanyEnrichmentRunService._update_item_finished
 
-        monkeypatch.setattr(service, "_update_item_finished", fail_write)
+        def fail_write(writer, *args, **kwargs):
+            original(writer, *args, **kwargs)
+            if kwargs.get("publication_identity"):
+                writer.db.flush()
+                writer.db.execute(text("SELECT 1 / 0"))
+
+        monkeypatch.setattr(CompanyEnrichmentRunService, "_update_item_finished", fail_write)
         await service.execute_run(run_id)
     with factory() as db:
         run = db.get(CompanyEnrichmentRun, run_id)
         assert run.status == "failed"
         assert run.failed_items == 1
         assert db.query(CompanyEnrichmentRunItem).filter_by(run_id=run_id).one().status == "failed"
+        assert db.query(Company).one().ai_description is None
 
 
 @pytest.mark.asyncio
@@ -600,3 +611,162 @@ async def test_stale_company_generation_preserves_concurrent_edits(database, cha
             "New employer text." if change == "employer" else None
         )
         assert db.get(CanonicalEmployer, second).ai_description is None
+
+
+@pytest.mark.asyncio
+async def test_failed_run_cannot_publish_a_late_company_response(database):
+    """A failure reconciler may finish a stale worker while its provider is in flight."""
+    engine, factory, _app, identity, _threads = database
+    with factory() as db:
+        run = CompanyEnrichmentRunService(db).create_pending_run(requested_limit=1)
+        run_id = run.id
+        db.commit()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Provider:
+        async def generate(self, _prompt, **_options):
+            started.set()
+            await release.wait()
+            return "This late response must never be published."
+
+    with factory() as db:
+        task = asyncio.create_task(CompanyEnrichmentRunService(db).execute_run(
+            run_id, enrichment_service=CompanyEnrichmentService(llm=Provider()),
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), 5.0)
+            assert engine.pool.checkedout() == 0
+            with factory.begin() as other:
+                ended = CompanyEnrichmentRunService(other).mark_run_failed(run_id, "worker lost")
+                assert ended.status == "failed" and ended.failed_items == 1
+        finally:
+            release.set()
+            done = await asyncio.wait_for(task, 5.0)
+        assert done.status == "failed" and done.completed_items == 0
+    with factory() as db:
+        item = db.query(CompanyEnrichmentRunItem).filter_by(run_id=run_id).one()
+        assert (item.status, item.error_message) == ("failed", "worker lost")
+        company = db.get(Company, UUID(identity))
+        assert company.ai_description is None
+        assert company.ai_description_updated_at is None
+        assert company.canonical_employer_id is None
+
+
+@pytest.mark.asyncio
+async def test_company_run_rejects_new_owner_before_provider_request(database):
+    from app.models import CanonicalEmployer
+
+    _engine, factory, _app, identity, _threads = database
+    with factory.begin() as db:
+        run_id = CompanyEnrichmentRunService(db).create_pending_run(requested_limit=1).id
+    with factory.begin() as db:
+        row = db.get(Company, UUID(identity))
+        assert row.canonical_employer_id is None
+        row.canonical_employer = CanonicalEmployer(canonical_name="New owner", normalized_key="new-owner")
+
+    calls = []
+
+    class Provider:
+        async def generate(self, prompt, **kwargs):
+            calls.append(prompt)
+            return "A different employer has a different profile."
+
+    with factory() as db:
+        result = await CompanyEnrichmentRunService(db).execute_run(
+            run_id, enrichment_service=CompanyEnrichmentService(llm=Provider()),
+        )
+        assert result.status == "failed" and result.failed_items == 1
+    with factory() as db:
+        assert not calls
+        assert db.query(CanonicalEmployer).one().ai_description is None
+        assert db.get(Company, UUID(identity)).ai_description is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False])
+async def test_company_run_profile_and_receipt_survive_or_rollback_together(database, monkeypatch, retry):
+    from app.models import CanonicalEmployer
+
+    _engine, factory, _app, identity, _threads = database
+    with factory.begin() as db:
+        owner = CanonicalEmployer(canonical_name="Test owner", normalized_key="test-owner")
+        db.add(owner)
+        db.flush()
+        db.get(Company, UUID(identity)).canonical_employer_id = owner.id
+        db.add(Company(company_id="mirror", source_site="manual", source_company_id="mirror",
+                       name="Mirror", canonical_employer_id=owner.id))
+    with factory.begin() as db:
+        run_id = CompanyEnrichmentRunService(db).create_pending_run(requested_limit=1).id
+
+    calls, writes = [], []
+    body = "The employer provides engineering services in Hong Kong."
+
+    class Provider:
+        async def generate(self, prompt, **kwargs):
+            calls.append(prompt)
+            return body
+
+    original = CompanyEnrichmentService._stage_description
+
+    def inject(service, company, description, db, **kwargs):
+        ids = original(service, company, description, db=db, **kwargs)
+
+        @event.listens_for(db, "before_commit", once=True)
+        def reject_first_commit(session):
+            session.flush()
+            writes.append(len(ids))
+            assert session.query(CompanyEnrichmentRunItem).filter_by(run_id=run_id).one().status == "completed"
+            if len(writes) == 1:
+                if retry:
+                    session.execute(text("DO $$ BEGIN RAISE EXCEPTION 'retry test' USING ERRCODE = '40001'; END $$"))
+                else:
+                    session.execute(text("SELECT 1 / 0"))
+
+        return ids
+
+    monkeypatch.setattr(CompanyEnrichmentService, "_stage_description", inject)
+    with factory() as db:
+        await CompanyEnrichmentRunService(db).execute_run(
+            run_id, enrichment_service=CompanyEnrichmentService(llm=Provider()),
+        )
+    with factory() as db:
+        assert len(calls) == 1
+        assert writes == ([2, 2] if retry else [2])
+        state = "completed" if retry else "failed"
+        run = db.get(CompanyEnrichmentRun, run_id)
+        assert run.status == state
+        assert (run.completed_items, run.failed_items) == ((1, 0) if retry else (0, 1))
+        assert db.query(CompanyEnrichmentRunItem).filter_by(run_id=run_id).one().status == state
+        expected = body if retry else None
+        assert db.query(CanonicalEmployer).one().ai_description == expected
+        assert [row.ai_description for row in db.query(Company)] == [expected, expected]
+
+
+@pytest.mark.asyncio
+async def test_independent_companies_can_flush_before_the_shared_run_lock(database):
+    from threading import Barrier
+
+    engine, factory, _app, _identity, loop_thread = database
+    loop_thread[0] = get_ident()
+    with factory.begin() as db:
+        db.add(Company(company_id="other", source_site="manual", source_company_id="other", name="Acme Labs"))
+    with factory.begin() as db:
+        run_id = CompanyEnrichmentRunService(db).create_pending_run(requested_limit=2).id
+
+    arrivals = Barrier(2, timeout=5)
+    connections = set()
+
+    def overlap(connection, _cursor, statement, _parameters, _context, _many):
+        if statement.lower().lstrip().startswith("update companies ") and connection not in connections:
+            connections.add(connection)
+            arrivals.wait()
+
+    event.listen(engine, "before_cursor_execute", overlap)
+    try:
+        with factory() as db:
+            done = await CompanyEnrichmentRunService(db).execute_run(run_id)
+            assert done.status == "completed" and done.completed_items == 2
+    finally:
+        event.remove(engine, "before_cursor_execute", overlap)
+    assert len(connections) == 2 and engine.pool.checkedout() == 0
