@@ -64,10 +64,42 @@ def test_dependency_cache_precedes_source_copy_and_preserves_read_only_runtime()
         image = (ROOT / f"backend/Dockerfile.{pool}").read_text()
         assert (
             image.index("RUN uv sync")
+            < image.index("ENV PYTHONPYCACHEPREFIX=/opt/worker-pyc")
             < image.index("RUN python -m compileall")
             < image.index("COPY . .")
+            < image.index("--invalidation-mode checked-hash /app/app /app/scripts")
+            < image.index("USER ${APP_UID}")
         )
         assert "PYTHONDONTWRITEBYTECODE=1" in image
+
+
+def test_worker_cache_accepts_code_only_release_with_same_size_and_timestamp(tmp_path: Path):
+    prefix = tmp_path / "worker-pyc"
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    source = mount / "mounted_worker.py"
+    source.write_text("version = 1\n")
+    original = source.stat()
+    env = dict(os.environ, PYTHONPYCACHEPREFIX=str(prefix), PYTHONDONTWRITEBYTECODE="1")
+
+    def run(*args: str) -> str:
+        return subprocess.check_output(
+            [sys.executable, *args], env=env, cwd=mount, text=True
+        ).strip()
+
+    run("-m", "compileall", "-q", "-j", "1", "--invalidation-mode", "checked-hash", str(mount))
+    probe = "import mounted_worker as m; print(m.version); print(m.__cached__)"
+    version, filename = run("-c", probe).splitlines()
+    cache = Path(filename)
+    assert version == "1" and cache.is_relative_to(prefix)
+    compiled = cache.read_bytes()
+    assert int.from_bytes(compiled[4:8], "little") == 3  # hash-based, check_source
+    source.write_text("version = 2\n")
+    os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert source.stat().st_size == original.st_size
+    assert run("-c", probe).splitlines() == ["2", filename]
+    assert cache.read_bytes() == compiled
+    assert not (mount / "__pycache__").exists()
 
 
 def test_control_and_crawl_entrypoints_defer_category_discovery_and_generation():
