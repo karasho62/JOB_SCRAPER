@@ -14,11 +14,15 @@ ENV UV_LINK_MODE=copy \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project --no-cache --no-dev --group crawler --group onnx
 
-# Each Prefect run spawns a fresh interpreter. Precompile the immutable
-# dependency layer once. Keep the mounted application source read-only.
-RUN python -m compileall -q -j 1 /opt/venv/lib
+# Prefect starts a fresh interpreter per run. Put the cache outside the NAS
+# bind mounts. Immutable Python and dependency layers survive code changes.
+ENV PYTHONPYCACHEPREFIX=/opt/worker-pyc
+RUN python -m compileall -q -j 1 /opt/venv/lib "$(python -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')"
 
 COPY . .
+
+# A code-only deploy can change a mounted file without changing size or mtime.
+RUN python -m compileall -q -j 1 --invalidation-mode checked-hash /app/app /app/scripts
 
 # Match the NAS runtime owner without depending on base-image account names.
 ARG APP_UID=1000
