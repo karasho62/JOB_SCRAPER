@@ -53,6 +53,10 @@ def _seed(engine):
     runs = []
     for run_index, size in enumerate((TARGET_SIZE, OTHER_RUN_SIZE, OTHER_RUN_SIZE)):
         run_id = TARGET_RUN_ID if run_index == 0 else f"ai-page-index-other-{run_index}"
+        # Keep the target page fixed. With no failures outside this one run,
+        # the planner can scan the entire failed_job partial index (0016)
+        # and sort it. Model prior outages in unrelated runs as well.
+        failed = FAILED_COUNT if run_index == 0 else size // 2
         identities = []
         for position in range(size):
             identity = UUID(int=93_000_000 + run_index * 100_000 + position)
@@ -71,11 +75,7 @@ def _seed(engine):
                     "updated_at": timestamp,
                 }
             )
-            status = (
-                "failed"
-                if run_index == 0 and position < FAILED_COUNT
-                else "completed"
-            )
+            status = "failed" if position < failed else "completed"
             items.append(
                 {
                     "id": f"ai-page-index-item-{run_index}-{position}",
@@ -92,12 +92,12 @@ def _seed(engine):
             {
                 "id": run_id,
                 "source_type": "manual",
-                "status": "completed",
+                "status": "completed_with_failures",
                 "job_ids": identities,
                 "total_items": size,
                 "pending_items": 0,
-                "completed_items": size - (FAILED_COUNT if run_index == 0 else 0),
-                "failed_items": FAILED_COUNT if run_index == 0 else 0,
+                "completed_items": size - failed,
+                "failed_items": failed,
                 "cancelled_items": 0,
                 "excluded_items": 0,
                 "created_at": timestamp,
