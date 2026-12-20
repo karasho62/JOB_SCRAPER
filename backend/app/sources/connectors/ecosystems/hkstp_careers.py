@@ -192,13 +192,17 @@ def parse_hkstp_careers_listing(
     expected_start = max(1, (page - 1) * page_size + 1)
 
     # SuccessFactors clamps out-of-range startrow back to page 1 (e.g. Results 1 - 23 of 23).
-    if page > 1 and start_idx is not None and start_idx < expected_start:
+    if (page > 1 and start_idx is not None and start_idx < expected_start
+            and total_count is not None and expected_start > total_count):
         return ListingPageResult(
             cards=[],
             has_more=False,
             next_page=None,
             total_count=total_count,
         )
+
+    if start_idx is not None and total_count and start_idx != expected_start:
+        raise ValueError(f"hkstp_careers returned start {start_idx}, expected {expected_start}")
 
     rows = soup.select("tr.data-row")
     cards: list[ListingCard] = []
@@ -286,6 +290,7 @@ def parse_hkstp_careers_listing(
         has_more=has_more,
         next_page=(page + 1) if has_more else None,
         total_count=total_count if total_count is not None else len(cards),
+        observed_page=page if start_idx == expected_start else None,
     )
 
 
@@ -367,7 +372,7 @@ def parse_hkstp_careers_detail(
             source_url=source_url or detail.source_url,
             title=detail.title or resolved_fallback_title,
             description=resolved_description,
-            company_name=detail.company_name or HKSTP_CAREERS_COMPANY_NAME,
+            company_name=HKSTP_CAREERS_COMPANY_NAME,
             location=detail.location or clean_text(card_map.get("location")) or "Hong Kong",
             salary_range=detail.salary_range or clean_text(card_map.get("salary_range")),
             employment_type=detail.employment_type or clean_text(card_map.get("employment_type")),
@@ -416,10 +421,9 @@ def parse_hkstp_careers_detail(
         raise ValueError("hkstp_careers detail page has empty job description")
     title = title or resolved_fallback_title
 
-    org_meta = soup.find("meta", attrs={"itemprop": "hiringOrganization"})
-    company_name = (
-        clean_text(org_meta.get("content")) if org_meta else None
-    ) or clean_text(card_map.get("company_name")) or HKSTP_CAREERS_COMPANY_NAME
+    # Only the corporate careers portal belongs to this employer. Park
+    # tenants are ingested by the independent HKSTP open data connector.
+    company_name = HKSTP_CAREERS_COMPANY_NAME
 
     date_meta = soup.find("meta", attrs={"itemprop": "datePosted"})
     date_prop = soup.select_one("[data-careersite-propertyid='date']")

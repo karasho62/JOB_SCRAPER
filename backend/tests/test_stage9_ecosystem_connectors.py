@@ -708,6 +708,8 @@ async def test_hkstp_careers_connector_fetch_pagination_division_and_waf() -> No
         seen_urls.append(str(request.url))
         if "/job/" in request.url.path:
             return httpx.Response(200, text=HKSTP_CAREERS_DETAIL_HTML)
+        if "startrow" in request.url.params:
+            return httpx.Response(200, text=HKSTP_CAREERS_SINGLE_PAGE_HTML)
         return httpx.Response(200, text=HKSTP_CAREERS_LISTING_HTML)
 
     connector = HKSTPCareersConnector()
@@ -732,7 +734,9 @@ async def test_hkstp_careers_connector_fetch_pagination_division_and_waf() -> No
 
     assert "startrow=25" in seen_urls[0]
     assert "optionsFacetsDD_department=Ecosystem+Development+Division" in seen_urls[1]
-    assert res_p2.cards == []  # Fixture showed Results 1-25 of 42 so page=2 clamp triggers cleanly
+    assert res_p2.cards == []  # The requested offset lies beyond the actual total.
+    with pytest.raises(ValueError, match="returned start 1"):
+        parse_hkstp_careers_listing(HKSTP_CAREERS_LISTING_HTML, page=2)
     assert len(res_div.cards) == 2
     assert detail.source_job_id == "1371295766"
 
@@ -813,6 +817,10 @@ async def test_jobs_gov_hk_connector_priming_pagination_detail_and_waf() -> None
             return httpx.Response(200, text=JOBS_GOV_HK_DETAIL_HTML)
         if "simple" in request.url.path:
             return httpx.Response(200, text=JOBS_GOV_HK_QUICKVIEW_HTML)
+        if request.url.params.get("page") == "2":
+            return httpx.Response(200, text=JOBS_GOV_HK_LISTING_HTML.replace(
+                "Results 1 to 20", "Results 21 to 40"
+            ).replace("12-26-0019305", "12-26-0019306").replace("35-26-0020510", "35-26-0020511"))
         return httpx.Response(200, text=JOBS_GOV_HK_LISTING_HTML)
 
     connector = JobsGovHKConnector()
@@ -833,6 +841,8 @@ async def test_jobs_gov_hk_connector_priming_pagination_detail_and_waf() -> None
 
     assert len(p1.cards) == 2
     assert len(p2.cards) == 2
+    assert {c.source_job_id for c in p1.cards}.isdisjoint(c.source_job_id for c in p2.cards)
+    assert p2.observed_page == 2
     assert requests_log[0][0] == "GET"
     assert requests_log[1][0] == "POST"
     assert "Criteria.jobType=5" in requests_log[1][2]
@@ -1824,3 +1834,101 @@ def test_ecosystem_connectors_preserve_classification_paths_employment_labels_an
         "All Cyberport Careers",
         "AI & Data",
     ]
+
+
+@pytest.mark.parametrize(
+    "cls,data,filters",
+    [
+        (HKSTPOpenDataConnector, HKSTP_OPENDATA_RECORDS, ["all", "information_technology"]),
+        (GovCSBConnector, CSB_FEED_PAYLOAD, ["all", "civil_service", "non_civil_service"]),
+    ],
+)
+async def test_public_feed_one_download_per_run_and_one_refusal_per_run(cls, data, filters):
+    import asyncio
+
+    operations = []
+
+    async def handle(request: httpx.Request):
+        operations.append(request.method)
+        await asyncio.sleep(0)
+        if len(operations) == 3:
+            return httpx.Response(403, text=CLOUDFLARE_403_HTML)
+        return httpx.Response(200, json=data)
+
+    instance = cls()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        for n in (1, 2, 3, 4):
+            conn = instance.for_listing_run()
+            results = await asyncio.gather(*[
+                conn.fetch_listing_page(client, {"native_id": category}, 1)
+                for category in filters
+            ], return_exceptions=True)
+            assert len(operations) == n
+            if n == 3:
+                assert all(isinstance(x, SourceBlockedError) for x in results)
+                continue
+            assert all(page.cards for page in results)
+            assert {c.source_job_id for c in results[0].cards}.issuperset(
+                c.source_job_id for page in results[1:] for c in page.cards
+            )
+            for page in results:
+                for card in page.cards:
+                    payload = card.to_listing_payload()
+                    detail = conn.hydrate_detail_from_listing(payload)
+                    assert detail.description and detail.company_name
+                    assert conn.hydrate_detail_from_listing({**payload, "description": " "}) is None
+
+
+def test_csb_dataset_count_and_validity_across_payload_shapes():
+    rows = CSB_FEED_PAYLOAD["common"][0]["vacancies"]
+    for shape in ({"vacancies": rows}, {"common": {"vacancies": rows}}):
+        result = parse_csb_feed({**shape, "totalCount": len(rows)})
+        assert result.total_count == 2
+        assert result.cards[0].raw_data["valid_through"] == "2026-12-18"
+        assert result.cards[1].raw_data["valid_through"] is None
+        with pytest.raises(ValueError, match="total"):
+            parse_csb_feed({**shape, "totalCount": 40})
+    with pytest.raises(ValueError, match="publication"):
+        parse_csb_feed([{**rows[0], "enddate": "2024-12-31"}])
+    assert parse_csb_feed({"total": 2, "vacancies": [rows[0], rows[0]]}).total_count == 1
+
+
+def test_government_result_range_and_final_page_without_selected_marker():
+    with pytest.raises(ValueError, match="returned page 1"):
+        parse_jobs_gov_hk_listing(JOBS_GOV_HK_LISTING_HTML, page=2)
+    last = JOBS_GOV_HK_LISTING_HTML.replace("1 to 20 of 205", "201 to 205 of 205")
+    page = parse_jobs_gov_hk_listing(last, page=11)
+    assert page.observed_page == 11 and page.cards and not page.has_more
+    with pytest.raises(ValueError, match="disagrees"):
+        parse_jobs_gov_hk_listing(
+            last.replace('value="2">2', 'value="2" selected>2'), page=2
+        )
+
+
+def test_cyberport_only_explicitly_closed_headings_are_terminal():
+    from app.sources.connectors.base import VacancyExpiredError
+
+    url = "https://www.cyberport.hk/en/news/career_opportunities/job-1"
+    with pytest.raises(VacancyExpiredError, match="explicitly closed"):
+        parse_cyberport_detail("<h1>This vacancy has expired.</h1>", source_url=url)
+    with pytest.raises(SourceBlockedError):
+        parse_cyberport_detail(CLOUDFLARE_403_HTML, source_url=url)
+    card = {
+        "has_full_detail": True, "description": "a" * 80 + "...", "title": "Test job",
+        "source_job_id": "CP-1", "source_url": url,
+    }
+    assert CyberportConnector().hydrate_detail_from_listing(card) is None
+
+
+def test_park_tenant_not_confused_with_corporate_employer():
+    from app.sources.connectors.ecosystems.hkstp_careers import HKSTP_CAREERS_COMPANY_NAME
+
+    tenant = parse_hkstp_feed(HKSTP_OPENDATA_RECORDS).cards[0]
+    assert tenant.company_name != HKSTP_CAREERS_COMPANY_NAME
+    detail = parse_hkstp_careers_detail(
+        HKSTP_CAREERS_DETAIL_HTML.replace(HKSTP_CAREERS_COMPANY_NAME, "Shared portal"),
+        source_url="https://careers.hkstp.org/job/Role/1371295766/",
+        fallback_job_id="1371295766", fallback_title="Corporate job",
+    )
+    assert detail.company_name == HKSTP_CAREERS_COMPANY_NAME
+    assert detail.raw_data["source_company_id"] == "hkstp-corporation"

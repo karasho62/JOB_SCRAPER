@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass
 import json
 import re
 from typing import Any
@@ -11,10 +12,10 @@ from urllib.parse import quote
 
 import httpx
 
+from app.sources.connectors.ecosystems.feed import PublicFeedConnector
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
     DEFAULT_HTTP_HEADERS,
-    BaseSourceConnector,
     ConnectorCategory,
     ListingCard,
     ListingPageResult,
@@ -116,7 +117,7 @@ def decode_hkstp_payload(raw_payload: Any) -> list[dict[str, Any]]:
         if isinstance(current, str):
             stripped = current.strip()
             if not stripped:
-                return []
+                raise ValueError("hkstp returned an empty response body")
             current = json.loads(stripped)
             continue
         break
@@ -205,6 +206,21 @@ def _matches_industry_filter(
     return needle.lower() in industry_lower
 
 
+@dataclass(frozen=True)
+class _ParkFeed:
+    records: list[dict[str, Any]]
+    counts: Counter[str]
+
+
+def _decode_and_count(payload: Any) -> _ParkFeed:
+    records = decode_hkstp_payload(payload)
+    # Count across the entire feed so IDs stay stable across local categories.
+    counts = Counter(
+        ref for row in records if (ref := _normalize_ref_no(row.get("Job_Ref_No")))
+    )
+    return _ParkFeed(records, counts)
+
+
 def parse_hkstp_feed(
     raw_payload: Any,
     *,
@@ -214,19 +230,10 @@ def parse_hkstp_feed(
     search_term: str | None = None,
 ) -> ListingPageResult:
     """Parse HKSTP OpenData recruitment JSON into feed-complete ListingCard objects."""
-    records = decode_hkstp_payload(raw_payload)
+    feed = raw_payload if isinstance(raw_payload, _ParkFeed) else _decode_and_count(raw_payload)
+    records, ref_counts = feed.records, feed.counts
     if not records:
         return ListingPageResult(cards=[], has_more=False, next_page=None, total_count=0)
-
-    # Pre-count normalized Job_Ref_No values across the full feed so duplicate refs
-    # across distinct roles remain deterministic and never silently collide.
-    ref_counts: Counter[str] = Counter()
-    for rec in records:
-        if not isinstance(rec, Mapping):
-            continue
-        ref = _normalize_ref_no(rec.get("Job_Ref_No"))
-        if ref:
-            ref_counts[ref] += 1
 
     normalized_native_id = str(category_native_id or "all").strip() or "all"
     default_label = (
@@ -266,15 +273,11 @@ def parse_hkstp_feed(
         post_end = _meaningful_text(rec.get("Post_End_Date"))
         ref_no = _normalize_ref_no(rec.get("Job_Ref_No"))
 
-        slug_fallback = stable_slug_id(company, title, post_start)
-        if ref_no:
-            source_job_id = (
-                ref_no
-                if ref_counts[ref_no] == 1
-                else f"{ref_no}-{slug_fallback[:8]}"
-            )
+        if ref_no and ref_counts[ref_no] == 1:
+            source_job_id = ref_no
         else:
-            source_job_id = slug_fallback
+            fallback = stable_slug_id(company, title, post_start)
+            source_job_id = f"{ref_no}-{fallback[:8]}" if ref_no else fallback
 
         if source_job_id in seen_ids:
             continue
@@ -344,7 +347,7 @@ def parse_hkstp_feed(
     )
 
 
-class HKSTPOpenDataConnector(BaseSourceConnector):
+class HKSTPOpenDataConnector(PublicFeedConnector[_ParkFeed]):
     """HTTP-only feed-complete connector for HKSTP Park Companies OpenData JSON API."""
 
     source_site = "hkstp"
@@ -382,6 +385,16 @@ class HKSTPOpenDataConnector(BaseSourceConnector):
         classification_name = clean_text(target.get("classification_name"))
         search_term = clean_text(target.get("search_term"))
 
+        return await run_worker_io(
+            parse_hkstp_feed,
+            await self.load_feed(client),
+            category_native_id=native_id,
+            classification_id=classification_id,
+            classification_name=classification_name,
+            search_term=search_term,
+        )
+
+    async def _download(self, client: httpx.AsyncClient) -> _ParkFeed:
         opendata_url = self.validate_request_url(HKSTP_OPENDATA_URL)
         response = await client.get(
             opendata_url,
@@ -404,11 +417,4 @@ class HKSTPOpenDataConnector(BaseSourceConnector):
             raise blocked
         response.raise_for_status()
 
-        return await run_worker_io(
-            parse_hkstp_feed,
-            response.text,
-            category_native_id=native_id,
-            classification_id=classification_id,
-            classification_name=classification_name,
-            search_term=search_term,
-        )
+        return await run_worker_io(_decode_and_count, response.text)

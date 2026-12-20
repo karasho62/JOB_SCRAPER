@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date
 import math
 import re
 from typing import Any
 
 import httpx
 
+from app.sources.connectors.ecosystems.feed import PublicFeedConnector
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.sources.connectors.base import (
-    BaseSourceConnector,
     ConnectorCategory,
     ListingCard,
     ListingPageResult,
@@ -266,7 +268,38 @@ def extract_csb_vacancies(
     else:
         raise ValueError("gov_csb returned an invalid vacancy feed")
 
+    # Some versions attach metadata to the same object as the vacancies.
+    if isinstance(raw_payload, Mapping):
+        common = raw_payload.get("common", raw_payload)
+        entries = common if isinstance(common, list) else [common]
+        for entry in (e for e in entries if isinstance(e, Mapping)):
+            for key in ("language", "timestamp", "total", "totalCount"):
+                if key in entry:
+                    meta[key] = entry[key]
+        for key in ("total", "totalCount"):
+            if key in raw_payload:
+                meta[key] = raw_payload[key]
+            value = str(meta.get(key, "")).strip().replace(",", "")
+            if value.isdecimal() and int(value) != len(vacancies):
+                raise ValueError("gov_csb feed total disagrees with the vacancy array")
     return vacancies, meta
+
+
+@dataclass(frozen=True)
+class _CivilServiceFeed:
+    vacancies: list[dict[str, Any]]
+    metadata: dict[str, Any]
+
+
+def _decode_feed(payload: Any) -> _CivilServiceFeed:
+    return _CivilServiceFeed(*extract_csb_vacancies(payload))
+
+
+def _iso_day(raw: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(raw or "").strip()[:10])
+    except ValueError:
+        return None
 
 
 def parse_csb_feed(
@@ -277,7 +310,8 @@ def parse_csb_feed(
     classification_name: str | None = None,
 ) -> ListingPageResult:
     """Parse CSB OpenData JSON feed into feed-complete ListingCard items."""
-    vacancies, feed_meta = extract_csb_vacancies(raw_payload)
+    feed = raw_payload if isinstance(raw_payload, _CivilServiceFeed) else _decode_feed(raw_payload)
+    vacancies, feed_meta = feed.vacancies, feed.metadata
     if not vacancies:
         return ListingPageResult(cards=[], has_more=False, next_page=None, total_count=0)
 
@@ -331,6 +365,10 @@ def parse_csb_feed(
         salary_range = format_csb_salary(vac)
         employment_type = _infer_csb_employment_type(vac)
         posted_date = clean_text(vac.get("pubdate"))
+        start = _iso_day(posted_date)
+        end = _iso_day(vac.get("enddate"))
+        if start and end and end < start:
+            raise ValueError("gov_csb vacancy closes before its publication date")
         description = build_csb_description(vac)
 
         item_cls_id = (
@@ -361,6 +399,7 @@ def parse_csb_feed(
             "depturl": clean_text(vac.get("depturl")),
             "onlineformurl": clean_text(vac.get("onlineformurl")),
             "enddate": clean_text(vac.get("enddate")),
+            "valid_through": end.isoformat() if end and end.year != 2099 else None,
             "enqtel": clean_text(vac.get("enqtel")),
             "enqaddr": clean_text(vac.get("enqaddr")),
             "academic": vac.get("academic"),
@@ -404,7 +443,7 @@ def parse_csb_feed(
     )
 
 
-class GovCSBConnector(BaseSourceConnector):
+class GovCSBConnector(PublicFeedConnector[_CivilServiceFeed]):
     """HTTP-only feed-complete connector for HKSAR Civil Service Bureau OpenData JSON."""
 
     source_site = "gov_csb"
@@ -440,11 +479,14 @@ class GovCSBConnector(BaseSourceConnector):
         )
         classification_name = clean_text(target.get("classification_name"))
 
-        payload = await self.get_json(client, CSB_FEED_EN_URL)
         return await run_worker_io(
             parse_csb_feed,
-            payload,
+            await self.load_feed(client),
             category_native_id=native_id,
             classification_id=classification_id,
             classification_name=classification_name,
         )
+
+    async def _download(self, client: httpx.AsyncClient) -> _CivilServiceFeed:
+        payload = await self.get_json(client, CSB_FEED_EN_URL)
+        return await run_worker_io(_decode_feed, payload)

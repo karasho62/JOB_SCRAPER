@@ -3085,3 +3085,49 @@ async def test_each_generic_profile_resumes_only_the_missing_page(
             (r.source_site, r.source_job_id, r.listing_page)
             for r in db.query(CrawlJobListing).filter_by(crawl_job_id=job_id)
         ) == [(site, "1", 1), (site, "2", 2)]
+
+
+@pytest.mark.asyncio
+async def test_explicit_cyberport_closure_settles_only_that_vacancy(
+    stage9_session_factory, recorded_browsers, monkeypatch,
+):
+    from app.sources.connectors.browser_runner import BrowserFetchResult, GenericBrowserSourceRunner
+    from app.sources.connectors.ecosystems.cyberport import CyberportConnector
+
+    site = "cyberport"
+    job_id = uuid4()
+    with stage9_session_factory.begin() as db:
+        db.add(CrawlJob(
+            id=job_id, source_site=site, status="running", trigger_type="manual",
+            request_payload={"crawl_phase": "detail"},
+        ))
+        for i in (1, 2):
+            url = f"https://www.cyberport.hk/en/about_cyberport/careers/cp-2026-10{i}"
+            db.add(CrawlJobListing(
+                id=uuid4(), crawl_job_id=job_id, source_site=site, source_url=url,
+                source_job_id=f"CP-2026-10{i}", listing_page=1, listing_rank=i,
+                detail_status="pending", listing_payload={
+                    "source_job_id": f"CP-2026-10{i}", "source_url": url,
+                    "title": "Role", "company_name": "Cyberport", "has_full_detail": i == 2,
+                    "description": "An active development role. " * 6 if i == 2 else None,
+                },
+            ))
+    calls = []
+
+    async def page(self, url, **kwargs):
+        calls.append(url)
+        return BrowserFetchResult(
+            html="<h1>This position has closed.</h1>", final_url=url, status_code=200,
+        )
+
+    monkeypatch.setattr(GenericBrowserSourceRunner, "fetch_page", page)
+    result = await generic_source_crawl_flow.fn(
+        source_site=site, crawl_phase="detail", crawl_job_id=str(job_id),
+        session_factory=stage9_session_factory, connector=CyberportConnector(),
+        sync_meilisearch=False, enable_pacing=False,
+    )
+    assert len(calls) == 1 and result["jobs_created"] == 1 and not result["jobs_failed"]
+    assert [e for e, _ in recorded_browsers] == ["open", "close"]
+    with stage9_session_factory() as db:
+        states = {r.source_job_id: r.detail_status for r in db.query(CrawlJobListing)}
+        assert states == {"CP-2026-101": "terminal_unavailable", "CP-2026-102": "completed"}
