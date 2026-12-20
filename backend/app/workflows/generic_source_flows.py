@@ -86,6 +86,7 @@ from app.workflows.detail_backlog import (
     record_detail_progress,
     standalone_detail_queue,
 )
+from app.workflows.feed_index import FeedIndexWindow
 from app.workflows.generic_listing_progress import GenericListingProgress
 from app.workflows.ingest_service import InvalidIngestPayloadError, JobIngestService
 from app.workflows.listing_checkpoint import (
@@ -316,6 +317,7 @@ def _build_meilisearch_sync_buffer(
     *,
     sync_meilisearch: bool,
     session_factory: Any,
+    feed_window: FeedIndexWindow | None = None,
 ) -> tuple[BatchedMeilisearchSyncBuffer | None, dict[str, Any]]:
     summary: dict[str, Any] = {"synced_count": 0, "job_ids": []}
     summary_lock = threading.Lock()
@@ -323,6 +325,8 @@ def _build_meilisearch_sync_buffer(
         return None, summary
 
     def _flush_batch(_db: Any, batch: Sequence[UUID]) -> Any:
+        if feed_window is not None:
+            feed_window.batch_started()
         batch_ids = [str(item) for item in batch]
         raw_fn = getattr(sync_meilisearch_task, "fn", sync_meilisearch_task)
         outcome = raw_fn(batch_ids, session_factory=session_factory)
@@ -1261,10 +1265,6 @@ async def generic_source_crawl_flow(
         crawl_job_uuid=crawl_job_uuid,
     )
 
-    sync_buffer, sync_summary = _build_meilisearch_sync_buffer(
-        sync_meilisearch=sync_meilisearch,
-        session_factory=resolved_factory,
-    )
     jobs_created = 0
     jobs_updated = 0
     jobs_skipped = 0
@@ -1280,6 +1280,19 @@ async def generic_source_crawl_flow(
     feed_only = getattr(
         getattr(resolved_connector, "fetch_job_detail", None), "__func__", None
     ) is BaseSourceConnector.fetch_job_detail
+    feed_window = None
+    if (
+        feed_only and hydrates_by_spec and sync_meilisearch and effective_concurrency > 1
+        and backlog_items.target_count > DEFAULT_BULK_MEILISEARCH_BATCH_SIZE
+        and settings.embedding_backend.strip().lower() == "onnx"
+        and settings.onnx_reuse_indexed_vectors
+    ):
+        feed_window = FeedIndexWindow()
+    sync_buffer, sync_summary = _build_meilisearch_sync_buffer(
+        sync_meilisearch=sync_meilisearch,
+        session_factory=resolved_factory,
+        feed_window=feed_window,
+    )
 
     async def _detail_worker(worker_idx: int) -> None:
         nonlocal jobs_created, jobs_updated, jobs_skipped, jobs_failed
@@ -1305,9 +1318,13 @@ async def generic_source_crawl_flow(
                 item = await backlog_items.take()
                 if item is None or coordinator.should_stop():
                     break
+                if feed_window is not None and sync_buffer is not None:
+                    await feed_window.acquire(sync_buffer)
                 opening = False
                 started = utc_now()
                 try:
+                    if coordinator.should_stop():
+                        break
                     listing_id = item["listing_id"]
                     listing_ids = item.get("listing_ids") or [listing_id]
                     card_payload = item["payload"]
@@ -1555,6 +1572,9 @@ async def generic_source_crawl_flow(
                         attempt_started_at=started,
                         error_message=crawl_error_message(exc),
                     )
+                finally:
+                    if feed_window is not None and sync_buffer is not None:
+                        feed_window.release()
         finally:
             if transport.client is not None or transport.browser_cm is not None:
                 await await_owned(asyncio.create_task(transport.close()))

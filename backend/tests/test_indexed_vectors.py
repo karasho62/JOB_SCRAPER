@@ -194,3 +194,28 @@ def test_unavailable_optional_read_backs_off_but_keeps_signing_new_documents(reu
         service._embed_documents(docs, incremental=True)
         assert all(indexed_vectors.SIGNATURE in doc for doc in docs)
     assert len(attempts) == 1 and len(calls) == 3
+
+
+def test_single_incremental_group_is_stable_when_row_order_changes(reuse, monkeypatch):
+    service, _, calls, _, existing = reuse
+    original = _docs(2)
+    original.reverse()
+    service._embed_documents(original, incremental=True)
+    assert [d["db_id"] for d in original] == ["db1", "db0"]
+    existing.extend(map(_indexed, original))
+    update = _docs(2)
+    with capture_totals() as metrics:
+        service._embed_documents(update, incremental=True)
+    assert len(calls) == 1
+    assert metrics.snapshot()["vectors_reused"] == 2
+    assert update == list(reversed(original))
+
+    # Identical single-call ordering even if reuse is disabled. A changed
+    # description still requires full recomputation with the original partner.
+    update[1]["description"] = "Different description"
+    service._embed_documents(update, incremental=True)
+    assert len(calls) == 2 and len(calls[-1]) == 2
+    assert calls[-1][0] == calls[0][0] and calls[-1][1] != calls[0][1]
+    monkeypatch.setattr(settings, "onnx_reuse_indexed_vectors", False)
+    service._embed_documents(list(reversed(update)), incremental=True)
+    assert calls[-1] == calls[-2]
