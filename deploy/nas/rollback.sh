@@ -206,6 +206,25 @@ check_revision() {
   fi
 }
 
+guard_control_rollback() {
+  # A pre-control checkout cannot protect indefinite waits or pending debt.
+  if [[ ! -f backend/app/workflows/nas_control.py ]] ||
+     git cat-file -e "$RESOLVED_COMMIT:backend/app/workflows/nas_control.py" 2>/dev/null; then
+    return
+  fi
+  local pending
+  if ! pending="$(docker exec -e PGOPTIONS=-cstatement_timeout=8000 "$PG_CONTAINER" \
+      psql -X -v ON_ERROR_STOP=1 -U "$PG_USER" -d "$PG_DB" -tAc "
+        SELECT (SELECT count(*) FROM source_verifications)
+             + (SELECT count(*) FROM verification_members)
+             + (SELECT count(*) FROM deferred_schedules WHERE consumed_at IS NULL);")" ||
+     [[ "$pending" != 0 ]]; then
+    echo "ERROR: Cannot roll back to a release without recovery support while verification or catch-up state is pending or unknown." >&2
+    return 1
+  fi
+  python3 "$SCRIPT_DIR/retire_control.py" "$1"
+}
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
   if [[ "$OLD_COMMIT" != "$RESOLVED_COMMIT" ]]; then
     echo "[rollback] Target diff summary (${OLD_COMMIT:0:8} -> ${RESOLVED_COMMIT:0:8}):"
@@ -219,6 +238,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   if [[ -z "$RESTORE_DB" ]]; then
     check_revision "$PG_DB"
   fi
+  guard_control_rollback --preview
   echo "[rollback] --dry-run enabled: stopping before safety backup, checkout, database restore, and container restart."
   exit 0
 fi
@@ -285,6 +305,7 @@ if [[ "$NO_BUILD" == 0 ]]; then
 fi
 nas_confirm_checkout "$OLD_COMMIT" "$OLD_BRANCH"
 nas_require_idle "$FORCE"
+guard_control_rollback --apply
 echo "[rollback] Checking out commit ${RESOLVED_COMMIT:0:8} (detached HEAD)..."
 NAS_GATE_SWITCHED=1
 git checkout --detach "$RESOLVED_COMMIT"

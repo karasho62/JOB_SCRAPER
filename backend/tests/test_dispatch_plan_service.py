@@ -2063,6 +2063,55 @@ def test_scheduled_automation_prepares_and_consumes_in_one_transaction(
     assert schedule.last_run_at.replace(tzinfo=UTC) == now[0]
 
 
+def test_recover_scheduled_delivery_after_commit_before_prefect(dispatch_db, monkeypatch):
+    from app.models.unattended import DeferredSchedule, SourceVerification, VerificationMember
+    from app.services.deferred_schedules import TickSkipped
+    from app.utils.time import utc_now
+
+    engine, factory, db, revision = dispatch_db
+    Base.metadata.create_all(engine, tables=[
+        DeferredSchedule.__table__, SourceVerification.__table__, VerificationMember.__table__,
+    ])
+    db.info.pop("runtime_table_names", None)
+    now = [utc_now()]
+    created = AutomationService(db, scope_service=_FixtureScopeService(revision)).create(
+        _listing_automation_configuration(revision),
+        actor="operator@example.com",
+        initial_state="active",
+    )
+    schedule = db.get(ScrapeSchedule, created.snapshot.automation_id)
+    prefect = _RecordingPrefectOrchestrator()
+    dispatch = CrawlJobDispatchService(
+        prefect_orchestrator=prefect,
+        dispatch_plan_service_factory=lambda current_db: _request_plan_service(
+            current_db, now, revision,
+        ),
+    )
+
+    def crash(*_args):
+        raise RuntimeError("process stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dispatch, "_submit_crawl", crash)
+        with pytest.raises(RuntimeError, match="process stopped"):
+            dispatch.dispatch_schedule_crawl_job(db, schedule=schedule, triggered_at=now[0])
+    job = db.query(CrawlJob).one()
+    job_id = job.id
+    assert db.get(DeferredSchedule, schedule.id).crawl_job_id == job_id
+    assert job.status == "queued" and not job.prefect_flow_run_id
+    job.updated_at = utc_now() - timedelta(minutes=3)
+    db.commit()
+    prefect.enabled = True
+    for expected in ("dispatched", "idle"):
+        with factory() as restarted:
+            assert dispatch.repair_schedule_delivery(restarted) == expected
+    assert prefect.triggered_job_ids == [job_id]
+    with pytest.raises(TickSkipped, match="already_delivered"):
+        dispatch.dispatch_schedule_crawl_job(db, schedule=schedule, triggered_at=now[0])
+    assert db.query(CrawlJob).count() == db.query(ScheduleExecution).count() == 1
+    assert db.query(CrawlDispatchPlan).one().state == "consumed"
+
+
 def test_scheduled_dispatch_reloads_automation_for_update(dispatch_db):
     _engine, _factory, db, revision = dispatch_db
     now = [datetime(2026, 7, 20, 10, 0, tzinfo=UTC)]

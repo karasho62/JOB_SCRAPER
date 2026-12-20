@@ -49,8 +49,16 @@ WITH bounds AS (
         count(*) FILTER (WHERE event_type = 'crawl.resume_requested') AS resume_requests,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required') AS alerts,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required' AND
-            (p#>>'{manual_action,classification}' = 'waf_challenge'
-             OR p#>>'{manual_action,action_type}' = 'human_verification')) AS challenges,
+            coalesce(p#>>'{manual_action,stage}','') NOT IN
+               ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable',
+                'proxy_unavailable','browser_profile_in_use','profile_lock','headed_display_unavailable')
+            AND (p#>>'{manual_action,classification}' IN ('waf_challenge','auth_expired','captcha','human_verification')
+             OR (p#>>'{manual_action,action_type}' = 'human_verification'
+                 AND p#>>'{manual_action,classification}' IS NULL
+                 AND p#>>'{manual_action,stage}' IS NOT NULL))) AS challenges,
+        count(*) FILTER (WHERE event_type = 'crawl.manual_action_required'
+            AND p#>>'{manual_action,stage}' IN
+                ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable')) AS attach_failures,
         round(sum(extract(epoch FROM least(next_at, completed_at, hi) - created_at))
             FILTER (WHERE event_type = 'crawl.manual_action_required')) AS waiting_s
     FROM events GROUP BY 1
@@ -82,7 +90,7 @@ SELECT s.source_site, s.listing_concurrency AS lc, s.detail_concurrency AS dc,
        coalesce(a.alerts,0) AS alerts, coalesce(a.challenges,0) AS challenges,
        coalesce(a.resume_requests,0) AS resumes, coalesce(a.waiting_s,0) AS waiting_s,
        round(1000.0 * coalesce(a.resume_requests,0) / nullif(d.usable,0),2) AS resumes_per_1k,
-       d.row_attempts, d.repeated_rows
+       d.row_attempts, d.repeated_rows, coalesce(a.attach_failures,0) AS attach_failures
 FROM scraper_pacing_settings s LEFT JOIN runs r USING (source_site)
 LEFT JOIN details d USING (source_site) LEFT JOIN attempts t USING (source_site)
 LEFT JOIN alerts a USING (source_site) ORDER BY s.source_site;

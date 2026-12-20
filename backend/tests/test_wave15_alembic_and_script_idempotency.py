@@ -196,7 +196,7 @@ def test_serve_prefect_flows_url_translation_pool_idempotency_and_dry_run(
     assert "PREFECT_API_URL=http://prefect-server:4200/api" in stdout
     assert "[pool=crawler]" in stdout
     assert "[pool=default]" in stdout
-    assert stdout.count("DEPLOYMENT=") == 8
+    assert stdout.count("DEPLOYMENT=") == 9
 
 
 @contextmanager

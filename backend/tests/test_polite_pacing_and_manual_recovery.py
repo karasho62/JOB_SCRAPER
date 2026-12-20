@@ -822,12 +822,13 @@ def test_crawl_dispatch_flow_delegates_linkedin_source(monkeypatch) -> None:
         engine.dispose()
 
 
-def test_serve_prefect_flows_builds_all_eight_deployments() -> None:
+def test_serve_prefect_flows_builds_all_nine_deployments() -> None:
     deployments = serve_prefect_flows.build_deployments()
     names = {f"{dep.flow_name}/{dep.name}" for dep in deployments}
     assert names == {
         "crawl-dispatch-flow/crawl-dispatch",
         "scheduled-automation-dispatch-flow/scheduled-automation-dispatch",
+        "nas-control-flow/nas-control",
         "job-enrichment-run-flow/job-enrichment",
         "canonical-employer-enrichment-flow/canonical-employer-enrichment",
         "poll-batch-enrichment-runs-flow/poll-batch-enrichment-runs",

@@ -1761,6 +1761,12 @@ async def linkedin_jobs_crawl_flow(
     try:
         with linkedin_retry_window(), crawl_http_clients():
             await coordinator.run_workers(worker, len(profiles), cancel_check=cancel_check)
+        if coordinator.cancelled and coordinator.first_manual_action is None and crawl_job_uuid:
+            from app.services.source_verification import sibling_stop
+
+            coordinator.first_manual_action = await run_worker_io(
+                sibling_stop, resolved_factory, crawl_job_uuid, "linkedin",
+            )
         if coordinator.first_manual_action is not None:
             coordinator.first_manual_action.resume_context["listing_checkpoint"] = await run_worker_io(
                 progress.save, resolved_factory, crawl_job_uuid, checkpoint,

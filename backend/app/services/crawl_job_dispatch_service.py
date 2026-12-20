@@ -15,6 +15,18 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.models.unattended import DeferredSchedule, VerificationMember
+from app.services.deferred_schedules import acknowledge_tick, admit_tick
+from app.services.source_verification import (
+    installed,
+    pause_sibling,
+    protect_legacy_waits,
+    require_open_source,
+    restore_hold,
+    retain_interrupted_resume,
+    start_recovery,
+    validate_attachment,
+)
 from app.config import settings
 from app.crawl_cancellation import (
     ACTIVE_EXECUTION_STATUSES,
@@ -347,7 +359,10 @@ class CrawlJobDispatchService:
         schedule: ScrapeSchedule,
         requested_by: str = "scheduler-worker",
         trigger_type: str = "schedule",
+        triggered_at: datetime | None = None,
+        catch_up: bool = False,
     ) -> CrawlJobDispatchResult:
+        tick_time = triggered_at or utc_now()
         self.reconcile_orphaned_active_jobs(db)
         self._reconcile_terminal_cancelling_jobs_only(db)
         if schedule.scope_contract is None or trigger_type != "schedule":
@@ -356,6 +371,7 @@ class CrawlJobDispatchService:
             )
         plan_service = self._dispatch_plan_service_factory(db)
         try:
+            admit_tick(db, schedule, triggered_at=tick_time, catch_up=catch_up)
             preparation = plan_service.prepare_run(
                 SavedAutomationRunV1(
                     automation_id=schedule.id,
@@ -431,6 +447,7 @@ class CrawlJobDispatchService:
                     automation=automation,
                 )
             )
+            require_open_source(db, str(prepared_snapshot.content.source_site))
             plan_service.revalidate_runtime_readiness(prepared_snapshot)
 
             request_payload = self._build_plan_request_payload(
@@ -491,6 +508,8 @@ class CrawlJobDispatchService:
             if locked_automation is not None:
                 assert consumed_snapshot.consumed_at is not None
                 locked_automation.last_run_at = consumed_snapshot.consumed_at
+                if trigger_type == "schedule":
+                    acknowledge_tick(db, locked_automation, crawl_job.id)
             authority = ExecutionAuthorityV1(
                 crawl_job_id=crawl_job.id,
                 dispatch_plan=consumed_snapshot,
@@ -523,6 +542,51 @@ class CrawlJobDispatchService:
             raise
 
         return CrawlJobDispatchResult(crawl_job, execution, consumed_snapshot), submission
+
+    def repair_schedule_delivery(self, db: Session) -> str:
+        """Close the commit-to-Prefect gap without consuming a second plan.
+
+        A retry uses the original crawl-job idempotency key. Only durable
+        schedule receipts are eligible, never a fresh plan or operator resume.
+        """
+        if not self.prefect_orchestrator.enabled or not installed(db):
+            return "idle"
+        job = db.scalar(
+            select(CrawlJob)
+            .join(DeferredSchedule, DeferredSchedule.crawl_job_id == CrawlJob.id)
+            .where(
+                CrawlJob.status == "queued",
+                CrawlJob.trigger_type == "schedule",
+                CrawlJob.started_at.is_(None),
+                CrawlJob.prefect_flow_run_id.is_(None),
+                CrawlJob.dispatch_plan_id.is_not(None),
+                CrawlJob.updated_at < utc_now() - timedelta(seconds=90),
+            )
+            .order_by(CrawlJob.updated_at)
+            .limit(1)
+            .with_for_update(of=CrawlJob, skip_locked=True)
+        )
+        if job is None or job.resume_context:
+            return "idle"
+        if pause_sibling(db, job):
+            return "retained"
+        assert isinstance(job.id, UUID)
+        authority = self._dispatch_plan_service_factory(db).load_execution_authority(job.id)
+        if authority is None:
+            return "missing_plan"
+        content = authority.dispatch_plan.content
+        submission = _CrawlSubmission(
+            job_id=cast(UUID, job.id),
+            plan_id=authority.dispatch_plan.plan_id,
+            source_site=content.source_site,
+            crawl_phase=content.crawl_phase,
+            crawl_mode=(job.request_payload or {}).get("crawl_mode"),
+        )
+        job.updated_at = utc_now()
+        db.commit()
+        receipt = self._submit_crawl(submission)
+        status, _ = self._record_submission(db, submission, receipt)
+        return status
 
     def _submit_crawl(self, submission: _CrawlSubmission) -> PrefectTriggerResult:
         try:
@@ -1009,6 +1073,11 @@ class CrawlJobDispatchService:
         ).where(CrawlJob.status == "manual_action_required")
         try:
             with db.begin():
+                if installed(db):
+                    protect_legacy_waits(db)
+                    query = query.where(
+                        ~select(1).where(VerificationMember.crawl_job_id == CrawlJob.id).exists()
+                    )
                 rows = db.execute(query).all()
                 candidate_ids: list[tuple[Any, str | None]] = []
                 for row in rows:
@@ -1074,6 +1143,7 @@ class CrawlJobDispatchService:
                 if (
                     crawl_job is None
                     or crawl_job.status != "manual_action_required"
+                    or (installed(db) and db.get(VerificationMember, job_id) is not None)
                     or self._is_recently_updated(
                         crawl_job,
                         now=now,
@@ -1207,6 +1277,9 @@ class CrawlJobDispatchService:
                     db.rollback()
                     continue
 
+                if pause_sibling(db, crawl_job) or retain_interrupted_resume(db, crawl_job):
+                    settled += 1
+                    continue
                 timestamp = utc_now()
                 recovered_records = self.cancellation_service.release_running_detail_rows(
                     db,
@@ -1346,6 +1419,7 @@ class CrawlJobDispatchService:
         crawl_job_id,
         requested_by: str | None = None,
         strategy: ResumeStrategy | None = None,
+        expected_event_sequence: int | None = None,
     ) -> CrawlJob:
         crawl_job = self.crawl_job_repository.get_crawl_job_by_id_for_update(
             db, crawl_job_id
@@ -1381,6 +1455,10 @@ class CrawlJobDispatchService:
         if latest_event is None:
             raise RuntimeError("Crawl job is not resumable from its latest event")
 
+        if expected_event_sequence is not None and latest_event.sequence_no != expected_event_sequence:
+            raise CrawlControlError(
+                "STALE_VERIFICATION", "Verification changed. Refresh the crawl before resuming."
+            )
         latest_event_payload = dict(latest_event.payload or {})
         default_browser_channel, default_browser_profile_path = (
             _resolve_source_browser_defaults(crawl_job.source_site)
@@ -1420,6 +1498,8 @@ class CrawlJobDispatchService:
         browser_channel = None
         browser_profile_path = None
         if selected_strategy == RESUME_STRATEGY_REUSE_OPEN_BROWSER:
+            if manual_action.get("source_hold_owner"):
+                validate_attachment(manual_action)
             browser_channel = str(manual_action.get("browser_channel") or "")
             browser_profile_path = str(
                 manual_action.get("browser_profile_path") or ""
@@ -1451,6 +1531,8 @@ class CrawlJobDispatchService:
             source_site=crawl_job.source_site,
         )
 
+        assert sequence is not None
+        start_recovery(db, crawl_job, int(sequence))
         crawl_job.status = "dispatching"
         crawl_job.completed_at = None
         crawl_job.error_message = None
@@ -1497,6 +1579,7 @@ class CrawlJobDispatchService:
             )
 
         def restore_pause() -> None:
+            restore_hold(db, crawl_job)
             crawl_job.status = "manual_action_required"
             crawl_job.error_message = previous_error
             crawl_job.completed_at = previous_completion

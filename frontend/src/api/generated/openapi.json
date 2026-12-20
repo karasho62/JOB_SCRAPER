@@ -13271,6 +13271,24 @@
             ],
             "title": "Code"
           },
+          "deferred_schedules": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Deferred Schedules",
+            "type": "integer"
+          },
+          "event_sequence": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Sequence"
+          },
           "instructions": {
             "items": {
               "type": "string"
@@ -13284,6 +13302,18 @@
             "minLength": 1,
             "title": "Message",
             "type": "string"
+          },
+          "pause_kind": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pause Kind"
           },
           "profile_scope": {
             "anyOf": [
@@ -13342,6 +13372,18 @@
             ],
             "title": "Retry After Utc"
           },
+          "source_hold_owner": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Hold Owner"
+          },
           "source_site": {
             "enum": [
               "jobsdb",
@@ -13377,6 +13419,11 @@
             ],
             "title": "Source Site",
             "type": "string"
+          },
+          "source_wait": {
+            "default": false,
+            "title": "Source Wait",
+            "type": "boolean"
           },
           "stage": {
             "anyOf": [
@@ -16544,6 +16591,18 @@
       },
       "ResumeCrawlJobRequest": {
         "properties": {
+          "expected_event_sequence": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Event Sequence"
+          },
           "strategy": {
             "anyOf": [
               {

@@ -6229,10 +6229,19 @@ export interface components {
             classification?: string | null;
             /** Code */
             code?: string | null;
+            /**
+             * Deferred Schedules
+             * @default 0
+             */
+            deferred_schedules: number;
+            /** Event Sequence */
+            event_sequence?: number | null;
             /** Instructions */
             instructions?: string[];
             /** Message */
             message: string;
+            /** Pause Kind */
+            pause_kind?: string | null;
             /** Profile Scope */
             profile_scope?: string | null;
             /** Reset Reason */
@@ -6251,11 +6260,18 @@ export interface components {
             resume_supported: boolean;
             /** Retry After Utc */
             retry_after_utc?: string | null;
+            /** Source Hold Owner */
+            source_hold_owner?: string | null;
             /**
              * Source Site
              * @enum {string}
              */
             source_site: "jobsdb" | "ctgoodjobs" | "offertoday" | "jobstreet_sg" | "linkedin" | "indeed_hk" | "glassdoor_hk" | "efinancialcareers" | "cpjobs" | "jobmarket_hk" | "recruit_hk" | "moovup" | "wantedly" | "jump_mingpao" | "wellfound" | "hkstp" | "hkstp_careers" | "jobs_gov_hk" | "gov_csb" | "cyberport" | "michael_page" | "hays" | "randstad" | "robert_half" | "robert_walters" | "adecco_hk" | "ambition_hk" | "morgan_mckinley" | "morgan_philips" | "links_international";
+            /**
+             * Source Wait
+             * @default false
+             */
+            source_wait: boolean;
             /** Stage */
             stage?: string | null;
             /**
@@ -7262,6 +7278,8 @@ export interface components {
         };
         /** ResumeCrawlJobRequest */
         ResumeCrawlJobRequest: {
+            /** Expected Event Sequence */
+            expected_event_sequence?: number | null;
             strategy?: components["schemas"]["ResumeStrategy"] | null;
         };
         /** @enum {string} */

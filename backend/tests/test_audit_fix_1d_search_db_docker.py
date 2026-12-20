@@ -1385,6 +1385,7 @@ def test_serve_prefect_flows_registers_all_seven_and_translates_docker_hosts(mon
     assert names == {
         "crawl-dispatch-flow/crawl-dispatch",
         "scheduled-automation-dispatch-flow/scheduled-automation-dispatch",
+        "nas-control-flow/nas-control",
         "job-enrichment-run-flow/job-enrichment",
         "canonical-employer-enrichment-flow/canonical-employer-enrichment",
         "poll-batch-enrichment-runs-flow/poll-batch-enrichment-runs",

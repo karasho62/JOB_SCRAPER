@@ -159,6 +159,11 @@ if ! git rev-parse --verify --quiet "refs/remotes/origin/${TARGET_BRANCH}" >/dev
 fi
 
 TARGET_COMMIT="$(git rev-parse "origin/${TARGET_BRANCH}")"
+if [[ -f backend/app/workflows/nas_control.py ]] &&
+   ! git cat-file -e "$TARGET_COMMIT:backend/app/workflows/nas_control.py" 2>/dev/null; then
+  echo "ERROR: Use guarded rollback to retire an incompatible NAS control schedule." >&2
+  exit 1
+fi
 if git show-ref --verify --quiet "refs/heads/${TARGET_BRANCH}"; then
   LOCAL_BRANCH_COMMIT="$(git rev-parse "refs/heads/${TARGET_BRANCH}")"
   if ! git merge-base --is-ancestor "$LOCAL_BRANCH_COMMIT" "$TARGET_COMMIT"; then

@@ -848,6 +848,20 @@ def build_crawl_task_snapshot_with_control_run(
         else None
     )
 
+    if manual_action and db is not None and manual_action.get("source_hold_owner"):
+        from app.models.unattended import DeferredSchedule
+        from app.services.source_verification import current_hold
+        from sqlalchemy import func, select
+
+        hold = current_hold(db, normalized_source)
+        if hold:
+            manual_action["source_hold_owner"] = str(hold.owner_job_id)
+            manual_action["source_wait"] = hold.owner_job_id != crawl_job.id
+            if not manual_action["source_wait"]:
+                manual_action["deferred_schedules"] = db.scalar(select(func.count()).where(
+                    DeferredSchedule.source_site == normalized_source, DeferredSchedule.consumed_at.is_(None),
+                )) or 0
+
     category_ids = (
         _normalize_category_ids(event_payload.get("category_ids"))
         or _normalize_category_ids(request_payload.get("category_ids"))

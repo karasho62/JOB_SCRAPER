@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Coroutine, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -17,6 +18,7 @@ from prefect import flow, pause_flow_run, task
 from prefect.cache_policies import NO_CACHE
 from prefect.context import FlowRunContext
 
+from app.services.source_verification import PAUSED, pause_sibling, worker_status
 from app.config import settings
 from app.crawl_cancellation import (
     CANCELLATION_PROTECTED_STATUSES,
@@ -230,8 +232,10 @@ def sync_meilisearch_task(
     return {"synced_count": reported_synced_count, "job_ids": synced_ids}
 
 
-def _pause_for_manual_action(reason: str, timeout: int = 86_400) -> bool:
-    """Pause the active Prefect flow run; returns False when outside Prefect context."""
+def _pause_for_manual_action(reason: str, timeout: int | None = None) -> bool:
+    """Durable waits leave the worker. Only explicit bounded legacy waits can park it."""
+    if timeout is None:
+        return False
     if FlowRunContext.get() is None:
         logger.info(
             "ManualActionRequired outside Prefect flow-run context (%s); skipping pause_flow_run.",
@@ -254,11 +258,11 @@ def _worker_should_stop(session_factory: Any, job_uuid: UUID) -> bool:
     # A shared worker pool polls frequently. Do not hydrate request payloads,
     # resume data, metrics or relationships just to read one status.
     with session_factory() as db:
-        row = db.query(CrawlJob.status, CrawlJob.prefect_flow_run_id).filter(CrawlJob.id == job_uuid).one_or_none()
+        row = db.query(worker_status(db), CrawlJob.prefect_flow_run_id).filter(CrawlJob.id == job_uuid).one_or_none()
     if row is None:
         raise ValueError(f"CrawlJob not found: {job_uuid}")
     owner = expected_flow_owner(job_uuid)
-    return bool(owner and owner != row.prefect_flow_run_id) or row.status in (
+    return bool(owner and owner != row.prefect_flow_run_id) or row.status == PAUSED or row.status in (
         CANCELLATION_PROTECTED_STATUSES | TERMINAL_CRAWL_JOB_STATUSES
     )
 
@@ -1354,22 +1358,32 @@ def crawl_dispatch_flow(
         }
         if not _claim_flow(db, crawl_job, flow_run):
             return {**identity, "status": crawl_job.status, "skipped": True}
+        if pause_sibling(db, crawl_job):
+            return {**identity, "status": "paused_for_manual_action", "skipped": True}
     finally:
         db.close()
 
     with crawl_flow_owner(job_uuid, owner):
         try:
             if normalize_source_site(source_site) == "linkedin":
-                return _run_linkedin_dispatch_flow(
+                result = _run_linkedin_dispatch_flow(
                     job_uuid=job_uuid, resolved_plan_id=resolved_plan_id, crawl_phase=crawl_phase,
                     authority=authority, session_factory=resolved_factory,
                 )
-            with browser_worker_scope(str(job_uuid)) as lease_owner:
-                return _run_browser_dispatch(
-                    source_site=source_site, crawl_phase=crawl_phase, job_uuid=job_uuid,
-                    resolved_plan_id=resolved_plan_id, authority=authority,
-                    resolved_factory=resolved_factory, lease_owner=lease_owner,
-                )
+            else:
+                with browser_worker_scope(str(job_uuid)) as lease_owner:
+                    result = _run_browser_dispatch(
+                        source_site=source_site, crawl_phase=crawl_phase, job_uuid=job_uuid,
+                        resolved_plan_id=resolved_plan_id, authority=authority,
+                        resolved_factory=resolved_factory, lease_owner=lease_owner,
+                    )
+            # After the coordinator has drained writes and released all slots,
+            # distinguish a source fence from an actual operator cancellation.
+            with resolved_factory() as drained:
+                current = CrawlJobRepository().get_crawl_job_by_id(drained, job_uuid)
+                if current is not None and pause_sibling(drained, current):
+                    return {**identity, "status": "paused_for_manual_action", "paused": False}
+            return result
         except CrawlOwnerChanged as exc:
             logger.info("Stopping superseded crawl %s flow=%s", job_uuid, owner)
             return {**identity, "status": exc.status, "skipped": True}
@@ -1657,6 +1671,7 @@ def scheduled_automation_dispatch_flow(
 
 def _dispatch_scheduled_automation(automation_id: str, session_factory: Any) -> dict[str, Any]:
     from app.models.schedule import ScrapeSchedule
+    from app.services.deferred_schedules import TickSkipped
     from app.services.crawl_job_dispatch_service import CrawlJobDispatchService
 
     schedule_uuid = UUID(str(automation_id))
@@ -1678,12 +1693,17 @@ def _dispatch_scheduled_automation(automation_id: str, session_factory: Any) -> 
                 "reason": "automation_inactive_or_missing",
             }
         try:
+            run = getattr(FlowRunContext.get(), "flow_run", None)
+            scheduled = getattr(run, "expected_start_time", None)
             dispatch_result = CrawlJobDispatchService().dispatch_schedule_crawl_job(
                 db,
                 schedule=schedule,
                 requested_by="prefect-schedule",
                 trigger_type="schedule",
+                triggered_at=scheduled if isinstance(scheduled, datetime) else None,
             )
+        except TickSkipped as skipped:
+            return {"status": "skipped", "automation_id": automation_id, "reason": str(skipped)}
         except Exception:
             logger.exception(
                 "Scheduled automation dispatch raised for automation_id=%s source=%s",

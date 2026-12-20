@@ -434,7 +434,7 @@ def _manual_action_guidance(
         )
     else:
         instructions = ()
-    resume_supported = bool(raw.get("resume_supported"))
+    resume_supported = bool(raw.get("resume_supported")) and not raw.get("source_wait")
     strategies: list[str] = []
     # The normalized manual-action contract defines fresh-profile as the
     # baseline resume path; only browser reuse is an optional capability.
@@ -529,8 +529,15 @@ def _manual_action_guidance(
         worker_count = max(1, min(int(raw_worker_count or 1), 10))
     except (TypeError, ValueError):
         worker_count = 1
+    from app.services.source_verification import action_kind
+
     return ManualActionGuidanceProjectionV1(
         source_site=source_site,
+        source_hold_owner=raw.get("source_hold_owner"),
+        source_wait=bool(raw.get("source_wait")),
+        event_sequence=raw.get("event_sequence"),
+        pause_kind=action_kind(raw)[:64],
+        deferred_schedules=int(raw.get("deferred_schedules") or 0),
         retry_after_utc=manual_retry_deadline(raw),
         action_type=(
             str(raw.get("action_type"))[:100] if raw.get("action_type") else None
@@ -1075,6 +1082,7 @@ class TaskControlBoardProjectionService:
             )
             attention = self._run_attention(
                 run,
+                guidance=guidance,
                 issue=issue,
                 actions=actions,
                 failure_event_sequence=failed_attention.failure_event_sequence,
@@ -1176,9 +1184,12 @@ class TaskControlBoardProjectionService:
         actions: tuple[BoardActionV1, ...],
         failure_event_sequence: int | None = None,
         failure_dismissed: bool = False,
+        guidance: ManualActionGuidanceProjectionV1 | None = None,
     ) -> BoardAttentionItemV2 | None:
         action_by_kind = {action.action: action for action in actions}
         if run.status == "manual_action_required":
+            if guidance and guidance.source_wait:
+                return None
             kind = "manual_action"
             priority = 10
             code = issue.code if issue and issue.code else "MANUAL_ACTION_REQUIRED"
@@ -1208,6 +1219,14 @@ class TaskControlBoardProjectionService:
                 else base_summary
             )
             primary = action_by_kind["resume_manual_action"]
+            if guidance and guidance.source_hold_owner:
+                title = f"{run.source_site} paused for verification"
+                summary = "Listing and detail checkpoints are retained until you resume. Open the original run to verify."
+                primary = action_by_kind["view_task"]
+            elif guidance and guidance.pause_kind == "attachment":
+                title = "Verification browser connection lost"
+                summary = "Check the Helper and reconnect the existing window. No new site challenge was detected."
+                primary = action_by_kind["view_task"]
         elif run.status == "cancelling":
             kind = "cancelling"
             priority = 15

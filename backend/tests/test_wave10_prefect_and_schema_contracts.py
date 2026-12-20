@@ -81,14 +81,15 @@ def _collect_openapi_refs(node: Any) -> set[str]:
 
 
 def test_prefect_deployments_match_orchestrator_pools_schedules_and_smoke_script() -> None:
-    """All 8 serve_prefect_flows deployments align with PrefectOrchestrator and NAS smoke.sh."""
+    """All 9 serve_prefect_flows deployments align with PrefectOrchestrator and NAS smoke.sh."""
     deployments = serve_prefect_flows.build_deployments(work_pools=True)
     by_full_name = {f"{dep.flow_name}/{dep.name}": dep for dep in deployments}
     by_slug = {dep.name: dep for dep in deployments}
 
     expected_pools = {
         CRAWL_DEPLOYMENT_NAME: CRAWLER_WORK_POOL,
-        SCHEDULED_AUTOMATION_DEPLOYMENT_NAME: DEFAULT_WORK_POOL,
+        SCHEDULED_AUTOMATION_DEPLOYMENT_NAME: CRAWLER_WORK_POOL,
+        "nas-control-flow/nas-control": CRAWLER_WORK_POOL,
         JOB_ENRICHMENT_DEPLOYMENT_NAME: DEFAULT_WORK_POOL,
         COMPANY_ENRICHMENT_DEPLOYMENT_NAME: DEFAULT_WORK_POOL,
         "poll-batch-enrichment-runs-flow/poll-batch-enrichment-runs": DEFAULT_WORK_POOL,
@@ -103,8 +104,11 @@ def test_prefect_deployments_match_orchestrator_pools_schedules_and_smoke_script
     poll_dep = by_slug["poll-batch-enrichment-runs"]
     assert len(poll_dep.schedules) == 1
     assert int(poll_dep.schedules[0].schedule.interval.total_seconds()) == 300
+    control = by_slug["nas-control"]
+    assert len(control.schedules) == 1
+    assert int(control.schedules[0].schedule.interval.total_seconds()) == 120
     for slug, dep in by_slug.items():
-        if slug != "poll-batch-enrichment-runs":
+        if slug not in {"poll-batch-enrichment-runs", "nas-control"}:
             assert list(dep.schedules or []) == []
 
     smoke_text = _SMOKE_SH_PATH.read_text(encoding="utf-8")
@@ -319,3 +323,27 @@ def test_mutation_schemas_forbid_extra_fields_and_openapi_refs_resolve() -> None
         assert ref.startswith(prefix), f"Unexpected OpenAPI $ref format: {ref}"
         schema_name = ref.removeprefix(prefix)
         assert schema_name in component_schemas, f"Dangling OpenAPI $ref: {ref}"
+
+
+def test_work_pool_reapply_preserves_paused_and_inactive_schedules(monkeypatch):
+    from types import SimpleNamespace
+
+    module = serve_prefect_flows
+    monkeypatch.setattr(module, "ensure_work_pools", lambda _: None)
+    seen = []
+    deployment = SimpleNamespace(
+        name="nas-control", flow_name="nas-control-flow", work_pool_name="crawler",
+        paused=False, schedules=[SimpleNamespace(active=True)],
+        apply=lambda **_: seen.append((deployment.paused, deployment.schedules[0].active)),
+    )
+    monkeypatch.setattr(module, "build_deployments", lambda **_: [deployment])
+    real_client = httpx.Client
+    state = {"paused": True, "schedules": [{"active": False}]}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=state))
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+    module.deploy_work_pool_deployments("http://prefect.test/api")
+    assert seen == [(True, False)]
+    state["schedules"] = [{"active": True}, {"active": True}]
+    with pytest.raises(ValueError, match="Unexpected timer inventory"):
+        module.deploy_work_pool_deployments("http://prefect.test/api")
+    assert len(seen) == 1
