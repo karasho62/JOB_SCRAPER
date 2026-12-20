@@ -14,6 +14,7 @@ from app.job_intelligence.source_attributes.contracts import (
     ProjectionResult,
     SourceClassificationNodeView,
     SourceClassificationPathView,
+    SourceEmploymentLabelEvidence,
     SourceEmploymentLabelView,
     SourceJobAttributeEvidence,
     SourceJobAttributesView,
@@ -166,6 +167,46 @@ def reconcile_employment_type_registry(
     )
 
 
+_LABEL_OVERFLOW = "_employment_fields_v1"
+
+
+def _employment_storage(evidence: SourceEmploymentLabelEvidence) -> dict[str, Any]:
+    """Keep long source terms intact without widening the indexed lookup column.
+
+    Only the four 255-character projection fields need this representation.
+    Mapping and the evidence hash always use the full original text. The JSON
+    extension lives on the same evidence row and is not public provenance.
+    """
+    fields = {
+        "raw_code": evidence.raw_code,
+        "raw_label": evidence.raw_label,
+        "normalized_lookup_key": evidence.normalized_lookup_key,
+        "mapping_id": evidence.mapping_id,
+    }
+    provenance = evidence.provenance.to_payload()
+    overflow = {k: v for k, v in fields.items() if v is not None and len(v) > 255}
+    if overflow:
+        provenance[_LABEL_OVERFLOW] = overflow
+        for key, value in overflow.items():
+            fields[key] = f"<long:{normalized_content_hash(value)}>"
+    return {**fields, "provenance": provenance}
+
+
+def _employment_view(label: JobSourceEmploymentLabel) -> SourceEmploymentLabelView:
+    provenance = dict(label.provenance or {})
+    overflow = provenance.pop(_LABEL_OVERFLOW, {})
+    return SourceEmploymentLabelView(
+        id=cast(UUID, label.id),
+        source_order=int(label.source_order or 0),
+        raw_code=overflow.get("raw_code", label.raw_code),
+        raw_label=overflow.get("raw_label", label.raw_label),
+        normalized_lookup_key=overflow.get("normalized_lookup_key", label.normalized_lookup_key),
+        mapped_type_code=label.mapped_type_code,
+        mapping_id=overflow.get("mapping_id", label.mapping_id),
+        provenance=provenance,
+    )
+
+
 class SourceJobAttributes:
     def __init__(self, db: Session) -> None:
         self.db = db
@@ -253,13 +294,9 @@ class SourceJobAttributes:
                 job_id=cast(Any, job_id),
                 source_site=evidence.source_site,
                 source_order=label_evidence.source_order,
-                raw_code=label_evidence.raw_code,
-                raw_label=label_evidence.raw_label,
-                normalized_lookup_key=label_evidence.normalized_lookup_key,
                 mapped_type_code=label_evidence.mapped_type_code,
-                mapping_id=label_evidence.mapping_id,
-                provenance=label_evidence.provenance.to_payload(),
                 captured_at=label_evidence.provenance.captured_at,
+                **_employment_storage(label_evidence),
             )
             self.db.add(label)
             if label_evidence.mapped_type_code is not None:
@@ -324,19 +361,7 @@ class SourceJobAttributes:
                 )
                 for item in employment_types
             ),
-            source_employment_labels=tuple(
-                SourceEmploymentLabelView(
-                    id=cast(UUID, label.id),
-                    source_order=int(label.source_order or 0),
-                    raw_code=label.raw_code,
-                    raw_label=label.raw_label,
-                    normalized_lookup_key=label.normalized_lookup_key,
-                    mapped_type_code=label.mapped_type_code,
-                    mapping_id=label.mapping_id,
-                    provenance=dict(label.provenance or {}),
-                )
-                for label in labels
-            ),
+            source_employment_labels=tuple(_employment_view(label) for label in labels),
         )
 
     def build_filters(
