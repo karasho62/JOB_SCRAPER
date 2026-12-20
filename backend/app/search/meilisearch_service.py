@@ -3553,6 +3553,12 @@ class BatchedMeilisearchSyncBuffer:
         with self._lock:
             return len(self._pending) + len(self._retry)
 
+    @property
+    def available_batch_slots(self) -> int:
+        """Capacity until the next automatic flush. Retries use the final drain."""
+        with self._lock:
+            return self.batch_size - len(self._pending)
+
     def add(self, job_id: UUID | str | None) -> int:
         if job_id is None:
             return 0
