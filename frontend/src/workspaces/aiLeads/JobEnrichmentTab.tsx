@@ -89,10 +89,12 @@ function formatRunMode(mode?: string | null): {
 
 function RunItemsPanel({
   runId,
+  isInteractive,
   isRunActive,
   pollIntervalMs,
 }: {
   runId: string;
+  isInteractive: boolean;
   isRunActive: boolean;
   pollIntervalMs?: number;
 }) {
@@ -170,6 +172,11 @@ function RunItemsPanel({
             </thead>
             <tbody className="divide-y divide-border-subtle text-ink-secondary">
               {items.map((item) => {
+                const noAttempt =
+                  isInteractive &&
+                  item.status === 'failed' &&
+                  item.attempt_count === 0 &&
+                  item.error_code !== 'worker_interrupted';
                 const statusMeta = getRunStatusMeta(item.status);
                 const details = item.error_code
                   ? `[${item.error_code}] ${item.error_message || 'Failed'}`
@@ -189,6 +196,12 @@ function RunItemsPanel({
                     </td>
                     <td className="px-3 py-2 text-ink-muted">
                       {details}
+                      {noAttempt && (
+                        <p className="mt-1 text-ink-primary">
+                          No processing attempt was recorded for this job before
+                          the run ended.
+                        </p>
+                      )}
                       {item.error_code === 'worker_interrupted' && (
                         <p className="mt-1 text-ink-primary">
                           Automatic retries are on hold. Check the saved result and
@@ -408,7 +421,7 @@ export function JobEnrichmentTab({
           </div>
           {overview && overview.failed_items > 0 && (
             <div className="mt-1 text-xs text-ink-secondary">
-              across {overview.failed_items.toLocaleString()} failed attempts
+              {overview.failed_items.toLocaleString()} failed items across all runs
             </div>
           )}
         </div>
@@ -860,6 +873,7 @@ export function JobEnrichmentTab({
                   {isExpanded && (
                     <RunItemsPanel
                       runId={run.id}
+                      isInteractive={run.execution_mode === 'interactive'}
                       isRunActive={active}
                       pollIntervalMs={pollIntervalMs}
                     />

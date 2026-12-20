@@ -128,7 +128,14 @@ SELECT 'jobs' AS workload, r.created_at AS created_utc, r.source_type, r.status,
        round((percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at - j.created_at))
            FILTER (WHERE i.status = 'completed'))::numeric/3600,1) AS wait_p95_h,
        count(DISTINCT i.job_id) FILTER (WHERE i.status = 'completed'
-           AND j.created_at < r.created_at - interval '24 hours') AS older_done
+           AND j.created_at < r.created_at - interval '24 hours') AS older_done,
+       CASE WHEN r.execution_mode = 'interactive' THEN
+           count(*) FILTER (WHERE i.status = 'failed' AND i.attempt_count > 0)
+       END AS failed_with_attempt,
+       CASE WHEN r.execution_mode = 'interactive' THEN
+           count(*) FILTER (WHERE i.status = 'failed' AND i.attempt_count = 0)
+       END AS failed_without_attempt,
+       count(*) FILTER (WHERE i.error_code = 'worker_interrupted') AS review_required
 FROM enrichment_runs r LEFT JOIN enrichment_run_items i ON i.run_id = r.id
 LEFT JOIN jobs j ON i.job_id = j.id
 WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz

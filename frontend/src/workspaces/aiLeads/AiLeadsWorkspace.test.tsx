@@ -2001,6 +2001,7 @@ describe('AiLeadsWorkspace', () => {
                     job_id: 'job-fail-uuid-1',
                     position: 0,
                     status: 'failed',
+                    attempt_count: 1,
                     error_code: 'rate_limited',
                     error_message: 'Upstream 429',
                   },
@@ -2012,6 +2013,16 @@ describe('AiLeadsWorkspace', () => {
                     status: 'failed',
                     error_code: 'worker_interrupted',
                     error_message: 'Process exited',
+                    attempt_count: 1,
+                  },
+                  {
+                    id: 'item-not-started',
+                    run_id: 'run-failed-old',
+                    job_id: 'job-not-started',
+                    position: 2,
+                    status: 'failed',
+                    attempt_count: 0,
+                    error_message: 'Run aborted',
                   },
                 ]
               : [
@@ -2032,7 +2043,7 @@ describe('AiLeadsWorkspace', () => {
     renderAiLeadsWorkspace({ initialTab: 'jobs' });
 
     expect(await screen.findByText('402')).toBeInTheDocument();
-    expect(screen.getByText(/across 2,142 failed attempts/i)).toBeInTheDocument();
+    expect(screen.getByText(/2,142 failed items across all runs/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /With Failures/i }));
     expect(await screen.findByText(/50 failed/i)).toBeInTheDocument();
@@ -2049,6 +2060,7 @@ describe('AiLeadsWorkspace', () => {
     expect(
       screen.getByText(/Check the saved result and provider charges/i),
     ).toBeInTheDocument();
+    expect(screen.getByText(/No processing attempt was recorded/i)).toBeInTheDocument();
     expect(itemQueries.some((q) => q.includes('status=failed'))).toBe(true);
   });
 
