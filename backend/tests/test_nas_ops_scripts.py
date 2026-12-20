@@ -284,7 +284,7 @@ elif [[ "$url" == *":4200/api/deployments/filter"* ]]; then
   if [[ -n "${PREFECT_DEPLOYMENTS_PAYLOAD:-}" ]]; then
     printf '%s' "$PREFECT_DEPLOYMENTS_PAYLOAD"
   else
-    printf '[{"name":"crawl-dispatch"},{"name":"scheduled-automation-dispatch"},{"name":"job-enrichment"},{"name":"canonical-employer-enrichment"},{"name":"poll-batch-enrichment-runs"},{"name":"linkedin-jobs-crawl"},{"name":"linkedin-posts-triage"},{"name":"linkedin-social-capture"}]'
+    printf '[{"name":"crawl-dispatch"},{"name":"scheduled-automation-dispatch"},{"name":"nas-control","schedules":[{"active":true}]},{"name":"job-enrichment"},{"name":"canonical-employer-enrichment"},{"name":"poll-batch-enrichment-runs","schedules":[{"active":true}]},{"name":"linkedin-jobs-crawl"},{"name":"linkedin-posts-triage"},{"name":"linkedin-social-capture"}]'
   fi
 elif [[ "$url" == *":4200/api/flow_runs/filter"* ]]; then
   if [[ -n "${PREFECT_RC:-}" ]]; then exit "$PREFECT_RC"; fi
@@ -1311,7 +1311,7 @@ def test_smoke_verifies_runtime_write_access_and_health_json_payload(tmp_path: P
     assert "backend GET /api/ai/overview -> HTTP 200" in res_ok.stdout
     assert "backend GET /api/stats/overview -> HTTP 200" in res_ok.stdout
     assert "backend /api/ai/overview JSON payload valid" in res_ok.stdout
-    assert "prefect deployments registered (8/8)" in res_ok.stdout
+    assert "prefect deployments registered (9/9)" in res_ok.stdout
     assert "gateway 401 headers omit Server and enforce Basic challenge + nosniff" in res_ok.stdout
     assert "backend-api has write access to /app/runtime and /cache/huggingface" in res_ok.stdout
     assert "prefect-worker-crawler has write access to JOBSDB_HEADED_BROWSER_USER_DATA_DIR" in res_ok.stdout

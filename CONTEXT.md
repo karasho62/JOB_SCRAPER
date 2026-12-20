@@ -275,5 +275,11 @@ The hard cross-Source ceiling on concurrent browser-backed Isolated Crawl Worker
 _Avoid_: Per-source concurrency cap, soft warning, worker pool size
 
 **Manual Action Recovery**:
-The bounded operator pause state (`manual_action_required`) entered when a browser-backed crawl hits an interactive verification or auth challenge, allowing recovery via the local host helper (`Reuse Open Browser` or `Fresh Browser Profile`) without sharing sessions across Isolated Crawl Workers.
+The operator action for a paused Crawl Job (`manual_action_required`). Interactive verification and expired authentication retain their checkpoints indefinitely under Source Verification. A local Helper or browser connection failure has its own recovery guidance. Isolated Crawl Workers keep separate browser profiles.
 _Avoid_: Auto-bypass, CAPTCHA solver, permanent active lock
+
+**Source Verification**:
+The single active operator alert for a Source. Its original listing and detail runs retain their Dispatch Plans, checkpoints and detail claims after worker exit. A second independently challenged profile requires its own confirmation before work on that profile continues.
+
+**Deferred Schedule**:
+The most recent missed scheduled trigger for one automation, Source and crawl phase. After original work drains, an eligible automation can run once with its current configuration. A disabled, deleted or repurposed rule relinquishes its pending trigger.

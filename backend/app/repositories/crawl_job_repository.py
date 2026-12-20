@@ -14,6 +14,7 @@ from app.models.crawl_job import CrawlJob, CrawlJobEvent
 from app.models.schedule import ScheduleExecution
 from app.crawl_cancellation import require_active_worker, require_flow_owner, runtime_transition_allowed
 from app.services.source_sites import SUPPORTED_SOURCE_SITES
+from app.services.source_verification import register_pause
 from app.utils.time import utc_now
 from app.workers.event_types import INGEST_ITEM_SETTLED_EVENT_TYPE
 
@@ -339,10 +340,12 @@ class CrawlJobRepository:
                      "listing_request_summary": summary},
                 )
 
-        self._add_locked_event(
+        recorded = self._add_locked_event(
             db, crawl_job_id=crawl_job_id, event_type=event_type,
             payload=payload, emitted_by=emitted_by,
         )
+        if status == "manual_action_required" and event_type == "crawl.manual_action_required":
+            register_pause(db, crawl_job, recorded)
         self._sync_linked_schedule_execution(
             db,
             crawl_job=crawl_job,

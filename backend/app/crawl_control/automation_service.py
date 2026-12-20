@@ -9,6 +9,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.services.deferred_schedules import invalidate_tick
 from app.crawl_control.automation_contracts import (
     AutomationConfigurationV1,
     AutomationDeleteImpactV1,
@@ -147,6 +148,8 @@ class AutomationService:
         automation.scope_review_reason = None
         now = utc_now()
         automation.updated_at = now
+        if (automation.source_site, automation.crawl_phase) != (configuration.scope.source_site, configuration.crawl_phase):
+            invalidate_tick(self.db, automation_id)
         self._apply_configuration(automation, configuration)
         automation.next_run_at = self._resolve_next_run_at(
             lifecycle_state=str(automation.lifecycle_state or ""),
@@ -225,6 +228,7 @@ class AutomationService:
                 operation="scope_review_required",
             )
         configuration = self._current_configuration(automation)
+        invalidate_tick(self.db, automation_id)
         automation.lifecycle_state = "scope_review_required"
         automation.is_active = False
         automation.next_run_at = None
@@ -317,6 +321,7 @@ class AutomationService:
         review.consumed_at = utc_now()
         self.db.flush()
         try:
+            invalidate_tick(self.db, automation_id)
             self.db.delete(automation)
             self.db.commit()
         except Exception:
@@ -370,6 +375,8 @@ class AutomationService:
             )
 
         now = utc_now()
+        if target_state != "active":
+            invalidate_tick(self.db, automation_id)
         automation.lifecycle_state = target_state
         automation.is_active = target_state == "active"
         automation.archived_at = now if target_state == "archived" else None

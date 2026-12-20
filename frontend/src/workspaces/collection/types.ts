@@ -301,6 +301,7 @@ export interface CapabilitiesFallbackResponse {
 }
 
 export interface ManualActionHelperHealthResponse {
+  recovery_protocol?: number;
   status: string;
   total_sessions?: number;
   live_sessions?: number;

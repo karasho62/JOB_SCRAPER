@@ -639,14 +639,14 @@ export function useResumeCrawlJobMutation() {
   return useMutation<
     CrawlJobRecord,
     unknown,
-    { crawlJobId: string; strategy: ResumeStrategy }
+    { crawlJobId: string; strategy: ResumeStrategy; eventSequence?: number }
   >({
-    mutationFn: ({ crawlJobId, strategy }) =>
+    mutationFn: ({ crawlJobId, strategy, eventSequence }) =>
       fetchCollectionJson(
         '/api/crawl-jobs/{crawl_job_id}/resume',
         'post',
         apiPath(`/crawl-jobs/${encodeURIComponent(crawlJobId)}/resume`),
-        jsonRequestInit({ strategy }, 'POST', HEAVY_API_TIMEOUT_MS),
+        jsonRequestInit({ strategy, expected_event_sequence: eventSequence }, 'POST', HEAVY_API_TIMEOUT_MS),
       ),
     onSuccess: () => {
       invalidateCrawlState(queryClient);

@@ -205,6 +205,11 @@ class CrawlTaskIssueProjectionV1(FrozenContract):
 
 
 class ManualActionGuidanceProjectionV1(FrozenContract):
+    source_hold_owner: UUID | None = None
+    source_wait: bool = False
+    event_sequence: int | None = Field(default=None, ge=1)
+    pause_kind: str | None = Field(default=None, max_length=64)
+    deferred_schedules: int = Field(default=0, ge=0)
     source_site: SourceSite
     retry_after_utc: datetime | None = None
     action_type: str | None = Field(default=None, max_length=100)

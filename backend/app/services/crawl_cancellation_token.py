@@ -19,6 +19,7 @@ from app.database import SessionLocal
 from app.models.crawl_job import CrawlJob
 from app.models.crawl_job_execution import CrawlJobExecution
 from app.repositories.crawl_job_execution_repository import latest_execution_generation
+from app.services.source_verification import PAUSED, worker_status
 from app.utils.async_work import run_sync_step
 from app.utils.time import utc_now
 
@@ -75,7 +76,7 @@ class CrawlCancellationToken:
         db = self.session_factory()
         try:
             job_id = UUID(str(self.crawl_job_id))
-            status_query = select(CrawlJob.status).where(CrawlJob.id == job_id)
+            status_query = select(worker_status(db)).where(CrawlJob.id == job_id)
             owner = expected_flow_owner(job_id)
             if owner:
                 status_query = status_query.where(CrawlJob.prefect_flow_run_id == owner)
@@ -108,6 +109,8 @@ class CrawlCancellationToken:
                     status = db.scalar(status_query.where(select(1).where(*current).exists()))
             else:
                 status = db.scalar(status_query)
+            if status == PAUSED:
+                raise CrawlCancellationRequested("Source waiting for operator verification")
             if status is None:
                 raise CrawlCancellationRequested(
                     f"Crawl job {job_id} or its active execution no longer exists"

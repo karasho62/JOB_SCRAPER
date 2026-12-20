@@ -415,6 +415,12 @@ def _load_manual_action_payload(
         raise HTTPException(status_code=409, detail="Crawl job has no resumable manual action payload")
 
     latest_event_payload = dict(latest_event.payload or {})
+    raw_action = latest_event_payload.get("manual_action") or {}
+    if raw_action.get("source_wait"):
+        from app.services.source_verification import current_hold
+        hold = current_hold(db, str(crawl_job.source_site))
+        if hold and hold.owner_job_id != crawl_job_id:
+            raise HTTPException(status_code=409, detail="Use the verification owner's window for this source.")
     normalized_source = str(crawl_job.source_site or "").strip().lower()
     default_profile_path = (
         settings.offertoday_headed_browser_user_data_dir
@@ -1350,6 +1356,7 @@ def _build_health_snapshot(
 ) -> dict[str, Any]:
     return {
         "status": "ok",
+        "recovery_protocol": 2,
         "total_sessions": int(counts["total_sessions"]),
         "live_sessions": int(counts["live_sessions"]),
         "stale_sessions": int(counts["stale_sessions"]),

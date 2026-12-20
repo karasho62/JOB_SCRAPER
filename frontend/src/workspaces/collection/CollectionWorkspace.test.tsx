@@ -2897,6 +2897,36 @@ describe('CollectionWorkspace', () => {
     });
   });
 
+  it.each([true, false])('shows one source recovery owner and retains the other runs (waiting=%s)', async (waiting) => {
+    const { fetchMock } = createApiMock({ helperOnline: true });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const resp = await fetchMock(input, init);
+      if (String(input) !== '/api/crawl-jobs/tasks/run-manual-1') return resp;
+      const payload = (await resp.json()) as Record<string, unknown>;
+      return jsonResponse({
+        ...payload,
+        manual_action_guidance: {
+          ...(payload.manual_action_guidance as Record<string, unknown>),
+          source_wait: waiting, source_hold_owner: waiting ? 'run-owner' : 'run-manual-1',
+          event_sequence: 13, deferred_schedules: 2, pause_kind: waiting ? 'sibling' : 'attachment',
+        },
+      });
+    }));
+    const user = userEvent.setup();
+    renderCollectionWorkspace({ initialTab: 'runs' });
+    await screen.findByRole('link', { name: /Open in Prefect UI/i });
+    await user.click(screen.getByRole('button', { name: /JobsDB.*Manual Action Required/i }));
+    if (waiting) {
+      expect(await screen.findByRole('button', { name: 'View verification run' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Open Verification Browser/i })).not.toBeInTheDocument();
+      expect(screen.queryByLabelText('Resume Strategy')).not.toBeInTheDocument();
+    } else {
+      expect(await screen.findByText(/Checkpoints do not expire.*once each: 2/i)).toBeInTheDocument();
+      expect(screen.getByText(/lost its connection to the verification browser/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Helper predates recovery diagnostics/i)).toBeInTheDocument();
+    }
+  });
+
   it('supports Host Helper connected flow: Open Verification Browser -> auto-select reuse_open_browser -> Verify Browser Ready -> Resume with Strategy & Close Browser Windows', async () => {
     const { fetchMock, calls } = createApiMock({ helperOnline: true });
     vi.stubGlobal('fetch', fetchMock);

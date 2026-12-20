@@ -334,6 +334,7 @@ import json, sys
 expected = {
     "crawl-dispatch",
     "scheduled-automation-dispatch",
+    "nas-control",
     "job-enrichment",
     "canonical-employer-enrichment",
     "poll-batch-enrichment-runs",
@@ -344,8 +345,12 @@ expected = {
 data = json.loads(sys.argv[1])
 if not isinstance(data, list):
     sys.exit(1)
-names = {d.get("name") for d in data if isinstance(d, dict)}
-missing = sorted(expected - names)
+names = [d.get("name") for d in data if isinstance(d, dict)]
+missing = sorted(name for name in expected if names.count(name) != 1)
+for item in data:
+    if item.get("name") in {"nas-control", "poll-batch-enrichment-runs"}:
+        if len(item.get("schedules") or []) != 1:
+            missing.append(item["name"] + "-schedule-count")
 if missing:
     print(",".join(missing))
 PY
@@ -354,7 +359,7 @@ else
   missing_deployments="__empty_response__"
 fi
 if [[ -z "$missing_deployments" ]]; then
-  pass "prefect deployments registered (8/8)"
+  pass "prefect deployments registered (9/9)"
 else
   fail "prefect deployments missing (${missing_deployments})"
 fi

@@ -90,7 +90,7 @@ def _configure_host_environment(
 
 
 def build_deployments(*, work_pools: bool = False) -> list[Any]:
-    """Build all 8 Prefect 3 RunnerDeployments matching PrefectOrchestrator names."""
+    """Build all 9 Prefect 3 RunnerDeployments matching PrefectOrchestrator names."""
     from prefect.types.entrypoint import EntrypointType
 
     from app.leads.triage_service import (
@@ -107,6 +107,7 @@ def build_deployments(*, work_pools: bool = False) -> list[Any]:
         poll_batch_enrichment_runs_flow,
     )
     from app.workflows.linkedin_flows import linkedin_jobs_crawl_flow
+    from app.workflows.nas_control import nas_control_flow
 
     def _pool_kwargs(pool_name: str) -> dict[str, Any]:
         if not work_pools:
@@ -128,7 +129,14 @@ def build_deployments(*, work_pools: bool = False) -> list[Any]:
             name="scheduled-automation-dispatch",
             tags=["crawl", "schedule", runner_tag],
             description="Scheduled automation dispatch plan compilation flow (ADR-0010).",
-            **_pool_kwargs(DEFAULT_WORK_POOL),
+            **_pool_kwargs(CRAWLER_WORK_POOL),
+        ),
+        nas_control_flow.to_deployment(
+            name="nas-control",
+            interval=120,
+            tags=["control", runner_tag],
+            description="Bounded checks for original work and eligible missed schedules.",
+            **_pool_kwargs(CRAWLER_WORK_POOL),
         ),
         job_enrichment_run_flow.to_deployment(
             name="job-enrichment",
@@ -190,15 +198,32 @@ def ensure_work_pools(
 
 
 def deploy_work_pool_deployments(api_url: str) -> list[str]:
-    """Ensure process work pools exist and register all 8 work-pool deployments."""
+    """Ensure process work pools exist and register all 9 work-pool deployments."""
     ensure_work_pools(api_url)
     deployments = build_deployments(work_pools=True)
+    import httpx
+
     registered: list[str] = []
-    for deployment in deployments:
-        deployment.apply(work_pool_name=deployment.work_pool_name)
-        registered.append(
-            f"{deployment.flow_name}/{deployment.name} -> {deployment.work_pool_name}"
-        )
+    # Prefect otherwise re-enables a manually paused deployment on re-apply.
+    # Preserve operator state for existing timers and unrelated deployments.
+    with httpx.Client(timeout=10.0, trust_env=False) as client:
+        for deployment in deployments:
+            name = f"{deployment.flow_name}/{deployment.name}"
+            response = client.get(f"{api_url.rstrip('/')}/deployments/name/{name}")
+            if response.status_code != 404:
+                response.raise_for_status()
+                existing = response.json()
+                if not isinstance(existing.get("paused"), bool):
+                    raise ValueError(f"Cannot determine existing pause state for {name}")
+                deployment.paused = existing["paused"]
+                if deployment.schedules:
+                    timers = existing.get("schedules")
+                    if not isinstance(timers, list) or len(timers) > 1:
+                        raise ValueError(f"Unexpected timer inventory for {name}")
+                    if timers and timers[0].get("active") is not True:
+                        deployment.schedules[0].active = False
+            deployment.apply(work_pool_name=deployment.work_pool_name)
+            registered.append(f"{name} -> {deployment.work_pool_name}")
     return registered
 
 
@@ -222,7 +247,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "--deploy",
         action="store_true",
         default=False,
-        help="Register all 8 flows into Prefect process work pools ('default' & 'crawler') and exit.",
+        help="Register all 9 flows into Prefect process work pools ('default' & 'crawler') and exit.",
     )
     parser.add_argument(
         "--dry-run",

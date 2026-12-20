@@ -321,7 +321,7 @@ export function CrawlRunsPanel({
     .toLowerCase();
 
   const isManualActionRequired = Boolean(
-    selectedRunId && effectiveStatus === 'manual_action_required',
+    selectedRunId && effectiveStatus === 'manual_action_required' && !detail?.manual_action_guidance?.source_wait,
   );
   const helperHealthQuery = useManualActionHelperHealthQuery(
     isManualActionRequired,
@@ -488,6 +488,7 @@ export function CrawlRunsPanel({
         resumeMutation.mutateAsync({
           crawlJobId: targetRunId,
           strategy: resumeStrategy,
+          ...(manualGuidance?.event_sequence ? { eventSequence: manualGuidance.event_sequence } : {}),
         }),
       );
     } finally {
@@ -1200,8 +1201,18 @@ export function CrawlRunsPanel({
                   })()}
               </div>
 
-              {/* Collapsible Manual Action Recovery — ONLY when status === 'manual_action_required' */}
-              {effectiveStatus === 'manual_action_required' && (
+              {effectiveStatus === 'manual_action_required' && manualGuidance?.source_wait && (
+                <div className="rounded-lg border border-border px-3.5 py-3 text-xs text-ink-secondary">
+                  Waiting for {manualGuidance.source_site} verification. This run keeps its original scope and checkpoint.
+                  {manualGuidance.source_hold_owner && (
+                    <button type="button" className="ml-2 font-semibold underline"
+                      onClick={() => setSelectedRunId(manualGuidance.source_hold_owner ?? null)}>
+                      View verification run
+                    </button>
+                  )}
+                </div>
+              )}
+              {isManualActionRequired && (
                 <Collapsible
                   open={manualRecoveryOpen}
                   onOpenChange={setManualRecoveryOpen}
@@ -1221,6 +1232,20 @@ export function CrawlRunsPanel({
                     />
                   </CollapsibleTrigger>
                   <CollapsibleContent className="space-y-3 border-t border-status-warning/25 px-3.5 py-3 text-xs text-ink-secondary">
+                    {manualGuidance?.source_hold_owner && (
+                      <p className="text-ink-primary">
+                        Listing and detail collection for {manualGuidance.source_site} are paused until you resume.
+                        Checkpoints do not expire. Original work resumes first. Pending schedules to catch up once each: {manualGuidance.deferred_schedules ?? 0}.
+                      </p>
+                    )}
+                    {manualGuidance?.pause_kind === 'attachment' && (
+                      <p className="text-ink-primary">
+                        The worker lost its connection to the verification browser. Keep the window open and recheck the Helper before retrying.
+                      </p>
+                    )}
+                    {manualGuidance?.source_hold_owner && helperHealthData && !helperHealthData.recovery_protocol && (
+                      <p role="status">The Helper predates recovery diagnostics. Restart it when the current session is finished.</p>
+                    )}
                     <p className="text-ink-primary">
                       {manualGuidance?.message ||
                         detail?.issue?.summary ||

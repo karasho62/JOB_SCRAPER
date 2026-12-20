@@ -89,6 +89,7 @@ def _resolve_source_browser_defaults(
 
 
 class ResumeCrawlJobRequest(BaseModel):
+    expected_event_sequence: int | None = Field(default=None, ge=1)
     strategy: ResumeStrategy | None = None
 
 
@@ -345,6 +346,7 @@ def resume_crawl_job(
             crawl_job_id=crawl_job_id,
             requested_by="api",
             strategy=request.strategy,
+            **({"expected_event_sequence": request.expected_event_sequence} if request.expected_event_sequence else {}),
         )
     except Exception as exc:
         _raise_action_http_error(exc)
