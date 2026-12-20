@@ -11,7 +11,7 @@ from app.ai.attempt_window import provider_window
 from app.database import runtime_table_names
 from app.models.unattended import RunMeasurement
 from app.utils.async_work import run_sync_step
-from app.utils.run_metrics import Totals, Workload, capture_totals, save_totals, timed
+from app.utils.run_metrics import Totals, Workload, capture_totals, measure_process, save_totals, timed
 
 
 def record_selection(db: Session, workload: Workload, run_id: str, totals: Totals) -> None:
@@ -29,7 +29,7 @@ async def measure_execution(db: Session, workload: Workload, run_id: str) -> Asy
     """Save aggregate metrics after all transactions and indexing have drained."""
     with capture_totals() as totals, provider_window() as window:
         try:
-            with timed("active"):
+            with measure_process(totals), timed("active"):
                 yield
         finally:
             if window.blocked:

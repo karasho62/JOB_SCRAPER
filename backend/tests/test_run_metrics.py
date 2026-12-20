@@ -139,3 +139,40 @@ def test_priority_cli_does_not_start_unrelated_prefect_tasks(source):
         "assert 'prefect' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", check], check=True, timeout=60)
+
+
+def test_peak_rss_uses_maximum_across_resumes_and_cpu_is_additive(db, monkeypatch):
+    from app.utils import run_metrics as metrics
+
+    key = str(uuid4())
+    clock = iter((0, 12000, 90000, 110000, 130000, 140000, 210000, 250000))
+    high_water = iter((80000, 65000, 40000, 90000))
+    monkeypatch.setattr(metrics, "process_time_ns", lambda: next(clock))
+    monkeypatch.setattr(metrics, "_peak_rss_kib", lambda: next(high_water))
+    for _ in range(2):
+        with measure_run("crawl", key, db):
+            pass
+    for _ in range(2):
+        child = metrics.Totals()
+        with metrics.measure_process(child, standalone=True):
+            pass
+        metrics.save_totals("crawl", key, db, child)
+    with db() as session:
+        values = session.get(RunMeasurement, ("crawl", key)).counters
+        assert values["worker_peak_rss_kib"] == 80000
+        assert values["subprocess_peak_rss_kib"] == 90000
+        assert values["worker_cpu_us"] == 32
+        assert values["subprocess_cpu_us"] == 50
+
+
+def test_process_metrics_preserve_errors_without_platform_peak(db, monkeypatch):
+    from app.utils import run_metrics as metrics
+
+    key = str(uuid4())
+    monkeypatch.setattr(metrics, "_peak_rss_kib", lambda: None)
+    with pytest.raises(TimeoutError), measure_run("crawl", key, db):
+        raise TimeoutError
+    with db() as session:
+        values = session.get(RunMeasurement, ("crawl", key)).counters
+        assert values["worker_cpu_us"] >= 0 and values["active_errors"] == 1
+        assert "worker_peak_rss_kib" not in values

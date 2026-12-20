@@ -12,8 +12,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 import logging
+import sys
 from threading import Lock
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
 from typing import Any, Literal, ParamSpec, TypeVar, get_args
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ Count = Literal[
 ]
 _STAGES = frozenset(get_args(Stage))
 _COUNTS = frozenset(get_args(Count))
+_PEAKS = frozenset({"worker_peak_rss_kib", "subprocess_peak_rss_kib"})
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
@@ -53,12 +55,46 @@ class Totals:
             if failed:
                 self._counts[name + "_errors"] += 1
 
+    def record_process(self, *, standalone: bool, cpu_ns: int, peak_kib: int | None) -> None:
+        prefix = "subprocess" if standalone else "worker"
+        with self._lock:
+            self._counts[prefix + "_cpu_us"] += max(0, cpu_ns // 1000)
+            if peak_kib is not None and peak_kib > 0:
+                name = prefix + "_peak_rss_kib"
+                self._counts[name] = max(self._counts[name], peak_kib)
+
     def snapshot(self) -> dict[str, int]:
         with self._lock:
             return dict(self._counts)
 
 
 _current: ContextVar[Totals | None] = ContextVar("run_totals", default=None)
+
+
+def _peak_rss_kib() -> int | None:
+    if sys.platform not in {"linux", "darwin"}:
+        return None
+    try:
+        import resource
+
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(peak // 1024 if sys.platform == "darwin" else peak)
+    except (ImportError, OSError, AttributeError, ValueError):
+        return None
+
+
+@contextmanager
+def measure_process(totals: Totals, *, standalone: bool = False) -> Iterator[None]:
+    """Process CPU over this segment and the process lifetime peak, excluding children."""
+    started = process_time_ns()
+    try:
+        yield
+    finally:
+        totals.record_process(
+            standalone=standalone,
+            cpu_ns=process_time_ns() - started,
+            peak_kib=_peak_rss_kib(),
+        )
 
 
 def increment(name: Count, amount: int = 1) -> None:
@@ -131,7 +167,11 @@ def save_totals(workload: Workload, run_id: str, session_factory: Any, totals: T
                 row.counters = {}
                 db.add(row)
             merged: Counter[str] = Counter(row.counters)
-            merged.update(totals.snapshot())
+            for name, value in totals.snapshot().items():
+                if name in _PEAKS:
+                    merged[name] = max(merged[name], value)
+                else:
+                    merged[name] += value
             row.counters = dict(merged)
     except Exception as exc:
         logger.warning("Could not record %s measurements (%s)", workload, type(exc).__name__)
@@ -144,7 +184,7 @@ def measure_run(
     active = totals or Totals()
     token = _current.set(active)
     try:
-        with timed("active"):
+        with measure_process(active), timed("active"):
             yield active
     finally:
         _current.reset(token)
@@ -186,7 +226,7 @@ def measure_crawl_subprocess(argv: list[str]) -> Iterator[None]:
 
     with capture_totals() as totals:
         try:
-            with timed("subprocess"):
+            with measure_process(totals, standalone=True), timed("subprocess"):
                 yield
         finally:
             save_totals("crawl", canonical, SessionLocal, totals)

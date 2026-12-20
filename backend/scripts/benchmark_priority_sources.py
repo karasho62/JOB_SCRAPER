@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import statistics
+import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -140,8 +141,11 @@ async def _ct_listings() -> dict[str, int]:
 
 async def _detail(source: str, fixtures: list[tuple[str, str]]) -> dict[str, int]:
     seen: set[str] = set()
+    fetches = 0
 
     async def fetch(_: str) -> str:
+        nonlocal fetches
+        fetches += 1
         return text
 
     scraper = (
@@ -174,48 +178,63 @@ async def _detail(source: str, fixtures: list[tuple[str, str]]) -> dict[str, int
         assert row["source_attribute_evidence"]
         seen.add(identity)
     assert seen == set(_IDS)
-    return {"unique": len(seen), "missing_required": 0}
+    assert fetches == (len(fixtures) if scraper else 0)
+    return {
+        "unique": len(seen), "missing_required": 0, "documents": len(fixtures),
+        "mock_fetches": fetches,
+    }
 
 
-async def _replay(repeats: int) -> None:
-    for source in ("jobsdb", "jobstreet_sg", "ctgoodjobs"):
-        fixtures = _documents(source)
-        for phase in (
-            ("single", "detail") if source == "ctgoodjobs" else ("single", "multi", "detail")
-        ):
-            wall, cpu = [], []
-            for sample in range(repeats + 1):
-                start, cpu_start = time.perf_counter(), time.process_time()
-                if phase == "detail":
-                    metrics = await _detail(source, fixtures)
-                elif source == "ctgoodjobs":
-                    metrics = await _ct_listings()
-                else:
-                    metrics = await _listing(source, 1 if phase == "single" else 5)
-                if sample:
-                    wall.append(round((time.perf_counter() - start) * 1000, 2))
-                    cpu.append(round((time.process_time() - cpu_start) * 1000, 2))
-            print(
-                json.dumps(
-                    {
-                        "source": source,
-                        "phase": phase,
-                        **metrics,
-                        "wall_ms": wall,
-                        "cpu_ms": cpu,
-                        "median_ms": statistics.median(wall),
-                    }
-                ),
-                flush=True,
-            )
+async def _replay(repeats: int, source: str) -> None:
+    fixtures = _documents(source)
+    for phase in (
+        ("single", "detail") if source == "ctgoodjobs" else ("single", "multi", "detail")
+    ):
+        wall, cpu = [], []
+        for sample in range(repeats + 1):
+            start, cpu_start = time.perf_counter(), time.process_time()
+            if phase == "detail":
+                metrics = await _detail(source, fixtures)
+            elif source == "ctgoodjobs":
+                metrics = await _ct_listings()
+            else:
+                metrics = await _listing(source, 1 if phase == "single" else 5)
+            if sample:
+                wall.append(round((time.perf_counter() - start) * 1000, 2))
+                cpu.append(round((time.process_time() - cpu_start) * 1000, 2))
+        print(
+            json.dumps(
+                {
+                    "source": source,
+                    "phase": phase,
+                    **metrics,
+                    "wall_ms": wall,
+                    "cpu_ms": cpu,
+                    "median_ms": statistics.median(wall),
+                }
+            ),
+            flush=True,
+        )
 
 
 def main() -> None:
     logging.disable(logging.WARNING)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, choices=range(1, 10), default=3)
+    sources = ("jobsdb", "jobstreet_sg", "ctgoodjobs")
+    parser.add_argument("--source", choices=sources)
     args = parser.parse_args()
-    asyncio.run(_replay(args.repeats))
+    if not __debug__:
+        parser.error("Keep assertions enabled to validate the replay")
+    if args.source is None:
+        # ru_maxrss is a process high-water mark. Start each source fresh.
+        for site in sources:
+            subprocess.run(
+                [sys.executable, __file__, "--source", site, "--repeats", str(args.repeats)],
+                check=True,
+            )
+        return
+    asyncio.run(_replay(args.repeats, args.source))
     if sys.platform in {"linux", "darwin"}:
         import resource
 
@@ -223,6 +242,7 @@ def main() -> None:
         print(
             json.dumps(
                 {
+                    "source": args.source,
                     "process_peak_mib": round(
                         peak / (1024 if sys.platform == "linux" else 1024**2), 2
                     )
