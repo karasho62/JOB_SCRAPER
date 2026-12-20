@@ -19,6 +19,7 @@ from app.job_intelligence.source_attributes import (
     SourceJobAttributes,
 )
 from app.models.company import Company
+from app.models.job import Job
 from app.repositories.company_repository import CompanyRepository
 from app.repositories.crawl_job_listing_repository import (
     CrawlJobListingRepository,
@@ -188,6 +189,17 @@ class JobIngestService:
                 )
 
         job_data = self._build_job_data(canonical_job, company.id)
+        board_detail = bool(
+            source_site in {"glassdoor_hk", "recruit_hk", "jump_mingpao"}
+            and prepared_company is not None and normalized_crawl_job_id
+            and normalized_listing_id and complete_listing_ids
+        )
+        if board_detail:
+            from app.sources.connectors.base import html_to_text
+
+            body = html_to_text(job_data.get("description"))
+            if not body or body.casefold() in {"null", "none", "nan", "n/a", "undefined"}:
+                raise InvalidIngestPayloadError("incomplete_job_detail", "A confirmed job description is required")
         # Ingestion owns the Job notification after projecting every attribute.
         # Do not also enqueue the intermediate description (or break bulk opt-out).
         with suppress_post_commit_meilisearch_sync(db):
@@ -197,6 +209,17 @@ class JobIngestService:
                 skip_existing=effective_skip_existing,
                 auto_commit=False,
             )
+        # The reviewed generic detail plan skips existing Jobs. A historical
+        # record without a body was never complete. Permit filling this one
+        # gap only in the owned listing transaction, never a general upsert.
+        if (
+            board_detail and effective_skip_existing and job_action == "skipped"
+            and prepared_company is not None and not str(job.description or "").strip()
+        ):
+            self._complete_board_description(job, prepared_company, job_data)
+            db.flush()
+            job_action = "updated"
+
         if job_action == "created":
             projected_fields = (
                 "country_code",
@@ -342,6 +365,43 @@ class JobIngestService:
         finally:
             if owns_session:
                 session.close()
+
+    @staticmethod
+    def _complete_board_description(job: Job, company: Company, incoming: dict[str, Any]) -> None:
+        """Fill a confirmed missing body under the Job lock without refreshing other Job facts."""
+        previous = job.raw_data if isinstance(job.raw_data, dict) else {}
+        raw = incoming.get("raw_data")
+        raw = raw if isinstance(raw, dict) else {}
+        body = incoming["description"]
+        keys = (
+            "source_site", "source_job_id", "source_url", "canonical_job_url",
+            "title", "source_company_id", "company_name", "posted_date",
+        )
+        unknown_employers = {
+            "unknown", "confidential employer", "confidential", "undisclosed", "n/a", str(job.source_site),
+        }
+        if (
+            str(job.description or "").strip()
+            or any(
+                value is not None and (not isinstance(value, str) or value.strip())
+                for value in (previous.get(k) for k in ("description", "description_html", "description_text"))
+            )
+            or not all(
+                isinstance(raw.get(k), str) and raw[k].strip() and raw[k] == previous.get(k)
+                for k in keys
+            )
+            or raw["source_url"] != raw["canonical_job_url"]
+            or raw["company_name"].strip().casefold() in unknown_employers
+            or raw["source_site"] != job.source_site or raw["source_job_id"] != job.source_job_id
+            or raw["source_company_id"] != company.source_company_id or job.company_id != company.id
+            or job.title != incoming.get("title")
+            or not isinstance(raw.get("description"), str) or body.strip() != raw["description"].strip()
+        ):
+            raise InvalidIngestPayloadError(
+                "listing_identity_mismatch", "Cannot verify the identity of the incomplete job",
+            )
+        job.description = body
+        job.raw_data = {**previous, "description": body}
 
     def project_source_attributes(
         self,
