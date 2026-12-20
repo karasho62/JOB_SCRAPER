@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, TypedDict, TypeVar, cast as typing_cast
 
-from sqlalchemy import String, and_, case, cast, exists, func, insert, or_, text, true
+from sqlalchemy import String, and_, case, cast, exists, func, insert, or_, text, true, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, aliased, defer
 from sqlalchemy.sql import ColumnElement
@@ -2046,13 +2046,10 @@ class EnrichmentRunService:
             "in_progress_items": self._compute_in_progress_items(run),
         }
 
-    def _update_item_started(
-        self,
-        run_id: str,
-        item_id: str,
-        job_title: Optional[str],
-    ) -> Optional[Dict[str, object]]:
-        timestamp = utc_now_naive()
+    def _transition_item(
+        self, run_id: str, item_id: str, *, expected: str, **values: Any,
+    ) -> tuple[EnrichmentRun, uuid.UUID] | None:
+        """Serialize on the parent, then settle one owned item exactly once."""
         run = (
             self.db.query(EnrichmentRun)
             .options(defer(EnrichmentRun.job_ids))
@@ -2061,35 +2058,72 @@ class EnrichmentRunService:
             .with_for_update()
             .one()
         )
-        item = (
-            self.db.query(EnrichmentRunItem)
-            .filter(EnrichmentRunItem.id == item_id, EnrichmentRunItem.run_id == run_id)
-            .populate_existing()
-            .with_for_update()
-            .one()
-        )
-        if run.status != "running" or item.status != "pending":
+        starting = values["status"] == "running"
+        if run.status != "running" and (starting or run.status != "stopping"):
             self.db.commit()
             return None
+        job_id = self.db.scalar(
+            update(EnrichmentRunItem)
+            .where(
+                EnrichmentRunItem.run_id == run_id,
+                EnrichmentRunItem.id == item_id,
+                EnrichmentRunItem.status == expected,
+            )
+            .values(**values)
+            .returning(EnrichmentRunItem.job_id)
+            .execution_options(synchronize_session="fetch")
+        )
+        if job_id is None:
+            self.db.commit()
+            return None
+        return run, typing_cast(uuid.UUID, job_id)
 
-        item.status = "running"
-        item.started_at = item.started_at or timestamp
-        item.attempt_count = int(item.attempt_count or 0) + 1
-        run.current_job_title = job_title
-        run.error_message = None
+    def _commit_item_progress(
+        self, run: EnrichmentRun, *, previous: str, current: str, title: str | None = None,
+    ) -> Dict[str, object]:
+        assert isinstance(run.id, str)
         if self._has_initialized_counters(run):
-            run.pending_items = max(int(run.pending_items or 0) - 1, 0)
+            if previous == "pending":
+                run.pending_items = max(int(run.pending_items or 0) - 1, 0)
+            if current == "completed":
+                run.completed_items = int(run.completed_items or 0) + 1
+            elif current == "excluded":
+                run.excluded_items = int(run.excluded_items or 0) + 1
+            elif current == "failed":
+                run.failed_items = int(run.failed_items or 0) + 1
         else:
-            self.db.flush()
-            counts = self._count_items_by_status(run_id)
+            counts = self._count_items_by_status(run.id)
             run.pending_items = counts["pending"]
             run.completed_items = counts["completed"]
             run.failed_items = counts["failed"]
             run.cancelled_items = counts["cancelled"]
             run.excluded_items = counts["excluded"]
+        if current == "running":
+            run.current_job_title = title
+            run.error_message = None
+        else:
+            run.current_job_title = (
+                self._resolve_latest_running_job_title(run.id)
+                if self._compute_in_progress_items(run) else None
+            )
+            self._sync_linked_crawl_job_ai_metrics(run)
         progress = self._progress_snapshot_from_run(run)
         self.db.commit()
         return progress
+
+    def _update_item_started(
+        self, run_id: str, item_id: str, job_title: Optional[str],
+    ) -> Optional[Dict[str, object]]:
+        changed = self._transition_item(
+            run_id, item_id, expected="pending", status="running",
+            started_at=func.coalesce(EnrichmentRunItem.started_at, utc_now_naive()),
+            attempt_count=EnrichmentRunItem.attempt_count + 1,
+        )
+        if changed is None:
+            return None
+        return self._commit_item_progress(
+            changed[0], previous="pending", current="running", title=job_title,
+        )
 
     def _update_item_finished(
         self,
@@ -2099,129 +2133,46 @@ class EnrichmentRunService:
         *,
         defer_meilisearch_sync: bool = False,
     ) -> Optional[Dict[str, object]]:
-        timestamp = utc_now_naive()
-        run = (
-            self.db.query(EnrichmentRun)
-            .options(defer(EnrichmentRun.job_ids))
-            .filter(EnrichmentRun.id == run_id)
-            .populate_existing()
-            .with_for_update()
-            .one()
-        )
-        item = (
-            self.db.query(EnrichmentRunItem)
-            .filter(EnrichmentRunItem.id == item_id, EnrichmentRunItem.run_id == run_id)
-            .populate_existing()
-            .with_for_update()
-            .one()
-        )
-        if run.status not in {"running", "stopping"} or item.status != "running":
-            self.db.commit()
-            return None
-
+        code = str(result["error_code"]) if result.get("error_code") is not None else None
         if result.get("status") == "success":
-            item.status = "completed"
-            item.error_message = (
-                str(result.get("error")) if result.get("error") else None
-            )
-            item.error_code = (
-                str(result.get("error_code"))
-                if result.get("error_code") is not None
-                else None
-            )
-            if not defer_meilisearch_sync and isinstance(item.job_id, uuid.UUID):
-                schedule_post_commit_job_sync(self.db, item.job_id)
+            status = "completed"
+            message = str(result["error"]) if result.get("error") else None
         elif result.get("status") == "excluded":
-            item.status = "excluded"
-            item.error_message = str(result.get("error") or "job_enrichment_excluded")
-            item.error_code = (
-                str(result.get("error_code"))
-                if result.get("error_code") is not None
-                else None
-            )
+            status = "excluded"
+            message = str(result.get("error") or "job_enrichment_excluded")
         else:
-            item.status = "failed"
-            item.error_message = str(
-                result.get("error") or "missing result for run item"
+            status = "failed"
+            message = str(result.get("error") or "missing result for run item")
+            code = code or "enrichment_failed"
+        changed = self._transition_item(
+            run_id, item_id, expected="running", status=status,
+            error_message=message, error_code=code, completed_at=utc_now_naive(),
+        )
+        if changed is None:
+            return None
+        run, job_id = changed
+        if status == "completed" and not defer_meilisearch_sync:
+            schedule_post_commit_job_sync(self.db, job_id)
+        if status == "failed" and run.source_type == "automatic_pending":
+            from app.services.job_automation import persist_failure
+
+            wait = result.get("retry_after")
+            persist_failure(
+                self.db, run, code,
+                float(wait) if isinstance(wait, (int, float)) else 0,
             )
-            item.error_code = str(result.get("error_code") or "enrichment_failed")
-            if run.source_type == "automatic_pending":
-                from app.services.job_automation import persist_failure
-
-                wait = result.get("retry_after")
-                persist_failure(
-                    self.db, run, str(item.error_code),
-                    float(wait) if isinstance(wait, (int, float)) else 0,
-                )
-
-        item.completed_at = timestamp
-
-        self.db.flush()
-        if self._has_initialized_counters(run):
-            if item.status == "completed":
-                run.completed_items = int(run.completed_items or 0) + 1
-            elif item.status == "excluded":
-                run.excluded_items = int(run.excluded_items or 0) + 1
-            else:
-                run.failed_items = int(run.failed_items or 0) + 1
-        else:
-            counts = self._count_items_by_status(run_id)
-            run.completed_items = counts["completed"]
-            run.failed_items = counts["failed"]
-            run.pending_items = counts["pending"]
-            run.cancelled_items = counts["cancelled"]
-            run.excluded_items = counts["excluded"]
-        run.current_job_title = self._resolve_latest_running_job_title(run_id)
-        self._sync_linked_crawl_job_ai_metrics(run)
-        progress = self._progress_snapshot_from_run(run)
-        self.db.commit()
-        return progress
+        return self._commit_item_progress(run, previous="running", current=status)
 
     def _update_item_excluded(
-        self,
-        run_id: str,
-        item_id: str,
-        reason: str,
+        self, run_id: str, item_id: str, reason: str,
     ) -> Optional[Dict[str, object]]:
-        timestamp = utc_now_naive()
-        run = (
-            self.db.query(EnrichmentRun)
-            .options(defer(EnrichmentRun.job_ids))
-            .filter(EnrichmentRun.id == run_id)
-            .populate_existing()
-            .with_for_update()
-            .one()
+        changed = self._transition_item(
+            run_id, item_id, expected="pending", status="excluded",
+            error_message=reason, completed_at=utc_now_naive(),
         )
-        item = (
-            self.db.query(EnrichmentRunItem)
-            .filter(EnrichmentRunItem.id == item_id, EnrichmentRunItem.run_id == run_id)
-            .populate_existing()
-            .with_for_update()
-            .one()
-        )
-        if run.status not in {"running", "stopping"} or item.status != "pending":
-            self.db.commit()
+        if changed is None:
             return None
-
-        item.status = "excluded"
-        item.error_message = reason
-        item.completed_at = timestamp
-        self.db.flush()
-        if self._has_initialized_counters(run):
-            run.pending_items = max(int(run.pending_items or 0) - 1, 0)
-            run.excluded_items = int(run.excluded_items or 0) + 1
-        else:
-            counts = self._count_items_by_status(run_id)
-            run.completed_items = counts["completed"]
-            run.failed_items = counts["failed"]
-            run.pending_items = counts["pending"]
-            run.cancelled_items = counts["cancelled"]
-            run.excluded_items = counts["excluded"]
-        run.current_job_title = self._resolve_latest_running_job_title(run_id)
-        self._sync_linked_crawl_job_ai_metrics(run)
-        progress = self._progress_snapshot_from_run(run)
-        self.db.commit()
-        return progress
+        return self._commit_item_progress(changed[0], previous="pending", current="excluded")
 
     def _resolve_run_concurrency(self) -> int:
         return AIRuntimeSettingsService(self.db).get_effective_concurrency("jobs")
@@ -2275,23 +2226,31 @@ class EnrichmentRunService:
         return run, (items, concurrency, fingerprint)
 
     def _prepare_item_execution(self, run_id: str, item_id: str, job_id: uuid.UUID) -> bool:
-        # Full evidence is hydrated under a row lock immediately before the model
+        # Evidence is fingerprinted under a row lock immediately before the model
         # call and compared again under the publication lock. The queue admission
         # check needs only origin, description presence and the evidence key.
         job = (
             self.db.query(
                 Job.id, Job.title, Job.source_site,
                 (func.length(func.trim(func.coalesce(Job.description, ""))) > 0).label("has_description"),
+                JobSourceAttributeProjection.job_id.is_not(None).label("projected"),
+            ).outerjoin(
+                JobSourceAttributeProjection, JobSourceAttributeProjection.job_id == Job.id,
             ).filter(Job.id == job_id, Job.is_deleted.is_(False)).one_or_none()
         )
         if job is None:
             self._update_item_excluded(run_id, item_id, "JOB_NOT_FOUND")
             return False
-        supported, reason = JobEnrichmentEvidence(self.db).inspect_support_batch(
-            typing_cast(Iterable[Job], [job])
-        )[job_id]
-        if not supported:
-            self._update_item_excluded(run_id, item_id, reason or "job_enrichment_not_supported")
+        origin = str(job.source_site or "").strip().lower()
+        if origin in (MANUAL_ORIGIN, SOCIAL_POST_ORIGIN):
+            supported, reason = JobEnrichmentEvidence(self.db).inspect_support_batch(
+                typing_cast(Iterable[Job], [job])
+            )[job_id]
+            if not supported:
+                self._update_item_excluded(run_id, item_id, reason or "job_enrichment_not_supported")
+                return False
+        elif not job.projected:
+            self._update_item_excluded(run_id, item_id, "source_attributes_missing")
             return False
         return self._update_item_started(run_id, item_id, job.title) is not None
 

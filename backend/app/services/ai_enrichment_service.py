@@ -436,19 +436,10 @@ class AIEnrichmentService:
         present = locked or self._refresh_job_for_update(
             job, db, job_id=UUID(results["job_id"])
         )
-        current_input = (
-            JobEnrichmentEvidence(db).inspect(job).enrichment_input
-            if present
-            else None
-        )
         if (
             not present
             or job.is_deleted
-            or current_input is None
-            or current_input.origin != enrichment_input.origin
-            or current_input.input_fingerprint != enrichment_input.input_fingerprint
-            or current_input.operator_authored_fields
-            != enrichment_input.operator_authored_fields
+            or JobEnrichmentEvidence(db).inspect(job).enrichment_input != enrichment_input
         ):
             db.rollback()
             results.update(self._changed_evidence_result(results["job_id"]))
@@ -540,14 +531,14 @@ class AIEnrichmentService:
         results["related_jobs"] = related_jobs
         if enrichment_input.origin == "manual" and job.manual_evidence is not None:
             cast(Any, job.manual_evidence).enriched_evidence_hash = (
-                enrichment_input.evidence.evidence_hash
+                enrichment_input.evidence_hash
             )
         elif (
             enrichment_input.origin == SOCIAL_POST_ORIGIN
             and job.social_post_evidence is not None
         ):
             cast(Any, job.social_post_evidence).enriched_evidence_hash = (
-                enrichment_input.evidence.evidence_hash
+                enrichment_input.evidence_hash
             )
         # Keep the handoff in the owned publication step. Cancellation can
         # arrive during commit, before the coroutine would resume. Reading an

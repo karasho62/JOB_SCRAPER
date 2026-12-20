@@ -251,6 +251,33 @@ def test_two_postgres_tickers_share_one_reservation_and_one_worker_claim(profile
 
         with ThreadPoolExecutor(2) as pool:
             assert sum(pool.map(claim, range(2))) == 1
+
+        with factory() as db:
+            item_id = db.scalar(
+                select(EnrichmentRunItem.id).where(EnrichmentRunItem.run_id == key)
+                .order_by(EnrichmentRunItem.position).limit(1)
+            )
+            assert item_id is not None
+
+        def transition(phase):
+            with factory() as db:
+                service = EnrichmentRunService(db)
+                start.wait(timeout=10)
+                if phase == "start":
+                    return service._update_item_started(key, item_id, "Race") is not None
+                return service._update_item_finished(
+                    key, item_id, {"status": "success"}, defer_meilisearch_sync=True,
+                ) is not None
+
+        with ThreadPoolExecutor(2) as pool:
+            for phase in ("start", "finish"):
+                assert sum(pool.map(transition, [phase, phase])) == 1
+        with factory() as db:
+            run = db.get(EnrichmentRun, key)
+            item = db.get(EnrichmentRunItem, item_id)
+            assert (run.pending_items, run.completed_items, run.current_job_title) == (99, 1, None)
+            assert (item.attempt_count, item.status) == (1, "completed")
+            assert auto.status(db, now=NOW).reserved == 100
     finally:
         Base.metadata.drop_all(engine)
         engine.dispose()

@@ -343,6 +343,31 @@ def _service(monkeypatch, database, extractor):
     return service
 
 
+def test_publish_rechecks_fingerprint_without_hydrating_unused_source_attributes(
+    database, monkeypatch
+):
+    identity = _create(database)
+    hydrated = []
+    original = SourceJobAttributes.get
+
+    def record_read(attributes, job_id):
+        hydrated.append(job_id)
+        return original(attributes, job_id)
+
+    monkeypatch.setattr(SourceJobAttributes, "get", record_read)
+    extractor = _Extractor()
+    service = _service(monkeypatch, database, extractor)
+    assert asyncio.run(service.enrich_job_id(identity))["status"] == "success"
+    assert hydrated == []
+    assert len(extractor.inputs) == 1
+    with database() as db:
+        job = db.get(Job, identity)
+        expected = JobEnrichmentEvidence(db).inspect(job).enrichment_input
+        snapshot = db.get(JobRelatedJobsSnapshot, identity)
+        assert snapshot.source_evidence_hash == expected.input_fingerprint
+        assert job.ai_summary == "Current Python source summary"
+
+
 def test_source_detail_marks_retained_intelligence_stale_after_description_repair(
     database, client, monkeypatch
 ):
