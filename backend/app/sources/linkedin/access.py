@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -60,13 +61,12 @@ def classify_linkedin_guest_response(
     *,
     kind: Literal["search", "detail"] = "search",
     start_offset: int = 0,
+    headers: Mapping[str, str] | None = None,
 ) -> PublicAccessEvidence | None:
     """Classify LinkedIn guest endpoint responses for access blocks, authwalls, or empty-DOM anomalies.
 
-    Returns ``PublicAccessEvidence`` whenever the proxy lease should be quarantined
-    (HTTP 429, HTTP 999, HTTP 403, ``/authwall`` / ``/login`` redirect or HTML,
-    or HTTP 200 empty / missing guest DOM markup). Returns ``None`` for valid guest
-    markup containing expected DOM markers.
+    A missing guest DOM alone does not prove an access restriction.
+    An empty response at a positive search offset can mark the end of results.
     """
 
     normalized_status = (
@@ -78,6 +78,12 @@ def classify_linkedin_guest_response(
     html_text = str(html or "")
     html_lower = html_text.lower()
 
+    if normalized_status in {403, 429, 999} or (headers and headers.get("cf-mitigated")):
+        positive = classify_public_access_evidence(
+            status_code=normalized_status, final_url=normalized_url, text=html_text, headers=headers,
+        )
+        if positive is not None and positive.classification in {"waf_challenge", "source_blocked"}:
+            return positive
     if normalized_status == 429:
         return PublicAccessEvidence(
             classification="ip_blocked",
@@ -145,7 +151,7 @@ def classify_linkedin_guest_response(
             else "linkedin_missing_guest_dom"
         )
         return PublicAccessEvidence(
-            classification="waf_challenge",
+            classification="content_anomaly",
             status_code=200,
             final_url=normalized_url,
             reason=reason,

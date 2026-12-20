@@ -562,31 +562,31 @@ async def test_missing_postgres_lease_table_never_grants_browser_capacity(listin
         engine.dispose()
 
 
-def _published_candidates(factory, *, count: int, duplicates: int = 0):
+def _published_candidates(factory, *, count: int, duplicates: int = 0, source: str = "jobsdb"):
     from app.models import Company, Job
 
-    first, second, detail = (_create_job(factory, "jobsdb") for _ in range(3))
+    first, second, detail = (_create_job(factory, source) for _ in range(3))
     keys = [f"{first}-{index}" for index in range(count)]
     with factory.begin() as db:
         company = Company(
-            company_id=str(first), source_site="jobsdb", source_company_id=str(first), name="Test",
+            company_id=str(first), source_site=source, source_company_id=str(first), name="Test",
         )
         db.add(company)
         db.flush()
         for index, card in enumerate(_cards(keys)):
             key = card["source_job_id"]
             db.add(Job(
-                job_id=key, source_site="jobsdb", source_job_id=key, company_id=company.id,
+                job_id=key, source_site=source, source_job_id=key, company_id=company.id,
                 title="Published", description="Details" * 512, raw_data={"original_id": key},
             ))
-            db.add(CrawlJobListing(crawl_job_id=first, source_site="jobsdb", **card))
+            db.add(CrawlJobListing(crawl_job_id=first, source_site=source, **card))
             if index < duplicates:
-                db.add(CrawlJobListing(crawl_job_id=second, source_site="jobsdb",
+                db.add(CrawlJobListing(crawl_job_id=second, source_site=source,
                                        detail_status="failed", detail_attempts=2, **card))
     return first, second, detail, keys
 
 
-@pytest.mark.parametrize("source", ["jobsdb", "ctgoodjobs", "offertoday"])
+@pytest.mark.parametrize("source", ["jobsdb", "jobstreet_sg", "ctgoodjobs", "offertoday"])
 def test_retry_queue_and_running_transition_leave_the_prior_response_in_storage(listing_factory, source):
     listing = _create_job(listing_factory, source)
     detail = _create_job(listing_factory, source)
@@ -831,7 +831,8 @@ async def test_page_event_and_staging_rollback_together(listing_factory, monkeyp
         assert len(persisted.events) == 1
 
 
-async def test_jobsdb_sparse_reverse_resume_retains_counts_and_only_fetches_gaps(listing_factory, monkeypatch):
+@pytest.mark.parametrize("source", ["jobsdb", "jobstreet_sg"])
+async def test_seek_sparse_reverse_resume_retains_counts_and_only_fetches_gaps(listing_factory, monkeypatch, source):
     from contextlib import nullcontext
     from types import SimpleNamespace
 
@@ -840,9 +841,9 @@ async def test_jobsdb_sparse_reverse_resume_retains_counts_and_only_fetches_gaps
     from scripts import jobsdb_standalone_crawl as jobsdb
     from tests.test_listing_runtime import _runtime_plan
 
-    _, _, job, published = _published_candidates(listing_factory, count=1)
+    _, _, job, published = _published_candidates(listing_factory, count=1, source=source)
     runtime = CrawlJobRuntime(db_session_factory=listing_factory)
-    progress = ListingPageProgress("jobsdb")
+    progress = ListingPageProgress(source)
     previous = f"saved-{job}"
     for page in (4, 1):
         await progress.stage(
@@ -868,7 +869,7 @@ async def test_jobsdb_sparse_reverse_resume_retains_counts_and_only_fetches_gaps
     monkeypatch.setattr(jobsdb, "CategoryListScraper", LocalScraper)
     args = SimpleNamespace(crawl_job_id=str(job))
     jobsdb._apply_listing_runtime_plan(
-        args, _runtime_plan("jobsdb", ("jobsdb:1200",), page_depth=4),
+        args, _runtime_plan(source, (f"{source}:1200",), page_depth=4),
     )
     args.is_resume = True
     args.cancellation_token = SimpleNamespace(raise_if_cancelled=lambda: None, sleep=no_sleep)

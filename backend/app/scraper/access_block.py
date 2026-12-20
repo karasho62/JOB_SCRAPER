@@ -9,6 +9,7 @@ AccessBlockClassification = Literal[
     "waf_challenge",
     "source_blocked",
     "access_denied",
+    "content_anomaly",
 ]
 
 _WAF_CHALLENGE_MARKERS: tuple[tuple[str, str], ...] = (

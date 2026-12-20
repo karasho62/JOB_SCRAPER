@@ -165,7 +165,7 @@ async def _check_and_handle_waf_challenge(
         current_url,
         "Waiting for manual verification in browser window."
         if headed
-        else "Headless mode — cannot complete challenge automatically. Retrying warmup.",
+        else "Headless mode — operator verification is required.",
     )
 
     async def emit(event_type: str, **payload) -> None:
@@ -2013,7 +2013,6 @@ async def _run_detail_phase(
     try:
         if crawl_phase == "detail":
             await run_worker_io(cancellation_token.raise_if_cancelled)
-            await browser_runtime.require_healthy_session()
         if detail_load_result is None:
             detail_load_result = await run_worker_io(
                 crawl_runtime.load_detail_targets,
@@ -2027,6 +2026,11 @@ async def _run_detail_phase(
                 ),
                 runtime_targets=runtime_targets,
             )
+        if (crawl_phase == "detail" and detail_load_result.target_rows
+                and not detail_load_result.identity_conflict_ids):
+            # Loading the frozen batch may yield only already-published rows
+            # or an identity audit. Neither warrants a browser API request.
+            await browser_runtime.require_healthy_session()
     except ManualActionRequiredError as exc:
         logger.warning(
             build_scrape_log_event(

@@ -346,22 +346,25 @@ class OfferTodayBrowserRuntime:
         probe_payload: dict[str, Any] | None = None
         transport_error: BaseException | None = None
         http_status: int | None = None
-        try:
-            probe_payload = await self.fetch_listing_json(
-                listing_payload or {"keyword": "", "page": 1, "pageSize": 1}
-            )
-        except (OfferTodayTransportError, TimeoutError, ConnectionError) as exc:
-            transport_error = exc
-            if isinstance(exc, OfferTodayTransportError):
-                probe_payload = exc.payload
-                http_status = exc.http_status
-                current_url = str(exc.response_url or current_url)
-        except Exception as exc:
-            if _is_browser_context_lost_error(exc):
-                raise OfferTodayBrowserContextLostError(
-                    "OfferToday browser context was lost during session preflight"
-                ) from exc
-            raise
+        # A visible verification page already supplies the preflight result.
+        # Do not issue a listing POST against a blocked or expired session.
+        if not self.is_waf_challenge_url(current_url):
+            try:
+                probe_payload = await self.fetch_listing_json(
+                    listing_payload or {"keyword": "", "page": 1, "pageSize": 1}
+                )
+            except (OfferTodayTransportError, TimeoutError, ConnectionError) as exc:
+                transport_error = exc
+                if isinstance(exc, OfferTodayTransportError):
+                    probe_payload = exc.payload
+                    http_status = exc.http_status
+                    current_url = str(exc.response_url or current_url)
+            except Exception as exc:
+                if _is_browser_context_lost_error(exc):
+                    raise OfferTodayBrowserContextLostError(
+                        "OfferToday browser context was lost during session preflight"
+                    ) from exc
+                raise
 
         classification = classify_offertoday_response(
             probe_payload,
@@ -420,7 +423,7 @@ class OfferTodayBrowserRuntime:
         }:
             raise build_session_recovery_manual_action(
                 source_site="offertoday",
-                stage="browser_session",
+                stage="session_preflight",
                 blocked_url=(
                     result.current_url or f"{OFFERTODAY_BASE_URL}/hk/search"
                 ),

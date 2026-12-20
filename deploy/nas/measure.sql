@@ -49,16 +49,20 @@ WITH bounds AS (
         count(*) FILTER (WHERE event_type = 'crawl.resume_requested') AS resume_requests,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required') AS alerts,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required' AND
-            coalesce(p#>>'{manual_action,stage}','') NOT IN
+            (coalesce(p#>>'{manual_action,stage}','') NOT IN
                ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable',
                 'proxy_unavailable','browser_profile_in_use','profile_lock','headed_display_unavailable')
+             OR (p#>>'{manual_action,stage}' = 'browser_session'
+                 AND p#>>'{manual_action,evidence,reason}' = 'session_preflight'))
             AND (p#>>'{manual_action,classification}' IN ('waf_challenge','auth_expired','captcha','human_verification')
              OR (p#>>'{manual_action,action_type}' = 'human_verification'
                  AND p#>>'{manual_action,classification}' IS NULL
                  AND p#>>'{manual_action,stage}' IS NOT NULL))) AS challenges,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required'
             AND p#>>'{manual_action,stage}' IN
-                ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable')) AS attach_failures,
+                ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable')
+            AND NOT (p#>>'{manual_action,stage}' = 'browser_session' AND
+                     coalesce(p#>>'{manual_action,evidence,reason}', '') = 'session_preflight')) AS attach_failures,
         round(sum(extract(epoch FROM least(next_at, completed_at, hi) - created_at))
             FILTER (WHERE event_type = 'crawl.manual_action_required')) AS waiting_s
     FROM events GROUP BY 1

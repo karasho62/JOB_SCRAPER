@@ -4,7 +4,9 @@ import asyncio
 import logging
 import random
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -17,6 +19,7 @@ from app.config import settings
 from app.manual_actions.browser_tabs import linkedin_tab
 from app.scraper.access_block import PublicAccessEvidence
 from app.scraper.http_clients import OwnedHttpClient, request_clients
+from app.scraper.retry_after import RetryWindow, retry_after_seconds
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.manual_action import (
     derive_source_browser_profile_path,
@@ -56,7 +59,7 @@ _TIME_RANGE_RAW_RE = re.compile(r"^r[0-9]+$")
 
 
 class LinkedInAccessBlockedError(RuntimeError):
-    """Raised when LinkedIn guest requests are blocked across all proxy attempts."""
+    """Raised on the first confirmed restriction or inconsistent response."""
 
     def __init__(
         self,
@@ -434,6 +437,7 @@ async def fetch_linkedin_html_via_live_browser(
         html,
         kind=kind,
         start_offset=start_offset,
+        headers=headers,
     )
     if evidence is not None:
         raise LinkedInAccessBlockedError(
@@ -468,6 +472,64 @@ def _resolve_linkedin_proxy_runtime(
     return build_source_proxy_runtime("linkedin")
 
 
+@dataclass(slots=True)
+class _GuestWorker:
+    lifetime: AsyncExitStack
+    owner: asyncio.Task[Any] | None
+    client: httpx.AsyncClient | None = None
+    window: RetryWindow | None = None
+    timeout: float | None = None
+
+
+_worker: ContextVar[_GuestWorker | None] = ContextVar("linkedin_guest_worker", default=None)
+
+
+@asynccontextmanager
+async def linkedin_guest_session() -> AsyncIterator[None]:
+    """One lazy, cookie-free direct transport per sequential Jobs worker."""
+    async with AsyncExitStack() as lifetime:
+        token = _worker.set(_GuestWorker(lifetime, asyncio.current_task()))
+        try:
+            yield
+        finally:
+            _worker.reset(token)
+
+
+@asynccontextmanager
+async def _guest_client(
+    factory: Callable[[dict[str, Any]], httpx.AsyncClient] | None,
+    options: dict[str, Any],
+    timeout_s: float,
+    window: RetryWindow,
+    *,
+    direct: bool,
+) -> AsyncIterator[httpx.AsyncClient]:
+    # Isolate injected transports and proxy leases. No job worker can use a
+    # sibling's cookies or hooks, even when a child task inherits the context.
+    worker = _worker.get()
+    if (worker is None or not direct or options or factory is not None
+            or worker.owner is not asyncio.current_task()
+            or (worker.client is not None and (worker.window is not window or worker.timeout != timeout_s))):
+        worker = None
+    if worker is not None and worker.client is not None:
+        client = worker.client
+    else:
+        client = factory(options) if factory else await request_clients().create(
+            timeout=timeout_s, follow_redirects=True, **options,
+        )
+        if worker is not None:
+            await worker.lifetime.enter_async_context(OwnedHttpClient(client))
+            worker.client, worker.window, worker.timeout = client, window, timeout_s
+    async with (nullcontext(client) if worker is not None else OwnedHttpClient(client)):
+        if hasattr(client, "event_hooks") and window.before_request not in client.event_hooks["request"]:
+            window.watch(client)
+        try:
+            yield client
+        finally:
+            if worker is not None:
+                client.cookies.clear()
+
+
 async def fetch_linkedin_guest_html(
     url: str,
     *,
@@ -479,14 +541,10 @@ async def fetch_linkedin_guest_html(
     headers: Mapping[str, str] | None = None,
     timeout_s: float = 30.0,
 ) -> LinkedInFetchResult:
-    """Fetch a public LinkedIn guest HTML endpoint over standard httpx + rotating proxy.
+    """Read public Jobs HTML. Stop at an auth wall, denial or challenge.
 
-    Strictly compliant:
-    - Uses standard ``httpx.AsyncClient`` with ``build_httpx_client_kwargs(lease)`` only.
-    - Never sends session cookies or bypasses authwalls/CAPTCHAs.
-    - Immediately quarantines burned leases on strike 1 (``immediate=True``) upon
-      HTTP 429, HTTP 999, HTTP 403, or HTTP 200 ``/authwall`` / missing guest DOM,
-      then retries cleanly on a fresh lease.
+    A direct 429 may only retry when the server specifies a positive wait.
+    Never switch leases in response to a restriction.
     """
 
     runtime = _resolve_linkedin_proxy_runtime(proxy_runtime)
@@ -506,27 +564,17 @@ async def fetch_linkedin_guest_html(
     )
 
     window = request_retry_window()
-    clients = request_clients()
     for attempt in range(1, attempts_limit + 1):
         await window.wait()
         lease = await runtime.acquire_lease()
         # A sibling may have received Retry-After while this worker waited for its lease.
         await window.wait()
         client_kwargs = runtime.build_httpx_client_kwargs(lease)
-        if client_factory is not None:
-            client = client_factory(client_kwargs)
-        else:
-            client = await clients.create(
-                timeout=timeout_s,
-                follow_redirects=True,
-                **client_kwargs,
-            )
-
         try:
-            async with OwnedHttpClient(client):
-                # A sibling can receive a rate-limit response during TLS setup.
-                if hasattr(client, "event_hooks"):
-                    window.watch(client)
+            async with _guest_client(
+                client_factory, client_kwargs, timeout_s, window,
+                direct=lease is None and not runtime.enabled,
+            ) as client:
                 await window.wait()
                 response = await client.get(
                     url,
@@ -548,9 +596,18 @@ async def fetch_linkedin_guest_html(
             response.text,
             kind=kind,
             start_offset=int(request_params.get("start", 0) or 0),
+            headers=response.headers,
         )
         if evidence is not None:
             last_evidence = evidence
+            if evidence.classification == "content_anomaly":
+                raise LinkedInAccessBlockedError(evidence, attempts=attempt)
+            if (response.status_code == 429 and evidence.classification == "ip_blocked"
+                    and lease is None and not runtime.enabled and attempt < attempts_limit
+                    and (retry_after_seconds(response.headers.get("retry-after")) or 0) > 0):
+                # The response hook set the shared deadline before any worker
+                # can send another request. A direct retry uses the same route.
+                continue
             if lease is not None and lease.identity:
                 quarantined_leases.append(lease.identity)
             if response.status_code in {403, 429, 999}:
@@ -575,10 +632,6 @@ async def fetch_linkedin_guest_html(
                 response.status_code,
                 lease.redacted_proxy_url if lease is not None else "direct",
             )
-            if attempt < attempts_limit:
-                if not window.remaining() and client_factory is None:
-                    window.defer(min(2.0 * attempt + random.uniform(0.5, 1.5), 15.0))
-                continue
             raise LinkedInAccessBlockedError(
                 evidence,
                 attempts=attempt,

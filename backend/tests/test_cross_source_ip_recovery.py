@@ -1074,3 +1074,20 @@ async def test_generic_network_failures_remain_non_ip() -> None:
             client=client,
         )
     assert result is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), [
+    ("", "waf_challenge"),
+    ("?code=-1000035", "ip_blocked"),
+])
+async def test_offertoday_visible_preflight_block_skips_listing_request(value, expected):
+    from app.services.source_verification import action_kind
+
+    runtime = OfferTodayBrowserRuntime(headed=False)
+    runtime._page = cast(Any, SimpleNamespace(url=f"https://www.offertoday.com/web/passport/cm/verify{value}"))
+    with pytest.raises(ManualActionRequiredError) as caught:
+        await runtime.require_healthy_session()
+    assert caught.value.classification == expected
+    kind = action_kind({"classification": expected, "stage": caught.value.stage})
+    assert kind == ("verification" if expected == "waf_challenge" else expected)

@@ -744,7 +744,7 @@ def test_pagination_start_975_cap_geo_time_params_and_stalled_tracker():
 
 
 @pytest.mark.asyncio
-async def test_429_999_and_200_authwall_quarantine_on_strike_1_and_retry_fresh_lease():
+async def test_429_999_and_200_authwall_stop_on_first_restriction():
     # Direct access_block HTTP 999 support
     ev_999 = classify_public_access_evidence(status_code=999, final_url=GUEST_SEARCH_URL)
     assert ev_999 is not None
@@ -770,12 +770,12 @@ async def test_429_999_and_200_authwall_quarantine_on_strike_1_and_retry_fresh_l
     assert ev_authwall_html is not None and ev_authwall_html.classification == "waf_challenge" and ev_authwall_html.reason == "linkedin_authwall"
 
     ev_empty = classify_linkedin_guest_response(200, GUEST_SEARCH_URL, "", kind="search")
-    assert ev_empty is not None and ev_empty.classification == "waf_challenge" and ev_empty.reason == "linkedin_empty_markup"
+    assert ev_empty is not None and ev_empty.classification == "content_anomaly" and ev_empty.reason == "linkedin_empty_markup"
 
     assert classify_linkedin_guest_response(200, GUEST_SEARCH_URL, GOLDEN_HK_SEARCH_HTML, kind="search") is None
     assert classify_linkedin_guest_response(200, build_linkedin_detail_url("4123456789"), GOLDEN_HK_DETAIL_HTML, kind="detail") is None
 
-    # End-to-end strike-1 quarantine across 429 -> 999 -> 200 /authwall -> 200 valid
+    # Four independent operator starts, each with only one permitted response.
     clock = _MutableClock(datetime(2026, 6, 15, 10, 0, tzinfo=UTC))
     leases = [
         ProxyLease(proxy_url="http://u1:p1@gw1.example.com:8000", provider_name="pool", identity="ip-1"),
@@ -812,6 +812,15 @@ async def test_429_999_and_200_authwall_quarantine_on_strike_1_and_retry_fresh_l
         seen_proxy_kwargs.append(dict(client_kwargs))
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
+    for index, expected in enumerate(("ip_blocked", "ip_blocked", "waf_challenge"), start=1):
+        with pytest.raises(LinkedInAccessBlockedError) as blocked:
+            await fetch_linkedin_guest_html(
+                GUEST_SEARCH_URL, proxy_runtime=runtime, client_factory=client_factory, max_attempts=4,
+            )
+        assert blocked.value.evidence.classification == expected
+        assert blocked.value.quarantined_leases == (f"ip-{index}",)
+        assert blocked.value.attempts == 1 and call_idx == index
+
     result = await fetch_linkedin_guest_html(
         GUEST_SEARCH_URL,
         kind="search",
@@ -822,9 +831,9 @@ async def test_429_999_and_200_authwall_quarantine_on_strike_1_and_retry_fresh_l
     )
 
     assert result.status_code == 200
-    assert result.attempts == 4
+    assert result.attempts == 1
     assert result.lease_identity == "ip-4"
-    assert result.quarantined_leases == ("ip-1", "ip-2", "ip-3")
+    assert result.quarantined_leases == ()
     assert [lease.identity for lease in provider.quarantined] == ["ip-1", "ip-2", "ip-3"]
     assert health_service.is_quarantined("ip-1", now=clock()) is True
     assert health_service.is_quarantined("ip-2", now=clock()) is True
@@ -837,7 +846,7 @@ async def test_429_999_and_200_authwall_quarantine_on_strike_1_and_retry_fresh_l
         {"proxy": "http://u4:p4@gw4.example.com:8000"},
     ]
 
-    # Exhausting all attempts raises LinkedInAccessBlockedError
+    # A direct request must stop immediately too
     def always_authwall(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text=AUTHWALL_HTML, request=request)
 
@@ -852,7 +861,7 @@ async def test_429_999_and_200_authwall_quarantine_on_strike_1_and_retry_fresh_l
             max_attempts=2,
         )
     assert exc_info.value.evidence.reason == "linkedin_authwall"
-    assert exc_info.value.attempts == 2
+    assert exc_info.value.attempts == 1
 
 
 def test_parsers_contracts_evidence_collision_safety_and_industry_mapping(stage5_db):
@@ -1080,8 +1089,6 @@ async def test_linkedin_prefect_crawl_flow_end_to_end_and_jobspy_wrapper(
         url_str = str(request.url)
         if "/seeMoreJobPostings/search" in url_str:
             search_calls += 1
-            if search_calls == 1:
-                return httpx.Response(200, text=AUTHWALL_HTML, request=request)
             if request.url.params.get("geoId") == LINKEDIN_GEO_IDS["SG"]:
                 return httpx.Response(200, text=GOLDEN_SG_SEARCH_HTML, request=request)
             return httpx.Response(200, text=GOLDEN_HK_SEARCH_HTML, request=request)
@@ -1109,7 +1116,8 @@ async def test_linkedin_prefect_crawl_flow_end_to_end_and_jobspy_wrapper(
     assert summary["status"] == "completed"
     assert summary["source_site"] == "linkedin"
     assert summary["jobs_created"] == 3
-    assert summary["quarantined_leases"] == ["li-1"]
+    assert summary["quarantined_leases"] == []
+    assert search_calls == 8
     # Both HK and SG returned identical cards on subsequent pages -> stalled after 3 dup pages!
     assert len(summary["stalled_targets"]) == 2
     assert len(synced_batches) == 1
@@ -1347,7 +1355,7 @@ async def test_fetch_linkedin_html_via_live_browser_reuses_existing_tab_without_
 
 
 @pytest.mark.asyncio
-async def test_linkedin_listing_resume_skips_published_and_prior_cards(
+async def test_linkedin_legacy_resume_skips_proven_publications_but_recovers_unsaved_prefix(
     stage5_db,
 ):
     from app.models.company import Company
@@ -1423,7 +1431,7 @@ async def test_linkedin_listing_resume_skips_published_and_prior_cards(
         return LinkedInFetchResult(
             url=url,
             status_code=200,
-            html=detail_html,
+            html=detail_html.replace("9002", url.rsplit("/", 1)[-1]),
             lease_identity="live_browser_cdp",
             attempts=1,
         )
@@ -1447,10 +1455,11 @@ async def test_linkedin_listing_resume_skips_published_and_prior_cards(
         cdp_fetcher=_fake_cdp,
         enforce_pacing=False,
     )
-    assert res["jobs_created"] == 1
-    assert res["jobs_skipped"] == 2
-    assert len(fetched_detail_urls) == 1
-    assert fetched_detail_urls[0].endswith("/9002")
+    assert res["jobs_created"] == 2
+    assert res["jobs_skipped"] == 1
+    assert [url.rsplit("/", 1)[-1] for url in fetched_detail_urls] == ["9001", "9002"]
+    with factory() as db:
+        assert {row.source_job_id for row in db.query(Job).all()} == {"9001", "9002", "9003"}
 
 
 def test_job_upsert_reprojects_changed_salary_and_batch_lookup_uses_one_query(stage5_db):
