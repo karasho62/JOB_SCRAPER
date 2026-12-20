@@ -34,10 +34,12 @@ async def test_morgan_philips_retired_jf_410_and_smoke_target_handle_gone_gracef
         assert page_result.cards == []
         assert page_result.has_more is False
         assert page_result.next_page is None
-        assert page_result.total_count == 0
+        assert page_result.total_count is None
+        assert page_result.unavailable_status == 410
 
         smoke = await connector.smoke_target(client, {"native_id": "telecommunications-8802"})
-        assert smoke["status"] == "passed"
+        assert smoke["status"] == "unavailable"
+        assert smoke["http_status"] == 410
         assert smoke["cards_count"] == 0
 
         with pytest.raises(httpx.HTTPStatusError):

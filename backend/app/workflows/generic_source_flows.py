@@ -1104,14 +1104,22 @@ async def generic_source_crawl_flow(
                                 lease=transport.proxy_lease,
                             )
 
+                            if page_result.unavailable_status is not None:
+                                if page_result.cards or page_result.unavailable_status not in {404, 410}:
+                                    raise ValueError("Conflicting category availability evidence")
+                                checkpoint.skip_target(target_idx)
+                                break
                             # Independently enforce page evidence before advancing the journal.
                             page_result.require_page(resolved_source, page_num)
                             page_ids = {card.source_job_id for card in page_result.cards}
-                            if (resolved_source == "jump_mingpao" and page_num > 1
-                                    and page_ids and page_ids.issubset(progress.seen.get(target_idx, set()))):
+                            if (resolved_source in {"jump_mingpao", "ambition_hk", "robert_walters"}
+                                    and page_num > 1 and page_ids
+                                    and page_ids.issubset(progress.seen.get(target_idx, set()))):
                                 # A restarted browser loses its last DOM. Use the saved
                                 # query history before recording the new page as settled.
-                                raise ValueError("JUMP pagination returned only previously committed IDs")
+                                raise ValueError(
+                                    f"{resolved_source} pagination returned only previously committed IDs"
+                                )
                             # Keep card ranks, the progress snapshot and the commit
                             # in the same order across concurrent targets.
                             async with progress_lock:
@@ -1177,6 +1185,7 @@ async def generic_source_crawl_flow(
             "crawl_phase": "listing",
             "pages_fetched": pages_fetched,
             "page_requests": page_requests,
+            "unavailable_targets": checkpoint.pages_skipped,
             "cards_seen": cards_seen,
             "listings_staged": listings_staged,
             "targets_run": targets_run,

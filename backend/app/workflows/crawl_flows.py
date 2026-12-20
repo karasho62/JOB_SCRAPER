@@ -848,6 +848,7 @@ def _build_generic_source_metrics(result: dict[str, Any]) -> dict[str, Any]:
     base = _build_linkedin_metrics(result)
     metrics: dict[str, Any] = {
         **base,
+        "unavailable_targets": int(result.get("unavailable_targets") or 0),
         "listings_staged": int(result.get("listings_staged") or 0),
         "jobs_failed": int(result.get("jobs_failed") or 0),
         "detail_hydrated_count": int(result.get("detail_hydrated_count") or 0),

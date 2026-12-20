@@ -488,6 +488,12 @@ def test_generic_flow_404_410_resilience_and_deduped_listings_staged(
         )
     )
     assert listing_res["status"] == "completed"
+    assert listing_res["unavailable_targets"] == 1
+    from app.workflows.crawl_flows import _build_generic_source_metrics
+
+    metrics = _build_generic_source_metrics(listing_res)
+    assert metrics["unavailable_targets"] == 1
+    assert metrics["listing_pages_requested"] == 3
     # 3 cards seen across pages 1 & 2, but only 2 unique source_job_ids staged!
     assert listing_res["cards_seen"] == 3
     assert listing_res["listings_staged"] == 2

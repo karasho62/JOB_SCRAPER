@@ -218,7 +218,7 @@ async def _run(key: str, cases: list[dict[str, Any]]) -> dict[str, Any]:
     details, valid = set(), set()
     missing = [0] * 4
     pages = rows = hydrated = listing_calls = 0
-    times = {"listing": 0.0, "detail": 0.0}
+    times = {"listing": 0.0, "detail": 0.0, "first_page": 0.0, "later_pages": 0.0}
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(transport.http), trust_env=False
     ) as client:
@@ -259,7 +259,10 @@ async def _run(key: str, cases: list[dict[str, Any]]) -> dict[str, Any]:
                     valid.add(detail.source_job_id)
                 for i, present in enumerate(fields):
                     missing[i] += int(not present)
-            times[kind] += (time.perf_counter() - start) * 1000
+            elapsed = (time.perf_counter() - start) * 1000
+            times[kind] += elapsed
+            if kind == "listing":
+                times["first_page" if case["page"] == 1 else "later_pages"] += elapsed
     return dict(
         pages=pages,
         cards=rows,
@@ -283,8 +286,8 @@ async def _time(key: str, cases: list[dict[str, Any]], repeats: int) -> None:
         metrics = await _run(key, cases)
         series["cpu"].append((time.process_time() - cpu) * 1000)
         series["wall"].append((time.perf_counter() - start) * 1000)
-        for phase in ("listing", "detail"):
-            series[phase].append(metrics.pop(phase))
+        for phase in ("listing", "detail", "first_page", "later_pages"):
+            series.setdefault(phase, []).append(metrics.pop(phase))
         assert not source_metrics or source_metrics == metrics
         source_metrics = metrics
     if sys.platform in {"darwin", "linux"}:

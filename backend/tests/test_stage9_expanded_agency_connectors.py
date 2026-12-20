@@ -905,3 +905,58 @@ async def test_expanded_agencies_reject_detail_redirect_to_different_job_id(
                     "title": "Role A",
                 },
             )
+
+
+def test_adecco_offsets_and_window_guard():
+    conn = AdeccoHKConnector()
+    args = {"target_native_id": "all", "target_label": "All", "page": 2}
+    jobs = [{"jobTitle": f"Analyst {i}", "jobId": str(i)} for i in range(11, 22)]
+    data = {"jobs": jobs[:10], "pagination": {"offset": 10, "total": 21}}
+    result = conn.parse_listing_response(data, **args)
+    assert result.observed_page == 2 and result.next_page == 3
+    assert [c.source_job_id for c in result.cards] == [str(i) for i in range(11, 21)]
+    with pytest.raises(ValueError, match="offset"):
+        conn.parse_listing_response({**data, "pagination": {"offset": 0}}, **args)
+    with pytest.raises(ValueError, match="window"):
+        conn.parse_listing_response({**data, "jobs": jobs}, **args)
+
+
+@pytest.mark.parametrize("control", [
+    'href="#"', 'href="?page=2" aria-disabled="true"', 'href="?page=2" disabled', 'href="?page=1"',
+])
+def test_ambition_inactive_control_does_not_schedule_a_duplicate(control):
+    html = ('<div class="job-details"><div class="job-title"><a href="/job/role-6104373">'
+            'Role</a></div></div><nav class="pagination"><span class="active">1</span>'
+            f'<a rel="next" {control}>Next</a></nav>')
+    result = AmbitionHKConnector().parse_listing_html(
+        html, page=1, target_native_id="ambtech", target_label="AmbTech",
+    )
+    assert result.observed_page == 1 and len(result.cards) == 1 and not result.has_more
+    with pytest.raises(ValueError, match="returned page 1"):
+        result.require_page("ambition_hk", 2)
+
+
+def test_morgan_mckinley_rendered_pagination_and_malformed_stream():
+    args = {"page": 1, "target_native_id": "all", "target_label": "All"}
+    conn = MorganMcKinleyHKConnector()
+    body = '19:["$","$L1d",null,{"jobsData":corrupt,"other":{"docs":[]}}]'
+    bad = '<script>self.__next_f.push([1,' + json.dumps(body) + '])</script>'
+    with pytest.raises(ValueError, match="malformed"):
+        conn.parse_listing_html(bad, **args)
+    link = '<a href="/hk/jobs/hong-kong/engineer/1234">Engineer</a>'
+    result = conn.parse_listing_html(bad + link * 2 + '<a rel="next" href="?page=2">More</a>', **args)
+    assert [x.source_job_id for x in result.cards] == ["1234"]
+    assert result.next_page == 2
+
+
+def test_links_preserves_unique_job_and_refuses_false_last_page():
+    conn = LinksInternationalConnector()
+    args = {"page": 1, "target_native_id": "all", "target_label": "All"}
+    jobs = [{"id": 41, "job_title": "Consultant"}] * 2
+    data = {"page": 1, "items": jobs, "total": 1, "more": False}
+    result = conn.parse_listing_response(data, **args)
+    assert len(result.cards) == 1 and not result.has_more
+    assert result.cards[0].source_job_id == "41"
+    for change in ({"total": 11}, {"more": True}, {"page": 2}, {"items": []}):
+        with pytest.raises(ValueError, match="Links"):
+            conn.parse_listing_response({**data, **change}, **args)

@@ -278,18 +278,22 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
 
         has_more = False
         active_page = extract_active_pagination_page(soup)
-        if cards and not (active_page is not None and active_page < page):
+        if cards and active_page in {None, page}:
             next_link = soup.select_one("a[rel='next'][href]")
             if next_link is not None:
                 next_qs = parse_qs(urlsplit(str(next_link.get("href") or "")).query)
                 next_pages = next_qs.get("page")
-                if not next_pages or any(p.isdigit() and int(p) > page for p in next_pages):
+                href = str(next_link.get("href") or "").strip()
+                if (href and not href.startswith("#") and not next_link.has_attr("disabled")
+                        and next_link.get("aria-disabled") != "true"
+                        and (not next_pages or str(page + 1) in next_pages)):
                     has_more = True
             if not has_more:
                 target_next = str(page + 1)
                 for a in soup.select(".pagination a[href], nav.pagination a[href], a[href*='page=']"):
                     qs = parse_qs(urlsplit(str(a.get("href") or "")).query)
-                    if target_next in qs.get("page", []):
+                    if (target_next in qs.get("page", []) and not a.has_attr("disabled")
+                            and a.get("aria-disabled") != "true"):
                         has_more = True
                         break
 
@@ -297,6 +301,7 @@ class AmbitionHKConnector(RecruitmentAgencyConnector):
             cards=cards,
             has_more=has_more,
             next_page=(page + 1) if has_more else None,
+            observed_page=active_page,
         )
 
     async def fetch_listing_page(
