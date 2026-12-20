@@ -98,6 +98,12 @@ def count_live_future_eligible(
     )
 
 
+def _locked_job_id(job: CrawlJob) -> UUID:
+    # ORM defaults are optional until flush. Only persisted jobs can be locked.
+    assert isinstance(job.id, UUID)
+    return job.id
+
+
 class CrawlProgressReporter:
     """Persists crawl lifecycle events and synchronizes listing/detail run metrics."""
 
@@ -351,17 +357,21 @@ class CrawlProgressReporter:
     ) -> None:
         normalized_listings = tuple(listings)
         for source_site in sorted({listing.source_site for listing in normalized_listings}):
-            self.sync_listing_batches(
-                db, source_site=source_site,
-                crawl_job_ids={
-                    row.crawl_job_id for row in normalized_listings if row.source_site == source_site
-                },
-            )
+            ids = {row.crawl_job_id for row in normalized_listings if row.source_site == source_site}
+            # Workers lock the detail job before its members, then the listing
+            # jobs in ID order. Keep large groups bounded and support legacy
+            # combined crawls whose listing and detail metrics share one job.
+            listing_jobs = []
+            if locked_detail_job is not None and locked_detail_job.id not in ids and len(ids) <= 500:
+                listing_jobs = self.crawl_job_repository.lock_progress_rows(db, ids)
+            else:
+                self.sync_listing_batches(db, source_site=source_site, crawl_job_ids=ids)
             self.sync_detail_run_metrics(
                 db,
                 detail_crawl_job_id=detail_crawl_job_id,
                 source_site=source_site,
                 locked_detail_job=locked_detail_job,
+                locked_listing_jobs=listing_jobs,
             )
 
     def sync_listing_batches(self, db, *, source_site: str, crawl_job_ids) -> None:
@@ -373,13 +383,13 @@ class CrawlProgressReporter:
                 )
                 continue
             jobs = self.crawl_job_repository.lock_progress_rows(db, ids)
-            counts = self.crawl_job_listing_repository.count_listing_batches(
+            counts = self.crawl_job_listing_repository.count_progress_batches(
                 db, crawl_job_ids=ids, source_site=source_site,
             )
-            self.crawl_job_repository.merge_listing_batch_metrics(
+            self.crawl_job_repository.merge_progress_batch_metrics(
                 db, jobs=jobs,
                 patches={
-                    job.id: self._listing_patch(job, counts[job.id])
+                    job.id: self._listing_patch(job, counts[_locked_job_id(job)])
                     for job in jobs
                 },
             )
@@ -454,6 +464,7 @@ class CrawlProgressReporter:
         detail_crawl_job_id,
         source_site: str,
         locked_detail_job: CrawlJob | None = None,
+        locked_listing_jobs: list[CrawlJob] | None = None,
         selected_rows: int | None = None,
         skipped_existing_rows: int | None = None,
         target_rows: int | None = None,
@@ -505,11 +516,21 @@ class CrawlProgressReporter:
                 )
             if snapshot_cutoff_at is None:
                 snapshot_cutoff_at = runtime_plan.snapshot_cutoff_at.isoformat()
-        run_counts = self.crawl_job_listing_repository.count_detail_statuses_for_detail_crawl_job(
-            db,
-            detail_crawl_job_id=detail_crawl_job_id,
-            source_site=source_site,
-        )
+        listing_patches = {}
+        if locked_listing_jobs:
+            counts = self.crawl_job_listing_repository.count_progress_batches(
+                db, crawl_job_ids=map(_locked_job_id, locked_listing_jobs),
+                source_site=source_site, detail_crawl_job_id=_locked_job_id(crawl_job),
+            )
+            run_counts = counts[_locked_job_id(crawl_job)]
+            listing_patches = {
+                job.id: self._listing_patch(job, counts[_locked_job_id(job)])
+                for job in locked_listing_jobs
+            }
+        else:
+            run_counts = self.crawl_job_listing_repository.count_detail_statuses_for_detail_crawl_job(
+                db, detail_crawl_job_id=detail_crawl_job_id, source_site=source_site,
+            )
         metrics_patch: dict[str, Any] = {
             "detail_run_completed": int(run_counts.get("completed", 0)),
             "detail_run_failed": int(run_counts.get("failed", 0)),
@@ -559,7 +580,13 @@ class CrawlProgressReporter:
             )
         if snapshot_run_cap is not None:
             metrics_patch["detail_run_cap"] = snapshot_run_cap
-        self.crawl_job_repository.merge_locked_metrics(
-            db, crawl_job=crawl_job, metrics_patch=metrics_patch,
-        )
+        if locked_listing_jobs:
+            self.crawl_job_repository.merge_progress_batch_metrics(
+                db, jobs=[*locked_listing_jobs, crawl_job],
+                patches={**listing_patches, crawl_job.id: metrics_patch},
+            )
+        else:
+            self.crawl_job_repository.merge_locked_metrics(
+                db, crawl_job=crawl_job, metrics_patch=metrics_patch,
+            )
         return metrics_patch

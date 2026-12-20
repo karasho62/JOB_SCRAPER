@@ -6,7 +6,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import JSON, Row, String, and_, case, column, desc, func, or_, select, true
-from sqlalchemy.orm import Session, lazyload, load_only, selectinload
+from sqlalchemy.orm import Session, defer, lazyload, load_only, selectinload
 
 from app.database import runtime_table_names
 
@@ -421,32 +421,45 @@ class CrawlJobRepository:
         self._sync_linked_schedule_execution(db, crawl_job=crawl_job)
         db.flush()
 
-    def merge_listing_batch_metrics(
+    def merge_progress_batch_metrics(
         self, db: Session, *, jobs: list[CrawlJob], patches: dict,
     ) -> None:
-        """Apply listing counts and synchronize each latest schedule in one flush."""
+        """Apply locked job counts and synchronize each latest schedule in one flush."""
         by_job = {}
         if ScheduleExecution.__tablename__ in runtime_table_names(db):
-            latest_id = (
-                select(ScheduleExecution.id)
-                .where(ScheduleExecution.crawl_job_id == CrawlJob.id)
-                .order_by(
-                    desc(ScheduleExecution.started_at),
-                    desc(ScheduleExecution.created_at),
-                    desc(ScheduleExecution.id),
+            job_ids = [job.id for job in jobs]
+            newest = (
+                desc(ScheduleExecution.started_at),
+                desc(ScheduleExecution.created_at),
+                desc(ScheduleExecution.id),
+            )
+            executions = db.query(ScheduleExecution).options(
+                defer(ScheduleExecution.request_payload_snapshot),
+                defer(ScheduleExecution.automation_snapshot),
+            )
+            if db.get_bind().dialect.name == "postgresql":
+                # DISTINCT ON keeps the same winner as the single-job lookup.
+                # Progress writes need neither the schedule JSON nor another job join.
+                executions = (
+                    executions.filter(ScheduleExecution.crawl_job_id.in_(job_ids))
+                    .order_by(ScheduleExecution.crawl_job_id, *newest)
+                    .distinct(ScheduleExecution.crawl_job_id)
                 )
-                .limit(1)
-                .correlate(CrawlJob)
-                .scalar_subquery()
-            )
-            executions = (
-                db.query(ScheduleExecution)
-                .select_from(CrawlJob)
-                .join(ScheduleExecution, ScheduleExecution.id == latest_id)
-                .filter(CrawlJob.id.in_([job.id for job in jobs]))
-                .all()
-            )
-            by_job = {execution.crawl_job_id: execution for execution in executions}
+            else:
+                latest_id = (
+                    select(ScheduleExecution.id)
+                    .where(ScheduleExecution.crawl_job_id == CrawlJob.id)
+                    .order_by(*newest)
+                    .limit(1)
+                    .correlate(CrawlJob)
+                    .scalar_subquery()
+                )
+                executions = (
+                    executions.select_from(CrawlJob)
+                    .join(ScheduleExecution, ScheduleExecution.id == latest_id)
+                    .filter(CrawlJob.id.in_(job_ids))
+                )
+            by_job = {execution.crawl_job_id: execution for execution in executions.all()}
         for job in jobs:
             job.metrics = self._merge_metrics(job.metrics, patches[job.id])
             execution = by_job.get(job.id)

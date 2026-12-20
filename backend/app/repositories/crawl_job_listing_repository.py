@@ -866,18 +866,38 @@ class CrawlJobListingRepository:
         rows = query.group_by(CrawlJobListing.detail_status).all()
         return {str(status): int(count) for status, count in rows}
 
-    def count_listing_batches(self, db: Session, *, crawl_job_ids, source_site: str) -> dict:
-        counts: dict[Any, dict[str, int]] = {job_id: {} for job_id in crawl_job_ids}
-        rows = (
-            db.query(CrawlJobListing.crawl_job_id, CrawlJobListing.detail_status, func.count())
-            .filter(
-                CrawlJobListing.crawl_job_id.in_(crawl_job_ids),
-                CrawlJobListing.source_site == source_site,
-            )
-            .group_by(CrawlJobListing.crawl_job_id, CrawlJobListing.detail_status)
-            .all()
+    def count_progress_batches(
+        self, db: Session, *, crawl_job_ids: Iterable[UUID], source_site: str,
+        detail_crawl_job_id: UUID | None = None,
+    ) -> dict[UUID, dict[str, int]]:
+        """Recount from the same snapshot after locking the affected jobs.
+
+        A listing batch can span multiple detail runs. A run can also have rows
+        outside the batches just touched. Keep the two index scans independent.
+        """
+        counts: dict[UUID, dict[str, int]] = {job_id: {} for job_id in crawl_job_ids}
+        rows = CrawlJobListing
+        staged = (
+            select(rows.crawl_job_id, rows.detail_status, func.count())
+            .where(rows.crawl_job_id.in_(tuple(counts)), rows.source_site == source_site)
+            .group_by(rows.crawl_job_id, rows.detail_status)
         )
-        for job_id, status, total in rows:
+        if detail_crawl_job_id is None:
+            result = db.execute(staged)
+        else:
+            if detail_crawl_job_id in counts:
+                raise ValueError("A progress batch cannot count the same job in two roles")
+            counts[detail_crawl_job_id] = {}
+            run = (
+                select(rows.last_detail_crawl_job_id, rows.detail_status, func.count())
+                .where(
+                    rows.last_detail_crawl_job_id == detail_crawl_job_id,
+                    rows.source_site == source_site,
+                )
+                .group_by(rows.last_detail_crawl_job_id, rows.detail_status)
+            )
+            result = db.execute(staged.union_all(run))
+        for job_id, status, total in result:
             counts[job_id][status] = total
         return counts
 
