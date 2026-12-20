@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast, overload
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, literal, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.job_intelligence.foundation import normalized_content_hash
@@ -28,6 +28,7 @@ from app.models.source_job_attributes import (
     JobSourceClassificationPathNode,
     JobSourceEmploymentLabel,
 )
+from app.utils.run_metrics import increment
 
 
 EMPLOYMENT_TYPE_SEEDS = (
@@ -214,15 +215,18 @@ class SourceJobAttributes:
     @overload
     def project(
         self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: Literal[True] = True,
+        retain_unchanged: bool = False,
     ) -> ProjectionResult: ...
 
     @overload
     def project(
         self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: Literal[False],
+        retain_unchanged: bool = False,
     ) -> None: ...
 
     def project(
         self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: bool = True,
+        retain_unchanged: bool = False,
     ) -> ProjectionResult | None:
         """Serialize writers on the Job. Ingest callers need no read-back of the view."""
         owner = self.db.execute(
@@ -236,12 +240,22 @@ class SourceJobAttributes:
             )
         self._validate_evidence(evidence)
 
-        evidence_hash = normalized_content_hash(evidence.to_payload())
+        payload = evidence.to_payload()
+        evidence_hash = normalized_content_hash(payload)
         # A prior read in this Session may predate a concurrent writer's
         # commit. Compare the current hash only after obtaining the Job lock.
         projection = self.db.get(JobSourceAttributeProjection, job_id, populate_existing=True)
-        if projection is not None and projection.evidence_hash == evidence_hash:
-            return ProjectionResult(changed=False, view=self.get(job_id)) if load_view else None
+        if projection is not None:
+            unchanged = projection.evidence_hash == evidence_hash
+            if (
+                not unchanged and retain_unchanged
+                and projection.source_site == evidence.source_site
+                and self._matches_previous_observation(job_id, payload, str(projection.evidence_hash))
+            ):
+                increment("recaptured_evidence_matches")
+                unchanged = True
+            if unchanged:
+                return ProjectionResult(changed=False, view=self.get(job_id)) if load_view else None
 
         if projection is None:
             projection = JobSourceAttributeProjection(
@@ -317,6 +331,35 @@ class SourceJobAttributes:
 
         self.db.flush()
         return ProjectionResult(changed=True, view=self.get(job_id)) if load_view else None
+
+    def _matches_previous_observation(
+        self, job_id: UUID, payload: dict[str, Any], previous_hash: str,
+    ) -> bool:
+        """Compare the complete incoming evidence at the original observation times.
+
+        The Job is locked. Only the detached payload used for the comparison
+        may be edited. If any fact or provenance differs, persist the untouched
+        evidence object and the hash computed before this call.
+        """
+        paths = JobSourceClassificationPath
+        labels = JobSourceEmploymentLabel
+        if not payload["classification_paths"] and not payload["employment_labels"]:
+            return False
+        clocks = self.db.execute(
+            select(literal("classification_paths"), paths.source_order, paths.provenance["captured_at"].as_string())
+            .where(paths.job_id == job_id).union_all(
+                select(literal("employment_labels"), labels.source_order, labels.provenance["captured_at"].as_string())
+                .where(labels.job_id == job_id)
+            )
+        )
+        previous = {(group, order): stamp for group, order, stamp in clocks}
+        for group in ("classification_paths", "employment_labels"):
+            for item in payload[group]:
+                stamp = previous.pop((group, item["source_order"]), None)
+                if not isinstance(stamp, str) or not stamp:
+                    return False
+                item["provenance"]["captured_at"] = stamp
+        return not previous and normalized_content_hash(payload) == previous_hash
 
     def get(self, job_id: UUID) -> SourceJobAttributesView:
         projection = self.db.get(

@@ -29,7 +29,7 @@ Count = Literal[
     "provider_cooldown_seconds", "provider_blocked", "provider_calls", "input_reports", "output_reports", "reused", "generated", "input_tokens", "output_tokens", "cached_tokens",
     "throttled", "auth_errors", "timeouts", "retries", "unsupported", "cache_hits",
     "second_search", "unchanged_evidence", "failed", "published", "http_attempts",
-    "vectors_computed", "vectors_reused",
+    "vectors_computed", "vectors_reused", "recaptured_evidence_matches",
 ]
 _STAGES = frozenset(get_args(Stage))
 _COUNTS = frozenset(get_args(Count))

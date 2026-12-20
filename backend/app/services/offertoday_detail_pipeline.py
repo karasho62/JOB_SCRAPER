@@ -547,6 +547,7 @@ class OfferTodayDetailPipeline:
                         canonical_job.source_attribute_evidence
                     ),
                     load_view=False,
+                    retain_unchanged=True,
                 )
                 self.crawl_runtime.transition_detail_completed(
                     db,

@@ -953,3 +953,54 @@ def test_source_upsert_waits_for_guarded_ai_publication_transaction(
         assert db.get(JobRelatedJobsSnapshot, identity).source_evidence_hash != (
             JobEnrichmentEvidence(db).inspect(job).enrichment_input.input_fingerprint
         )
+
+
+@pytest.mark.parametrize("source", ["jobsdb", "ctgoodjobs", "hkstp"])
+def test_repeat_collection_only_invalidates_enrichment_for_different_evidence(
+    database, client, monkeypatch, source,
+):
+    from datetime import UTC
+
+    from app.job_intelligence.foundation import Provenance
+    from app.job_intelligence.source_attributes import SourceEmploymentLabelEvidence
+    from app.workflows.ingest_service import JobIngestService
+
+    identity = _create(database, source_site=source)
+    ingest = JobIngestService(session_factory=database)
+
+    def observe(day, *, contract=False):
+        label = SourceEmploymentLabelEvidence(
+            source_order=0, raw_label="Contract" if contract else "Full-time",
+            raw_code=None, normalized_lookup_key=None,
+            mapped_type_code="contract" if contract else "full_time",
+            mapping_id=None, provenance=Provenance(
+                method="detail", source_site=source,
+                evidence_refs=({"source_job_id": "source-ai-job"},),
+                captured_at=datetime(2026, 9, day, tzinfo=UTC),
+            ),
+        )
+        evidence = SourceJobAttributeEvidence(
+            source_site=source, classification_paths=(), employment_labels=(label,),
+        )
+        with database() as db:
+            ingest.project_source_attributes(
+                db, db.get(Job, identity), {"source_attribute_evidence": evidence.to_payload()},
+            )
+            db.commit()
+            return SourceJobAttributes(db).get(identity)
+
+    original = observe(1)
+    extractor = _Extractor()
+    service = _service(monkeypatch, database, extractor)
+    assert asyncio.run(service.enrich_job_id(identity))["status"] == "success"
+    selection = {"filters": {"source_sites": [source]}, "limit": 1}
+    for day in (2, 9, 17):
+        assert observe(day) == original
+        assert client.get(f"/api/jobs/{identity}").json()["job_intelligence_freshness"] == "current"
+        assert client.post("/api/ai/pending/preview", json=selection).json()["effective_item_count"] == 0
+    changed = observe(18, contract=True)
+    assert changed.evidence_hash != original.evidence_hash
+    assert changed.source_employment_labels[0].provenance["captured_at"].startswith("2026-09-18")
+    assert client.get(f"/api/jobs/{identity}").json()["job_intelligence_freshness"] == "stale"
+    assert client.post("/api/ai/pending/preview", json=selection).json()["effective_item_count"] == 1
+    assert len(extractor.inputs) == 1
