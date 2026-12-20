@@ -499,6 +499,7 @@ class CurrentSkillEnrichment:
         confidence: float | None,
         provenance: dict[str, object],
         source: str = "ai-extraction",
+        require_empty: bool = False,
     ) -> dict[str, object]:
         source = str(source).strip()
         if not source:
@@ -514,6 +515,8 @@ class CurrentSkillEnrichment:
                 )
             )
         )
+        if require_empty and existing_mentions:
+            raise ValueError("Job already has skill mentions")
         protected_mentions = tuple(
             mention
             for mention in existing_mentions
@@ -706,6 +709,7 @@ class CurrentSkillEnrichment:
         self.store.replace_job_skills(
             ReplaceCurrentJobSkillsCommand(
                 job_id=job_id,
+                require_empty=require_empty,
                 skills=tuple(
                     CurrentJobSkillInput(
                         skill_code=code,

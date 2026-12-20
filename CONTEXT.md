@@ -286,3 +286,6 @@ The most recent missed scheduled trigger for one automation, Source and crawl ph
 
 **Automatic Job Reservation**:
 The immutable number of jobs admitted for one automatic enrichment run on a Hong Kong calendar day. The reservation includes items later completed by reuse or left unfinished. Manual Job Enrichment and Company Enrichment remain independent of this item limit.
+
+**Manual Exact Reuse**:
+An operator-initiated Job Enrichment run that only accepts pristine Source jobs with an existing, directly generated result for the same posting. It freezes both job identities and their evidence at admission. Changed or missing matches stay outside the completed count. The run never requests generation and never admits more jobs on recovery.

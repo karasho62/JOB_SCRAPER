@@ -151,3 +151,16 @@ The Hong Kong day of admission owns the whole reservation. Stopping a batch, cha
 If an automatic worker disappears after claiming a job, `worker_interrupted` indicates that a model charge is possible. That job stays out of automatic selection even after midnight. Check the provider receipt and the stored job output before choosing a manual retry. The next confirmed worker may still process items that had never started within the existing reservation.
 
 For a rollback to a release without automatic job support, disable the schedule, allow active work to finish and run the normal rollback preview. A pause alone keeps the policy enabled. Preserve the database and reservation ledger. The SQL report separates completed jobs by Hong Kong day, recent wait time, older completions, model usage and assigned quota.
+
+### Manual exact reuse
+
+When the Jobs provider is unavailable, an operator can still publish exact copies of previously generated Jobs. Run the preview inside the current NAS default worker with local ONNX indexing. It reads the database without reserving anything.
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.nas.yml exec -T prefect-worker-default \
+  python -m scripts.manual_job_reuse --source jobsdb --source ctgoodjobs --limit 20
+```
+
+Repeat with `--apply` to make one manual run. Omitting `--source` considers all registered sources. The limit is 1–100 jobs. Admission rechecks the current candidates under the manual slot lock. This command only reads previously collected source data, so a paused website stays paused. No generation requests are allowed. It leaves the automatic schedule, reservations and company workflow unchanged.
+
+The worker validates the frozen original and recipient, current skills and publication evidence. Jobs with changed or missing matches are excluded and remain available for later review. Inspect the saved run ID in the Jobs history before starting another run, especially after a dispatch timeout. The NAS control flow can resend a missing receipt and redeliver unfinished work once after a confirmed worker crash. It cannot admit a new manual batch. For a failed run, preview the remaining jobs again. Let every pending or running job finish before rolling back to a worker without this mode.

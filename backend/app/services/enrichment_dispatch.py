@@ -7,7 +7,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from app.models.company_enrichment_run import CompanyEnrichmentRun
-from app.models.enrichment_run import EnrichmentRun
+from app.models.enrichment_run import RECOVERABLE_JOB_RUNS, EnrichmentRun
 from app.utils.db_transactions import after_commit_once, release_implicit_read
 from app.workflows.prefect_runtime import PrefectTriggerResult
 
@@ -18,9 +18,9 @@ Trigger = Callable[..., PrefectTriggerResult]
 def _pending_mode(model: RunModel, run_id: str):
     unclaimed: ColumnElement[bool] = model.started_at.is_(None)
     if model is EnrichmentRun:
-        # A confirmed worker crash can leave unstarted items on an existing
-        # automatic reservation. Its original start time remains authoritative.
-        unclaimed = unclaimed | (EnrichmentRun.source_type == "automatic_pending")
+        # A confirmed crash can leave work on the original run. Preserve
+        # its admission time and its delivery generation across redelivery.
+        unclaimed = unclaimed | EnrichmentRun.source_type.in_(RECOVERABLE_JOB_RUNS)
     return select(model.execution_mode).where(
         model.id == run_id,
         model.status == "pending",
@@ -36,7 +36,7 @@ def _dispatch(engine: Engine, model: RunModel, run_id: str, trigger: Trigger) ->
         delivery = 0
         if mode and model is EnrichmentRun:
             snapshot = connection.scalar(select(EnrichmentRun.run_snapshot).where(
-                EnrichmentRun.id == run_id, EnrichmentRun.source_type == "automatic_pending",
+                EnrichmentRun.id == run_id, EnrichmentRun.source_type.in_(RECOVERABLE_JOB_RUNS),
             ))
             delivery = int((snapshot or {}).get("delivery", 0))
     if not mode:
@@ -55,7 +55,7 @@ def _dispatch(engine: Engine, model: RunModel, run_id: str, trigger: Trigger) ->
         # changing its status or replacing another owner.
         if model is EnrichmentRun:
             snapshot = connection.scalar(select(EnrichmentRun.run_snapshot).where(
-                EnrichmentRun.id == run_id, EnrichmentRun.source_type == "automatic_pending",
+                EnrichmentRun.id == run_id, EnrichmentRun.source_type.in_(RECOVERABLE_JOB_RUNS),
             ).with_for_update())
             if int((snapshot or {}).get("delivery", 0)) != delivery:
                 return None

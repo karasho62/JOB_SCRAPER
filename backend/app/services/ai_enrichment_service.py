@@ -223,6 +223,7 @@ class AIEnrichmentService:
         job_id: UUID,
         enrichment_input: JobEnrichmentInput,
         inputs: dict[str, Any],
+        locked_donor_id: UUID | None = None,
     ) -> tuple[UUID, dict[str, Any], dict[str, Any]] | None:
         """Reuse verified enrichment from an identical active source posting."""
         if enrichment_input.origin in {"manual", SOCIAL_POST_ORIGIN}:
@@ -254,6 +255,8 @@ class AIEnrichmentService:
                     JobRelatedJobsSnapshot.source_job_id == Job.id,
                     JobRelatedJobsSnapshot.source_evidence_hash == Job.source_enrichment_input_hash,
                 ).exists())
+            if locked_donor_id is not None:
+                valid_snapshot = and_(valid_snapshot, Job.id == locked_donor_id)
             donors = (
                 db.query(Job)
                 .options(load_only(
@@ -404,7 +407,9 @@ class AIEnrichmentService:
                 return donor.id, insight, llm_status
             return None
         finally:
-            db.rollback()
+            # The manual exact path owns the locked pair until publication.
+            if locked_donor_id is None:
+                db.rollback()
 
     def _publish_job(
         self,
@@ -420,6 +425,7 @@ class AIEnrichmentService:
         meilisearch_sync_buffer: BatchedMeilisearchSyncBuffer | None = None,
         locked: bool = False,
         commit_publication: Callable[[Session], bool] | None = None,
+        require_empty: bool = False,
     ) -> None:
         """Validate, fence and publish the complete response in one transaction."""
         skill_candidates = inputs["skill_taxonomy_candidates"]
@@ -521,6 +527,7 @@ class AIEnrichmentService:
                 "job_evidence_hash": enrichment_input.input_fingerprint,
             },
             source="ai-extraction",
+            require_empty=require_empty,
         )
         related_jobs = insight.get("related_jobs") or []
         RelatedJobsService(db).replace_snapshot(
@@ -528,6 +535,7 @@ class AIEnrichmentService:
             source_evidence_hash=enrichment_input.input_fingerprint,
             model_provenance=model_provenance,
             selections=related_jobs,
+            require_empty=require_empty,
         )
         results["related_jobs"] = related_jobs
         if enrichment_input.origin == "manual" and job.manual_evidence is not None:

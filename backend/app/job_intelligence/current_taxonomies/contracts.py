@@ -77,3 +77,4 @@ class CurrentJobSkillInput:
 class ReplaceCurrentJobSkillsCommand:
     job_id: UUID
     skills: tuple[CurrentJobSkillInput, ...]
+    require_empty: bool = False
