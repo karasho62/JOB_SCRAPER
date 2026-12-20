@@ -128,6 +128,8 @@ Compare submission overhead separately from flow execution. On the NAS, run `pyt
 
 Both NAS workers default to two CPU threads per local ONNX inference session. The default worker has a 1.5 CPU quota and the crawl worker has a 2 CPU quota shared by all their respective processes. Set `NAS_WORKER_ONNX_THREADS` between 1 and 4 before a guarded redeploy to tune these workers. Use 4 to restore the previous ceiling. API search uses its own settings. `embedding_us` measures document vector generation within `index_us`, including lazy model loading. Compare like-sized batches because quantized results can depend on other inputs in a batch.
 
+The failed item count includes the unfinished queue when a run aborts. The interactive report separates failed items with and without a recorded processing attempt. Neither count measures billable model requests. A provider batch uses separate submission and reconciliation steps, so both attempt breakdowns are unavailable for those runs. The `review_required` count identifies items marked `worker_interrupted` at the time of the run. Check saved results and billing records before a manual retry.
+
 ### Automatic Job Enrichment
 
 The Jobs tab starts with automatic enrichment off and a daily limit of zero. Verify Jobs profile connectivity and cost before enabling it. In **Schedule settings** choose the collection sources, a daily item limit, a batch size of 1–100 and concurrency. The saved profile can only reduce that concurrency. The NAS checks every two minutes. Existing queued work has priority. Jobs added within 24 hours normally receive 70% of available slots. The oldest backlog receives the rest. An empty group frees its slots for the other group. No company job starts here.
