@@ -90,6 +90,7 @@ from app.workflows.generic_listing_progress import GenericListingProgress
 from app.workflows.ingest_service import InvalidIngestPayloadError, JobIngestService
 from app.workflows.listing_checkpoint import (
     ListingCheckpoint,
+    SettledPage,
     load_resume_state,
     persisted_listing_positions,
     stage_listing_page,
@@ -548,6 +549,7 @@ def _stage_listing_page(
     staged_ids: set[str],
     pages_processed: int,
     cards_seen: int,
+    settled: SettledPage | None = None,
 ) -> set[str]:
     if crawl_job_uuid is None:
         return set()
@@ -569,6 +571,7 @@ def _stage_listing_page(
     return set(stage_listing_page(
         session_factory, crawl_job_uuid=crawl_job_uuid, source_site=source_site,
         rows=rows, known_ids=staged_ids, pages_processed=pages_processed, cards_seen=cards_seen,
+        settled=settled,
     ))
 
 
@@ -918,9 +921,6 @@ async def generic_source_crawl_flow(
         checkpoint = ListingCheckpoint.restore(
             resume_state, targets=len(targets), depth=depth, concurrency=effective_concurrency
         )
-        pages_fetched = checkpoint.pages_completed
-        page_requests = checkpoint.requests_settled
-        cards_seen = checkpoint.cards_seen
         targets_run = 0
         progress = (
             await run_worker_io(
@@ -929,6 +929,29 @@ async def generic_source_crawl_flow(
             )
             if resume_state else GenericListingProgress()
         )
+        journal = bool(crawl_job_uuid and resume_state.get("manual_action_event_sequence"))
+        if crawl_job_uuid and "_listing_recovery_origin" in resume_state:
+            def replay_page(delta: SettledPage, _at) -> None:
+                index = delta.target
+                if delta.unavailable:
+                    checkpoint.skip_target(index)
+                else:
+                    stalled = progress.settle(index, set(delta.ids), has_more=delta.has_more)
+                    checkpoint.complete_page(
+                        index, delta.page, len(delta.ids),
+                        finished=not delta.has_more or not delta.ids or stalled or delta.page == depth,
+                    )
+                if index not in checkpoint.active:
+                    progress.close(index)
+
+            await run_worker_io(
+                checkpoint.replay, resolved_factory, crawl_job_uuid, resume_state,
+                source=resolved_source, targets=len(targets), depth=depth,
+                cap=effective_page_cap, settle=replay_page,
+            )
+        pages_fetched = checkpoint.pages_completed
+        page_requests = checkpoint.requests_settled
+        cards_seen = checkpoint.cards_seen
         staged_job_ids, last_rank = (
             await run_worker_io(persisted_listing_positions, resolved_factory, crawl_job_uuid, resolved_source)
             if resume_state else (set(), 0)
@@ -941,6 +964,12 @@ async def generic_source_crawl_flow(
         remaining_count = len(checkpoint.active) + len(targets) - checkpoint.next_target
         resume_target_index = min(checkpoint.active, default=checkpoint.next_target)
         resume_start_page = checkpoint.active.get(resume_target_index, 1)
+
+        async def skip_unavailable(index: int, page: int) -> None:
+            if journal and crawl_job_uuid:
+                skipped = SettledPage(source=resolved_source, target=index, page=page, unavailable=True)
+                await run_worker_io(skipped.save, resolved_factory, crawl_job_uuid)
+            checkpoint.skip_target(index)
 
         async def _listing_worker(worker_idx: int) -> None:
             nonlocal pages_fetched, page_requests, cards_seen, listings_staged, targets_run, last_rank
@@ -1094,7 +1123,7 @@ async def generic_source_crawl_flow(
                                         page_num,
                                         status_code,
                                     )
-                                    checkpoint.skip_target(target_idx)
+                                    await skip_unavailable(target_idx, page_num)
                                     break
                                 await _report_proxy_http_failure(
                                     resolved_proxy,
@@ -1120,7 +1149,7 @@ async def generic_source_crawl_flow(
                             if page_result.unavailable_status is not None:
                                 if page_result.cards or page_result.unavailable_status not in {404, 410}:
                                     raise ValueError("Conflicting category availability evidence")
-                                checkpoint.skip_target(target_idx)
+                                await skip_unavailable(target_idx, page_num)
                                 break
                             # Independently enforce page evidence before advancing the journal.
                             page_result.require_page(resolved_source, page_num)
@@ -1148,6 +1177,11 @@ async def generic_source_crawl_flow(
                                     staged_ids=staged_job_ids,
                                     pages_processed=pages_fetched + 1,
                                     cards_seen=cards_seen + len(page_result.cards),
+                                    settled=SettledPage(
+                                        source=resolved_source, target=target_idx, page=page_num,
+                                        ids=[card.source_job_id for card in page_result.cards],
+                                        has_more=page_result.has_more,
+                                    ) if journal else None,
                                 )
                                 last_rank += len(page_result.cards)
                                 stalled = progress.settle(target_idx, page_ids, has_more=page_result.has_more)

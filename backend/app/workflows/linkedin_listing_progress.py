@@ -64,10 +64,10 @@ class LinkedInListingProgress:
                     self.first_target[key] = index
         return decision
 
-    def close(self, index: int, *, completed: bool) -> None:
+    def close(self, index: int, *, completed: bool, finished_at: datetime | None = None) -> None:
         self.trackers.pop(index, None)
         if completed and index in self.keywords:
-            self.finished[index] = utc_now()
+            self.finished[index] = finished_at or utc_now()
 
     def updates(self) -> list[KeywordEvidence]:
         if not self.finished:
