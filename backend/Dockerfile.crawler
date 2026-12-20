@@ -14,6 +14,10 @@ ENV UV_LINK_MODE=copy \
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project --no-cache --no-dev --group crawler --group onnx
 
+# Each Prefect run spawns a fresh interpreter. Precompile the immutable
+# dependency layer once. Keep the mounted application source read-only.
+RUN python -m compileall -q -j 1 /opt/venv/lib
+
 COPY . .
 
 # Match the NAS runtime owner without depending on base-image account names.

@@ -67,6 +67,7 @@ services:
     profiles: !reset []
     environment:
       NAS_DISPATCH_DIR: /app/runtime
+      PREFECT_WORKER_QUERY_SECONDS: ${NAS_WORKER_QUERY_SECONDS:-4}
       ONNX_INTRA_OP_THREADS: ${NAS_WORKER_ONNX_THREADS:-2}
     command:
       - sh
@@ -82,6 +83,7 @@ services:
     profiles: !reset []
     environment:
       NAS_DISPATCH_DIR: /app/runtime
+      PREFECT_WORKER_QUERY_SECONDS: ${NAS_WORKER_QUERY_SECONDS:-4}
       ONNX_INTRA_OP_THREADS: ${NAS_WORKER_ONNX_THREADS:-2}
       JOBSDB_HEADED_BROWSER_USER_DATA_DIR: ${JOBSDB_HEADED_BROWSER_USER_DATA_DIR:-/app/runtime/manual_actions/jobsdb-browser-profile}
     command:
