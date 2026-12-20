@@ -30,6 +30,7 @@ from sqlalchemy import UUID as SA_UUID, and_, case, column, event, func, inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, SessionTransaction, load_only
 
+from app.utils.run_metrics import timed
 from app.config import settings
 from app.database import runtime_table_names
 from app.job_intelligence.current_taxonomies.read_model import CurrentTaxonomyReader
@@ -3495,6 +3496,7 @@ class BatchedMeilisearchSyncBuffer:
             raise
         return total
 
+    @timed("index")
     def _send_batch(self, batch: list[UUID]):
         if self._manages_own_session and self._sync_fn is not None:
             return self._sync_fn(None, batch)

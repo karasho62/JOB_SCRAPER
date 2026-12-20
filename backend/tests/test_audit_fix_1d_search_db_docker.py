@@ -1416,6 +1416,8 @@ def test_ensure_work_pools_ignores_ambient_socks_proxy_env(monkeypatch):
     recorded: list[tuple[str, dict[str, object]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(404)
         recorded.append((str(request.url), json.loads(request.content.decode("utf-8"))))
         return httpx.Response(201, json={"name": "ok"})
 
@@ -1447,7 +1449,11 @@ def test_docker_and_env_example_contracts():
     assert "PREFECT_API_URL: http://prefect-server:4200/api" in compose_text
     assert "${PREFECT_API_URL" not in compose_text
     assert "prefect-deploy:" in compose_text
-    assert "--type process" in compose_text
+    assert "prefect work-pool create" not in compose_text
+    for name in ("default", "crawler"):
+        worker = compose_text.split(f"  prefect-worker-{name}:", 1)[1].split("    networks:", 1)[0]
+        assert f"exec prefect worker start --with-healthcheck --pool {name}" in worker
+        assert "prefect-deploy:\n        condition: service_completed_successfully" in worker
     assert "PROXY_RESIDENTIAL_GATEWAY_URL" in compose_text
     assert "MEILISEARCH_EMBEDDING_BACKEND" in compose_text
     assert "SERPER_API_KEY" in compose_text

@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from app.utils.run_metrics import timed
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL
 from app.scraper.ctgoodjobs.page_state import is_valid_ctgoodjobs_page
@@ -266,7 +267,8 @@ async def fetch_html_document(
                 )
                 if attempt_client is None:
                     raise RuntimeError("HTTP client unavailable for ctgoodjobs fetch")
-                response = await attempt_client.get(url, headers=request_headers)
+                with timed("http"):
+                    response = await attempt_client.get(url, headers=request_headers)
                 response_text = response.text or ""
                 response_url = str(response.url or url)
                 valid_page = (
@@ -463,7 +465,8 @@ async def fetch_html_document(
                 if owns_attempt_client and attempt_client is not None:
                     await _close_http_client(attempt_client)
 
-            await backoff.wait(attempt)
+            with timed("retry_wait"):
+                await backoff.wait(attempt)
     finally:
         if owned_client and client is not None:
             await _close_http_client(client)

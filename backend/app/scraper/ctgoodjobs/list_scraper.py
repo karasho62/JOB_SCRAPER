@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from app.utils.run_metrics import timed
 from app.sources.connectors.base import extract_active_pagination_page
 
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL
@@ -67,6 +68,7 @@ async def fetch_category_page_html(
     return html
 
 
+@timed("parse")
 def parse_category_page(
     page_html: str | CTCategoryDocument,
     *,

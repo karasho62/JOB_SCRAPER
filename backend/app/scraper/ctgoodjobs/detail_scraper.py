@@ -9,6 +9,7 @@ import logging
 import httpx
 from typing import Any
 
+from app.utils.run_metrics import timed
 from app.scraper.ctgoodjobs.html_fetcher import fetch_html_document
 from app.scraper.log_events import build_scrape_log_event
 from app.sources.ctgoodjobs.parsers import CTDetailDocument, parse_detail_page as parse_ctgoodjobs_detail_page
@@ -49,6 +50,7 @@ async def fetch_detail_page_html(
     return html
 
 
+@timed("parse")
 def parse_detail_page(
     page_html: str | CTDetailDocument,
     *,

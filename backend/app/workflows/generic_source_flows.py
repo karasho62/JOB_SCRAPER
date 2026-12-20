@@ -16,6 +16,7 @@ import httpx
 from prefect import flow
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.utils.run_metrics import increment, timed, timed_async
 from app.config import settings
 from app.database import SessionLocal, runtime_table_names
 from app.models.canonical_employer import CompanyIndustry
@@ -198,7 +199,9 @@ class _GenericPolitePacer:
             if not self._first_request_ready and not await self.before_request():
                 raise WorkerPoolStopped("Crawl stopped during request pacing")
             self._first_request_ready = False
+            increment("http_attempts")
 
+    @timed_async("pace")
     async def before_request(
         self,
         *,
@@ -1019,12 +1022,13 @@ async def generic_source_crawl_flow(
                                     if transport.proxy_url
                                     else target
                                 )
-                                page_result = await resolved_connector.fetch_listing_page(
-                                    transport.client,
-                                    target_with_proxy,
-                                    page=page_num,
-                                    browser_runner=transport.browser_cm,
-                                )
+                                with timed("listing"):
+                                    page_result = await resolved_connector.fetch_listing_page(
+                                        transport.client,
+                                        target_with_proxy,
+                                        page=page_num,
+                                        browser_runner=transport.browser_cm,
+                                    )
                             except ManualActionRequiredError as exc:
                                 exc.resume_context.setdefault("target_index", target_idx)
                                 exc.resume_context.setdefault("page", page_num)
@@ -1295,11 +1299,12 @@ async def generic_source_crawl_flow(
                                     break
                             assert transport.client is not None
                             started = utc_now()
-                            detail_obj = await resolved_connector.fetch_job_detail(
-                                transport.client,
-                                card_payload,
-                                browser_runner=transport.browser_cm,
-                            )
+                            with timed("detail"):
+                                detail_obj = await resolved_connector.fetch_job_detail(
+                                    transport.client,
+                                    card_payload,
+                                    browser_runner=transport.browser_cm,
+                                )
                             fetched_count += 1
                         except ManualActionRequiredError as exc:
                             if not opening:

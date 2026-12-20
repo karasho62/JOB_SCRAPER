@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from app.utils.run_metrics import timed, timed_async
 from app.config import settings
 from app.scraper.access_block import classify_public_access_evidence
 from app.scraper.log_events import build_scrape_log_event
@@ -79,6 +80,7 @@ class JobDetailScraper:
             referer=referer or default_referer,
         )
 
+    @timed_async("detail")
     async def fetch_job_detail(
         self,
         job_id: str,
@@ -114,7 +116,8 @@ class JobDetailScraper:
 
         try:
             headers = proxy_runtime.merge_request_headers(self._get_headers(referer))
-            response = await client.get(url, headers=headers, follow_redirects=True)
+            with timed("http"):
+                response = await client.get(url, headers=headers, follow_redirects=True)
             is_non_error_status = 200 <= response.status_code < 300
             header_or_url_evidence = (
                 classify_public_access_evidence(
@@ -284,7 +287,8 @@ class JobDetailScraper:
                 # Rate limiting between requests
                 if i < total - 1:
                     delay = random.uniform(self.min_delay, self.max_delay)
-                    await asyncio.sleep(delay)
+                    with timed("retry_wait"):
+                        await asyncio.sleep(delay)
         finally:
             if active_client is not None:
                 await active_client.aclose()

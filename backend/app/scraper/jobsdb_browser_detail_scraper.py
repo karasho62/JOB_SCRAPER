@@ -15,6 +15,7 @@ if TYPE_CHECKING:
         Playwright as SyncPlaywright,
     )
 
+from app.utils.run_metrics import measured_worker, timed
 from app.config import settings
 from app.crawl_modes import resolve_crawl_mode
 from app.utils.async_work import await_owned
@@ -181,7 +182,7 @@ class JobsDBBrowserDetailScraper:
             )
             loop = asyncio.get_running_loop()
             try:
-                await await_owned(loop.run_in_executor(self._executor, self._start_sync_runtime))
+                await await_owned(loop.run_in_executor(self._executor, measured_worker(self._start_sync_runtime)))
             except BaseException as exc:
                 # Stop on the owning executor, even if cancellation raced with launch.
                 try:
@@ -199,7 +200,7 @@ class JobsDBBrowserDetailScraper:
         if self._executor is not None:
             loop = asyncio.get_running_loop()
             try:
-                await await_owned(loop.run_in_executor(self._executor, self._stop_sync_runtime))
+                await await_owned(loop.run_in_executor(self._executor, measured_worker(self._stop_sync_runtime)))
             finally:
                 self._executor.shutdown(wait=True)
                 self._executor = None
@@ -395,8 +396,9 @@ class JobsDBBrowserDetailScraper:
             self._last_page_url = url
             return await run_worker_io(fetcher, url)
         loop = asyncio.get_running_loop()
-        return cast(str, await await_owned(loop.run_in_executor(self._executor, fetcher, url)))
+        return cast(str, await await_owned(loop.run_in_executor(self._executor, measured_worker(fetcher), url)))
 
+    @timed("browser_start")
     def _start_sync_runtime(self) -> None:
         if self._runtime_started:
             return
@@ -578,6 +580,7 @@ class JobsDBBrowserDetailScraper:
             )
         )
 
+    @timed("browser_stop")
     def _stop_sync_runtime(self) -> None:
         # Only close the temporary work tab in a borrowed browser.
         context = self._sync_context if self._sync_browser is None else None
@@ -623,7 +626,8 @@ class JobsDBBrowserDetailScraper:
         self.cancellation_token.raise_if_cancelled()
         page = self._sync_page
         assert page is not None
-        response = page.goto(url, wait_until="domcontentloaded")
+        with timed("navigate"):
+            response = page.goto(url, wait_until="domcontentloaded")
         response_status = getattr(response, "status", None)
         self._last_response_status = (
             response_status
@@ -631,7 +635,8 @@ class JobsDBBrowserDetailScraper:
             else None
         )
         if self._last_response_status not in {401, 403, 404, 410, 429}:
-            self._wait_until_detail_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
+            with timed("ready"):
+                self._wait_until_detail_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
         self._last_page_title = page.title()
         self._last_page_url = str(getattr(page, "url", url) or url)
         all_headers = getattr(response, "all_headers", None)

@@ -13,6 +13,7 @@ from typing import Any, NoReturn
 
 import httpx
 
+from app.utils.run_metrics import timed, timed_async
 from app.config import settings
 from app.utils.async_work import await_owned
 from app.manual_actions.browser_tabs import has_other_open_tab, page_is_closed
@@ -162,6 +163,7 @@ class GenericBrowserSourceRunner:
         self._attached_over_cdp: bool = False
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
+    @timed_async("browser_start")
     async def __aenter__(self) -> GenericBrowserSourceRunner:
         if self.session_factory is not None:
             budget = GlobalBrowserWorkerBudgetCoordinator(
@@ -231,6 +233,7 @@ class GenericBrowserSourceRunner:
             await self.close()
             raise
 
+    @timed_async("browser_stop")
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         del exc_type, exc, tb
         await self.close()
@@ -349,11 +352,12 @@ class GenericBrowserSourceRunner:
 
     async def _navigate(self, page: Any, url: str) -> int:
         await self._pace_navigation()
-        response = await page.goto(
-            url,
-            wait_until="domcontentloaded",
-            timeout=self.navigation_timeout_ms,
-        )
+        with timed("navigate"):
+            response = await page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=self.navigation_timeout_ms,
+            )
         if response is None:
             return 200
         headers = getattr(response, "headers", {}) or {}
@@ -381,27 +385,30 @@ class GenericBrowserSourceRunner:
                 if "script" in wait_selector and callable(getattr(page, "wait_for_function", None)):
                     # A script is attached but never visible. Wait for the
                     # relevant data or an ordinary visible fallback element.
-                    await page.wait_for_function(
-                        """selector => {
-                            if (/just a moment|attention required|verify you are human/i.test(document.title)) return true;
-                            return Array.from(document.querySelectorAll(selector)).some(node => {
-                                if (node.tagName !== 'SCRIPT') {
-                                    return node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
-                                }
-                                const data = node.textContent || '';
-                                if (node.id === '__NEXT_DATA__') return data.includes('props');
-                                return data.includes('JobPosting') && data.includes('description');
-                            });
-                        }""",
-                        arg=wait_selector, polling=100, timeout=selector_timeout_ms,
-                    )
+                    with timed("ready"):
+                        await page.wait_for_function(
+                            """selector => {
+                                if (/just a moment|attention required|verify you are human/i.test(document.title)) return true;
+                                return Array.from(document.querySelectorAll(selector)).some(node => {
+                                    if (node.tagName !== 'SCRIPT') {
+                                        return node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
+                                    }
+                                    const data = node.textContent || '';
+                                    if (node.id === '__NEXT_DATA__') return data.includes('props');
+                                    return data.includes('JobPosting') && data.includes('description');
+                                });
+                            }""",
+                            arg=wait_selector, polling=100, timeout=selector_timeout_ms,
+                        )
                 else:
-                    await page.wait_for_selector(wait_selector, timeout=selector_timeout_ms)
+                    with timed("ready"):
+                        await page.wait_for_selector(wait_selector, timeout=selector_timeout_ms)
             except Exception as exc:  # noqa: BLE001
                 if _is_target_closed_error(exc):
                     raise
         elif wait_ms > 0:
-            await asyncio.sleep(wait_ms / 1000.0)
+            with timed("ready"):
+                await asyncio.sleep(wait_ms / 1000.0)
 
         html = await page.content()
         final_url = page.url or url
@@ -625,7 +632,8 @@ class GenericBrowserSourceRunner:
                     f"{self.source_site} pagination did not display new job cards"
                 ) from exc
         elif wait_ms > 0:
-            await asyncio.sleep(wait_ms / 1000.0)
+            with timed("ready"):
+                await asyncio.sleep(wait_ms / 1000.0)
         return await self._read_and_validate_page(
             page, url=base_url, status_code=200, wait_selector=wait_selector,
             wait_ms=0, selector_timeout_ms=6000,

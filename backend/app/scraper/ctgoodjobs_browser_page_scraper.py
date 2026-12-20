@@ -16,6 +16,7 @@ if TYPE_CHECKING:
         Playwright as SyncPlaywright,
     )
 
+from app.utils.run_metrics import measured_worker, timed
 from app.config import settings
 from app.sources.ctgoodjobs.parsers import CTCategoryDocument, CTDetailDocument
 from app.crawl_modes import resolve_crawl_mode
@@ -156,7 +157,7 @@ class CTGoodJobsBrowserPageScraper:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ctgoodjobs-browser")
             loop = asyncio.get_running_loop()
             try:
-                await await_owned(loop.run_in_executor(self._executor, self._start_sync_runtime))
+                await await_owned(loop.run_in_executor(self._executor, measured_worker(self._start_sync_runtime)))
             except BaseException as exc:
                 # Stop on the owning executor, even if cancellation raced with launch.
                 try:
@@ -176,7 +177,7 @@ class CTGoodJobsBrowserPageScraper:
         if self._executor is not None:
             loop = asyncio.get_running_loop()
             try:
-                await await_owned(loop.run_in_executor(self._executor, self._stop_sync_runtime))
+                await await_owned(loop.run_in_executor(self._executor, measured_worker(self._stop_sync_runtime)))
             finally:
                 self._executor.shutdown(wait=True)
                 self._executor = None
@@ -256,10 +257,12 @@ class CTGoodJobsBrowserPageScraper:
                         final_url=final_url, title=self._last_page_title, html=html,
                     )
                     if status_allows_content_fallback and not unavailable_evidence and html:
-                        document = CTDetailDocument.read(html)
+                        with timed("parse"):
+                            document = CTDetailDocument.read(html)
                     valid_page = document is not None and document.has_job(final_url)
                 elif stage == "category_page" and status_allows_content_fallback and html:
-                    category = CTCategoryDocument.read(html)
+                    with timed("parse"):
+                        category = CTCategoryDocument.read(html)
                     valid_page = category.valid
                 else:
                     valid_page = status_allows_content_fallback and is_valid_ctgoodjobs_page(
@@ -436,7 +439,8 @@ class CTGoodJobsBrowserPageScraper:
                         exception_type=type(exc).__name__,
                     ) from exc
                 await self._reset_runtime_for_retry()
-                await self.cancellation_token.sleep(backoff.get_delay(attempt))
+                with timed("retry_wait"):
+                    await self.cancellation_token.sleep(backoff.get_delay(attempt))
 
         raise AssertionError("unreachable")
 
@@ -454,8 +458,9 @@ class CTGoodJobsBrowserPageScraper:
             self._last_page_url = url
             return await run_worker_io(fetcher, url)
         loop = asyncio.get_running_loop()
-        return cast(str, await await_owned(loop.run_in_executor(self._executor, fetcher, url)))
+        return cast(str, await await_owned(loop.run_in_executor(self._executor, measured_worker(fetcher), url)))
 
+    @timed("browser_start")
     def _start_sync_runtime(self) -> None:
         if self._runtime_started:
             return
@@ -625,6 +630,7 @@ class CTGoodJobsBrowserPageScraper:
             },
         )
 
+    @timed("browser_stop")
     def _stop_sync_runtime(self) -> None:
         # Only close the temporary work tab in a borrowed browser.
         context = self._sync_context if self._sync_browser is None else None
@@ -661,7 +667,7 @@ class CTGoodJobsBrowserPageScraper:
             return
 
         loop = asyncio.get_running_loop()
-        await await_owned(loop.run_in_executor(self._executor, self._stop_sync_runtime))
+        await await_owned(loop.run_in_executor(self._executor, measured_worker(self._stop_sync_runtime)))
 
     def _build_reuse_open_browser_unavailable_error(self, *, message: str) -> ManualActionRequiredError:
         return ManualActionRequiredError(
@@ -682,7 +688,8 @@ class CTGoodJobsBrowserPageScraper:
         self.cancellation_token.raise_if_cancelled()
         page = self._sync_page
         assert page is not None
-        response = page.goto(url, wait_until="domcontentloaded")
+        with timed("navigate"):
+            response = page.goto(url, wait_until="domcontentloaded")
         response_status = getattr(response, "status", None)
         self._last_response_status = (
             response_status
@@ -690,7 +697,8 @@ class CTGoodJobsBrowserPageScraper:
             else None
         )
         if self._last_response_status not in {401, 403, 404, 410, 429}:
-            self._wait_until_page_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
+            with timed("ready"):
+                self._wait_until_page_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
         self._last_page_title = page.title()
         self._last_page_url = str(getattr(page, "url", url) or url)
         return page.content()

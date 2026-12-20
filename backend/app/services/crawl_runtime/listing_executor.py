@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
+from app.utils.run_metrics import timed
 from app.crawl_phases import DEFAULT_DETAIL_RETRY_STATUSES
 from app.repositories.crawl_job_listing_repository import CrawlJobListingRepository
 from app.repositories.crawl_job_repository import CrawlJobRepository
@@ -199,6 +200,7 @@ class CrawlListingExecutor:
         self.job_repository = job_repository
         self.progress_reporter = progress_reporter
 
+    @timed("stage")
     def stage_listing_batch(
         self,
         *,

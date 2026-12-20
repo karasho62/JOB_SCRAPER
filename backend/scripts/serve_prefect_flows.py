@@ -9,7 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -189,12 +189,21 @@ def ensure_work_pools(
     base = api_url.rstrip("/")
     with httpx.Client(timeout=10.0, trust_env=False) as client:
         for pool_name in pool_names:
-            resp = client.post(
-                f"{base}/work_pools/",
-                json={"name": pool_name, "type": "process"},
-            )
-            if resp.status_code not in {200, 201, 409}:
-                resp.raise_for_status()
+            url = f"{base}/work_pools/{quote(pool_name, safe='')}"
+            resp = client.get(url)
+            if resp.status_code == 404:
+                created = client.post(
+                    f"{base}/work_pools/",
+                    json={"name": pool_name, "type": "process"},
+                )
+                if created.status_code != 409:
+                    created.raise_for_status()
+                    continue
+                # Another deployer may have created this name with a different type.
+                resp = client.get(url)
+            resp.raise_for_status()
+            if resp.json().get("type") != "process":
+                raise RuntimeError(f"Expected Prefect process work pool {pool_name!r}")
 
 
 def deploy_work_pool_deployments(api_url: str) -> list[str]:

@@ -5,6 +5,7 @@ import re
 from html import unescape
 from typing import Any
 
+from app.utils.run_metrics import timed
 from app.job_intelligence.foundation import Provenance
 from app.job_intelligence.source_attributes.adapters import SeekSourceEvidenceAdapter
 from app.sources.seek.config import (
@@ -109,6 +110,7 @@ def transform_seek_job(
     }
 
 
+@timed("parse")
 def parse_seek_search_response(
     payload: dict[str, Any],
     *,
@@ -271,6 +273,7 @@ def parse_seek_detail_redux_data(
         return None
 
 
+@timed("parse")
 def parse_seek_detail_page(
     page_html: str,
     *,

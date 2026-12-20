@@ -6,6 +6,7 @@ import random
 from collections.abc import Callable
 from typing import Any
 
+from app.utils.run_metrics import timed_async
 from app.utils.async_work import run_sync_step
 from app.services.crawl_cancellation_token import resolve_cancellation_token
 from app.services.scraper_pacing_settings_service import (
@@ -33,6 +34,7 @@ class DetailPacingController:
         self.persist_attempt_count = persist_attempt_count
         self.uniform = uniform
 
+    @timed_async("pace")
     async def before_attempt(self) -> int:
         await run_sync_step(self.cancellation_token.raise_if_cancelled)
         if self.attempt_count > 0:
