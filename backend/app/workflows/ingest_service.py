@@ -360,7 +360,9 @@ class JobIngestService:
                 source_attribute_payload
             )
             self._observe_source_classifications(db, job.id, source_attribute_evidence)
-            SourceJobAttributes(db).project(job.id, source_attribute_evidence, load_view=False)
+            SourceJobAttributes(db).project(
+                job.id, source_attribute_evidence, load_view=False, retain_unchanged=True,
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise InvalidIngestPayloadError(
                 "invalid_source_attribute_evidence",

@@ -2061,3 +2061,65 @@ def test_long_appointment_terms_round_trip_without_changing_employment_mapping(s
     assert rows[1].raw_label == values[1]
     assert rows[2].normalized_lookup_key != rows[3].normalized_lookup_key
     assert rows[4].raw_label == values[4]
+
+
+@pytest.mark.integration
+def test_collection_replay_preserves_exact_evidence_except_observation_clocks(source_attribute_db):
+    from copy import deepcopy
+
+    from app.utils.run_metrics import capture_totals
+
+    db = source_attribute_db
+    company = Company(company_id="clock", source_site="jobsdb", source_company_id="clock", name="Employer")
+    job = Job(job_id="clock", source_site="jobsdb", source_job_id="clock", company=company, title="Engineer")
+    db.add(job)
+    db.flush()
+    module = SourceJobAttributes(db)
+    payload = JobsDBSourceEvidenceAdapter().extract(
+        {
+            "classifications": [{"classification": {"id": "6281", "description": "IT"}}],
+            "workTypes": ["Full-time", "Permanent", "Long input " * 40],
+        },
+        provenance=Provenance(
+            method="detail", source_site="jobsdb", evidence_refs=({"source_job_id": "clock"},),
+            captured_at=datetime(2026, 7, 18, tzinfo=timezone.utc),
+        ),
+    ).to_payload()
+    assert len(payload["employment_labels"]) == 3 and payload["classification_paths"]
+    payload["employment_labels"][1]["provenance"]["captured_at"] = "2026-07-19T00:00:00+00:00"
+    original = module.project(job.id, SourceJobAttributeEvidence.from_payload(payload)).view
+    db.commit()
+    for group in ("employment_labels", "classification_paths"):
+        for item in payload[group]:
+            item["provenance"]["captured_at"] = "2026-12-21T00:00:00+00:00"
+    latest = SourceJobAttributeEvidence.from_payload(payload)
+    with capture_totals() as totals:
+        same = module.project(job.id, latest, retain_unchanged=True)
+    assert totals.snapshot() == {"recaptured_evidence_matches": 1}
+    assert not same.changed and same.view == original
+    assert latest.to_payload() == payload
+
+    for change in ("reference", "node", "mapping", "arrangement", "working_day", "path_removed", "label_removed"):
+        mutated = deepcopy(payload)
+        if change == "reference":
+            mutated["classification_paths"][0]["provenance"]["evidence_refs"][0]["source_job_id"] = "corrected"
+        elif change == "node":
+            mutated["classification_paths"][0]["nodes"][0]["label"] = "Technology"
+        elif change == "mapping":
+            mutated["employment_labels"][0]["provenance"]["mapping_id"] = "updated"
+        elif change == "arrangement":
+            mutated["work_arrangements"] = ["Remote"]
+        elif change == "working_day":
+            mutated["working_day_labels"] = ["Monday"]
+        elif change == "path_removed":
+            mutated["classification_paths"] = []
+        else:
+            mutated["employment_labels"].pop()
+        replacement = SourceJobAttributeEvidence.from_payload(mutated)
+        result = module.project(job.id, replacement, retain_unchanged=True)
+        assert result.changed and result.view.evidence_hash != original.evidence_hash
+        assert result.view.source_employment_labels[0].provenance["captured_at"].startswith("2026-12-21")
+        db.rollback()
+
+    # A direct rebuild/repair still controls the precise evidence it projects.
+    assert module.project(job.id, latest).changed
