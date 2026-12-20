@@ -377,7 +377,8 @@ def test_detail_progress_counts_the_worker_that_commits_while_waiting(listing_fa
 
 
 
-def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(listing_factory):
+@pytest.mark.parametrize("width", [1, 80])
+def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(listing_factory, width):
     from datetime import timedelta
     from sqlalchemy.exc import NoResultFound
 
@@ -386,10 +387,11 @@ def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(list
 
     detail_id = _create_job(listing_factory, "jobsdb")
     runtime = CrawlJobRuntime(db_session_factory=listing_factory)
-    job_ids = [uuid4() for _ in range(80)]
+    job_ids = [uuid4() for _ in range(width)]
     members = [uuid4() for _ in job_ids]
     now = utc_now()
     with listing_factory.begin() as db:
+        db.get(CrawlJob, detail_id).metrics = {"items_emitted": 9}
         for batch_id, member_id in zip(job_ids, members, strict=True):
             db.add(CrawlJob(
                 id=batch_id, source_site="jobsdb", trigger_type="manual", request_payload={},
@@ -404,6 +406,8 @@ def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(list
         db.add_all([
             ScheduleExecution(crawl_job_id=job_ids[0], started_at=now - timedelta(minutes=2)),
             ScheduleExecution(crawl_job_id=job_ids[0], started_at=now),
+            ScheduleExecution(crawl_job_id=detail_id, started_at=now - timedelta(minutes=1)),
+            ScheduleExecution(crawl_job_id=detail_id, started_at=now),
         ])
 
     def transition(ids):
@@ -416,7 +420,10 @@ def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(list
             result = runtime.transition_detail_running(
                 db, listing_ids=ids, detail_crawl_job_id=detail_id,
             )
-            assert [row.id for row in result] == ids
+            if len(ids) == 1:
+                assert result.id == ids[0]
+            else:
+                assert [row.id for row in result] == ids
         return statements
 
     with pytest.raises(NoResultFound):
@@ -424,6 +431,11 @@ def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(list
     sql = transition(list(reversed(members)))
     # The number of reads should be independent of the sibling count within a chunk.
     assert sum(statement.lstrip().startswith("SELECT") for statement in sql) <= 10
+    schedule_reads = [s for s in sql if "schedule_executions" in s and s.startswith("SELECT")]
+    assert len(schedule_reads) == 1
+    assert "request_payload_snapshot" not in schedule_reads[0]
+    assert "automation_snapshot" not in schedule_reads[0]
+    assert sum("crawl_job_listings" in s and "GROUP BY" in s for s in sql) == 1
     assert sum(statement.startswith("UPDATE crawl_job_listings SET") for statement in sql) == 1
     with listing_factory() as db:
         jobs = db.scalars(select(CrawlJob).filter(CrawlJob.id.in_(job_ids))).all()
@@ -437,6 +449,12 @@ def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(list
         )
         assert oldest.jobs_scraped == 0
         assert latest.jobs_scraped == 4
+        old_detail, latest_detail = db.scalars(
+            select(ScheduleExecution).filter_by(crawl_job_id=detail_id)
+            .order_by(ScheduleExecution.started_at)
+        )
+        assert old_detail.jobs_scraped == 0
+        assert latest_detail.jobs_scraped == 9
 
     runtime.mark_detail_completed(
         listing_ids=members, detail_crawl_job_id=detail_id, detail_payload={"done": True},
@@ -444,6 +462,54 @@ def test_group_transitions_batch_locks_and_refresh_only_the_latest_schedule(list
     with listing_factory() as db:
         assert db.get(CrawlJob, detail_id).metrics["detail_run_completed"] == len(members)
         assert db.get(CrawlJob, job_ids[-1]).metrics["detail_completed"] == 1
+
+
+def test_transition_counts_other_batches_and_other_runs_independently(listing_factory):
+    """The affected listing and the publishing run overlap but have different scopes."""
+    runtime = CrawlJobRuntime(db_session_factory=listing_factory)
+    first_batch, last_batch, first_run, last_run = (
+        _create_job(listing_factory, "ctgoodjobs") for _ in range(4)
+    )
+    for batch_id, run_id in (
+        (first_batch, last_run),
+        (first_batch, last_run),
+        (last_batch, first_run),
+        (last_batch, last_run),
+        (last_batch, last_run),
+    ):
+        key = str(uuid4())
+        runtime.stage_listing_batch(
+            crawl_job_id=batch_id, source_site="ctgoodjobs", payloads=_cards([key]),
+            skip_existing=False,
+        )
+        with listing_factory.begin() as db:
+            member = db.scalar(select(CrawlJobListing.id).filter_by(source_job_id=key))
+            runtime.transition_detail_completed(
+                db, listing_ids=[member], detail_crawl_job_id=run_id, detail_payload={},
+            )
+    with listing_factory() as db:
+        assert db.get(CrawlJob, first_batch).metrics["detail_completed"] == 2
+        assert db.get(CrawlJob, last_batch).metrics["detail_completed"] == 3
+        assert db.get(CrawlJob, first_run).metrics["detail_run_completed"] == 1
+        assert db.get(CrawlJob, last_run).metrics["detail_run_completed"] == 4
+
+
+def test_combined_job_keeps_both_roles_on_the_same_progress_row(listing_factory):
+    key = _create_job(listing_factory, "jobsdb")
+    runtime = CrawlJobRuntime(db_session_factory=listing_factory)
+    runtime.stage_listing_batch(
+        crawl_job_id=key, source_site="jobsdb",
+        payloads=_cards([str(uuid4()), str(uuid4())]), skip_existing=False,
+    )
+    with listing_factory.begin() as db:
+        member = db.scalar(select(CrawlJobListing.id).filter_by(crawl_job_id=key))
+        runtime.transition_detail_completed(
+            db, listing_ids=[member], detail_crawl_job_id=key, detail_payload={},
+        )
+    with listing_factory() as db:
+        metrics = db.get(CrawlJob, key).metrics
+        assert metrics["detail_pending"] == 1
+        assert metrics["detail_completed"] == metrics["detail_run_completed"] == 1
 
 
 async def test_browser_budget_serializes_eight_competitors_and_drains_queue(listing_factory):
