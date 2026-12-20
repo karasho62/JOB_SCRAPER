@@ -59,6 +59,66 @@ def test_queue_measurement_keeps_operator_inputs_out_of_the_report():
     assert report["summary"](list(range(1, 101)))["p95"] == 95
 
 
+def test_full_window_pages_cover_earlier_failures_and_exclude_exclusive_bound():
+    from datetime import timedelta
+
+    start = instant("2026-12-20T00:00:00Z")
+    end = start + timedelta(seconds=204)
+    rows = [
+        {
+            "id": f"private-run-{i}",
+            "start_time": (start + timedelta(seconds=i)).isoformat(),
+            "expected_start_time": start.isoformat(),
+            "end_time": end.isoformat(),
+            "state_type": {0: "CRASHED", 1: "CANCELLED", 2: "FAILED"}.get(i, "COMPLETED"),
+            "total_run_time": i,
+            "parameters": {"secret": "never print this"},
+        }
+        for i in range(204, -1, -1) if i != 42
+    ]
+    client = Mock()
+
+    def page(request, timeout):
+        payload = json.loads(request.data)
+        assert timeout == 10 and 1 <= payload["limit"] <= 101
+        offset = payload.get("offset", 0)
+        return io.BytesIO(json.dumps(rows[offset:offset + payload["limit"]]).encode())
+
+    client.open.side_effect = page
+    result = report["measure"](client, "nas-control", start, end, max_runs=203)
+    assert client.open.call_count == 3
+    assert result["started"] == 203 and not result["at_limit"]
+    assert result["completed"] == 200
+    assert result["crashed"] == result["cancelled"] == result["failed"] == 1
+    assert result["max_start_gap_s"] == 2
+    assert result["start_lag_s"] == result["execution_s"] == report["summary"](
+        [i for i in range(204) if i != 42]
+    )
+    assert "private-run" not in json.dumps(result) and "never print" not in json.dumps(result)
+    limited = report["measure"](client, "nas-control", start, end, max_runs=202)
+    assert limited["at_limit"] and limited["started"] == 202 and limited["crashed"] == 0
+    single = report["measure"](client, "nas-control", start, end, max_runs=1)
+    assert single["at_limit"] and single["started"] == 1 and single["max_start_gap_s"] is None
+
+
+def test_queue_report_rejects_overlapping_or_unbounded_responses():
+    start = instant("2026-12-20T00:00:00Z")
+    end = instant("2026-12-21T00:00:00Z")
+    client = Mock()
+    for limit in (0, report["MAX_RUNS"] + 1):
+        with pytest.raises(ValueError, match="Expected"):
+            report["measure"](client, "nas-control", start, end, max_runs=limit)
+    client.open.assert_not_called()
+    first = [{"id": f"private-{i}", "start_time": start.isoformat()} for i in range(101)]
+    client.open.side_effect = [io.BytesIO(json.dumps(rows).encode()) for rows in (first, first[:1])]
+    with pytest.raises(ValueError, match="Overlapping") as exc:
+        report["measure"](client, "nas-control", start, end, max_runs=200)
+    assert "private" not in str(exc.value)
+    client.open.side_effect = [io.BytesIO(b"{}")]
+    with pytest.raises(ValueError, match="Unexpected"):
+        report["measure"](client, "nas-control", start, end)
+
+
 def test_dependency_cache_precedes_source_copy_and_preserves_read_only_runtime():
     for pool in ("worker", "crawler"):
         image = (ROOT / f"backend/Dockerfile.{pool}").read_text()
