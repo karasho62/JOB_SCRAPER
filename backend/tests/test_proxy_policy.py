@@ -390,7 +390,7 @@ def test_ctgoodjobs_legacy_exports_remain_compatible() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ctgoodjobs_html_fetcher_handles_source_blocked_and_access_denied_retry(
+async def test_ctgoodjobs_html_fetcher_stops_at_source_blocked_and_access_denied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # 1) source_blocked escalates immediately without wasting retries
@@ -428,7 +428,7 @@ async def test_ctgoodjobs_html_fetcher_handles_source_blocked_and_access_denied_
     assert blocked_exc.value.classification == "source_blocked"
     assert calls == 1
 
-    # 2) access_denied with rotating proxy quarantines bad lease and retries on next lease
+    # 2) An explicit denial must stop even when a second lease is available.
     bad_lease = ProxyLease(
         proxy_url="http://u:p@10.0.0.1:8000",
         provider_name="sequence_pool",
@@ -490,16 +490,16 @@ async def test_ctgoodjobs_html_fetcher_handles_source_blocked_and_access_denied_
         ),
     )
 
-    body = await html_fetcher.fetch_html_document(
-        "https://jobs.ctgoodjobs.hk/jobs",
-        stage="category_page",
-        max_attempts=3,
-        proxy_runtime=runtime,
-    )
-    assert body == "<html>ok</html>"
-    assert seen_proxies == [bad_lease.proxy_url, bad_lease.proxy_url, good_lease.proxy_url]
-    assert provider.quarantined == [bad_lease]
-    assert runtime.health_service.is_quarantined("ip-1") is True
+    with pytest.raises(ManualActionRequiredError) as denied:
+        await html_fetcher.fetch_html_document(
+            "https://jobs.ctgoodjobs.hk/jobs",
+            stage="category_page",
+            max_attempts=3,
+            proxy_runtime=runtime,
+        )
+    assert denied.value.classification == "access_denied"
+    assert seen_proxies == [bad_lease.proxy_url]
+    assert good_lease.proxy_url not in seen_proxies
 
 
 @pytest.mark.asyncio

@@ -17,13 +17,14 @@ if TYPE_CHECKING:
     )
 
 from app.config import settings
+from app.sources.ctgoodjobs.parsers import CTCategoryDocument, CTDetailDocument
 from app.crawl_modes import resolve_crawl_mode
 from app.utils.async_work import await_owned
 from app.manual_actions.browser_tabs import has_other_open_tab, sync_source_tab
 from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.access_block import classify_public_access_evidence
-from app.scraper.browser_wait import wait_for_page
+from app.scraper.browser_wait import wait_for_attachment, wait_for_page
 from app.scraper.browser_launch import launch_persistent_context_with_fallback
 from app.scraper.browser_lightweight import (
     install_sync_lightweight_routes,
@@ -141,6 +142,8 @@ class CTGoodJobsBrowserPageScraper:
         self._last_page_title: str | None = None
         self._last_page_url: str | None = None
         self._last_response_status: int | None = None
+        self._category_document: CTCategoryDocument | None = None
+        self._detail_document: CTDetailDocument | None = None
         self._proxy_runtime = build_source_proxy_runtime("ctgoodjobs", settings_obj=settings)
         self._proxy_lease: ProxyLease | None = None
         self._resolved_user_data_dir: Path | None = None
@@ -168,6 +171,8 @@ class CTGoodJobsBrowserPageScraper:
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
+        self._category_document = None
+        self._detail_document = None
         if self._executor is not None:
             loop = asyncio.get_running_loop()
             try:
@@ -206,6 +211,19 @@ class CTGoodJobsBrowserPageScraper:
                             type(cleanup_error).__name__,
                         )
 
+    @property
+    def last_page_url(self) -> str | None:
+        return self._last_page_url
+
+    def take_category_document(self, html: str) -> str | CTCategoryDocument:
+        document, self._category_document = self._category_document, None
+        return document if document is not None and document.html is html else html
+
+    def take_detail_document(self, html: str) -> str | CTDetailDocument:
+        """Reuse only this worker's exact response and release it immediately."""
+        document, self._detail_document = self._detail_document, None
+        return document if document is not None and document.html is html else html
+
     async def fetch_page_html(
         self,
         url: str,
@@ -215,6 +233,8 @@ class CTGoodJobsBrowserPageScraper:
     ) -> str:
         backoff = ExponentialBackoff(base_delay=1.0, max_delay=8.0, max_retries=self.max_attempts, jitter=0.25)
 
+        self._category_document = None
+        self._detail_document = None
         for attempt in range(self.max_attempts):
             try:
                 if stage == "category_page" and self.listing_pacing_controller is not None:
@@ -227,11 +247,24 @@ class CTGoodJobsBrowserPageScraper:
                     self._last_response_status is None
                     or 200 <= self._last_response_status < 300
                 )
-                valid_page = status_allows_content_fallback and is_valid_ctgoodjobs_page(
-                    stage=stage,
-                    html=html,
-                    url=final_url,
-                )
+                unavailable_evidence = None
+                document = None
+                category = None
+                if stage == "detail_page":
+                    unavailable_evidence = classify_ctgoodjobs_detail_page(
+                        status_code=self._last_response_status,
+                        final_url=final_url, title=self._last_page_title, html=html,
+                    )
+                    if status_allows_content_fallback and not unavailable_evidence and html:
+                        document = CTDetailDocument.read(html)
+                    valid_page = document is not None and document.has_job(final_url)
+                elif stage == "category_page" and status_allows_content_fallback and html:
+                    category = CTCategoryDocument.read(html)
+                    valid_page = category.valid
+                else:
+                    valid_page = status_allows_content_fallback and is_valid_ctgoodjobs_page(
+                        stage=stage, html=html, url=final_url,
+                    )
                 access_evidence = classify_public_access_evidence(
                     status_code=self._last_response_status,
                     final_url=final_url,
@@ -312,18 +345,6 @@ class CTGoodJobsBrowserPageScraper:
                             lease=self._proxy_lease,
                             status_code=access_evidence.status_code or self._last_response_status,
                         )
-                        if attempt < self.max_attempts - 1:
-                            logger.warning(
-                                "SCRAPE_FETCH_RETRY source=ctgoodjobs crawl_job_id=%s "
-                                "stage=%s classification=access_denied attempt=%s/%s",
-                                self.request_payload.get("crawl_job_id"),
-                                stage,
-                                attempt + 1,
-                                self.max_attempts,
-                            )
-                            await self._reset_runtime_for_retry()
-                            await self.cancellation_token.sleep(backoff.get_delay(attempt))
-                            continue
                     logger.warning(
                         "SCRAPE_FETCH_MANUAL_ACTION source=ctgoodjobs "
                         "crawl_job_id=%s stage=%s classification=access_denied "
@@ -373,17 +394,10 @@ class CTGoodJobsBrowserPageScraper:
                         evidence=challenge_evidence,
                         resume_context=self._browser_resume_context(),
                     )
-                if stage == "detail_page":
-                    unavailable_evidence = classify_ctgoodjobs_detail_page(
-                        status_code=self._last_response_status,
-                        final_url=self._last_page_url or url,
-                        title=self._last_page_title,
-                        html=html,
-                    )
-                    if unavailable_evidence is not None:
-                        raise CTGoodJobsTerminalUnavailableError.from_evidence(
-                            unavailable_evidence
-                        )
+                if unavailable_evidence is not None:
+                    raise CTGoodJobsTerminalUnavailableError.from_evidence(unavailable_evidence)
+                self._category_document = category
+                self._detail_document = document
                 if self._proxy_runtime.enabled:
                     await self._proxy_runtime.report_success(
                         stage=stage,
@@ -598,7 +612,7 @@ class CTGoodJobsBrowserPageScraper:
 
         context.set_default_navigation_timeout(self.navigation_timeout_ms)
         self._sync_page, self._owns_cdp_tab = sync_source_tab(context, CTGOODJOBS_BASE_URL)
-        self._wait_for_timeout_with_cancellation(1500)
+        wait_for_attachment(self._sync_page, self.cancellation_token)
         logger.info(
             "manual_action_attach_success",
             extra={
@@ -675,7 +689,7 @@ class CTGoodJobsBrowserPageScraper:
             if isinstance(response_status, int) and not isinstance(response_status, bool)
             else None
         )
-        if self._last_response_status not in {404, 410}:
+        if self._last_response_status not in {401, 403, 404, 410, 429}:
             self._wait_until_page_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
         self._last_page_title = page.title()
         self._last_page_url = str(getattr(page, "url", url) or url)
@@ -687,7 +701,14 @@ class CTGoodJobsBrowserPageScraper:
             try:
                 ready = evaluate_fn(
                     """() => {
-                        if (document.querySelector('script[type="application/ld+json"]')) return true;
+                        // Organization, WebSite and breadcrumb metadata can
+                        // arrive well before the vacancies on a dynamic page.
+                        for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+                            const data = script.textContent || '';
+                            if ((data.includes('JobPosting') && data.includes('description')) ||
+                                (data.includes('ItemList') &&
+                                 (data.includes('itemListElement') || data.includes('numberOfItems')))) return true;
+                        }
                         const title = (document.title || '').toLowerCase();
                         if (
                             title.includes('just a moment') ||
@@ -695,16 +716,21 @@ class CTGoodJobsBrowserPageScraper:
                             title.includes('404')
                         ) return true;
                         if (
-                            document.querySelector('[class*="job-detail"], [class*="job_detail"], article[data-job-id], .job-card')
+                            document.querySelector('.jd--expired, [data-page-state="job-not-found"], [data-page-state="job-expired"]')
                         ) return true;
+                        if (document.querySelector('a[href*="/job/"]') &&
+                            document.querySelector('article[data-job-id], .job-card')) return true;
+                        for (const script of document.scripts) {
+                            const data = script.textContent || '';
+                            if (data.includes('__next_f.push') && data.includes('jobContent') &&
+                                data.includes('jobId') && data.includes('jobDescription')) return true;
+                        }
                         const body = (document.body ? document.body.innerText : '').toLowerCase();
                         if (
                             body.includes('verify you are human') ||
                             body.includes('sorry, you have been blocked') ||
                             body.includes('page not found')
                         ) return true;
-                        const h1 = document.querySelector('h1');
-                        if (h1 && (h1.textContent || '').trim().length > 0 && body.length > 250) return true;
                         return false;
                     }"""
                 )

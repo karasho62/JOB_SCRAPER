@@ -4,6 +4,7 @@ import html
 import json
 import re
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 from app.job_intelligence.foundation import Provenance
@@ -224,37 +225,11 @@ def _extract_json_object_after_marker(
     brace_start = payload_text.find("{", start)
     if brace_start < 0:
         return None
-    depth = 0
-    in_string = False
-    escape = False
-    for i in range(brace_start, len(payload_text)):
-        ch = payload_text[i]
-        if in_string:
-            if escape:
-                escape = False
-                continue
-            if ch == "\\":
-                escape = True
-                continue
-            if ch == '"':
-                in_string = False
-            continue
-        if ch == '"':
-            in_string = True
-            continue
-        if ch == "{":
-            depth += 1
-            continue
-        if ch == "}":
-            depth -= 1
-            if depth == 0:
-                snippet = payload_text[brace_start : i + 1]
-                try:
-                    obj = json.loads(snippet)
-                except json.JSONDecodeError:
-                    return None
-                return obj if isinstance(obj, dict) else None
-    return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(payload_text, brace_start)
+    except (ValueError, RecursionError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def _extract_detail_payload(page_html: str) -> dict[str, Any] | None:
@@ -457,15 +432,26 @@ def _has_description(result: dict[str, Any]) -> bool:
     return isinstance(description_text, str) and description_text.strip() != ""
 
 
-def parse_category_page(
-    page_html: str,
-    *,
-    category_slug: str,
-    source_classification_id: str,
-    source_classification_name: str,
-    page: int,
-    url: str,
-) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class CTCategoryDocument:
+    """One response. Keep the extracted cards separate from the caller's scope."""
+
+    html: str
+    fields: dict[str, Any]
+
+    @classmethod
+    def read(cls, html: str) -> CTCategoryDocument:
+        return cls(html, _category_fields(html))
+
+    @property
+    def valid(self) -> bool:
+        return bool(self.fields["job_ids"]) or (
+            self.fields["total_count"] == 0
+            and "missing_item_list_json_ld" not in self.fields["errors"]
+        )
+
+
+def _category_fields(page_html: str) -> dict[str, Any]:
     errors: list[str] = []
     item_list = _extract_item_list_json(page_html)
     if item_list is None:
@@ -515,12 +501,6 @@ def parse_category_page(
         job_urls.append(job_url)
 
     return {
-        "source_site": "ctgoodjobs",
-        "source_classification_id": source_classification_id,
-        "source_classification_name": source_classification_name,
-        "category_slug": category_slug,
-        "page": page,
-        "url": url,
         "title": title,
         "description": description,
         "total_count": total_count,
@@ -530,8 +510,52 @@ def parse_category_page(
     }
 
 
+def parse_category_page(
+    page_html: str | CTCategoryDocument,
+    *,
+    category_slug: str,
+    source_classification_id: str,
+    source_classification_name: str,
+    page: int,
+    url: str,
+) -> dict[str, Any]:
+    document = page_html if isinstance(page_html, CTCategoryDocument) else CTCategoryDocument.read(page_html)
+    return {
+        "source_site": "ctgoodjobs",
+        "source_classification_id": source_classification_id,
+        "source_classification_name": source_classification_name,
+        "category_slug": category_slug,
+        "page": page,
+        "url": url,
+        **document.fields,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class CTDetailDocument:
+    """Decoded fields for a single response, before request-specific provenance."""
+
+    html: str
+    payload: dict[str, Any] | None
+    posting: dict[str, Any] | None
+
+    @classmethod
+    def read(cls, html: str) -> CTDetailDocument:
+        return cls(html, _extract_detail_payload(html), _extract_job_posting_json(html))
+
+    def has_job(self, url: str) -> bool:
+        content = (self.payload or {}).get("jobContent")
+        embedded_id = content.get("jobId") if isinstance(content, dict) else None
+        identity = _job_id_from_url(url)
+        if isinstance(embedded_id, (int, str)) and not isinstance(embedded_id, bool):
+            if identity and str(embedded_id) != identity:
+                return False
+            identity = str(embedded_id)
+        return bool(identity) and (isinstance(content, dict) or self.posting is not None)
+
+
 def parse_detail_page(
-    page_html: str,
+    page_html: str | CTDetailDocument,
     *,
     source_classification_id: str,
     source_classification_name: str,
@@ -539,14 +563,16 @@ def parse_detail_page(
     url: str,
 ) -> dict[str, Any]:
     errors: list[str] = []
-    detail_payload = _extract_detail_payload(page_html)
+    document = page_html if isinstance(page_html, CTDetailDocument) else CTDetailDocument.read(page_html)
+    page_html = document.html
+    detail_payload = document.payload
     job_content = (
         detail_payload.get("jobContent")
         if isinstance(detail_payload, dict)
         and isinstance(detail_payload.get("jobContent"), dict)
         else None
     )
-    job_posting = _extract_job_posting_json(page_html)
+    job_posting = document.posting
     if job_content is None:
         errors.append("missing_job_content")
         job_content = {}
@@ -559,11 +585,12 @@ def parse_detail_page(
         if isinstance(candidate_basic_info, dict):
             basic_info = candidate_basic_info
 
+    embedded_id = job_content.get("jobId")
     job_id = (
-        job_content.get("jobId") if isinstance(job_content.get("jobId"), str) else None
+        str(embedded_id)
+        if isinstance(embedded_id, (str, int)) and not isinstance(embedded_id, bool)
+        else _job_id_from_url(url)
     )
-    if job_id is None:
-        job_id = _job_id_from_url(url)
 
     title = (
         job_content.get("jobTitle")

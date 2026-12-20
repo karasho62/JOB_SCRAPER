@@ -161,9 +161,8 @@ def is_valid_ctgoodjobs_page(*, stage: str, html: str | None, url: str) -> bool:
         return False
 
     from app.sources.ctgoodjobs.parsers import (
-        _extract_job_posting_json,
-        parse_category_page,
-        parse_detail_page,
+        CTDetailDocument,
+        CTCategoryDocument,
     )
 
     if stage == "detail_page":
@@ -177,28 +176,7 @@ def is_valid_ctgoodjobs_page(*, stage: str, html: str | None, url: str) -> bool:
             is not None
         ):
             return False
-        parsed = parse_detail_page(
-            html,
-            source_classification_id="",
-            source_classification_name="",
-            source_classification_slug="",
-            url=url,
-        )
-        return bool(parsed.get("job_id")) and (
-            "missing_job_content" not in parsed.get("errors", ())
-            or _extract_job_posting_json(html) is not None
-        )
+        return CTDetailDocument.read(html).has_job(url)
     if stage == "category_page":
-        parsed = parse_category_page(
-            html,
-            category_slug="",
-            source_classification_id="",
-            source_classification_name="",
-            page=1,
-            url=url,
-        )
-        return bool(parsed.get("job_ids")) or (
-            "missing_item_list_json_ld" not in parsed.get("errors", ())
-            and parsed.get("total_count") == 0
-        )
+        return CTCategoryDocument.read(html).valid
     return False

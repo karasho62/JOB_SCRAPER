@@ -555,7 +555,7 @@ async def test_planned_standalone_targets_ignore_payload_and_stop_empty_target(
         ctgoodjobs_crawl,
         "parse_category_page",
         lambda *_args, **kwargs: (
-            {"job_ids": [], "job_urls": []}
+            {"job_ids": [], "job_urls": [], "total_count": 0}
             if "information-technology" in kwargs["url"]
             else {
                 "job_ids": [f"job-{kwargs['page']}"],

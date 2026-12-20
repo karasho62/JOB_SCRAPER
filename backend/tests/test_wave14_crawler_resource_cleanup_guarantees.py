@@ -286,8 +286,8 @@ def test_sync_runtime_cleans_owned_cdp_tab_and_playwright_when_attach_aborts(
         request_payload={"resume_strategy": RESUME_STRATEGY_REUSE_OPEN_BROWSER},
     )
     monkeypatch.setattr(
-        scraper,
-        "_wait_for_timeout_with_cancellation",
+        module_obj,
+        "wait_for_attachment",
         Mock(side_effect=RuntimeError("cancelled during attach settle")),
     )
 

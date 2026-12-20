@@ -837,6 +837,7 @@ def test_ctgoodjobs_detail_pool_launches_isolated_workers_for_slots_2_and_3(
 
         class FakeCTScraper(ct_crawl.CTGoodJobsBrowserPageScraper):
             def __init__(self, slot: int):
+                super().__init__()
                 self.slot = slot
                 self.cancellation_token = None
                 self.detail_pacing_controller = None

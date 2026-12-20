@@ -41,7 +41,9 @@ from app.scraper.browser_worker_budget import (  # noqa: E402
 )
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL  # noqa: E402
 from app.scraper.ctgoodjobs.detail_scraper import parse_detail_page  # noqa: E402
-from app.scraper.ctgoodjobs.list_scraper import category_page_url, parse_category_page  # noqa: E402
+from app.scraper.ctgoodjobs.list_scraper import (  # noqa: E402
+    category_page_url, parse_category_page, verify_category_page,
+)
 from app.scraper.ctgoodjobs.merge import merge_ctgoodjobs_job  # noqa: E402
 from app.scraper.ctgoodjobs.page_state import CTGoodJobsTerminalUnavailableError  # noqa: E402
 from app.scraper.ctgoodjobs_browser_page_scraper import CTGoodJobsBrowserPageScraper  # noqa: E402
@@ -729,12 +731,16 @@ async def _run_listing_phase_impl(
                 referer="https://jobs.ctgoodjobs.hk/jobs",
             )
             parsed = parse_category_page(
-                html,
+                getattr(active_scraper, "take_category_document", lambda value: value)(html),
                 category_slug=category.slug,
                 source_classification_id=category.source_classification_id,
                 source_classification_name=category.name,
                 page=page_number,
                 url=url,
+            )
+            category_finished = verify_category_page(
+                html, parsed, page=page_number, requested_url=url,
+                final_url=getattr(active_scraper, "last_page_url", None),
             )
             page_payloads = []
             job_urls = list(parsed.get("job_urls") or [])
@@ -765,7 +771,7 @@ async def _run_listing_phase_impl(
             batch_result = await progress.stage(
                 crawl_runtime, crawl_job_id=args.crawl_job_id,
                 category_id=key, page=page_number, total_pages=depth,
-                category_finished=runtime_plan is not None and not job_ids,
+                category_finished=category_finished,
                 payloads=page_payloads, skip_existing=args.skip_existing,
             )
             logger.info(
@@ -793,7 +799,7 @@ async def _run_listing_phase_impl(
                     cumulative_skipped=totals["jobs_skipped_existing"],
                 )
             )
-            if runtime_plan is not None and not job_ids:
+            if category_finished:
                 break
 
     requested_listing_concurrency = (
@@ -1420,13 +1426,18 @@ async def _run_detail_phase(
         else:
             # Graceful save: HTML already fetched -> finish parse + DB save even on Stop-All.
             try:
+                take_document = getattr(active_scraper, "take_detail_document", None)
                 detail_job = parse_detail_page(
-                    html,
+                    take_document(html) if callable(take_document) else html,
                     source_classification_id=category.source_classification_id,
                     source_classification_name=category.name,
                     source_classification_slug=category.slug,
                     url=target["source_url"],
                 )
+                if detail_job.get("job_id") and str(detail_job["job_id"]) != str(target["source_job_id"]):
+                    raise InvalidIngestPayloadError(
+                        "listing_identity_mismatch", "CTgoodjobs detail identity differs from requested vacancy"
+                    )
                 merged = merge_ctgoodjobs_job(
                     category={
                         "source_classification_id": category.source_classification_id,

@@ -6,13 +6,21 @@ Parsing logic is extracted from the validated research probe implementation.
 from __future__ import annotations
 
 import logging
-import httpx
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+from bs4 import BeautifulSoup
+
+from app.sources.connectors.base import extract_active_pagination_page
 
 from app.scraper.ctgoodjobs.category_registry import CTGOODJOBS_BASE_URL
 from app.scraper.ctgoodjobs.html_fetcher import fetch_html_document
 from app.scraper.log_events import build_scrape_log_event
-from app.sources.ctgoodjobs.parsers import parse_category_page as parse_ctgoodjobs_category_page
+from app.sources.ctgoodjobs.parsers import (
+    CTCategoryDocument,
+    parse_category_page as parse_ctgoodjobs_category_page,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +68,7 @@ async def fetch_category_page_html(
 
 
 def parse_category_page(
-    page_html: str,
+    page_html: str | CTCategoryDocument,
     *,
     category_slug: str,
     source_classification_id: str,
@@ -98,3 +106,36 @@ def parse_category_page(
             )
         )
     return payload
+
+
+def verify_category_page(
+    html: str, parsed: dict[str, Any], *, page: int, requested_url: str, final_url: str | None,
+) -> bool:
+    """Reject stale/partial responses. Only explicit terminal evidence ends a category."""
+    ids = parsed.get("job_ids") or []
+    if not ids:
+        if parsed.get("total_count") != 0 or "missing_item_list_json_ld" in (parsed.get("errors") or ()):
+            raise ValueError("CTgoodjobs returned an incomplete category page without an explicit zero count")
+    if final_url:
+        expected, observed = urlsplit(requested_url), urlsplit(final_url)
+        cursor = parse_qs(observed.query).get("page")
+        if (
+            observed.hostname != expected.hostname
+            or observed.path.rstrip("/") != expected.path.rstrip("/")
+            or (cursor and cursor != [str(page)])
+            or (page > 1 and not cursor)
+        ):
+            raise ValueError("CTgoodjobs category redirected away from the requested page")
+
+    if "aria-current" in html or "pagination" in html:
+        soup = BeautifulSoup(html, "html.parser")
+        active = extract_active_pagination_page(soup)
+        if active is not None and active != page:
+            raise ValueError("CTgoodjobs active page differs from requested page")
+        if active == page and soup.select_one(
+            '.pagination [rel~="next"][aria-disabled="true"], '
+            '.pagination [aria-label="Next"][aria-disabled="true"], '
+            '.pagination button[aria-label="Next"][disabled]'
+        ):
+            return True
+    return not ids
