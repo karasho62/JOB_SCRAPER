@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
@@ -360,13 +360,31 @@ def test_similarity_adapts_candidate_window_after_duplicate_title_saturation(
         }
     )
 
+    db.expunge_all()
+    loaded = []
+
+    @event.listens_for(db, "loaded_as_persistent")
+    def record_load(_db, obj):
+        if isinstance(obj, (Job, Company)):
+            loaded.append(obj.id)
+
     result = JobRecommendationService(
         db, meilisearch_service=cast(Any, fake_meili)
     ).recommend_for_job(cast(Any, source.id), limit=5)
 
+    assert loaded == [source.id]
     assert len(result) == 5
+    assert all(row["company_name"] == company.name for row in result)
     assert sum(item["job_id"].startswith("adaptive-unique-") for item in result) == 4
     assert sum(item["title"] == "Adaptive duplicate" for item in result) == 1
+
+    # Lexical ranking can use descriptions that the caller loaded previously.
+    cached = db.get(Job, unique[0].id)
+    lexical = JobRecommendationService(db)._hydrate_similar_hits(
+        cast(UUID, source.id), [_make_hit(unique[0])], seen_ids=set(), lexical=True,
+    )
+    assert lexical[0][0] is cached
+    assert cached.description == "Unique description"
 
 
 def test_similarity_ranking_keeps_missing_posting_dates_after_stored_dates() -> None:

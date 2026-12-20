@@ -273,6 +273,75 @@ def test_skill_curation_memoizes_tables_and_exposes_prompt_curation_terms() -> N
 # ---------------------------------------------------------------------------
 
 
+def test_prompt_normalizes_each_job_once_without_caching_job_text(monkeypatch) -> None:
+    engine, factory = _make_sqlite_db(
+        CurrentTaxonomyNodeRecord.__table__, CurrentTaxonomyAliasRecord.__table__,
+    )
+    try:
+        with factory() as db:
+            _seed_large_skill_taxonomy(db, count=160)
+            db.commit()
+            service = CurrentSkillEnrichment(db)
+            terms = [f"Suppressed {i}" for i in range(30)]
+            monkeypatch.setattr(
+                skill_enrichment_mod, "get_prompt_curation_terms", lambda: ([], terms)
+            )
+            normalizer = skill_enrichment_mod._normalize_job_scan_text
+            scans = []
+
+            def scan(text):
+                scans.append(text)
+                return normalizer(text)
+
+            monkeypatch.setattr(skill_enrichment_mod, "_normalize_job_scan_text", scan)
+            for role in ("technical_heavy", "product_ba_support"):
+                first = service.build_skill_prompt(
+                    role_mode=role, job_text="K8s and Suppressed 29", max_candidate_skills=12,
+                )
+                second = service.build_skill_prompt(
+                    role_mode=role, job_text="Python and Suppressed 28", max_candidate_skills=12,
+                )
+                assert cast(list[str], first["suppressed_review_terms"])[:2] == ["Suppressed 2", "Suppressed 29"]
+                assert cast(list[str], second["suppressed_review_terms"])[:2] == ["Suppressed 2", "Suppressed 28"]
+                assert first["existing_skills"] != second["existing_skills"]
+            assert scans == ["K8s and Suppressed 29", "Python and Suppressed 28"] * 2
+            assert not any(text in repr(service._get_taxonomy_snapshot()) for text in scans)
+    finally:
+        engine.dispose()
+
+
+def test_skill_matches_equal_exhaustive_scan_for_overlaps_and_boundaries() -> None:
+    engine, factory = _make_sqlite_db(
+        CurrentTaxonomyNodeRecord.__table__, CurrentTaxonomyAliasRecord.__table__,
+    )
+    try:
+        with factory() as db:
+            _seed_large_skill_taxonomy(db, count=160)
+            db.commit()
+            service = CurrentSkillEnrichment(db)
+            snapshot = service._get_taxonomy_snapshot()
+            phrases = [
+                "", "C", "C#", "Golang, Google, go+ and .go", "C + +",
+                "AngularJS .NET, 後端 Ｐｙｔｈｏｎ", "backend.languages.csharp",
+                "K8s Docker docker.helm / Google Cloud", "Ｋ８Ｓ", "angularjsangularjs",
+                "Go-go goC#.c++", "前端框架", "!!!",
+                *snapshot.exact_skill_map,
+            ]
+            for phrase in phrases:
+                text = skill_enrichment_mod._normalize_job_scan_text(phrase)
+                codes = {
+                    code for key, code in snapshot.exact_skill_map.items()
+                    if key in text and (
+                        len(key) > 3 or skill_enrichment_mod._compile_short_key_pattern(key).search(text)
+                    )
+                }
+                assert service._match_direct_skill_codes(phrase, snapshot) == [
+                    node.code for node in snapshot.skill_nodes if node.code in codes
+                ]
+    finally:
+        engine.dispose()
+
+
 def test_skill_prompt_prefiltering_includes_guidance_direct_hits_siblings_and_full_maps() -> None:
     engine, factory = _make_sqlite_db(
         CurrentTaxonomyNodeRecord.__table__,

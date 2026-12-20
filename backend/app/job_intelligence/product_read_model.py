@@ -235,14 +235,14 @@ class JobIntelligenceProductReadModel:
         if not ordered_ids:
             return {}
 
-        states = CurrentTaxonomyReader(self.db).get_job_skill_states(ordered_ids)
+        names = CurrentTaxonomyReader(self.db).get_job_skill_names(ordered_ids)
         available = JobIntelligenceDomainAvailabilityView(
             available=True,
             unavailable_code=None,
         ).to_payload()
         return {
             job_id: {
-                "governed_skill_names": [skill.name for skill in states[job_id].skills],
+                "governed_skill_names": names[job_id],
                 "skills_availability": available,
             }
             for job_id in ordered_ids
