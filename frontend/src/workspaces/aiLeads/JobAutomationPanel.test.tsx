@@ -3,6 +3,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { JobAutomationPanel } from './JobAutomationPanel';
+import type { OpenApiResponse } from '@/api/openapiClient';
 
 const initial = {
   enabled: false, paused: false, quota_date: '2026-12-19', daily_limit: 0,
@@ -11,7 +12,7 @@ const initial = {
   last_tick_at: null, last_outcome: null, next_check_at: null, blocked_reason: null,
 };
 
-function mount(current = initial, conflict = false) {
+function mount(current: OpenApiResponse<'/api/ai/automation'> = initial, conflict = false) {
   const requests: string[] = [];
   vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
     const path = new URL(String(url), 'https://app.test').pathname;
@@ -30,6 +31,18 @@ function mount(current = initial, conflict = false) {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+it('explains the smaller recovery batch without clearing a manual pause', async () => {
+  mount({
+    ...initial, enabled: true, paused: true, daily_limit: 112, reserved: 100, remaining: 12,
+    next_check_at: '2026-12-19T16:05:00Z',
+  });
+  const message = await screen.findByText(/Provider recovery/);
+  expect(message).toHaveTextContent('00:05 HKT');
+  expect(message).toHaveTextContent('up to 3 jobs');
+  expect(screen.getByText('Paused')).toBeInTheDocument();
+  expect(screen.getByText(/100 of 112 reserved/)).toBeInTheDocument();
+});
 
 it('requires a daily limit and a nonempty explicit scope, then allows pause and resume', async () => {
   const user = userEvent.setup();

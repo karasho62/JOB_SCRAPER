@@ -157,9 +157,15 @@ export function JobAutomationPanel() {
       {s.enabled && <p className="mt-2 text-xs text-ink-secondary">
         {s.last_tick_at ? 'Last check ' + hkTime(s.last_tick_at) + ' HKT' : 'Waiting for first check'}
         {s.last_outcome && ' · ' + (outcomes[s.last_outcome] ?? s.last_outcome.replaceAll('_', ' '))}
-        {s.next_check_at && ' · Retry after ' + hkTime(s.next_check_at) + ' HKT'}
         {' · Pausing allows running jobs to finish.'}
       </p>}
+      {s.enabled && !s.blocked_reason && s.next_check_at && (
+        <p className="mt-2 text-xs text-ink-secondary">
+          Provider recovery can start after {hkTime(s.next_check_at)} HKT. Each recovery batch reserves
+          up to {Math.min(3, s.batch_size)} {s.batch_size === 1 ? 'job' : 'jobs'} until a new model result is published.
+          Reused results count toward the daily limit.
+        </p>
+      )}
       {s.enabled && s.blocked_reason && <p role="status" className="mt-2 text-sm text-status-warning">
         {outcomes[s.blocked_reason] ?? 'Check the Jobs profile before resuming.'}
       </p>}
