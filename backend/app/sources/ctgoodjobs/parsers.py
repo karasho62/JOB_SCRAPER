@@ -254,6 +254,10 @@ def _find_job_posting_json(payload: Any) -> dict[str, Any] | None:
     if isinstance(payload, dict):
         if payload.get("@type") == "JobPosting":
             return payload
+        kinds = payload.get("@type")
+        if any(k in ("ItemList", "BreadcrumbList") for k in (kinds if isinstance(kinds, list) else [kinds])):
+            # A recommendation on a detail page belongs to another vacancy.
+            return None
         for value in payload.values():
             found = _find_job_posting_json(value)
             if found is not None:
@@ -268,6 +272,7 @@ def _find_job_posting_json(payload: Any) -> dict[str, Any] | None:
 
 
 def _extract_job_posting_json(page_html: str) -> dict[str, Any] | None:
+    fallback = None
     for match in _SCRIPT_JSON_LD_PATTERN.finditer(page_html):
         attrs = _parse_tag_attributes(match.group("attrs"))
         if attrs.get("type", "").strip().lower() != "application/ld+json":
@@ -278,8 +283,16 @@ def _extract_job_posting_json(page_html: str) -> dict[str, Any] | None:
             continue
         found = _find_job_posting_json(parsed)
         if found is not None:
-            return found
-    return None
+            if fallback is None:
+                fallback = found
+            elif any(
+                fallback.get(key) and found.get(key) != fallback[key]
+                for key in ("identifier", "url", "@id", "title")
+            ):
+                continue
+            if isinstance(found.get("description"), str) and found["description"].strip():
+                return found
+    return fallback
 
 
 def _join_names(items: Any) -> str | None:

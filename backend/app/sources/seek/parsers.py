@@ -132,24 +132,26 @@ def parse_seek_search_response(
     }
 
 
+_REDUX_ASSIGNMENT = re.compile(r'\bwindow\.SEEK_REDUX_DATA\s*=\s*(?=\{\s*["}])')
+
+
 def extract_seek_redux_data(page_html: str) -> dict[str, Any] | None:
     """Extract the embedded `window.SEEK_REDUX_DATA` JSON object from detail HTML."""
-    marker = "window.SEEK_REDUX_DATA"
-    start_idx = page_html.find(marker)
-    if start_idx == -1:
-        return None
-
-    brace_start = page_html.find("{", start_idx)
-    if brace_start == -1:
-        return None
-
-    # Decode one JSON value directly from the document. The standard decoder
-    # handles quoted braces and escapes and stops before the following script.
-    try:
-        payload, _ = json.JSONDecoder().raw_decode(page_html, brace_start)
-    except (ValueError, RecursionError):
-        return None
-    return payload if isinstance(payload, dict) else None
+    # A reference or empty initialization can precede the actual assignment.
+    # Keep the first nonempty payload, including on an identity mismatch.
+    empty: dict[str, Any] | None = None
+    decoder = json.JSONDecoder()
+    for assignment in _REDUX_ASSIGNMENT.finditer(page_html):
+        try:
+            payload, _ = decoder.raw_decode(page_html, assignment.end())
+        except (ValueError, RecursionError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        if payload:
+            return payload
+        empty = payload
+    return empty
 
 
 def parse_seek_detail_redux_data(

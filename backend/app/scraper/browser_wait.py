@@ -1,7 +1,24 @@
 """Cooperative waits on the Playwright thread that owns the page."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
+
+
+def challenge_headers(response: Any) -> dict[str, str]:
+    """Keep only the explicit verification indicator, never cookies or page content."""
+    headers = getattr(response, "headers", None)
+    if not isinstance(headers, Mapping):
+        all_headers = getattr(response, "all_headers", None)
+        headers = all_headers() if callable(all_headers) else None
+    return explicit_challenge(headers)
+
+
+def explicit_challenge(headers: Any) -> dict[str, str]:
+    if isinstance(headers, Mapping):
+        for name, value in headers.items():
+            if str(name).lower() == "cf-mitigated" and str(value).strip().lower() == "challenge":
+                return {"cf-mitigated": "challenge"}
+    return {}
 
 
 def wait_for_page(

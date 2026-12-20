@@ -25,7 +25,7 @@ from app.manual_actions.browser_tabs import has_other_open_tab, sync_source_tab
 from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.access_block import classify_public_access_evidence
-from app.scraper.browser_wait import wait_for_attachment, wait_for_page
+from app.scraper.browser_wait import challenge_headers, wait_for_attachment, wait_for_page
 from app.scraper.browser_launch import launch_persistent_context_with_fallback
 from app.scraper.browser_lightweight import (
     install_sync_lightweight_routes,
@@ -143,6 +143,7 @@ class CTGoodJobsBrowserPageScraper:
         self._last_page_title: str | None = None
         self._last_page_url: str | None = None
         self._last_response_status: int | None = None
+        self._last_response_headers: dict[str, str] = {}
         self._category_document: CTCategoryDocument | None = None
         self._detail_document: CTDetailDocument | None = None
         self._proxy_runtime = build_source_proxy_runtime("ctgoodjobs", settings_obj=settings)
@@ -272,6 +273,7 @@ class CTGoodJobsBrowserPageScraper:
                     status_code=self._last_response_status,
                     final_url=final_url,
                     title=self._last_page_title,
+                    headers=self._last_response_headers,
                     text=(
                         None
                         if valid_page
@@ -446,6 +448,7 @@ class CTGoodJobsBrowserPageScraper:
 
     async def _fetch_page_content(self, url: str) -> str:
         await run_worker_io(self.cancellation_token.raise_if_cancelled)
+        self._last_response_headers = {}
         if self.page_content_fetcher is not None:
             self._last_response_status = None
             self._last_page_title = None
@@ -646,6 +649,7 @@ class CTGoodJobsBrowserPageScraper:
         self._last_page_title = None
         self._last_page_url = None
         self._last_response_status = None
+        self._last_response_headers = {}
         self._proxy_lease = None
 
         try:
@@ -696,7 +700,12 @@ class CTGoodJobsBrowserPageScraper:
             if isinstance(response_status, int) and not isinstance(response_status, bool)
             else None
         )
-        if self._last_response_status not in {401, 403, 404, 410, 429}:
+        self._last_response_headers = challenge_headers(response)
+        if self._last_response_headers:
+            self._last_page_title = None
+            self._last_page_url = str(getattr(page, "url", url) or url)
+            return ""
+        if self._last_response_status not in {401, 403, 404, 405, 410, 429}:
             with timed("ready"):
                 self._wait_until_page_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
         self._last_page_title = page.title()
@@ -708,14 +717,27 @@ class CTGoodJobsBrowserPageScraper:
         if callable(evaluate_fn):
             try:
                 ready = evaluate_fn(
-                    """() => {
+                    r"""() => {
                         // Organization, WebSite and breadcrumb metadata can
                         // arrive well before the vacancies on a dynamic page.
+                        const detail = /\/job\/\d+(?:\/|$)/.test(location.pathname);
                         for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
                             const data = script.textContent || '';
-                            if ((data.includes('JobPosting') && data.includes('description')) ||
-                                (data.includes('ItemList') &&
-                                 (data.includes('itemListElement') || data.includes('numberOfItems')))) return true;
+                            if (!data.includes(detail ? 'JobPosting' : 'ItemList')) continue;
+                            let parsed;
+                            try { parsed = JSON.parse(data); } catch { continue; }
+                            const nodes = Array.isArray(parsed) ? parsed : [parsed];
+                            for (const node of nodes) {
+                                const graph = node?.['@graph'];
+                                for (const obj of Array.isArray(graph) ? [node, ...graph] : [node]) {
+                                    const type = obj?.['@type'];
+                                    if (detail && type === 'JobPosting' &&
+                                        typeof obj.description === 'string' && obj.description.trim()) return true;
+                                    if (!detail && [type].flat().includes('ItemList') &&
+                                        (obj.numberOfItems === 0 || obj.numberOfItems === '0' ||
+                                         (Array.isArray(obj.itemListElement) && obj.itemListElement.length))) return true;
+                                }
+                            }
                         }
                         const title = (document.title || '').toLowerCase();
                         if (
@@ -726,9 +748,9 @@ class CTGoodJobsBrowserPageScraper:
                         if (
                             document.querySelector('.jd--expired, [data-page-state="job-not-found"], [data-page-state="job-expired"]')
                         ) return true;
-                        if (document.querySelector('a[href*="/job/"]') &&
+                        if (!detail && document.querySelector('a[href*="/job/"]') &&
                             document.querySelector('article[data-job-id], .job-card')) return true;
-                        for (const script of document.scripts) {
+                        if (detail) for (const script of document.scripts) {
                             const data = script.textContent || '';
                             if (data.includes('__next_f.push') && data.includes('jobContent') &&
                                 data.includes('jobId') && data.includes('jobDescription')) return true;
@@ -736,6 +758,8 @@ class CTGoodJobsBrowserPageScraper:
                         const body = (document.body ? document.body.innerText : '').toLowerCase();
                         if (
                             body.includes('verify you are human') ||
+                            body.includes('confirm you are human') ||
+                            body.includes('complete the security check') ||
                             body.includes('sorry, you have been blocked') ||
                             body.includes('page not found')
                         ) return true;
