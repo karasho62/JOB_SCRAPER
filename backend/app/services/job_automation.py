@@ -7,7 +7,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select, text, true
 from sqlalchemy.orm import Session
 
 from app.config import AI_ENRICHMENT_RUN_CONCURRENCY_MAX
@@ -184,12 +184,10 @@ def _select(
     query = service._query_pending_candidates(
         Job.id, func.lower(Job.source_site).label("source_site"),
         Job.source_classification_id, Job.source_classification_name,
-        (func.length(func.trim(func.coalesce(Job.description, ""))) > 0).label("has_description"),
+        true().label("has_description"),
         filters=PendingJobFilters(source_sites=tuple(row.source_sites) or ALLOWED_SOURCES),
-    ).filter(
-        ~Job.id.in_(deferred),
-        func.length(func.trim(func.coalesce(Job.description, ""))) > 0,
-    ).order_by(Job.created_at, Job.id)
+        require_description=True,
+    ).filter(~Job.id.in_(deferred)).order_by(Job.created_at, Job.id)
     fresh = query.filter(Job.created_at >= cutoff).limit(limit).all()
     older = query.filter(Job.created_at < cutoff).limit(limit).all()
     eligible, _, _ = service._preflight_jobs([*fresh, *older])

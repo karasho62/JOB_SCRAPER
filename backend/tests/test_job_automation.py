@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
@@ -110,6 +110,34 @@ def finish(factory, key, stamp=NOW):
             db.add(JobRelatedJobsSnapshot(
                 source_job_id=item.job_id, source_evidence_hash="0"*64, model_provenance={},
             ))
+
+
+def test_automatic_selection_filters_descriptions_after_freshness_and_before_limit(store):
+    keys = seed(store, 0, 6)
+    with store.begin() as db:
+        jobs = [db.get(Job, UUID(key)) for key in keys]
+        jobs[0].description = None
+        jobs[1].description = " " * 12000
+        for i in (2, 3, 4):
+            jobs[i].ai_enriched_at = NOW.replace(tzinfo=None)
+            jobs[i].source_enrichment_input_hash = "a" * 64
+            jobs[i].description = "Long engineering description. " * 1600
+        for i, saved_hash in [(2, "a"), (4, "b")]:
+            db.add(JobRelatedJobsSnapshot(
+                source_job_id=jobs[i].id, source_evidence_hash=saved_hash * 64,
+                model_provenance={},
+            ))
+
+    with store() as db:
+        service = EnrichmentRunService(db)
+        policy = db.get(JobAutomation, 1)
+        # Missing and stale snapshots remain eligible. Empty descriptions
+        # and current jobs must not occupy a place in the limited slice.
+        assert auto._select(service, policy, NOW, 0, 2) == (keys[3:5], 0)
+        assert auto._select(service, policy, NOW, 0, 6) == (keys[3:], 0)
+        # The optional automation constraint must not redefine manual filters.
+        assert service.count_pending_jobs(job_ids=keys) == 5
+        assert auto.status(db, now=NOW).reserved == 0
 
 
 @pytest.mark.parametrize("recent, older, expected", [(150, 100, 70), (0, 140, 0), (120, 0, 100), (3, 120, 3)])
