@@ -119,6 +119,31 @@ def invalidate_tick(db: Session, schedule_id: UUID) -> None:
             row.consumed_at = utc_now()
 
 
+def finish_empty_detail_tick(db: Session, schedule: ScrapeSchedule) -> str:
+    """Acknowledge a valid empty snapshot while still holding both admission locks."""
+    # A missed detail tick can precede a missed listing for the same source.
+    # Preserve it until the listing has had a chance to populate the backlog.
+    listing = db.scalar(
+        select(DeferredSchedule.schedule_id)
+        .join(ScrapeSchedule, ScrapeSchedule.id == DeferredSchedule.schedule_id)
+        .where(
+            DeferredSchedule.source_site == schedule.source_site,
+            DeferredSchedule.crawl_phase == "listing",
+            DeferredSchedule.consumed_at.is_(None),
+            ScrapeSchedule.source_site == schedule.source_site,
+            ScrapeSchedule.crawl_phase == "listing",
+            ScrapeSchedule.lifecycle_state == "active",
+            ScrapeSchedule.is_active.is_(True),
+            ScrapeSchedule.archived_at.is_(None),
+        )
+        .limit(1)
+    )
+    if listing is not None:
+        return "listing_pending"
+    invalidate_tick(db, UUID(str(schedule.id)))
+    return "detail_backlog_empty"
+
+
 def catch_up_one(factory: Any, dispatch: Any) -> str:
     """At most one catch-up per tick. Skip sites still draining original work."""
     with factory() as db:

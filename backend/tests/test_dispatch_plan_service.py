@@ -2140,6 +2140,158 @@ def test_scheduled_dispatch_reloads_automation_for_update(dispatch_db):
     assert tracking_repository.locked_automation_ids == [schedule.id]
 
 
+@pytest.fixture(
+    params=["dispatch_db", pytest.param("postgres_dispatch_db", marks=pytest.mark.integration)]
+)
+def scheduled_detail_db(request, monkeypatch):
+    from app.models.unattended import DeferredSchedule, SourceVerification, VerificationMember
+    from app.utils.time import utc_now
+
+    engine, factory, db, revision = request.getfixturevalue(request.param)
+    tables = [DeferredSchedule.__table__, SourceVerification.__table__, VerificationMember.__table__]
+    Base.metadata.create_all(engine, tables=tables)
+    db.info.pop("runtime_table_names", None)
+    monkeypatch.setattr(AutomationService, "_best_effort_reconcile", lambda *_args: None)
+    now = [utc_now()]
+    service = AutomationService(db, scope_service=_FixtureScopeService(revision))
+    rule = service.create(
+        _detail_automation_configuration(revision), actor="operator", initial_state="active",
+    )
+    schedule = db.get(ScrapeSchedule, rule.snapshot.automation_id)
+    prefect = _RecordingPrefectOrchestrator()
+    readiness = _MutableRuntimeReadiness()
+    dispatch = CrawlJobDispatchService(
+        prefect_orchestrator=prefect,
+        dispatch_plan_service_factory=lambda session: _request_plan_service(
+            session, now, revision, readiness_check=readiness,
+        ),
+    )
+    try:
+        yield db, factory, schedule, dispatch, readiness, prefect, service, revision, now[0]
+    finally:
+        db.close()
+        Base.metadata.drop_all(engine, tables=tables)
+
+
+def test_empty_schedule_skips_once_without_a_plan_or_worker(scheduled_detail_db):
+    from app.models.unattended import DeferredSchedule
+    from app.services.deferred_schedules import TickSkipped
+
+    db, factory, rule, dispatch, _, prefect, _, _, now = scheduled_detail_db
+    key = rule.id
+    with pytest.raises(TickSkipped, match="detail_backlog_empty"):
+        dispatch.dispatch_schedule_crawl_job(db, schedule=rule, triggered_at=now)
+    with factory() as other:
+        row = other.get(DeferredSchedule, key)
+        assert row.consumed_at and row.crawl_job_id is None
+        assert not other.query(CrawlDispatchPlan).count()
+        assert not other.query(CrawlJob).count()
+        assert not other.query(ScheduleExecution).count()
+        assert not other.get(ScrapeSchedule, key).last_run_at
+    assert prefect.triggered_job_ids == []
+    with pytest.raises(TickSkipped, match="already_delivered"):
+        dispatch.dispatch_schedule_crawl_job(db, schedule=rule, triggered_at=now)
+
+
+@pytest.mark.parametrize("condition", ["disabled", "other_source", "moved", "already_consumed"])
+def test_only_pending_active_listing_can_delay_empty_detail(scheduled_detail_db, condition):
+    from app.models.unattended import DeferredSchedule
+    from app.services.deferred_schedules import TickSkipped
+
+    db, _, rule, dispatch, _, prefect, service, revision, now = scheduled_detail_db
+    created = service.create(
+        _listing_automation_configuration(revision), actor="operator", initial_state="active",
+    )
+    listing = db.get(ScrapeSchedule, created.snapshot.automation_id)
+    pending = DeferredSchedule(
+        schedule_id=listing.id, source_site="jobsdb", crawl_phase="listing",
+        triggered_at=now - timedelta(days=3),
+    )
+    if condition == "disabled":
+        listing.is_active = False
+        listing.lifecycle_state = "paused"
+    elif condition == "other_source":
+        listing.source_site = pending.source_site = "ctgoodjobs"
+    elif condition == "moved":
+        listing.source_site = "ctgoodjobs"
+    else:
+        pending.consumed_at = now
+    db.add(pending)
+    db.commit()
+    with pytest.raises(TickSkipped, match="detail_backlog_empty"):
+        dispatch.dispatch_schedule_crawl_job(db, schedule=rule, triggered_at=now)
+    assert db.get(DeferredSchedule, rule.id).consumed_at
+    assert bool(pending.consumed_at) == (condition == "already_consumed")
+    assert prefect.triggered_job_ids == []
+
+
+def test_empty_recovery_preserves_runtime_block_and_then_drains_once(scheduled_detail_db):
+    from app.models.unattended import DeferredSchedule
+    from app.services.deferred_schedules import TickSkipped, catch_up_one
+
+    db, factory, rule, dispatch, readiness, prefect, _, _, now = scheduled_detail_db
+    key = rule.id
+    instant = now - timedelta(days=3)
+    db.add(DeferredSchedule(
+        schedule_id=key, source_site="jobsdb", crawl_phase="detail", triggered_at=instant,
+    ))
+    db.commit()
+    readiness.available = False
+    with pytest.raises(DispatchPlanStaleError, match="runtime-ready"):
+        dispatch.dispatch_schedule_crawl_job(
+            db, schedule=rule, triggered_at=instant, catch_up=True,
+        )
+    assert db.get(DeferredSchedule, key).consumed_at is None
+    db.rollback()
+    readiness.available = True
+    assert catch_up_one(factory, dispatch) == "idle"
+    with factory() as other:
+        row = other.get(DeferredSchedule, key)
+        assert row.consumed_at and row.crawl_job_id is None
+        assert not other.query(CrawlDispatchPlan).count()
+    assert catch_up_one(factory, None) == "idle"
+    with pytest.raises(TickSkipped, match="already_delivered"):
+        dispatch.dispatch_schedule_crawl_job(db, schedule=rule, triggered_at=instant)
+    assert prefect.triggered_job_ids == []
+
+
+def test_empty_recovery_waits_for_same_source_listing_then_delivers(scheduled_detail_db):
+    from app.models.unattended import DeferredSchedule
+    from app.services.deferred_schedules import TickSkipped, catch_up_one
+
+    db, factory, rule, dispatch, _, prefect, service, revision, now = scheduled_detail_db
+    key = rule.id
+    listing = service.create(
+        _listing_automation_configuration(revision), actor="operator", initial_state="active",
+    )
+    listing_key = listing.snapshot.automation_id
+    instant = now - timedelta(days=3)
+    for job, phase, t in [(key, "detail", instant), (listing_key, "listing", instant + timedelta(hours=2))]:
+        db.add(DeferredSchedule(
+            schedule_id=job, source_site="jobsdb", crawl_phase=phase, triggered_at=t,
+        ))
+    db.commit()
+    with pytest.raises(TickSkipped, match="listing_pending"):
+        dispatch.dispatch_schedule_crawl_job(
+            db, schedule=rule, triggered_at=instant, catch_up=True,
+        )
+    assert catch_up_one(factory, dispatch) == "dispatched"
+    assert len(prefect.triggered_job_ids) == 1
+    assert not db.get(DeferredSchedule, key).consumed_at
+    owner = db.get(CrawlJob, db.get(DeferredSchedule, listing_key).crawl_job_id)
+    assert owner is not None
+    owner.status = "completed"
+    db.add(_staging_row(
+        source_job_id="after-new-listing", crawl_job_id=owner.id,
+        created_at=now - timedelta(minutes=1),
+    ))
+    db.commit()
+    assert catch_up_one(factory, dispatch) == "dispatched"
+    assert len(prefect.triggered_job_ids) == 2
+    assert db.get(DeferredSchedule, key).crawl_job_id is not None
+    assert db.query(CrawlDispatchPlan).count() == 2
+
+
 def test_scheduled_detail_automation_freezes_pacing_in_atomic_dispatch(dispatch_db):
     _engine, _factory, db, revision = dispatch_db
     now = [datetime(2026, 7, 20, 10, 0, tzinfo=UTC)]

@@ -75,6 +75,10 @@ _PACING_CAPABILITY_FIELDS = (
 )
 
 
+class EmptyScheduledDetail(Exception):
+    """A scheduler checked a ready source and found no eligible work at cutoff."""
+
+
 def has_verified_offertoday_taxonomy_snapshot(db: Session) -> bool:
     """Return True when at least one verified OfferToday taxonomy snapshot is persisted."""
     try:
@@ -147,6 +151,7 @@ class DispatchPlanService:
         auto_commit: bool = True,
         automation: ScrapeSchedule | None = None,
         refresh_offertoday_taxonomy: bool | None = None,
+        skip_empty_schedule: bool = False,
     ) -> DispatchPlanPreparationV1:
         """Resolve a One-off or saved Automation into one immutable plan."""
 
@@ -249,6 +254,7 @@ class DispatchPlanService:
                 prepared_by=prepared_by,
                 ttl=ttl,
                 auto_commit=auto_commit,
+                skip_empty_schedule=skip_empty_schedule,
             )
         except Exception:
             if auto_commit:
@@ -265,6 +271,7 @@ class DispatchPlanService:
         ttl: timedelta = DEFAULT_DISPATCH_PLAN_TTL,
         confirmation_required: bool | None = None,
         auto_commit: bool = True,
+        skip_empty_schedule: bool = False,
     ) -> DispatchPlanPreparationV1:
         prepared_by = str(prepared_by or "").strip()
         if not prepared_by:
@@ -300,6 +307,10 @@ class DispatchPlanService:
             and not targets
             and readiness.status == "ready"
         ):
+            if skip_empty_schedule and content.trigger_kind == "scheduled_automation":
+                # Admission can acknowledge the tick in its existing transaction.
+                # Manual previews still need a durable blocked plan for review.
+                raise EmptyScheduledDetail
             detail_settings = content.detail_settings
             assert detail_settings is not None
             readiness = DispatchPlanReadinessV1(
