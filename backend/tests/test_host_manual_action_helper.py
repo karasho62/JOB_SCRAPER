@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import threading
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from pathlib import Path
 from uuid import UUID
 
@@ -19,6 +19,14 @@ from app.host_manual_action_helper import (
 )
 from app.manual_actions.live_browser_registry import LiveBrowserRegistry
 from app.workers.run_manual_action_helper import resolve_host_database_url
+
+
+_T = TypeVar("_T")
+
+
+def _record_success(events: list[_T], value: _T) -> bool:
+    events.append(value)
+    return True
 
 
 def _make_executable(path: Path) -> Path:
@@ -747,7 +755,8 @@ def test_bridge_failure_marks_slot_unavailable_and_preserves_healthy_partial_wor
     assert body1["reason"] == "cdp_bridge_unavailable"
     assert body1["ready_workers"] == 0
     assert "bind failed on 47810" in body1["bridge_error"]
-    assert reg1.get("/tmp/jobsdb-profile").status == "stale"
+    stored_session = reg1.get("/tmp/jobsdb-profile")
+    assert stored_session is not None and stored_session.status == "stale"
 
     # Case 2: Multi-worker partial failure preserves healthy slot.
     reg2 = LiveBrowserRegistry()
@@ -783,8 +792,10 @@ def test_bridge_failure_marks_slot_unavailable_and_preserves_healthy_partial_wor
     assert body2["debug_port"] == 47812
     assert body2["bridge_ready"] is True
     assert "bind failed on 47811" in body2["bridge_error"]
-    assert reg2.get("/tmp/jobsdb-profile").status == "stale"
-    assert reg2.get("/tmp/jobsdb-profile-w2").status == "live"
+    stored_session = reg2.get("/tmp/jobsdb-profile")
+    assert stored_session is not None and stored_session.status == "stale"
+    stored_session = reg2.get("/tmp/jobsdb-profile-w2")
+    assert stored_session is not None and stored_session.status == "live"
 
 
 def test_health_is_fast_and_coalesced_across_10_slow_sessions() -> None:
@@ -924,7 +935,8 @@ def test_periodic_reconciler_tears_down_externally_closed_browser_listener() -> 
             time.sleep(0.05)
 
         assert bridge.is_port_bridged(live_port) is False
-        assert registry.get("/tmp/external-close-profile").status == "stale"
+        stored_session = registry.get("/tmp/external-close-profile")
+        assert stored_session is not None and stored_session.status == "stale"
     finally:
         reconciler.stop()
         bridge.stop()
@@ -1202,7 +1214,7 @@ def test_linkedin_social_ignores_stale_alias_and_reports_aliased_bridge_failure(
     app1 = helper_module.build_host_manual_action_helper_app(
         browser_launcher=_launch_fresh,
         live_browser_registry=reg_stale,
-        session_reachability_probe=lambda s: (probed.append(s.debug_port) or True),
+        session_reachability_probe=lambda s: _record_success(probed, s.debug_port),
         cdp_bridge=cast(Any, bridge1),
     )
     monkeypatch.setattr(
@@ -1245,7 +1257,8 @@ def test_linkedin_social_ignores_stale_alias_and_reports_aliased_bridge_failure(
     assert body2["ready_for_capture"] is False
     assert body2["bridge_ready"] is False
     assert "bridge down for 47863" in body2["bridge_error"]
-    assert reg_live.get(alias_path).status == "stale"
+    stored_session = reg_live.get(alias_path)
+    assert stored_session is not None and stored_session.status == "stale"
 
 
 def test_extra_cors_origins_rejects_wildcard_and_malformed_entries(monkeypatch) -> None:
@@ -1518,7 +1531,7 @@ def test_open_browser_adopts_reachable_running_chrome_without_launching_and_brid
     monkeypatch.setattr(
         helper_module,
         "_open_url_in_live_browser_session",
-        lambda session, url: (opened_urls.append((int(session.debug_port), url)) or True),
+        lambda session, url: _record_success(opened_urls, (int(session.debug_port), url)),
     )
 
     allocator = helper_module._PortAllocator()
@@ -1691,7 +1704,7 @@ def test_open_browser_adoption_handles_port_conflict_and_bridge_failure(
     monkeypatch.setattr(
         helper_module,
         "_open_url_in_live_browser_session",
-        lambda session, url: (opened_urls.append((int(session.debug_port), url)) or True),
+        lambda session, url: _record_success(opened_urls, (int(session.debug_port), url)),
     )
 
     def forbid_launch(**_kwargs):
@@ -1785,7 +1798,8 @@ def test_open_browser_adoption_handles_port_conflict_and_bridge_failure(
     assert body["ready_workers"] == 0
     assert "bridge failed on 34883" in body["bridge_error"]
     assert opened_urls == []
-    assert reg_bridge_fail.get(str(profile_path)).status == "stale"
+    stored_session = reg_bridge_fail.get(str(profile_path))
+    assert stored_session is not None and stored_session.status == "stale"
 
 
 def test_linkedin_social_open_browser_adopts_reachable_running_chrome_without_launching(
@@ -1816,7 +1830,7 @@ def test_linkedin_social_open_browser_adopts_reachable_running_chrome_without_la
     monkeypatch.setattr(
         helper_module,
         "_open_url_in_live_browser_session",
-        lambda session, url: (opened_urls.append((int(session.debug_port), url)) or True),
+        lambda session, url: _record_success(opened_urls, (int(session.debug_port), url)),
     )
 
     def forbid_launch(**_kwargs):
