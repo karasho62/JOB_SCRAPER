@@ -23,7 +23,7 @@ from app.manual_actions.browser_tabs import has_other_open_tab, sync_source_tab
 from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.access_block import classify_public_access_evidence
-from app.scraper.browser_wait import wait_for_attachment, wait_for_page
+from app.scraper.browser_wait import challenge_headers, wait_for_attachment, wait_for_page
 from app.scraper.browser_launch import launch_persistent_context_with_fallback
 from app.scraper.browser_lightweight import (
     install_sync_lightweight_routes,
@@ -634,17 +634,16 @@ class JobsDBBrowserDetailScraper:
             if isinstance(response_status, int) and not isinstance(response_status, bool)
             else None
         )
+        self._last_response_headers = challenge_headers(response)
+        if self._last_response_headers:
+            self._last_page_title = None
+            self._last_page_url = str(getattr(page, "url", url) or url)
+            return ""
         if self._last_response_status not in {401, 403, 404, 410, 429}:
             with timed("ready"):
                 self._wait_until_detail_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
         self._last_page_title = page.title()
         self._last_page_url = str(getattr(page, "url", url) or url)
-        all_headers = getattr(response, "all_headers", None)
-        self._last_response_headers = (
-            {str(key): str(value) for key, value in all_headers().items()}
-            if callable(all_headers)
-            else None
-        )
         return page.content()
 
     def _is_detail_page_ready_sync(self) -> bool:
@@ -653,15 +652,21 @@ class JobsDBBrowserDetailScraper:
             try:
                 ready = evaluate_fn(
                     """() => {
-                        if (window.SEEK_REDUX_DATA) return true;
+                        const job = window.SEEK_REDUX_DATA?.jobdetails?.result?.job;
+                        if (typeof job?.content === 'string' && job.content.trim()) return true;
+                        // The page may already have discarded its bootstrap global.
+                        // The Python parser can still read an inline JSON assignment.
+                        for (const script of document.scripts) {
+                            const data = (script.textContent || '').trimStart();
+                            if (data.startsWith('window.SEEK_REDUX_DATA') &&
+                                data.includes('"jobdetails"') && data.includes('"content"')) return true;
+                        }
                         const title = (document.title || '').toLowerCase();
                         if (
                             title.includes('just a moment') ||
                             title.includes('attention required') ||
                             title.includes('404')
                         ) return true;
-                        const html = document.documentElement ? document.documentElement.innerHTML : '';
-                        if (html.includes('window.SEEK_REDUX_DATA')) return true;
                         const body = (document.body ? document.body.innerText : '').toLowerCase();
                         if (
                             body.includes('this job is no longer available') ||
@@ -669,6 +674,8 @@ class JobsDBBrowserDetailScraper:
                             body.includes('job is no longer advertised') ||
                             body.includes('sorry, you have been blocked') ||
                             body.includes('verify you are human') ||
+                            body.includes('confirm you are human') ||
+                            body.includes('complete the security check') ||
                             body.includes('we couldn\\'t find that page')
                         ) return true;
                         return false;
@@ -681,7 +688,7 @@ class JobsDBBrowserDetailScraper:
         if callable(content_fn):
             try:
                 html = str(content_fn() or "")
-                if "window.SEEK_REDUX_DATA" in html:
+                if "window.SEEK_REDUX_DATA" in html and '"jobdetails"' in html and '"content"' in html:
                     return True
                 if self._looks_like_interstitial(html) or self._looks_like_unavailable_page(html):
                     return True

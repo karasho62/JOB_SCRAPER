@@ -33,6 +33,7 @@ from app.manual_actions.live_browser_registry import (
     is_live_browser_session,
 )
 from app.scraper.access_block import classify_public_access_evidence
+from app.scraper.browser_wait import explicit_challenge
 from app.scraper.categories import JOBSDB_CATEGORIES, get_category_by_id, get_category_name
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.utils.async_work import await_owned
@@ -328,6 +329,7 @@ class _VerifiedBrowserCDPListingClient:
         current_tab_url = str(getattr(tab, "url", "") or "").strip()
         reused_current_tab = False
         response = None
+        response_headers: dict[str, str] = {}
         if current_tab_url == page_url:
             try:
                 existing_cards = await tab.evaluate(
@@ -341,16 +343,26 @@ class _VerifiedBrowserCDPListingClient:
         if not reused_current_tab:
             with timed("navigate"):
                 response = await tab.goto(page_url, wait_until="domcontentloaded", timeout=30_000)
+            response_headers = explicit_challenge(getattr(response, "headers", None))
+            all_headers_fn = getattr(response, "all_headers", None)
+            if not response_headers and callable(all_headers_fn):
+                try:
+                    response_headers = explicit_challenge(await all_headers_fn())
+                except Exception:
+                    pass
             # Do not wait for job cards on a known denial. On a normal
             # response wait for a stable card set, an explicit empty page
             # or a visible challenge. Never interact with verification UI.
-            if getattr(response, "status", None) not in {401, 403, 404, 410, 429}:
+            if not response_headers and getattr(response, "status", None) not in {401, 403, 404, 410, 429}:
                 try:
                     with timed("ready"):
                         await tab.wait_for_function(
                             r"""async () => {
                                 const title = (document.title || '').toLowerCase();
                                 if (title.includes('just a moment') || title.includes('attention required')) return true;
+                                if (/verify you are human|confirm you are human|complete the security check/i.test(
+                                    (document.body?.innerText || '').slice(0, 8192)
+                                )) return true;
                                 const cards = () => Array.from(
                                     document.querySelectorAll('article[data-job-id], [data-testid="job-card"]'),
                                     e => e.getAttribute('data-job-id') || e.textContent.slice(0, 80)
@@ -375,23 +387,18 @@ class _VerifiedBrowserCDPListingClient:
             if isinstance(status_code, int) and not isinstance(status_code, bool)
             else None
         )
-        response_headers: dict[str, str] = {}
-        if response is not None:
-            all_headers_fn = getattr(response, "all_headers", None)
-            if callable(all_headers_fn):
-                try:
-                    raw_headers = await all_headers_fn()
-                    response_headers = {str(k): str(v) for k, v in (raw_headers or {}).items()}
-                except Exception:
-                    response_headers = {}
-
         final_url = str(getattr(tab, "url", "") or page_url)
         try:
             page_title = await tab.title()
         except Exception:
             page_title = ""
 
-        snapshot = await tab.evaluate(
+        # A verified session can encounter another challenge. Avoid running
+        # extraction against a denied or navigationally unstable document.
+        blocked = classify_public_access_evidence(
+            status_code=normalized_status, final_url=final_url, title=page_title, headers=response_headers,
+        )
+        snapshot = {} if blocked else await tab.evaluate(
             """() => {
                 const rawCache = (window.__APOLLO_CLIENT__ && window.__APOLLO_CLIENT__.cache && typeof window.__APOLLO_CLIENT__.cache.extract === 'function')
                     ? window.__APOLLO_CLIENT__.cache.extract()
@@ -468,7 +475,7 @@ class _VerifiedBrowserCDPListingClient:
         # or no job cards rendered and visible page evidence indicates a challenge/block.
         if is_http_error or has_cf_mitigated or not dom_cards:
             try:
-                page_html = await tab.content()
+                page_html = "" if has_cf_mitigated else await tab.content()
             except Exception:
                 page_html = ""
             # Strip passive Cloudflare precursor script tag so empty-result pages do not false-positive
