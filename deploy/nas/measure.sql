@@ -115,14 +115,16 @@ LEFT JOIN alerts a USING (source_site) LEFT JOIN waits w USING (source_site) ORD
 
 -- Matching run cohorts. AI timestamps are UTC without time zone. A completed
 -- item may have been reused. Do not infer provider calls from attempt_count.
+-- Settlement can commit before the worker's final index submission. Keep the
+-- historical DB interval separate from the measured worker segments below.
 SET LOCAL TIME ZONE 'UTC';
 SELECT 'jobs' AS workload, r.created_at AS created_utc, r.source_type, r.status,
        r.execution_mode, r.total_items, r.completed_items, r.failed_items,
        count(DISTINCT i.job_id) FILTER (WHERE i.status = 'completed') AS unique_done,
        round(extract(epoch FROM r.started_at - r.created_at),1) AS queue_s,
-       round(extract(epoch FROM r.completed_at - r.started_at),1) AS run_s,
+       round(extract(epoch FROM r.completed_at - r.started_at),1) AS db_run_s,
        round(3600 * count(DISTINCT i.job_id) FILTER (WHERE i.status = 'completed')
-           / nullif(extract(epoch FROM r.completed_at - r.started_at),0),1) AS done_per_h,
+           / nullif(extract(epoch FROM r.completed_at - r.started_at),0),1) AS done_per_db_h,
        round((percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at - j.created_at))
            FILTER (WHERE i.status = 'completed'))::numeric/3600,1) AS wait_p50_h,
        round((percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at - j.created_at))
@@ -144,7 +146,7 @@ SELECT 'employers' AS workload, r.created_at AS created_utc, r.status,
        r.web_search_enabled, r.total_items, r.completed_items, r.failed_items,
        count(DISTINCT i.canonical_employer_id) FILTER (WHERE i.status = 'completed') AS unique_done,
        round(extract(epoch FROM r.started_at - r.created_at),1) AS queue_s,
-       round(extract(epoch FROM r.completed_at - r.started_at),1) AS run_s
+       round(extract(epoch FROM r.completed_at - r.started_at),1) AS db_run_s
 FROM company_enrichment_runs r LEFT JOIN company_enrichment_run_items i ON i.run_id = r.id
 WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
 GROUP BY r.id ORDER BY r.created_at;
@@ -216,7 +218,7 @@ GROUP BY 1,2,3,4 ORDER BY 1,2,3,4;
 -- Match finished worker segments to one logical interactive run. The completion
 -- table is authoritative. Missing counters or incomplete token reports are NULL.
 WITH counts AS (
-  SELECT r.id, r.created_at, r.source_type, r.status, r.failed_items, r.excluded_items,
+  SELECT r.id, r.created_at, r.source_type, r.status, r.total_items, r.failed_items, r.excluded_items,
          count(DISTINCT i.job_id) FILTER (WHERE i.status='completed') AS done
   FROM enrichment_runs r LEFT JOIN enrichment_run_items i ON i.run_id=r.id
   WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
@@ -229,18 +231,37 @@ WITH counts AS (
   FROM counts c JOIN run_measurements m ON m.workload='job_ai' AND c.id::text=m.run_id
   WHERE m.counters::jsonb ? 'active_us'
 ), attempts AS (
-  SELECT *, CASE WHEN (stats->>'initial_requests')::int + coalesce((stats->>'retries')::int,0)
+  SELECT *,
+         -- Only the provider-disabled path establishes zero requests without
+         -- receipts. Never fill in an unknown bill or missing historical tokens.
+         source_type='manual_exact_reuse' AND status='completed' AND items_match
+         AND done=total_items AND done>0 AND done=(stats->>'reused')::int
+         AND failed_items=0 AND excluded_items=0 AND (stats->>'active_calls')::int>0
+         AND NOT (stats ?| ARRAY['provider_calls','initial_requests','inference_calls','provider_blocked',
+                                'inference_us','retries','validation_retries','empty_response_retries',
+                                'parameter_retries','input_tokens','output_tokens','cached_tokens',
+                                'input_reports','output_reports','gateway_cost_reports','gateway_cost_nanos'])
+             AS verified_reuse_only,
+         CASE WHEN (stats->>'initial_requests')::int + coalesce((stats->>'retries')::int,0)
                         = (stats->>'provider_calls')::int
                  THEN coalesce((stats->>'retries')::int,0) END AS model_retries
   FROM usage
 )
 SELECT created_at, source_type, status, done, items_match,
+  (stats->>'active_calls')::int AS worker_segments,
+  round((stats->>'active_us')::numeric/1000000,3) AS worker_active_s,
+  round((stats->>'index_us')::numeric/1000000,3) AS index_sum_s,
+  CASE WHEN items_match AND status='completed' AND (stats->>'active_calls')::int>0
+                 AND done+failed_items+excluded_items=total_items
+                 AND (stats->>'active_us')::numeric>0
+       THEN round(3600000000.0*done/(stats->>'active_us')::numeric,1) END AS done_per_worker_h,
   coalesce((stats->>'generated')::int,0) AS generated,
   coalesce((stats->>'reused')::int,0) AS reused,
   round((stats->>'inference_us')::numeric/1000000,2) AS inference_sum_s,
-  CASE WHEN items_match THEN round(100*(stats->>'provider_calls')::numeric/nullif(done,0),2) END AS calls_per_100,
+  CASE WHEN verified_reuse_only THEN 0
+       WHEN items_match THEN round(100*(stats->>'provider_calls')::numeric/nullif(done,0),2) END AS calls_per_100,
   round(100.0*model_retries/nullif((stats->>'provider_calls')::numeric,0),2) AS retry_pct,
-  (stats->>'provider_calls')::int AS model_requests,
+  CASE WHEN verified_reuse_only THEN 0 ELSE (stats->>'provider_calls')::int END AS model_requests,
   (stats->>'input_reports')::int AS input_reports,
   (stats->>'output_reports')::int AS output_reports,
   CASE WHEN items_match AND stats->>'input_reports'=stats->>'provider_calls'
@@ -261,7 +282,7 @@ FROM attempts ORDER BY created_at;
 -- Search requests count HTTP attempts, including retries. Search timings sum
 -- across concurrent employers. A follow-up search can skip generation.
 WITH usage AS (
-  SELECT r.created_at, r.status, r.web_search_enabled, r.completed_items,
+  SELECT r.created_at, r.status, r.web_search_enabled, r.completed_items, r.failed_items, r.total_items,
          m.counters::jsonb AS stats,
          r.completed_items=coalesce((m.counters->>'published')::int,0)
          AND r.failed_items=coalesce((m.counters->>'failed')::int,0) AS items_match
@@ -276,6 +297,13 @@ WITH usage AS (
   FROM usage
 )
 SELECT created_at, status, web_search_enabled, completed_items, items_match,
+       (stats->>'active_calls')::int AS worker_segments,
+       round((stats->>'active_us')::numeric/1000000,3) AS worker_active_s,
+       round((stats->>'index_us')::numeric/1000000,3) AS index_sum_s,
+       CASE WHEN items_match AND status='completed' AND (stats->>'active_calls')::int>0
+                      AND completed_items+failed_items=total_items
+                      AND (stats->>'active_us')::numeric>0
+            THEN round(3600000000.0*completed_items/(stats->>'active_us')::numeric,1) END AS done_per_worker_h,
        coalesce((stats->>'search_calls')::int,0) AS searches,
        coalesce((stats->>'http_attempts')::int,0) AS search_requests,
        coalesce((stats->>'cache_hits')::int,0) AS cache_hits,

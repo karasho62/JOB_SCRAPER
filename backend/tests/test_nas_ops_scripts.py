@@ -1665,6 +1665,7 @@ def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_work
         with engine.begin() as db:
             db.exec_driver_sql("""
                 CREATE TEMP TABLE enrichment_runs AS SELECT n AS id, 'manual' AS source_type, 'completed' AS status,
+                    2 AS total_items,
                     0 AS failed_items, 0 AS excluded_items, ('2026-01-01'::timestamp + n*interval '1 minute') AS created_at
                     FROM generate_series(1,5) n;
                 ALTER TABLE enrichment_runs ADD PRIMARY KEY(id);
@@ -1674,7 +1675,10 @@ def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_work
                     2 AS completed_items FROM enrichment_runs;
                 CREATE TEMP TABLE run_measurements AS
                     SELECT workload, id::text AS run_id, jsonb_strip_nulls(jsonb_build_object(
-                        'active_us', 1, 'provider_calls', 2, 'generated', 1, 'reused', (id <> 4)::int,
+                        'active_us', CASE WHEN id=2 THEN 0 ELSE 1250000 END,
+                        'active_calls', CASE WHEN id=1 THEN 2 WHEN id<>3 THEN 1 END,
+                        'index_us', CASE WHEN id=1 THEN 512900 END,
+                        'provider_calls', 2, 'generated', 1, 'reused', (id <> 4)::int,
                         'initial_requests', CASE WHEN id=1 THEN 1 WHEN id IN (2,5) THEN 2 END,
                         'retries', CASE WHEN id IN (1,5) THEN 1 END,
                         'validation_retries', CASE WHEN id=1 THEN 1 END,
@@ -1688,6 +1692,13 @@ def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_work
             for statement in (jobs, companies):
                 statement = statement.replace(":'window_start'", "'2026-01-01Z'").replace(":'window_end'", "'2026-01-02Z'")
                 complete, free, partial, lost, absent = db.exec_driver_sql(statement).mappings().all()
+                assert complete["worker_segments"] == 2
+                assert complete["worker_active_s"] == Decimal("1.250")
+                assert complete["index_sum_s"] == Decimal("0.513")
+                assert complete["done_per_worker_h"] == 5760
+                assert partial["index_sum_s"] is None
+                for incomplete in (free, partial, lost):
+                    assert incomplete["done_per_worker_h"] is None
                 assert complete["gateway_usd"] == Decimal("0.001234")
                 assert complete["gateway_usd_per_100"] == Decimal("0.0617")
                 assert free["gateway_usd_per_100"] == 0
@@ -1707,6 +1718,24 @@ def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_work
                 assert complete["input_tokens" + suffix] == (1500 if suffix else 30)
                 assert partial["input_tokens" + suffix] is None
                 assert complete["output_tokens" + suffix] == 0
+            db.exec_driver_sql("""
+                UPDATE enrichment_runs SET source_type='manual_exact_reuse' WHERE id<>2;
+                UPDATE enrichment_runs SET status='running' WHERE id=4;
+                UPDATE enrichment_runs SET total_items=3 WHERE id=5;
+                UPDATE run_measurements SET counters=jsonb_strip_nulls(jsonb_build_object(
+                    'active_us',2500000,'active_calls',1,'reused',2,
+                    'input_tokens',CASE WHEN run_id='3' THEN 22 END))
+                  WHERE workload='job_ai';
+            """)
+            query = jobs.replace(":'window_start'", "'2026-01-01Z'").replace(":'window_end'", "'2026-01-02Z'")
+            exact, ordinary, conflict, running, incomplete_plan = db.exec_driver_sql(query).mappings().all()
+            assert exact["model_requests"] == exact["calls_per_100"] == 0
+            assert exact["done_per_worker_h"] == 2880
+            assert exact["gateway_usd"] is None and exact["input_tokens_per_100"] is None
+            assert running["done_per_worker_h"] is None
+            assert incomplete_plan["done_per_worker_h"] is None
+            for unknown in (ordinary, conflict, running, incomplete_plan):
+                assert unknown["model_requests"] is None and unknown["calls_per_100"] is None
     finally:
         engine.dispose()
 
