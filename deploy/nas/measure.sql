@@ -37,14 +37,28 @@ WITH bounds AS (
         round(sum(extract(epoch FROM completed_at - first_at))
             FILTER (WHERE request_payload->>'crawl_phase' = 'detail')) AS detail_s
     FROM cohort GROUP BY 1
-), events AS (
-    SELECT j.source_site, e.event_type, e.created_at, e.payload::jsonb AS p, b.hi, j.completed_at,
-        coalesce(e.payload#>>'{manual_action,evidence,reason}', '') IN
-            ('cdp_session_unavailable','cdp_browser_closed','browser_target_closed') AS lost_cdp,
+), transitions AS (
+    -- A standalone script can finish while the logical run still awaits a
+    -- person. Count its open interval even if the alert predates the window.
+    SELECT j.source_site, e.event_type, e.created_at, b.lo, least(b.hi, now()) AS hi,
+        CASE WHEN j.status IN ('failed','completed','cancelled') THEN j.completed_at END AS finished_at,
         lead(e.created_at) OVER (PARTITION BY e.crawl_job_id ORDER BY e.sequence_no) AS next_at
+    FROM crawl_job_events e JOIN crawl_jobs j ON j.id=e.crawl_job_id CROSS JOIN bounds b
+    WHERE e.event_type IN ('crawl.manual_action_required','crawl.resume_requested',
+        'crawl.cancel_requested','crawl.failed','crawl.completed','crawl.cancelled')
+      AND e.created_at < b.hi
+), waits AS (
+    SELECT source_site, round(sum(greatest(0, extract(epoch FROM
+         least(next_at, finished_at, hi) - greatest(created_at, lo))))) AS waiting_s
+    FROM transitions WHERE event_type='crawl.manual_action_required'
+      AND least(next_at, finished_at, hi) > lo
+    GROUP BY 1
+), events AS (
+    SELECT j.source_site, e.event_type, e.payload::jsonb AS p,
+        coalesce(e.payload#>>'{manual_action,evidence,reason}', '') IN
+            ('cdp_session_unavailable','cdp_browser_closed','browser_target_closed') AS lost_cdp
     FROM crawl_job_events e JOIN crawl_jobs j ON j.id = e.crawl_job_id CROSS JOIN bounds b
-    WHERE e.event_type IN ('crawl.manual_action_required', 'crawl.resume_requested',
-        'crawl.cancel_requested', 'crawl.failed','crawl.completed','crawl.cancelled')
+    WHERE e.event_type IN ('crawl.manual_action_required', 'crawl.resume_requested')
       AND e.created_at >= b.lo AND e.created_at < b.hi
 ), alerts AS (
     SELECT source_site,
@@ -64,9 +78,7 @@ WITH bounds AS (
             AND (lost_cdp OR (p#>>'{manual_action,stage}' IN
                 ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable')
             AND NOT (p#>>'{manual_action,stage}' = 'browser_session' AND
-                     coalesce(p#>>'{manual_action,evidence,reason}', '') = 'session_preflight')))) AS attach_failures,
-        round(sum(extract(epoch FROM least(next_at, completed_at, hi) - created_at))
-            FILTER (WHERE event_type = 'crawl.manual_action_required')) AS waiting_s
+                     coalesce(p#>>'{manual_action,evidence,reason}', '') = 'session_preflight')))) AS attach_failures
     FROM events GROUP BY 1
 ), attempts AS (
     SELECT j.source_site, count(*) AS logged_attempts,
@@ -94,12 +106,12 @@ SELECT s.source_site, s.listing_concurrency AS lc, s.detail_concurrency AS dc,
        r.queue_s, r.listing_s, r.detail_s, t.logged_attempts, t.logged_retries, t.logged_429,
        d.done_rows, d.published, d.usable, d.failed_rows, d.unavailable,
        coalesce(a.alerts,0) AS alerts, coalesce(a.challenges,0) AS challenges,
-       coalesce(a.resume_requests,0) AS resumes, coalesce(a.waiting_s,0) AS waiting_s,
+       coalesce(a.resume_requests,0) AS resumes, coalesce(w.waiting_s,0) AS waiting_s,
        round(1000.0 * coalesce(a.resume_requests,0) / nullif(d.usable,0),2) AS resumes_per_1k,
        d.row_attempts, d.repeated_rows, coalesce(a.attach_failures,0) AS attach_failures
 FROM scraper_pacing_settings s LEFT JOIN runs r USING (source_site)
 LEFT JOIN details d USING (source_site) LEFT JOIN attempts t USING (source_site)
-LEFT JOIN alerts a USING (source_site) ORDER BY s.source_site;
+LEFT JOIN alerts a USING (source_site) LEFT JOIN waits w USING (source_site) ORDER BY s.source_site;
 
 -- Matching run cohorts. AI timestamps are UTC without time zone. A completed
 -- item may have been reused. Do not infer provider calls from attempt_count.

@@ -121,10 +121,15 @@ def _scope(text: str = "", **filters) -> JobSearchScopeSchema:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("host_cpus,worker_cap,expected", [(8, 4, 4), (4, 2, 2), (1, 2, 1)])
 def test_onnx_embedding_provider_pure_ort_pooling_batching_and_fallback(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, host_cpus, worker_cap, expected,
 ) -> None:
     """Pure onnxruntime + tokenizers mean-pooling, L2 normalization, batching, and model fallback."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "onnx_intra_op_threads", worker_cap)
+    monkeypatch.setattr("os.cpu_count", lambda: host_cpus)
     dim = EMBEDDING_DIMENSIONS
     model_file = tmp_path / "model.onnx"
     tokenizer_file = tmp_path / "tokenizer.json"
@@ -182,9 +187,10 @@ def test_onnx_embedding_provider_pure_ort_pooling_batching_and_fallback(
     recorded_batches: list[tuple[int, set[str]]] = []
 
     class FakeSession:
-        def __init__(self, path: str, providers: list[str]) -> None:
+        def __init__(self, path: str, providers: list[str], sess_options) -> None:
             assert path == str(model_file)
             assert providers == ["CPUExecutionProvider"]
+            assert sess_options.intra_op_num_threads == expected
 
         def get_inputs(self):
             return [
@@ -215,6 +221,7 @@ def test_onnx_embedding_provider_pure_ort_pooling_batching_and_fallback(
             return [hidden]
 
     fake_ort = ModuleType("onnxruntime")
+    fake_ort.SessionOptions = SimpleNamespace  # type: ignore[attr-defined]
     fake_ort.InferenceSession = FakeSession  # type: ignore[attr-defined]
     fake_tokenizers = ModuleType("tokenizers")
     fake_tokenizers.Tokenizer = FakeTokenizer  # type: ignore[attr-defined]

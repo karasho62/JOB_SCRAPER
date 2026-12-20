@@ -956,8 +956,10 @@ class OnnxEmbeddingProvider:
                 }
                 if hasattr(ort, "SessionOptions"):
                     opts = ort.SessionOptions()
-                    # Cap intra-op threads to <=4 to avoid E-core/oversubscription contention.
-                    opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 4))
+                    # os.cpu_count() can report the host count inside a quota-limited worker.
+                    opts.intra_op_num_threads = min(
+                        settings.onnx_intra_op_threads, max(1, os.cpu_count() or 4)
+                    )
                     session_kwargs["sess_options"] = opts
 
                 session = ort.InferenceSession(model_path, **session_kwargs)
@@ -2088,7 +2090,8 @@ class MeilisearchSyncService:
         provider = self.get_vector_provider()
         if provider is None:
             return
-        computed = provider.embed_texts([_build_embedding_source_text(doc) for doc in docs])
+        with timed("embedding"):
+            computed = provider.embed_texts([_build_embedding_source_text(doc) for doc in docs])
         for doc, vector in zip(docs, computed, strict=True):
             sanitized = sanitize_finite_vector(vector)
             if sanitized is None:

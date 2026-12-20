@@ -1606,3 +1606,41 @@ def test_nas_guard_ignores_idle_batch_poller_tick_and_logs_blocking_prefect_runs
     assert res_bad_dep.returncode == 2
     assert "Prefect active flow runs: 1" in res_bad_dep.stderr
     assert "- Prefect RUNNING: poll-tick (tick-1)" in res_bad_dep.stderr
+
+
+@pytest.mark.integration
+def test_nas_measure_waits_survive_script_exit_and_window_boundaries():
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    database_url = os.getenv("JOB_INTELLIGENCE_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip("requires isolated PostgreSQL")
+    assert (make_url(database_url).database or "").endswith("_test")
+    sql = (NAS_DIR / "measure.sql").read_text()
+    stages = sql.split("), transitions AS (", 1)[1].split("), events AS (", 1)[0]
+    engine = create_engine(database_url)
+    try:
+        with engine.begin() as db:
+            result = db.exec_driver_sql("""
+                WITH bounds AS (
+                    SELECT '2026-01-01T00:00:00Z'::timestamptz AS lo,
+                           '2026-01-01T01:00:00Z'::timestamptz AS hi
+                ), crawl_jobs(id, source_site, status, completed_at) AS (
+                    VALUES (1,'jobsdb','manual_action_required','2025-12-31T23:58:00Z'::timestamptz),
+                           (2,'ctgoodjobs','completed','2026-01-01T00:50:00Z'::timestamptz),
+                           (3,'hkstp','cancelled','2026-01-01T00:10:00Z'::timestamptz)
+                ), crawl_job_events(crawl_job_id, sequence_no, event_type, created_at) AS (
+                    VALUES (1,1,'crawl.manual_action_required','2025-12-31T23:58:00Z'::timestamptz),
+                           (1,2,'crawl.resume_requested','2026-01-01T02:00:00Z'::timestamptz),
+                           (2,1,'crawl.manual_action_required','2025-12-31T23:58:00Z'::timestamptz),
+                           (2,2,'crawl.resume_requested','2026-01-01T00:04:00Z'::timestamptz),
+                           (2,3,'crawl.manual_action_required','2026-01-01T00:30:00Z'::timestamptz),
+                           (2,4,'crawl.resume_requested','2026-01-01T00:31:00Z'::timestamptz),
+                           (3,1,'crawl.manual_action_required','2026-01-01T00:08:00Z'::timestamptz)
+                ), transitions AS (""" + stages + ") SELECT * FROM waits")
+            assert {row.source_site: row.waiting_s for row in result} == {
+                "jobsdb": 3600, "ctgoodjobs": 300, "hkstp": 120,
+            }
+    finally:
+        engine.dispose()
