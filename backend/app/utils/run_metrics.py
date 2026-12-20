@@ -25,6 +25,7 @@ Stage = Literal[
     "selection", "preflight", "prepare", "inference", "search", "followup", "embedding", "vector_lookup",
 ]
 Count = Literal[
+    "gateway_cost_reports", "gateway_cost_nanos",
     "provider_cooldown_seconds", "provider_blocked", "provider_calls", "input_reports", "output_reports", "reused", "generated", "input_tokens", "output_tokens", "cached_tokens",
     "throttled", "auth_errors", "timeouts", "retries", "unsupported", "cache_hits",
     "second_search", "unchanged_evidence", "failed", "published", "http_attempts",

@@ -1644,3 +1644,57 @@ def test_nas_measure_waits_survive_script_exit_and_window_boundaries():
             }
     finally:
         engine.dispose()
+
+
+@pytest.mark.integration
+def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_workers():
+    from decimal import Decimal
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    url = os.getenv("JOB_INTELLIGENCE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("requires isolated PostgreSQL")
+    assert (make_url(url).database or "").endswith("_test")
+    sql = (NAS_DIR / "measure.sql").read_text().split("-- Match finished worker segments", 1)[1]
+    jobs = sql[sql.index("WITH counts AS"):sql.index("-- Search requests count")].strip()
+    companies = sql[sql.index("WITH usage AS"):sql.index("-- A reservation belongs")].strip()
+    engine = create_engine(url)
+    try:
+        with engine.begin() as db:
+            db.exec_driver_sql("""
+                CREATE TEMP TABLE enrichment_runs AS SELECT n AS id, 'manual' AS source_type, 'completed' AS status,
+                    0 AS failed_items, 0 AS excluded_items, ('2026-01-01'::timestamp + n*interval '1 minute') AS created_at
+                    FROM generate_series(1,5) n;
+                ALTER TABLE enrichment_runs ADD PRIMARY KEY(id);
+                CREATE TEMP TABLE enrichment_run_items AS
+                    SELECT id AS run_id, 'completed' AS status, n AS job_id FROM enrichment_runs, generate_series(1,2) n;
+                CREATE TEMP TABLE company_enrichment_runs AS SELECT *, false AS web_search_enabled,
+                    2 AS completed_items FROM enrichment_runs;
+                CREATE TEMP TABLE run_measurements AS
+                    SELECT workload, id::text AS run_id, jsonb_strip_nulls(jsonb_build_object(
+                        'active_us', 1, 'provider_calls', 2, 'generated', 1, 'reused', (id <> 4)::int,
+                        'published', CASE WHEN id=4 THEN 1 ELSE 2 END,
+                        'input_tokens', 30, 'input_reports', CASE WHEN id=3 THEN 1 ELSE 2 END,
+                        'output_reports', 2, 'gateway_cost_reports', CASE WHEN id=3 THEN 1 WHEN id<>5 THEN 2 END,
+                        'gateway_cost_nanos', CASE WHEN id IN (1,3,4) THEN 1234000 END
+                    )) AS counters FROM enrichment_runs,
+                        (VALUES ('company_ai'), ('job_ai')) AS sources(workload);
+            """)
+            for statement in (jobs, companies):
+                statement = statement.replace(":'window_start'", "'2026-01-01Z'").replace(":'window_end'", "'2026-01-02Z'")
+                complete, free, partial, lost, absent = db.exec_driver_sql(statement).mappings().all()
+                assert complete["gateway_usd"] == Decimal("0.001234")
+                assert complete["gateway_usd_per_100"] == Decimal("0.0617")
+                assert free["gateway_usd_per_100"] == 0
+                assert not lost["items_match"] and partial["items_match"]
+                assert partial["gateway_cost_reports"] == 1 and absent["gateway_cost_reports"] is None
+                for row in (lost, partial, absent):
+                    assert row["gateway_usd"] is None and row["gateway_usd_per_100"] is None
+                suffix = "_per_100" if statement.startswith("WITH counts") else ""
+                assert complete["input_tokens" + suffix] == (1500 if suffix else 30)
+                assert partial["input_tokens" + suffix] is None
+                assert complete["output_tokens" + suffix] == 0
+    finally:
+        engine.dispose()

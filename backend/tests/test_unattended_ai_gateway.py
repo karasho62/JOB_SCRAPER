@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from app.ai import gateway
-from app.ai.attempt_window import provider_window, record_usage, server_wait
+from app.ai.attempt_window import provider_window, record_gateway_cost, record_usage, server_wait
 from app.utils.run_metrics import capture_totals
 
 
@@ -101,7 +101,7 @@ async def test_numeric_usage_and_temperature_fallback_do_not_record_payload(monk
         record_usage(SimpleNamespace(usage=SimpleNamespace(input_tokens=2, output_tokens=0)))
         record_usage({"usage": {"input_tokens": "echoed", "output_tokens": -1}})
         assert totals.snapshot() == {
-            "provider_calls": 2, "input_tokens": 52, "output_tokens": 7, "cached_tokens": 39,
+            "provider_calls": 2, "retries": 1, "input_tokens": 52, "output_tokens": 7, "cached_tokens": 39,
             "input_reports": 2, "output_reports": 2,
         }
 
@@ -124,3 +124,61 @@ async def test_unattended_provider_stops_before_the_next_auth_request(status):
             assert error.value.abort_run
         assert window.blocked == "authentication"
     assert calls == 1
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, None, -1, "", "-1", "NaN", "Infinity", "0.1, 1", "9" * 80, "1e999", "5e-10", "1_000", "USD 1"],
+)
+def test_ignore_malformed_or_ambiguous_cost_receipts(value):
+    with capture_totals() as totals:
+        record_gateway_cost({"X-LiteLLM-Response-Cost": value})
+        record_gateway_cost({"x-litellm-response-cost": "1", "X-Litellm-Response-Cost": "2"})
+        assert not totals.snapshot()
+
+
+def test_usage_receipts_do_not_substitute_estimates_or_sdk_defaults():
+    with capture_totals() as totals:
+        record_usage(SimpleNamespace(
+            _hidden_params={"response_cost": 999, "headers": {"secret": "private"}},
+            usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0),
+        ), sdk_response=True)
+        record_usage({"_hidden_params": {"headers": {"x-litellm-response-cost": "123"}}})
+        assert not totals.snapshot()
+        record_gateway_cost({"x-litellm-response-cost": "0"})
+        assert totals.snapshot() == {"gateway_cost_reports": 1}
+        record_gateway_cost(httpx.Headers({"X-LiteLLM-Response-Cost": "1.2345678e-3"}))
+        record_usage({"usage": {"input_tokens": 0, "output_tokens": 0}})
+        assert totals.snapshot() == {
+            "gateway_cost_reports": 2, "gateway_cost_nanos": 1234568, "input_reports": 1, "output_reports": 1,
+        }
+
+
+@pytest.mark.asyncio
+async def test_gateway_records_only_actual_provider_cost_headers_for_chat_and_responses(monkeypatch):
+    headers = {"x-litellm-response-cost": "0.0002345", "private": "should never be stored"}
+
+    async def chat(**kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            _hidden_params={"headers": headers, "response_cost": 500},
+            usage=SimpleNamespace(prompt_tokens=22, completion_tokens=7),
+        )
+
+    async def post(*args, **kwargs):
+        return httpx.Response(
+            200, headers=headers,
+            json={"output_text": "ok", "usage": {"input_tokens": 12, "output_tokens": 1}},
+            request=httpx.Request("POST", "https://example.invalid/responses"),
+        )
+
+    monkeypatch.setattr(gateway, "_import_litellm", lambda: SimpleNamespace(acompletion=chat))
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    with capture_totals() as totals, provider_window():
+        client = gateway.GatewayLLMClient(provider="custom", model="demo", api_key="private", api_base="https://example.invalid")
+        assert await client.generate("secret") == "ok"
+        await client._request_responses_text("secret", web_search=False)
+        assert totals.snapshot() == {
+            "gateway_cost_reports": 2, "gateway_cost_nanos": 469000, "provider_calls": 2,
+            "input_reports": 2, "output_reports": 2, "input_tokens": 34, "output_tokens": 8,
+        }

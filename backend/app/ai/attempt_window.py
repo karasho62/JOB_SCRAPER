@@ -7,8 +7,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import math
+import re
 import time
 from typing import Any
 
@@ -92,8 +94,38 @@ def _field(obj: Any, key: str) -> Any:
     return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
 
 
-def record_usage(response: Any) -> None:
+def record_gateway_cost(headers: Any) -> None:
+    """Accept only an unambiguous upstream USD receipt. Never use a local price estimate."""
+    if not isinstance(headers, Mapping):
+        return
+    values = [
+        value for key, value in headers.items()
+        if isinstance(key, str) and key.lower() == "x-litellm-response-cost"
+    ]
+    if len(values) != 1 or not isinstance(values[0], str) or len(values[0]) > 64:
+        return
+    raw = values[0].strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?", raw):
+        return
+    try:
+        cost = Decimal(raw)
+        # Keep the counters integral and bounded. Never round a positive
+        # sub-nanodollar receipt down to an apparent zero cost.
+        if cost > 10000 or (cost and cost < Decimal("1e-9")):
+            return
+        nanos = int((cost * 1_000_000_000).to_integral_value())
+    except InvalidOperation:
+        return
+    increment("gateway_cost_reports")
+    increment("gateway_cost_nanos", nanos)
+
+
+def record_usage(response: Any, *, sdk_response: bool = False) -> None:
     """Capture numerical usage only. Absent provider figures stay unknown."""
+    if sdk_response:
+        hidden = getattr(response, "_hidden_params", None)
+        if isinstance(hidden, Mapping):
+            record_gateway_cost(hidden.get("headers"))
     usage = _field(response, "usage")
     if usage is None:
         return
@@ -101,10 +133,12 @@ def record_usage(response: Any) -> None:
         value = _field(usage, key)
         if value is None:
             value = _field(usage, fallback)
-        if type(value) is int and value >= 0:
+        # LiteLLM normalizes missing usage fields to zero. Only an explicit
+        # raw Responses API field distinguishes zero from an absent report.
+        if type(value) is int and 0 <= value <= 2**31 - 1 and (value or not sdk_response):
             increment("input_tokens" if key == "input_tokens" else "output_tokens", value)
             increment("input_reports" if key == "input_tokens" else "output_reports")
     details = _field(usage, "prompt_tokens_details") or _field(usage, "input_tokens_details")
     cached = _field(details, "cached_tokens")
-    if type(cached) is int and cached > 0:
+    if type(cached) is int and 0 < cached <= 2**31 - 1:
         increment("cached_tokens", cached)

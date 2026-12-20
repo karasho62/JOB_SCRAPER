@@ -27,7 +27,7 @@ from threading import Lock
 from typing import Any, NoReturn, TypeVar, cast, overload
 from urllib.parse import urlsplit
 
-from app.ai.attempt_window import current_window, record_usage, server_wait
+from app.ai.attempt_window import current_window, record_gateway_cost, record_usage, server_wait
 from app.utils.run_metrics import increment, timed
 from pydantic import BaseModel, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -1645,6 +1645,7 @@ class GatewayLLMClient(LLMClient):
             )
             response.raise_for_status()
             if current_window() is not None:
+                record_gateway_cost(getattr(response, "headers", None))
                 try:
                     record_usage(json.loads(response.text))
                 except (TypeError, ValueError):
@@ -1817,11 +1818,12 @@ class GatewayLLMClient(LLMClient):
                     ):
                         self._omit_temperature = True
                         call_kwargs.pop("temperature", None)
+                        increment("retries")
                         increment("provider_calls")
                         response = await litellm.acompletion(**call_kwargs)
                     else:
                         raise
-                record_usage(response)
+                record_usage(response, sdk_response=True)
                 return _extract_completion_content(
                     response, provider_name=self._error_provider_name
                 )
