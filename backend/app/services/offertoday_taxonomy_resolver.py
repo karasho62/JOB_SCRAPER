@@ -3,21 +3,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import logging
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.offertoday_coverage import OfferTodayTaxonomySnapshot
 from app.services.source_classification_registry import SourceClassificationRegistry
-from app.source_classifications.adapters.offertoday import (
-    OfferTodaySourceClassificationAdapter,
-)
 from app.source_classifications.domain import (
     DiscoveredCatalog,
     validate_executable_catalog,
 )
 from app.utils.time import utc_now
+
+if TYPE_CHECKING:
+    from app.source_classifications.adapters.offertoday import OfferTodaySourceClassificationAdapter
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,8 @@ class OfferTodayTaxonomyResolver:
         *,
         adapter: OfferTodaySourceClassificationAdapter | None = None,
     ) -> None:
+        from app.source_classifications.adapters.offertoday import OfferTodaySourceClassificationAdapter
+
         self.db = db
         self.adapter = adapter or OfferTodaySourceClassificationAdapter(
             live_discovery=True
@@ -168,6 +170,8 @@ class OfferTodayTaxonomyResolver:
         *,
         refresh_error: Exception | None,
     ) -> ResolvedOfferTodayTaxonomy:
+        from app.source_classifications.adapters.offertoday import OfferTodaySourceClassificationAdapter
+
         bundled_adapter = OfferTodaySourceClassificationAdapter(live_discovery=False)
         raw_catalog = bundled_adapter.discover()
         validate_executable_catalog(raw_catalog, bundled_adapter)

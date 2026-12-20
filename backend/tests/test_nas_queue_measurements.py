@@ -2,8 +2,11 @@
 
 import io
 import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -65,3 +68,32 @@ def test_dependency_cache_precedes_source_copy_and_preserves_read_only_runtime()
             < image.index("COPY . .")
         )
         assert "PYTHONDONTWRITEBYTECODE=1" in image
+
+
+def test_control_and_crawl_entrypoints_defer_category_discovery_and_generation():
+    # Run in a new interpreter. Other tests import the whole API at collection.
+    probe = """
+import sys
+from app.workflows.nas_control import nas_control_flow
+from app.workflows.crawl_flows import crawl_dispatch_flow
+assert nas_control_flow.name == "nas-control-flow"
+assert crawl_dispatch_flow.name == "crawl-dispatch-flow"
+for module in ("app.ai.gateway", "app.source_classifications.adapters",
+               "app.scraper.ctgoodjobs_browser_page_scraper"):
+    assert module not in sys.modules, module
+
+from app import source_classifications as package
+from app.source_classifications import CTgoodjobsSourceClassificationAdapter
+from app.source_classifications import adapters
+assert CTgoodjobsSourceClassificationAdapter is adapters.CTgoodjobsSourceClassificationAdapter
+assert all(getattr(package, key) is getattr(adapters, key) for key in package.__all__)
+assert not hasattr(package, "unknown")
+from app.services.source_classification_registry import build_source_classification_adapters
+assert len(build_source_classification_adapters()) == 30
+from app.workflows.enrichment_flows import job_enrichment_run_flow
+assert job_enrichment_run_flow and "app.ai.gateway" in sys.modules
+"""
+    subprocess.run(
+        [sys.executable, "-c", probe], cwd=ROOT / "backend", timeout=60, check=True,
+        env={**os.environ, "PREFECT_SERVER_ANALYTICS_ENABLED": "false", "JOB_SCRAPER_ENV_FILE": ""},
+    )

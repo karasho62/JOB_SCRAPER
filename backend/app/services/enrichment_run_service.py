@@ -14,8 +14,6 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, aliased, defer
 from sqlalchemy.sql import ColumnElement
 
-from app.ai.attempt_window import current_window
-from app.ai.llm_client import safe_llm_error_message
 from app.database import runtime_table_names
 from app.job_intelligence.enrichment_evidence import (
     JobEnrichmentEvidence,
@@ -2356,7 +2354,7 @@ class EnrichmentRunService:
         publication: _JobPublication | None = None,
     ) -> dict[str, object]:
         from app.ai.job_insight_extractor import JobInsightExtractor
-        from app.ai.llm_client import get_llm_status
+        from app.ai.llm_client import get_llm_status, safe_llm_error_message
         from app.services import ai_enrichment_service as ai_enrichment_mod
         from app.services.ai_enrichment_service import JobInsightValidationError
 
@@ -2511,8 +2509,9 @@ class EnrichmentRunService:
         meilisearch_sync_buffer: BatchedMeilisearchSyncBuffer | None,
     ) -> EnrichmentRun:
         """Execute with sequential run SQL and independently owned item providers."""
+        from app.ai.attempt_window import current_window
         from app.ai.job_insight_extractor import JobInsightExtractor
-        from app.ai.llm_client import resolve_current_llm_runtime
+        from app.ai.llm_client import resolve_current_llm_runtime, safe_llm_error_message
         from app.services import ai_enrichment_service as ai_enrichment_mod
         from app.services.ai_enrichment_service import (
             AIEnrichmentService,

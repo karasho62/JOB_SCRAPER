@@ -1,7 +1,5 @@
 """Representable PostgreSQL LIMIT/OFFSET counts, independent of page caps."""
 
-from fastapi.exceptions import RequestValidationError
-
 POSTGRESQL_MAX_LIMIT = 2**63 - 1
 
 
@@ -18,6 +16,9 @@ def query_page_offset(page: int, page_size: int) -> int:
     try:
         return page_offset(page, page_size)
     except ValueError as error:
+        # Worker schemas use page_offset without an HTTP application.
+        from fastapi.exceptions import RequestValidationError
+
         raise RequestValidationError([{
             "type": "value_error",
             "loc": ("query", "page"),
