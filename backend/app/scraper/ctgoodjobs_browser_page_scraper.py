@@ -917,11 +917,11 @@ class CTGoodJobsBrowserPageScraper:
                 classification="source_blocked",
                 message=(
                     "CTGoodJobs explicitly blocked access to this page. "
-                    "Inspect the browser page or rotate proxy/network before resuming."
+                    "Wait until the site allows access before resuming."
                 ),
                 instructions=[
                     "Inspect the blocked CTGoodJobs page in the browser.",
-                    "Switch to a clean network or proxy exit before resuming this crawl.",
+                    "Resume this crawl when access is restored.",
                 ],
                 evidence=evidence,
                 resume_context=resume_context,
@@ -934,12 +934,11 @@ class CTGoodJobsBrowserPageScraper:
             classification=normalized or "access_denied",
             action_type="session_recovery",
             message=(
-                "CTGoodJobs denied access (HTTP 403). Rotate proxy/network or verify "
-                "access in the browser, then resume this crawl."
+                "CTGoodJobs denied access (HTTP 403). Wait until the restriction is lifted."
             ),
             instructions=[
-                "Verify CTGoodJobs loads cleanly or rotate to a healthy proxy exit.",
-                "Resume this crawl once access is restored; completed progress is preserved.",
+                "Check the access notice and any stated waiting period.",
+                "Resume this crawl once access is restored. Completed progress is preserved.",
             ],
             evidence=evidence,
             resume_context=resume_context,

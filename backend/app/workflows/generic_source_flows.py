@@ -254,9 +254,11 @@ def _build_manual_action_from_block(
     resume_context: dict[str, Any],
 ) -> ManualActionRequiredError:
     spec = get_source_spec(source_site)
-    normalized_classification = str(exc.classification or "waf_challenge").strip().lower()
-    if normalized_classification not in RESUMABLE_SESSION_CLASSIFICATIONS:
-        normalized_classification = "waf_challenge"
+    normalized_classification = str(exc.classification or "content_anomaly").strip().lower()
+    if str(exc.evidence.get("reason") or "").lower() in _LOCAL_CDP_BLOCK_REASONS:
+        stage, normalized_classification = "reuse_open_browser_unavailable", "content_anomaly"
+    elif normalized_classification not in RESUMABLE_SESSION_CLASSIFICATIONS:
+        normalized_classification = "ip_blocked" if exc.http_status == 429 else "content_anomaly"
     blocked_url = exc.blocked_url or (spec.default_blocked_url if spec else None) or ""
     profile_path = derive_source_browser_profile_path(
         source_site,
@@ -270,11 +272,16 @@ def _build_manual_action_from_block(
             spec is not None and spec.is_browser_backed and profile_path
         ),
     }
+    if deadline := exc.evidence.get("retry_after_utc"):
+        enriched_context["retry_after_utc"] = deadline
     return build_session_recovery_manual_action(
         source_site=source_site,
         stage=stage,
         blocked_url=blocked_url,
+        code=429 if exc.http_status == 429 else None,
         classification=normalized_classification,
+        instructions=(["Reopen the original verification browser, then resume this job."]
+                      if stage == "reuse_open_browser_unavailable" else None),
         resume_context=enriched_context,
         message=crawl_error_message(exc),
         evidence=exc.evidence,
@@ -1091,7 +1098,14 @@ async def generic_source_crawl_flow(
                                 lease=transport.proxy_lease,
                             )
 
+                            # Independently enforce page evidence before advancing the journal.
+                            page_result.require_page(resolved_source, page_num)
                             page_ids = {card.source_job_id for card in page_result.cards}
+                            if (resolved_source == "jump_mingpao" and page_num > 1
+                                    and page_ids and page_ids.issubset(progress.seen.get(target_idx, set()))):
+                                # A restarted browser loses its last DOM. Use the saved
+                                # query history before recording the new page as settled.
+                                raise ValueError("JUMP pagination returned only previously committed IDs")
                             # Keep card ranks, the progress snapshot and the commit
                             # in the same order across concurrent targets.
                             async with progress_lock:
@@ -1365,6 +1379,10 @@ async def generic_source_crawl_flow(
                         raise InvalidIngestPayloadError(
                             "listing_identity_mismatch", "Detail has a different source job ID",
                         )
+                    if resolved_source == "jump_mingpao" and not str(detail_obj.description or "").strip():
+                        raise InvalidIngestPayloadError(
+                            "incomplete_job_detail", "JUMP detail page has no vacancy description",
+                        )
                     outcome = await run_worker_io(
                         _ingest_generic_detail,
                         attempt_started_at=started,
@@ -1432,6 +1450,17 @@ async def generic_source_crawl_flow(
                 except (SQLAlchemyError, BrowserWorkerLeaseLost):
                     # Ownership loss or an unavailable database fails the run.
                     raise
+                except SourceBlockedError as exc:
+                    # A stored feed may contain verification HTML. Its
+                    # validation happens before opening an HTTP transport.
+                    coordinator.signal_manual_action(
+                        _build_manual_action_from_block(
+                            source_site=resolved_source, stage="detail", exc=exc,
+                            resume_context={"listing_id": item["listing_id"],
+                                            "source_job_id": item["source_job_id"]},
+                        )
+                    )
+                    return
                 except InvalidIngestPayloadError as exc:
                     jobs_failed += 1
                     await run_worker_io(

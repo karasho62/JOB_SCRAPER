@@ -521,7 +521,8 @@ def test_ip_manual_action_normalization_is_source_aware(source_site: str) -> Non
     assert payload["classification"] == "ip_blocked"
     assert payload["resume_supported"] is True
     assert display_name in payload["message"]
-    assert "Change" in " ".join(payload["instructions"])
+    assert "waiting period" in " ".join(payload["instructions"])
+    assert "Change the public IP" not in " ".join(payload["instructions"])
     assert payload["resume_context"]["classification"] == "ip_blocked"
     if source_site == "offertoday":
         assert payload["code"] == -1000035

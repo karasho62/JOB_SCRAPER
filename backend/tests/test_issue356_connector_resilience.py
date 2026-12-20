@@ -271,7 +271,8 @@ async def test_browser_runner_does_not_close_sole_cdp_work_page_and_maps_target_
     runner2._attached_over_cdp = True
     with pytest.raises(SourceBlockedError) as exc_info:
         await runner2.fetch_page("https://wellfound.com/location/hong-kong")
-    assert exc_info.value.classification == "waf_challenge"
+    assert exc_info.value.classification == "content_anomaly"
+    assert exc_info.value.evidence["reason"] == "browser_target_closed"
     assert "reopen" in str(exc_info.value).lower() or "verification browser" in str(exc_info.value).lower()
 
 
@@ -818,13 +819,11 @@ async def test_jump_mingpao_path_pagination_and_repeated_page1_guard() -> None:
             browser_runner=_StalledJumpBrowser(),
         )
         assert res1.has_more is True
-        res2 = await connector.fetch_listing_page(
-            client,
-            {"native_id": "it_engineering"},
-            page=2,
-            browser_runner=_StalledJumpBrowser(),
-        )
-        assert res2.has_more is False
+        with pytest.raises(ValueError, match="repeated"):
+            await connector.fetch_listing_page(
+                client, {"native_id": "it_engineering"}, page=2,
+                browser_runner=_StalledJumpBrowser(),
+            )
 
 
 @pytest.mark.asyncio

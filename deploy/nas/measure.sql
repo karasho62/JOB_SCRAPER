@@ -39,6 +39,8 @@ WITH bounds AS (
     FROM cohort GROUP BY 1
 ), events AS (
     SELECT j.source_site, e.event_type, e.created_at, e.payload::jsonb AS p, b.hi, j.completed_at,
+        coalesce(e.payload#>>'{manual_action,evidence,reason}', '') IN
+            ('cdp_session_unavailable','cdp_browser_closed','browser_target_closed') AS lost_cdp,
         lead(e.created_at) OVER (PARTITION BY e.crawl_job_id ORDER BY e.sequence_no) AS next_at
     FROM crawl_job_events e JOIN crawl_jobs j ON j.id = e.crawl_job_id CROSS JOIN bounds b
     WHERE e.event_type IN ('crawl.manual_action_required', 'crawl.resume_requested',
@@ -49,7 +51,7 @@ WITH bounds AS (
         count(*) FILTER (WHERE event_type = 'crawl.resume_requested') AS resume_requests,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required') AS alerts,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required' AND
-            (coalesce(p#>>'{manual_action,stage}','') NOT IN
+            NOT lost_cdp AND (coalesce(p#>>'{manual_action,stage}','') NOT IN
                ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable',
                 'proxy_unavailable','browser_profile_in_use','profile_lock','headed_display_unavailable')
              OR (p#>>'{manual_action,stage}' = 'browser_session'
@@ -59,10 +61,10 @@ WITH bounds AS (
                  AND p#>>'{manual_action,classification}' IS NULL
                  AND p#>>'{manual_action,stage}' IS NOT NULL))) AS challenges,
         count(*) FILTER (WHERE event_type = 'crawl.manual_action_required'
-            AND p#>>'{manual_action,stage}' IN
+            AND (lost_cdp OR (p#>>'{manual_action,stage}' IN
                 ('browser_session','reuse_open_browser_unavailable','cdp_bridge_unavailable')
             AND NOT (p#>>'{manual_action,stage}' = 'browser_session' AND
-                     coalesce(p#>>'{manual_action,evidence,reason}', '') = 'session_preflight')) AS attach_failures,
+                     coalesce(p#>>'{manual_action,evidence,reason}', '') = 'session_preflight')))) AS attach_failures,
         round(sum(extract(epoch FROM least(next_at, completed_at, hi) - created_at))
             FILTER (WHERE event_type = 'crawl.manual_action_required')) AS waiting_s
     FROM events GROUP BY 1

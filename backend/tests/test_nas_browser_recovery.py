@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 from concurrent.futures import ThreadPoolExecutor
@@ -104,3 +105,32 @@ def test_loopback_reuse_and_detach_without_navigating_operator_tab(tmp_path, mon
     registry.mark_stale(profile)
     with pytest.raises(CrawlControlError, match="No live verification browser"):
         validate_attachment(action)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_structured_job_and_next_data_can_be_ready_without_visible_script():
+    if os.getenv("RUN_LOCAL_CDP_TESTS") != "1":
+        pytest.skip("Opt-in Chromium loopback exercise")
+    from playwright.async_api import async_playwright
+
+    from app.sources.connectors.browser_runner import GenericBrowserSourceRunner
+
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            runner = GenericBrowserSourceRunner(source_site="wellfound")
+            for selector, script in (
+                ("script#__NEXT_DATA__, a[href*='/jobs/']", '<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{}}}</script>'),
+                ("script[type='application/ld+json'], h1", '<script type="application/ld+json">{"@type":"JobPosting","description":"Ready"}</script>'),
+            ):
+                await page.set_content('<script type="application/ld+json">{"@type":"WebSite"}</script>')
+                await page.evaluate("""s => setTimeout(()=>document.body.insertAdjacentHTML('beforeend',s),120)""",script)
+                result = await asyncio.wait_for(runner._read_and_validate_page(
+                    page, url="https://example.test/", status_code=200,
+                    wait_selector=selector, wait_ms=0,
+                ), timeout=2)
+                assert script in result.html
+        finally:
+            await browser.close()

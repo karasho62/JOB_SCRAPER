@@ -100,8 +100,8 @@ def classify_offertoday_response(
             payload=payload,
             code=verification_code,
             message=(
-                "OfferToday blocked the current public IP or network; change "
-                "network access before resuming this crawl"
+                "OfferToday restricted network access. Wait for the restriction to clear "
+                "before resuming this crawl."
             ),
             data=None,
             retryable=False,

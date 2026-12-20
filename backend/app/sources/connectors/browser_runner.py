@@ -193,7 +193,8 @@ class GenericBrowserSourceRunner:
                     "for this profile. Click Open Verification Browser again (keep it open) "
                     "or choose Fresh Profile.",
                     source_site=self.source_site,
-                    classification="waf_challenge",
+                    classification="content_anomaly",
+                    evidence={"reason": "cdp_session_unavailable"},
                 )
 
             headless = self.crawl_mode != "headed"
@@ -292,7 +293,8 @@ class GenericBrowserSourceRunner:
                 raise SourceBlockedError(
                     "No verified browser profile is configured for this source.",
                     source_site=self.source_site,
-                    classification="waf_challenge",
+                    classification="content_anomaly",
+                    evidence={"reason": "cdp_session_unavailable"},
                 )
             # The registry may refer to a host-only profile outside this container.
             return derive_worker_profile_path(base, self.worker_index)
@@ -335,7 +337,7 @@ class GenericBrowserSourceRunner:
             f"{self.source_site} verification browser window was closed or disconnected. "
             "Click Open Verification Browser again (keep it open) and resume this crawl.",
             source_site=self.source_site,
-            classification="waf_challenge",
+            classification="content_anomaly",
             blocked_url=url,
             evidence={"reason": "browser_target_closed", "error_type": type(exc).__name__},
         ) from exc
@@ -376,7 +378,25 @@ class GenericBrowserSourceRunner:
             wait_ms = 0
         if wait_selector:
             try:
-                await page.wait_for_selector(wait_selector, timeout=selector_timeout_ms)
+                if "script" in wait_selector and callable(getattr(page, "wait_for_function", None)):
+                    # A script is attached but never visible. Wait for the
+                    # relevant data or an ordinary visible fallback element.
+                    await page.wait_for_function(
+                        """selector => {
+                            if (/just a moment|attention required|verify you are human/i.test(document.title)) return true;
+                            return Array.from(document.querySelectorAll(selector)).some(node => {
+                                if (node.tagName !== 'SCRIPT') {
+                                    return node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
+                                }
+                                const data = node.textContent || '';
+                                if (node.id === '__NEXT_DATA__') return data.includes('props');
+                                return data.includes('JobPosting') && data.includes('description');
+                            });
+                        }""",
+                        arg=wait_selector, polling=100, timeout=selector_timeout_ms,
+                    )
+                else:
+                    await page.wait_for_selector(wait_selector, timeout=selector_timeout_ms)
             except Exception as exc:  # noqa: BLE001
                 if _is_target_closed_error(exc):
                     raise

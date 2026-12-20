@@ -114,8 +114,8 @@ async def test_jump_repeated_page_needs_previous_page_in_same_worker():
             page = await connector.fetch_listing_page(second, {}, 2, browser_runner=browser)
             assert page.has_more
         assert not browser.clicks
-        page = await connector.fetch_listing_page(first, {}, 2, browser_runner=browser)
-        assert not page.has_more
+        with pytest.raises(ValueError, match="repeated"):
+            await connector.fetch_listing_page(first, {}, 2, browser_runner=browser)
         assert browser.clicks == [2]
 
 

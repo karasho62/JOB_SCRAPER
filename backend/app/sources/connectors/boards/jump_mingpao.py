@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
 import re
 from typing import Any
 from urllib.parse import urlencode
@@ -631,15 +630,15 @@ class JumpMingPaoConnector(BaseSourceConnector):
         prev_ids = previous[2] if previous and previous[:2] == (target_key, page_num - 1) else None
         current_ids = tuple(card.source_job_id for card in result.cards)
         stale = result.observed_page is not None and result.observed_page < page_num
-        if page_num > 1 and clicked is None and click and (stale or current_ids == prev_ids):
+        if page_num > 1 and clicked is None and click and (stale or (current_ids and prev_ids and set(current_ids) == set(prev_ids))):
             clicked = await click_page()
             if clicked is not None:
                 result = await run_worker_io(parse, clicked.html)
                 current_ids = tuple(card.source_job_id for card in result.cards)
 
         result.require_page(self.source_site, page_num)
-        if current_ids and current_ids == prev_ids:
-            return replace(result, has_more=False, next_page=None)
+        if current_ids and prev_ids and set(current_ids) == set(prev_ids):
+            raise ValueError("JUMP pagination repeated the previous page")
         self._last_page[client] = (target_key, page_num, current_ids)
         return result
 

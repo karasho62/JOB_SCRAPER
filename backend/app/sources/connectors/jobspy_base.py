@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from app.scraper.isolated_worker_pool import run_worker_io
+from app.scraper.retry_after import RetryWindow
 from app.sources.jobspy import jobspy_amount, jobspy_records, jobspy_text
 from app.sources.connectors.base import (
     BaseSourceConnector,
@@ -152,24 +153,61 @@ class JobSpySourceConnector(BaseSourceConnector):
             "country_indeed": self.country_indeed,
             "verbose": 0,
         }
+        # The pinned Glassdoor adapter returns headers only by default.
+        # Request its native batch, never a second per-row scraper.
+        if self.jobspy_site == "glassdoor":
+            kwargs["fetch_description"] = True
         resolved_proxies = proxies or self._proxies
         if resolved_proxies:
             kwargs["proxies"] = resolved_proxies
 
         try:
             result = scrape_fn(**kwargs)
+            # JobSpy 1.5 also reports errors in DataFrame metadata, even
+            # when it returns zero rows. Never log third-party strings.
+            metadata = getattr(result, "attrs", None)
+            if isinstance(metadata, Mapping):
+                errors, warnings = metadata.get("errors"), metadata.get("warnings")
+                error = errors.get(self.jobspy_site) if isinstance(errors, Mapping) else None
+                if error:
+                    raise RuntimeError(str(error))
+                notices = warnings.get(self.jobspy_site) if isinstance(warnings, Mapping) else None
+                if isinstance(notices, (list, tuple)):
+                    for notice in notices:
+                        if str(notice).lower().startswith(("job details:", "country_indeed ")):
+                            raise RuntimeError(str(notice))
         except Exception as exc:
             # Third-party exception text can include the complete proxy address
             # or a signed URL. Keep only the category for operator diagnostics.
             import requests
 
             msg = str(exc).lower()
-            if any(token in msg for token in ("403", "429", "captcha", "cloudflare", "blocked")):
+            response = getattr(exc, "response", None)
+            status = getattr(response, "status_code", None)
+            headers = getattr(response, "headers", {}) or {}
+            if not isinstance(status, int):
+                match = re.search(r"(?:^|\bhttp(?:/\d(?:\.\d)?)?\b|\bstatus(?: code)?)\s*[:=]?\s*(401|403|429|999)\b", msg)
+                status = int(match.group(1)) if match else None
+            classification = None
+            if (headers.get("cf-mitigated") == "challenge" or
+                    any(token in msg for token in ("captcha", "cloudflare challenge", "verify you are human"))):
+                classification = "waf_challenge"
+            elif status in {429, 999} or "too many requests" in msg or "rate limit" in msg:
+                classification = "ip_blocked"
+            elif status in {401, 403} or "access denied" in msg:
+                classification = "access_denied"
+            elif "blocked" in msg:
+                classification = "source_blocked"
+            if classification:
+                evidence: dict[str, Any] = {"error_type": type(exc).__name__}
+                wait = RetryWindow(self.source_site)
+                wait.observe(headers.get("retry-after"))
+                if deadline := wait.resume_deadline():
+                    evidence["retry_after_utc"] = deadline
                 raise SourceBlockedError(
-                    f"{self.source_site} JobSpy request blocked",
-                    source_site=self.source_site,
-                    classification="waf_challenge",
-                    evidence={"error_type": type(exc).__name__},
+                    f"{self.source_site} JobSpy request blocked ({classification})",
+                    source_site=self.source_site, classification=classification,
+                    http_status=status, evidence=evidence,
                 ) from None
             if isinstance(exc, (requests.exceptions.Timeout, httpx.TimeoutException, TimeoutError)):
                 raise httpx.ReadTimeout(
@@ -198,19 +236,26 @@ class JobSpySourceConnector(BaseSourceConnector):
         classification_name: str | None = None,
     ) -> list[ListingCard]:
         cards: list[ListingCard] = []
-        seen_ids: set[str] = set()
+        positions: dict[str, int] = {}
         for row in rows:
             title = clean_text(jobspy_text(row.get("title")))
             if not title:
                 continue
             source_job_id = extract_jobspy_native_id(self.jobspy_site, row)
-            if not source_job_id or source_job_id in seen_ids:
+            if not source_job_id:
                 continue
-            seen_ids.add(source_job_id)
 
             source_url = jobspy_text(row.get("job_url")) or jobspy_text(row.get("job_url_direct")) or ""
             description = jobspy_text(row.get("description"))
             company_name = clean_text(jobspy_text(row.get("company")))
+            previous = positions.get(source_job_id)
+            if previous is not None:
+                # Keep the first rank. Only a matching, complete record may
+                # replace an earlier teaser. Never merge two identities.
+                prior = cards[previous]
+                if (prior.description or not description or title != prior.title
+                        or (prior.company_name and prior.company_name != company_name)):
+                    continue
             location = clean_text(jobspy_text(row.get("location"))) or "Hong Kong"
             salary_range = _format_jobspy_salary(row)
             employment_type = clean_text(jobspy_text(row.get("job_type")))
@@ -228,25 +273,28 @@ class JobSpySourceConnector(BaseSourceConnector):
                 "job_level": jobspy_text(row.get("job_level")),
                 "job_function": jobspy_text(row.get("job_function")),
             }
-            cards.append(
-                ListingCard(
-                    source_job_id=source_job_id,
-                    source_url=source_url,
-                    title=title,
-                    company_name=company_name,
-                    location=location,
-                    salary_range=salary_range,
-                    employment_type=employment_type,
-                    posted_date=posted_date,
-                    description=description,
-                    source_classification_id=classification_id,
-                    source_classification_name=classification_name,
-                    work_arrangement=work_arrangement,
-                    source_industry_label=company_industry,
-                    raw_data=safe_raw,
-                    has_full_detail=True,
-                )
+            card = ListingCard(
+                source_job_id=source_job_id,
+                source_url=source_url,
+                title=title,
+                company_name=company_name,
+                location=location,
+                salary_range=salary_range,
+                employment_type=employment_type,
+                posted_date=posted_date,
+                description=description,
+                source_classification_id=classification_id,
+                source_classification_name=classification_name,
+                work_arrangement=work_arrangement,
+                source_industry_label=company_industry,
+                raw_data=safe_raw,
+                has_full_detail=bool(description),
             )
+            if previous is None:
+                positions[source_job_id] = len(cards)
+                cards.append(card)
+            else:
+                cards[previous] = card
         return cards
 
     async def fetch_listing_page(
