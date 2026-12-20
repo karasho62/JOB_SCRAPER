@@ -3,13 +3,14 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Any, cast
 from uuid import UUID
 
 from meilisearch.errors import MeilisearchError
-from sqlalchemy import inspect as sa_inspect, or_, select
-from sqlalchemy.orm import Load, load_only
+from sqlalchemy import Row, Select, inspect as sa_inspect, or_, select
+from sqlalchemy.orm import Bundle, Load, load_only
 
 from app.job_intelligence.product_read_model import JobIntelligenceProductReadModel
 from app.models.company import Company
@@ -25,6 +26,11 @@ from app.utils.sql_patterns import escape_like_literal
 from app.utils.time import posted_date_sort_key
 
 logger = logging.getLogger(__name__)
+
+_JobResult = Job | Row[Any]
+_CompanyResult = Company | Row[Any] | None
+_Candidate = tuple[_JobResult, _CompanyResult, float]
+_RankedCandidate = tuple[float, float, float, _JobResult, _CompanyResult]
 
 _TITLE_STOPWORDS = frozenset(
     {
@@ -91,7 +97,7 @@ def _loaded_description(job_obj: object) -> str | None:
     return getattr(job_obj, "description", None)
 
 
-def _lexical_similarity_score(source_job: Job, candidate_job: Job) -> float:
+def _lexical_similarity_score(source_job: Job, candidate_job: _JobResult) -> float:
     """Compute bounded [0, 1] lexical similarity between source and candidate jobs."""
     source_title_tokens = _tokenize(getattr(source_job, "title", None)) - _TITLE_STOPWORDS
     candidate_title_tokens = (
@@ -199,7 +205,7 @@ def _normalized_governed_skill_names(state: object) -> set[str]:
 
 
 def _recommendation_sort_key(
-    entry: tuple[float, float, float, Job, Company | None],
+    entry: _RankedCandidate,
 ) -> tuple[object, ...]:
     job = entry[3]
     return (
@@ -213,7 +219,7 @@ def _recommendation_sort_key(
 
 
 def _candidate_title_slot_count(
-    rows: list[tuple[Job, Company | None, float]],
+    rows: Sequence[_Candidate],
 ) -> int:
     """Count the slots that title de-duplication can publish from candidate rows."""
     seen_titles: set[str] = set()
@@ -228,10 +234,10 @@ def _candidate_title_slot_count(
 
 
 def _narrow_candidates_for_ranking(
-    candidate_rows: list[tuple[Job, Company | None, float]],
+    candidate_rows: Sequence[_Candidate],
     *,
     limit: int,
-) -> list[tuple[Job, Company | None, float]]:
+) -> list[_Candidate]:
     """Narrow candidate pool before querying governed skills/employment attributes.
 
     Guarantees distinct-title coverage first so duplicate-title saturation cannot
@@ -240,9 +246,9 @@ def _narrow_candidates_for_ranking(
     """
     narrow_cap = max(limit, min(limit * 3, 15))
     if len(candidate_rows) <= narrow_cap:
-        return candidate_rows
+        return list(candidate_rows)
 
-    prelim_ranked: list[tuple[float, float, float, Job, Company | None]] = []
+    prelim_ranked: list[_RankedCandidate] = []
     for job, company, semantic_score in candidate_rows:
         safe_semantic = _safe_finite_score(semantic_score)
         freshness_score = _freshness_score(getattr(job, "posted_date", None))
@@ -252,8 +258,8 @@ def _narrow_candidates_for_ranking(
         )
     prelim_ranked.sort(key=_recommendation_sort_key, reverse=True)
 
-    selected: list[tuple[Job, Company | None, float]] = []
-    overflow: list[tuple[Job, Company | None, float]] = []
+    selected: list[_Candidate] = []
+    overflow: list[_Candidate] = []
     seen_titles: set[str] = set()
     for _prelim, semantic_score, _fresh, job, company in prelim_ranked:
         title_norm = (getattr(job, "title", "") or "").strip().lower()
@@ -321,7 +327,7 @@ class JobRecommendationService:
             raise ValueError(f"Job not found: {job_id}")
 
         meili = self._resolve_meilisearch_service()
-        candidate_rows: list[tuple[Job, Company | None, float]] = []
+        candidate_rows: list[_Candidate] = []
         used_vector_similar = False
 
         if meili is not None and getattr(meili, "has_vector_support", True):
@@ -399,7 +405,7 @@ class JobRecommendationService:
         skill_states = product_reads.get_governed_skill_name_states(skill_job_ids)
         source_skills = _normalized_governed_skill_names(skill_states[source_job.id])
 
-        ranked: list[tuple[float, float, float, Job, Company | None]] = []
+        ranked: list[_RankedCandidate] = []
         for job, company, semantic_score in narrowed_candidates:
             assert isinstance(job.id, UUID)
             safe_semantic = _safe_finite_score(semantic_score)
@@ -425,7 +431,7 @@ class JobRecommendationService:
 
         # Deduplicate by title (case-insensitive), keeping the highest-scored entry
         seen_titles: set[str] = set()
-        deduped: list[tuple[float, float, float, Job, Company | None]] = []
+        deduped: list[_RankedCandidate] = []
         for entry in ranked:
             title_normalized = (getattr(entry[3], "title", "") or "").strip().lower()
             if title_normalized and title_normalized in seen_titles:
@@ -518,7 +524,8 @@ class JobRecommendationService:
         hits: list[MeilisearchSimilarHit],
         *,
         seen_ids: set[UUID],
-    ) -> list[tuple[Job, Company | None, float]]:
+        lexical: bool = False,
+    ) -> list[_Candidate]:
         db_ids: list[UUID] = []
         raw_job_ids: list[str] = []
         normalized_hit_db_ids: dict[int, str] = {}
@@ -534,14 +541,25 @@ class JobRecommendationService:
             if hit.job_id:
                 raw_job_ids.append(hit.job_id)
 
-        rows: list[tuple[Job, Company]] = []
-        base_stmt = (
-            select(Job, Company)
-            .join(Company, Company.id == Job.company_id)
-            .options(
+        rows: list[tuple[_JobResult, _CompanyResult]] = []
+        projection: Select[Any]
+        if lexical:
+            # The lexical fallback also scores descriptions already present
+            # in the identity map. Keep that path on ORM instances.
+            projection = select(Job, Company).options(
                 Load(Job).load_only(*_CANDIDATE_JOB_COLUMNS),
                 Load(Company).load_only(*_CANDIDATE_COMPANY_COLUMNS),
             )
+        else:
+            # Hundreds of vector hits can narrow to just a few related jobs.
+            # Keep all ranking inputs without constructing ORM entities.
+            projection = select(
+                Bundle("job", *_CANDIDATE_JOB_COLUMNS),
+                Bundle("company", *_CANDIDATE_COMPANY_COLUMNS),
+            )
+        base_stmt = (
+            projection.select_from(Job)
+            .join(Company, Company.id == Job.company_id)
             .where(Job.id != excluded_job_id, Job.is_deleted.is_(False))
         )
         if db_ids:
@@ -564,7 +582,7 @@ class JobRecommendationService:
         by_db_id = {str(job.id): (job, company) for job, company in rows}
         by_job_id = {job.job_id: (job, company) for job, company in rows}
 
-        hydrated: list[tuple[Job, Company | None, float]] = []
+        hydrated: list[_Candidate] = []
         for idx, hit in enumerate(hits):
             pair = None
             normalized_db_id = normalized_hit_db_ids.get(idx)
@@ -587,7 +605,7 @@ class JobRecommendationService:
         *,
         limit: int,
         meili: MeilisearchSyncService | None,
-    ) -> list[tuple[Job, Company | None, float]]:
+    ) -> list[_Candidate]:
         """Graceful Meilisearch-lexical then SQL-lexical fallback when vector `similar` is unavailable."""
         title_tokens = _meaningful_title_tokens(getattr(source_job, "title", None))
         if not title_tokens:
@@ -621,6 +639,7 @@ class JobRecommendationService:
                         source_job.id,
                         raw_hits,
                         seen_ids=set(),
+                        lexical=True,
                     )
                     scored_meili = [
                         (job, company, score)
@@ -663,7 +682,7 @@ class JobRecommendationService:
             .unique()
             .all()
         )
-        scored_sql: list[tuple[Job, Company | None, float]] = []
+        scored_sql: list[_Candidate] = []
         for job, company in sql_rows:
             score = _lexical_similarity_score(source_job, job)
             if score > 0.0:

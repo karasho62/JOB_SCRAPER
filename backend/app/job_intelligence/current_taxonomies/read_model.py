@@ -6,7 +6,7 @@ import math
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import exists, false, select
+from sqlalchemy import Select, exists, false, select
 from sqlalchemy.orm import Session
 
 from app.job_intelligence.current_taxonomies.contracts import TaxonomyKind
@@ -112,16 +112,11 @@ class CurrentTaxonomyReader:
     def get_job_skills(self, job_id: UUID) -> CurrentJobSkillStateView:
         return self.get_job_skill_states((job_id,))[job_id]
 
-    def get_job_skill_states(
-        self,
-        job_ids: tuple[UUID, ...],
-    ) -> dict[UUID, CurrentJobSkillStateView]:
-        ordered_ids = tuple(dict.fromkeys(job_ids))
-        grouped: dict[UUID, list[CurrentJobSkillView]] = defaultdict(list)
-        candidate_mentions: dict[
-            UUID, list[CurrentSkillCandidateMentionView]
-        ] = defaultdict(list)
-        rows = self.db.execute(
+    @staticmethod
+    def _assigned_skills(
+        ordered_ids: tuple[UUID, ...],
+    ) -> Select[tuple[CurrentJobSkillAssignment, CurrentTaxonomyNodeRecord]]:
+        return (
             select(CurrentJobSkillAssignment, CurrentTaxonomyNodeRecord)
             .join(
                 CurrentTaxonomyNodeRecord,
@@ -144,7 +139,29 @@ class CurrentTaxonomyReader:
                 CurrentTaxonomyNodeRecord.sort_order,
                 CurrentTaxonomyNodeRecord.code,
             )
-        ) if ordered_ids else ()
+        )
+
+    def get_job_skill_names(self, job_ids: tuple[UUID, ...]) -> dict[UUID, list[str]]:
+        """Read the same ordered labels without loading skill evidence or mentions."""
+        grouped: dict[UUID, list[str]] = {job_id: [] for job_id in job_ids}
+        if grouped:
+            statement = self._assigned_skills(tuple(grouped)).with_only_columns(
+                CurrentJobSkillAssignment.job_id, CurrentTaxonomyNodeRecord.labels,
+            )
+            for job_id, labels in self.db.execute(statement):
+                grouped[job_id].append(self._display_label(labels))
+        return grouped
+
+    def get_job_skill_states(
+        self,
+        job_ids: tuple[UUID, ...],
+    ) -> dict[UUID, CurrentJobSkillStateView]:
+        ordered_ids = tuple(dict.fromkeys(job_ids))
+        grouped: dict[UUID, list[CurrentJobSkillView]] = defaultdict(list)
+        candidate_mentions: dict[
+            UUID, list[CurrentSkillCandidateMentionView]
+        ] = defaultdict(list)
+        rows = self.db.execute(self._assigned_skills(ordered_ids)) if ordered_ids else ()
         for assignment, node in rows:
             grouped[assignment.job_id].append(
                 CurrentJobSkillView(

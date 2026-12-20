@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 import math
 import re
 from threading import RLock
@@ -102,8 +103,31 @@ class _CachedSkillTaxonomySnapshot:
     assignable_skill_codes: tuple[str, ...]
     exact_skill_map: Mapping[str, str]
     short_matchers: tuple[tuple[str, re.Pattern[str], str], ...]
-    long_matchers: tuple[tuple[str, str], ...]
+    long_by_prefix: Mapping[str, tuple[tuple[str, str], ...]]
     created_monotonic: float
+
+    def _role_codes(self, hints: frozenset[str]) -> tuple[str, ...]:
+        names = tuple(hint for hint in hints if len(hint) >= 3)
+        codes = tuple(hint for hint in hints if len(hint) >= 4)
+        matched = []
+        for entry in self.skill_nodes:
+            label = normalize_exact_skill_key(entry.label)
+            code = entry.code.casefold()
+            if (
+                label in hints
+                or any(hint in label for hint in names)
+                or any(hint in code for hint in codes)
+            ):
+                matched.append(entry.code)
+        return tuple(matched)
+
+    @cached_property
+    def product_codes(self) -> tuple[str, ...]:
+        return self._role_codes(_PRODUCT_BA_SUPPORT_SKILL_HINTS)
+
+    @cached_property
+    def technical_codes(self) -> tuple[str, ...]:
+        return self._role_codes(get_technical_hint_keywords())
 
 
 def _resolve_cache_engine(db: Session) -> object | None:
@@ -166,6 +190,12 @@ def _normalize_job_scan_text(job_text: str) -> str:
 def _compile_short_key_pattern(key: str) -> re.Pattern[str]:
     left = r"(?<![a-z0-9.])" if key[0].isalnum() else r"(?<![a-z0-9])"
     return re.compile(rf"{left}{re.escape(key)}(?![a-z0-9+#])")
+
+
+@lru_cache(maxsize=1)
+def _curation_keys(terms: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """Only the configured terms are shared. Never retain a job or its text."""
+    return tuple((term, normalize_exact_skill_key(term)) for term in terms)
 
 
 def _sanitize_confidence(value: object) -> float | None:
@@ -285,14 +315,14 @@ class CurrentSkillEnrichment:
                 exact.setdefault(key, alias.node_code)
 
         short_matchers: list[tuple[str, re.Pattern[str], str]] = []
-        long_matchers: list[tuple[str, str]] = []
+        long_by_prefix: dict[str, list[tuple[str, str]]] = {}
         for key, code in exact.items():
             if not key:
                 continue
             if len(key) <= 3:
                 short_matchers.append((key, _compile_short_key_pattern(key), code))
             else:
-                long_matchers.append((key, code))
+                long_by_prefix.setdefault(key[:4], []).append((key, code))
 
         snapshot = _CachedSkillTaxonomySnapshot(
             categories=tuple(categories),
@@ -305,7 +335,7 @@ class CurrentSkillEnrichment:
             assignable_skill_codes=tuple(assignable_skill_codes),
             exact_skill_map=exact,
             short_matchers=tuple(short_matchers),
-            long_matchers=tuple(long_matchers),
+            long_by_prefix={key: tuple(values) for key, values in long_by_prefix.items()},
             created_monotonic=now_monotonic,
         )
         if engine is not None and nodes:
@@ -318,13 +348,22 @@ class CurrentSkillEnrichment:
         job_text: str,
         snapshot: _CachedSkillTaxonomySnapshot,
     ) -> list[str]:
-        scan_text = _normalize_job_scan_text(job_text)
+        return CurrentSkillEnrichment._direct_matches(
+            _normalize_job_scan_text(job_text), snapshot,
+        )
+
+    @staticmethod
+    def _direct_matches(scan_text: str, snapshot: _CachedSkillTaxonomySnapshot) -> list[str]:
         if not scan_text:
             return []
         matched_codes: set[str] = set()
-        for key, code in snapshot.long_matchers:
-            if key in scan_text:
-                matched_codes.add(code)
+        # Check every offset, including overlapping aliases and terms within
+        # words. Only the original short-key rules require word boundaries.
+        if snapshot.long_by_prefix:
+            for offset in range(len(scan_text) - 3):
+                for key, code in snapshot.long_by_prefix.get(scan_text[offset:offset + 4], ()):
+                    if scan_text.startswith(key, offset):
+                        matched_codes.add(code)
         for key, pattern, code in snapshot.short_matchers:
             if key in scan_text and pattern.search(scan_text):
                 matched_codes.add(code)
@@ -339,12 +378,11 @@ class CurrentSkillEnrichment:
         snapshot: _CachedSkillTaxonomySnapshot,
         *,
         role_mode: str,
-        job_text: str | None,
+        scan_text: str | None,
         max_candidate_skills: int | None,
     ) -> list[str]:
         if (
-            not job_text
-            or not str(job_text).strip()
+            scan_text is None
             or max_candidate_skills is None
             or len(snapshot.skill_nodes) <= max_candidate_skills
         ):
@@ -364,9 +402,7 @@ class CurrentSkillEnrichment:
             return True
 
         # Tier 1: all direct hits from local text scan against codes, labels, and aliases.
-        direct_hits = CurrentSkillEnrichment._match_direct_skill_codes(
-            job_text, snapshot
-        )
+        direct_hits = CurrentSkillEnrichment._direct_matches(scan_text, snapshot)
         for code in direct_hits:
             _add(code)
 
@@ -386,24 +422,15 @@ class CurrentSkillEnrichment:
 
         # Tier 3: high-signal role-mode skills, then deterministic taxonomy order.
         if len(selected_codes) < budget:
-            role_hints = (
-                _PRODUCT_BA_SUPPORT_SKILL_HINTS
+            role_codes = (
+                snapshot.product_codes
                 if role_mode == ROLE_MODE_PRODUCT_BA_SUPPORT
-                else get_technical_hint_keywords()
+                else snapshot.technical_codes
             )
-            for entry in snapshot.skill_nodes:
+            for code in role_codes:
                 if len(selected_codes) >= budget:
                     break
-                if entry.code in selected_set:
-                    continue
-                label_key = normalize_exact_skill_key(entry.label)
-                code_lower = entry.code.casefold()
-                if (
-                    label_key in role_hints
-                    or any(hint in label_key for hint in role_hints if len(hint) >= 3)
-                    or any(hint in code_lower for hint in role_hints if len(hint) >= 4)
-                ):
-                    _add(entry.code)
+                _add(code)
 
         if len(selected_codes) < budget:
             for entry in snapshot.skill_nodes:
@@ -425,19 +452,22 @@ class CurrentSkillEnrichment:
         max_candidate_skills: int | None = 120,
     ) -> dict[str, object]:
         snapshot = self._get_taxonomy_snapshot()
+        scan_text = (
+            _normalize_job_scan_text(job_text)
+            if job_text and str(job_text).strip() else None
+        )
         selected_skills = self._select_candidate_skills(
             snapshot,
             role_mode=role_mode,
-            job_text=job_text,
+            scan_text=scan_text,
             max_candidate_skills=max_candidate_skills,
         )
         review_only_terms, all_suppressed_terms = get_prompt_curation_terms()
-        if job_text and str(job_text).strip() and len(all_suppressed_terms) > 25:
-            scan_text = _normalize_job_scan_text(job_text)
+        if scan_text is not None and len(all_suppressed_terms) > 25:
             matched_suppressed = [
                 term
-                for term in all_suppressed_terms
-                if (key := normalize_exact_skill_key(term)) and key in scan_text
+                for term, key in _curation_keys(tuple(all_suppressed_terms))
+                if key and key in scan_text
             ]
             matched_set = set(matched_suppressed)
             suppressed_terms = list(matched_suppressed)

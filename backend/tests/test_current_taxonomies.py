@@ -227,7 +227,20 @@ def test_current_reader_returns_active_job_skills():
         assert skill_states[missing_job_id].candidate_mentions == ()
 
         product = JobIntelligenceProductReadModel(db)
-        skill_payload = product.get_governed_skill_name_states((job_id, missing_job_id))
+        statements = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def capture(_conn, _cursor, statement, *_args):
+            statements.append(statement.lower())
+
+        assert product.get_governed_skill_name_states(()) == {}
+        skill_payload = product.get_governed_skill_name_states(
+            (job_id, missing_job_id, job_id)
+        )
+        assert len(statements) == 1
+        assert "provenance" not in statements[0]
+        assert list(skill_payload) == [job_id, missing_job_id]
+        assert skill_payload[missing_job_id]["governed_skill_names"] == []
         serialized = json.dumps(
             list(skill_payload.values()), default=str, sort_keys=True
         )
