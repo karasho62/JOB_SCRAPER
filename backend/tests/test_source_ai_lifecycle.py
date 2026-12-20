@@ -1004,3 +1004,76 @@ def test_repeat_collection_only_invalidates_enrichment_for_different_evidence(
     assert client.get(f"/api/jobs/{identity}").json()["job_intelligence_freshness"] == "stale"
     assert client.post("/api/ai/pending/preview", json=selection).json()["effective_item_count"] == 1
     assert len(extractor.inputs) == 1
+
+
+def test_verified_labour_department_order_keeps_ai_current_across_rotating_links(
+    database, client, monkeypatch,
+):
+    from uuid import uuid4
+
+    from app.models.crawl_job import CrawlJob
+    from app.sources.connectors.base import JobDetailData
+    from app.workflows.generic_source_flows import _ingest_generic_detail
+
+    site = "jobs_gov_hk"
+    order = "23-26-0123456"
+    prefix = "https://www1.jobs.gov.hk/0/en/jobseeker/jobCard/?order="
+    observed_urls = []
+
+    def observe(marker, *, page=1, contract=False, order_raw=order + " EN"):
+        url = f"{prefix}{marker * 59}%3D&from=joblist&page={page}"
+        observed_urls.append(url)
+        batch, owner, listing = uuid4(), uuid4(), uuid4()
+        with database.begin() as db:
+            db.add_all([
+                CrawlJob(
+                    id=batch, source_site=site, status="completed", trigger_type="manual",
+                    request_payload={"crawl_phase": "listing"},
+                ),
+                CrawlJob(
+                    id=owner, source_site=site, status="running", trigger_type="manual",
+                    request_payload={"crawl_phase": "detail", "skip_existing": True},
+                ),
+                CrawlJobListing(
+                    id=listing, crawl_job_id=batch, source_site=site, source_job_id=order,
+                    source_url=url, detail_status="running", last_detail_crawl_job_id=owner,
+                    listing_payload={"source_job_id": order, "title": "Python engineer", "source_url": url},
+                ),
+            ])
+        _ingest_generic_detail(
+            source_site=site,
+            detail=JobDetailData(
+                source_job_id=order, source_url=url, title="Python engineer", company_name="Example",
+                description="Build Python services and support internal automation.",
+                source_classification_id=site + ":jobtype_5", source_classification_name="Technology",
+                employment_type="Contract" if contract else "Full-time",
+                raw_data={"order_no": order, "order_no_raw": order_raw},
+            ),
+            crawl_job_id=str(owner), listing_id=str(listing), listing_ids=[str(listing)],
+            session_factory=database, sync_buffer=None,
+        )
+        with database() as db:
+            job = db.query(Job).one()
+            assert job.raw_data["source_url"] == observed_urls[0]
+            assert db.get(CrawlJobListing, listing).source_url == url
+            return job.id, SourceJobAttributes(db).get(job.id)
+
+    identity, initial = observe("a")
+    extractor = _Extractor()
+    service = _service(monkeypatch, database, extractor)
+    assert asyncio.run(service.enrich_job_id(identity))["status"] == "success"
+    selection = {"filters": {"source_sites": [site]}, "limit": 1}
+    for marker in ("b", "c"):
+        assert observe(marker) == (identity, initial)
+        assert client.get(f"/api/jobs/{identity}").json()["job_intelligence_freshness"] == "current"
+        assert client.post("/api/ai/pending/preview", json=selection).json()["effective_item_count"] == 0
+    _, changed = observe("d", contract=True)
+    assert changed.evidence_hash != initial.evidence_hash
+    assert changed.source_employment_labels[0].provenance["evidence_refs"][0]["source_url"] == observed_urls[-1]
+    assert client.get(f"/api/jobs/{identity}").json()["job_intelligence_freshness"] == "stale"
+    assert client.post("/api/ai/pending/preview", json=selection).json()["effective_item_count"] == 1
+    assert len(extractor.inputs) == 1
+    _, moved = observe("e", contract=True, page=2)
+    assert moved.evidence_hash != changed.evidence_hash
+    _, unverified = observe("f", contract=True, page=2, order_raw="")
+    assert unverified.evidence_hash != moved.evidence_hash

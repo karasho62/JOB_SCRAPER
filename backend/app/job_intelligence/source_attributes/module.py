@@ -9,6 +9,7 @@ from sqlalchemy import Connection, literal, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.job_intelligence.foundation import normalized_content_hash
+from app.job_intelligence.source_attributes.recapture import ConfirmedOrder
 from app.job_intelligence.source_attributes.contracts import (
     EmploymentTypeView,
     ProjectionResult,
@@ -215,18 +216,18 @@ class SourceJobAttributes:
     @overload
     def project(
         self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: Literal[True] = True,
-        retain_unchanged: bool = False,
+        retain_unchanged: bool = False, confirmed_order: ConfirmedOrder | None = None,
     ) -> ProjectionResult: ...
 
     @overload
     def project(
         self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: Literal[False],
-        retain_unchanged: bool = False,
+        retain_unchanged: bool = False, confirmed_order: ConfirmedOrder | None = None,
     ) -> None: ...
 
     def project(
         self, job_id: UUID, evidence: SourceJobAttributeEvidence, *, load_view: bool = True,
-        retain_unchanged: bool = False,
+        retain_unchanged: bool = False, confirmed_order: ConfirmedOrder | None = None,
     ) -> ProjectionResult | None:
         """Serialize writers on the Job. Ingest callers need no read-back of the view."""
         owner = self.db.execute(
@@ -250,7 +251,9 @@ class SourceJobAttributes:
             if (
                 not unchanged and retain_unchanged
                 and projection.source_site == evidence.source_site
-                and self._matches_previous_observation(job_id, payload, str(projection.evidence_hash))
+                and self._matches_previous_observation(
+                    job_id, payload, str(projection.evidence_hash), confirmed_order,
+                )
             ):
                 increment("recaptured_evidence_matches")
                 unchanged = True
@@ -334,28 +337,42 @@ class SourceJobAttributes:
 
     def _matches_previous_observation(
         self, job_id: UUID, payload: dict[str, Any], previous_hash: str,
+        confirmed_order: ConfirmedOrder | None = None,
     ) -> bool:
         """Compare the complete incoming evidence at the original observation times.
 
-        The Job is locked. Only the detached payload used for the comparison
-        may be edited. If any fact or provenance differs, persist the untouched
+        The Job is locked. Only the detached comparison payload may be edited.
+        One confirmed Labour Department order may also have a new opaque URL
+        parameter. If any other fact or provenance differs, persist the untouched
         evidence object and the hash computed before this call.
         """
         paths = JobSourceClassificationPath
         labels = JobSourceEmploymentLabel
         if not payload["classification_paths"] and not payload["employment_labels"]:
             return False
+        # Only confirmed job cards need the previously captured reference. All
+        # other observations retain the cheaper timestamp-only comparison.
         clocks = self.db.execute(
-            select(literal("classification_paths"), paths.source_order, paths.provenance["captured_at"].as_string())
-            .where(paths.job_id == job_id).union_all(
-                select(literal("employment_labels"), labels.source_order, labels.provenance["captured_at"].as_string())
-                .where(labels.job_id == job_id)
+            select(
+                literal("classification_paths"), paths.source_order,
+                paths.provenance if confirmed_order else paths.provenance["captured_at"].as_string(),
+            ).where(paths.job_id == job_id).union_all(
+                select(
+                    literal("employment_labels"), labels.source_order,
+                    labels.provenance if confirmed_order else labels.provenance["captured_at"].as_string(),
+                ).where(labels.job_id == job_id)
             )
         )
         previous = {(group, order): stamp for group, order, stamp in clocks}
         for group in ("classification_paths", "employment_labels"):
             for item in payload[group]:
                 stamp = previous.pop((group, item["source_order"]), None)
+                if confirmed_order:
+                    provenance = item["provenance"]
+                    if not isinstance(stamp, dict) or not confirmed_order.match_reference(provenance, stamp):
+                        return False
+                    provenance["evidence_refs"] = stamp["evidence_refs"]
+                    stamp = stamp.get("captured_at")
                 if not isinstance(stamp, str) or not stamp:
                     return False
                 item["provenance"]["captured_at"] = stamp
