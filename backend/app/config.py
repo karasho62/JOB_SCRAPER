@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 SUPPORTED_LLM_PROVIDERS = ("anthropic", "claude", "custom", "gemini", "zhipu", "mock")
@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     meilisearch_index_name: str = "jobs"
     embedding_backend: str = "gemini"  # Options: gemini, onnx, none
     onnx_embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+    onnx_intra_op_threads: int = Field(default=4, ge=1, le=4)
 
     # Prefect orchestration (ADR-0010)
     prefect_api_url: str = "http://127.0.0.1:4200/api"
