@@ -309,6 +309,9 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
             source_url = normalize_url(href, BASE_URL)
             attr_job_id = clean_text(node.get("job-id"))
             url_id_match = _JOB_ID_FROM_URL_RE.search(source_url)
+            if (attr_job_id and url_id_match and _JOB_ID_FROM_URL_RE.search("/" + attr_job_id)
+                    and attr_job_id.casefold() != url_id_match.group(1).casefold()):
+                raise ValueError("Robert Half card and detail link identify different jobs")
             source_job_id = (
                 attr_job_id
                 or (url_id_match.group(1) if url_id_match else None)
@@ -318,12 +321,15 @@ class RobertHalfHKConnector(RecruitmentAgencyConnector):
                 continue
             seen_ids.add(source_job_id)
 
-            loc_el = node.select_one('li[data-subslot="location"]')
-            worksite_el = node.select_one('li[data-subslot="worksite"]')
-            type_el = node.select_one('li[data-subslot="type"]')
-            salary_el = node.select_one('li[data-subslot="salary"]')
-            copy_el = node.select_one('li[data-subslot="copy"]')
-            date_el = node.select_one('li[data-subslot="date"]')
+            slots: dict[str, Any] = {}
+            for field in node.find_all("li", attrs={"data-subslot": True}):
+                slots.setdefault(str(field.get("data-subslot")), field)
+            loc_el = slots.get("location")
+            worksite_el = slots.get("worksite")
+            type_el = slots.get("type")
+            salary_el = slots.get("salary")
+            copy_el = slots.get("copy")
+            date_el = slots.get("date")
 
             location = _normalize_rh_location(
                 loc_el.get_text(" ", strip=True) if loc_el else None

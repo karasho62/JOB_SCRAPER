@@ -124,18 +124,33 @@ def _extract_total_count(soup: BeautifulSoup) -> int | None:
     node = soup.select_one("span.total-search.no-of-jobs, span.no-of-jobs, .total-search")
     if node is None:
         return None
-    digits = re.sub(r"[^\d]", "", node.get_text(strip=True))
-    return int(digits) if digits else None
+    value = node.get_text(" ", strip=True)
+    # "Showing 1–30 of 1,024 jobs" must not become 1301024.
+    counts = re.findall(r"\d[\d,]*", value)
+    return int(counts[-1].replace(",", "")) if counts else None
 
 
 def _has_next_page(soup: BeautifulSoup, *, page: int, total_count: int | None, card_count: int) -> bool:
-    active_page = extract_active_pagination_page(soup)
-    if active_page is not None and active_page < page:
+    return _has_next_control(
+        soup, page=page, total_count=total_count, card_count=card_count,
+        active_page=extract_active_pagination_page(soup),
+    )
+
+
+def _has_next_control(
+    soup: BeautifulSoup, *, page: int, total_count: int | None,
+    card_count: int, active_page: int | None,
+) -> bool:
+    if not card_count or (active_page is not None and active_page != page):
         return False
     # Michael Page uses 0-indexed Drupal ?page=N query params:
     # page=1 -> ?page=0 (default), page=2 -> ?page=1, so next page is ?page={page}.
     expected_next_param = page
     for anchor in soup.select('a[href*="page="], .pager__item--next a, a[rel="next"]'):
+        if (anchor.has_attr("disabled") or anchor.get("aria-disabled") == "true"
+                or "disabled" in (anchor.get("class") or [])
+                or (anchor.parent and "disabled" in (anchor.parent.get("class") or []))):
+            continue
         href = str(anchor.get("href") or "")
         match = _PAGE_PARAM_RE.search(href)
         if match:
@@ -279,12 +294,17 @@ class MichaelPageHKConnector(RecruitmentAgencyConnector):
             )
 
         total_count = _extract_total_count(soup)
-        has_more = _has_next_page(soup, page=page, total_count=total_count, card_count=len(cards))
+        active_page = extract_active_pagination_page(soup)
+        has_more = _has_next_control(
+            soup, page=page, total_count=total_count,
+            card_count=len(cards), active_page=active_page,
+        )
         return ListingPageResult(
             cards=cards,
             has_more=has_more,
             next_page=(page + 1) if has_more else None,
             total_count=total_count,
+            observed_page=active_page,
         )
 
     def parse_detail_html(

@@ -233,7 +233,7 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
 
         has_more = False
         active_page = extract_active_pagination_page(soup)
-        if cards and not (active_page is not None and active_page < page):
+        if cards and active_page in {None, page}:
             next_page_str = str(page + 1)
             for a in soup.select(".pagination a[href], a[href*='page=']"):
                 href_val = str(a.get("href") or "")
@@ -246,6 +246,7 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
             cards=cards,
             has_more=has_more,
             next_page=(page + 1) if has_more else None,
+            observed_page=active_page,
             total_count=total_count,
         )
 
@@ -284,7 +285,7 @@ class MorganPhilipsHKConnector(RecruitmentAgencyConnector):
                     cards=[],
                     has_more=False,
                     next_page=None,
-                    total_count=0,
+                    unavailable_status=status_code,
                 )
             raise
         return await run_worker_io(

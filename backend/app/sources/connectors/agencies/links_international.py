@@ -231,6 +231,8 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         html_snippet = str(data.get("html") or "")
         urls_by_id = _extract_urls_from_ajax_html(html_snippet)
         raw_items = data.get("items")
+        if not isinstance(raw_items, list) and not html_snippet:
+            raise ValueError("Links search returned neither items nor rendered listings")
         items = raw_items if isinstance(raw_items, list) else []
 
         cards: list[ListingCard] = []
@@ -318,13 +320,24 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         raw_total = data.get("total")
         total_count = (
             int(raw_total)
-            if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+            if (isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool)
+                and math.isfinite(float(raw_total)) and raw_total >= 0)
             else None
         )
         raw_more = data.get("more")
+        returned_page = data.get("current_page", data.get("page"))
+        if returned_page is not None and (
+            not str(returned_page).isdigit() or int(returned_page) != page
+        ):
+            raise ValueError("Links returned a different page")
         if not cards:
+            if (items or raw_more is True
+                    or (total_count is not None and (page - 1) * LINKS_PAGE_SIZE < total_count)):
+                raise ValueError("Links returned an empty intermediate page")
             has_more = False
         elif isinstance(raw_more, bool):
+            if total_count is not None and raw_more != (page * LINKS_PAGE_SIZE < total_count):
+                raise ValueError("Links next-page flag contradicts the reported total")
             has_more = raw_more
         elif total_count is not None:
             has_more = (page * LINKS_PAGE_SIZE) < total_count
@@ -336,6 +349,7 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
             has_more=has_more,
             next_page=(page + 1) if has_more else None,
             total_count=total_count,
+            observed_page=page if returned_page is not None else None,
         )
 
     async def fetch_listing_page(
@@ -386,7 +400,7 @@ class LinksInternationalConnector(RecruitmentAgencyConnector):
         response.raise_for_status()
         data = await run_worker_io(response.json)
         if not isinstance(data, Mapping):
-            return ListingPageResult(cards=[], has_more=False)
+            raise ValueError("Links returned an invalid search response")
         return await run_worker_io(
             self.parse_listing_response,
             data,

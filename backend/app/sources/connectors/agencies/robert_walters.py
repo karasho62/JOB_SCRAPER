@@ -21,6 +21,7 @@ from app.sources.connectors.base import (
     JobDetailData,
     ListingCard,
     ListingPageResult,
+    extract_active_pagination_page,
     SourceBlockedError,
     clean_text,
     extract_json_ld_job_postings,
@@ -40,6 +41,11 @@ if TYPE_CHECKING:
 BASE_URL = "https://www.robertwalters.com.hk"
 DEFAULT_LISTING_PATH = "/jobs.html"
 PAGE_SIZE_HINT = 10
+
+_CARD_SELECTOR = (
+    "div.search-result, article.job-card, div.job-card, li.job-card, "
+    ".search-results__item, .rw-job-card, [data-job-id]"
+)
 
 _PERIMETERX_MARKERS = (
     "perimeterx",
@@ -166,25 +172,13 @@ def _extract_total_count(soup: BeautifulSoup) -> int | None:
     return None
 
 
-_ACTIVE_PAGE_RE = re.compile(r"^(?:(?:current\s+)?page\s*)?(\d+)$", re.IGNORECASE)
-
-
 def _active_pagination_page(soup: BeautifulSoup) -> int | None:
-    for selector in (
+    return extract_active_pagination_page(soup, (
         ".searchResults-pagination-item.is-active",
         ".pagination .active",
-        ".pagination li.active",
         "nav.pagination .active",
         "[aria-current='page']",
-    ):
-        active_item = soup.select_one(selector)
-        if active_item is None:
-            continue
-        active_text = clean_text(active_item.get_text(" ", strip=True)) or ""
-        match = _ACTIVE_PAGE_RE.match(active_text)
-        if match:
-            return int(match.group(1))
-    return None
+    ))
 
 
 def _is_disabled_control(node: Any) -> bool:
@@ -346,10 +340,7 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
         seen_ids: set[str] = set()
 
         # 1. Prefer DOM job cards when present (AEM `.search-result` + legacy selectors).
-        card_nodes = soup.select(
-            "div.search-result, article.job-card, div.job-card, li.job-card, "
-            ".search-results__item, .rw-job-card, [data-job-id]"
-        )
+        card_nodes = soup.select(_CARD_SELECTOR)
         for node in card_nodes:
             link = (
                 node.select_one(
@@ -760,7 +751,7 @@ class RobertWaltersHKConnector(RecruitmentAgencyConnector):
         browser_runner: GenericBrowserSourceRunner | None = None,
     ) -> ListingPageResult:
         native_id, label, url_path = self._resolve_target(target)
-        wait_selector = "div.search-result, article.job-card, div.job-card, .search-results__item, [data-job-id]"
+        wait_selector = _CARD_SELECTOR
         url = self.build_listing_url(url_path, page)
         base_url = self.build_listing_url(url_path, 1)
         click = getattr(browser_runner, "click_pagination_item", None)

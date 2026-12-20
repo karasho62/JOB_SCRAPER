@@ -283,7 +283,11 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
         raw_next_range = pagination.get("nextRange")
         page_num = normalize_listing_page(page)
         offset = max(0, (page_num - 1) * ADECCO_PAGE_SIZE)
-
+        reported = pagination.get("offset", pagination.get("start"))
+        if reported is not None and (not str(reported).isdigit() or int(reported) != offset):
+            raise ValueError("Adecco returned a different search offset")
+        if len(jobs) > ADECCO_PAGE_SIZE or (cards and total_count is not None and offset >= total_count):
+            raise ValueError("Adecco result window disagrees with the requested offset")
         if not cards:
             if total_count is not None and total_count > offset:
                 raise ValueError("Adecco returned an empty intermediate page")
@@ -304,6 +308,7 @@ class AdeccoHKConnector(RecruitmentAgencyConnector):
             has_more=has_more,
             next_page=(page_num + 1) if has_more else None,
             total_count=total_count,
+            observed_page=page_num if reported is not None else None,
         )
 
     async def fetch_listing_page(

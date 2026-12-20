@@ -147,6 +147,9 @@ class ListingPageResult:
     total_count: int | None = None
     # Only set when the page itself identifies its position, never from the URL we sent.
     observed_page: int | None = None
+    # A retired search category has no valid market count. It is distinct
+    # from a confirmed empty response, including in smoke and checkpoints.
+    unavailable_status: int | None = None
 
     def require_page(self, source_site: str, requested: int) -> None:
         if self.observed_page is not None and self.observed_page != requested:
@@ -367,10 +370,16 @@ def extract_active_pagination_page(
     ),
 ) -> int | None:
     """Return the active 1-based pagination number when explicitly marked in HTML."""
-    for selector in selectors:
-        node = soup.select_one(selector)
-        if node is None:
-            continue
+    if not selectors:
+        return None
+    # One pass also handles repeated top/bottom controls without six full
+    # DOM traversals when there is no active marker.
+    nodes = list(soup.select(", ".join(selectors)))
+    if len(nodes) > 1:
+        # Preserve the site's more specific pagination marker over unrelated
+        # aria-current controls outside the results section.
+        nodes = [node for sel in selectors if (node := soup.select_one(sel)) is not None]
+    for node in nodes:
         text = clean_text(node.get_text(" ", strip=True)) or ""
         match = _ACTIVE_PAGE_RE.match(text)
         if match:
@@ -907,6 +916,13 @@ class BaseSourceConnector(ABC):
                 page=1,
                 browser_runner=browser_runner,
             )
+            if page_result.unavailable_status is not None:
+                return {
+                    "status": "unavailable",
+                    "source_site": self.source_site,
+                    "http_status": page_result.unavailable_status,
+                    "cards_count": 0,
+                }
             return {
                 "status": "passed",
                 "source_site": self.source_site,

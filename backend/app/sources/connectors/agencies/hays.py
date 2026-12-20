@@ -502,6 +502,8 @@ class HaysHKConnector(RecruitmentAgencyConnector):
             and math.isfinite(float(total_raw))
             else None
         )
+        if not cards and (raw_jobs or next_token):
+            raise ValueError("Hays cursor returned no usable jobs before the end")
         has_more = bool(next_token) and len(cards) > 0
         return (
             ListingPageResult(
@@ -885,7 +887,7 @@ class HaysHKConnector(RecruitmentAgencyConnector):
                 client, cursor=cursor, page_token=page_token, native_id=native_id, label=label,
             )
             cursor.used_tokens.add(page_token)
-            if page_result.has_more and next_token == page_token:
+            if page_result.has_more and next_token in cursor.used_tokens:
                 raise ValueError("Hays pagination did not advance")
             cursor.next_token = next_token if page_result.has_more else None
             cursor.page += 1

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 import httpx
@@ -17,6 +18,7 @@ from app.sources.connectors.base import (
     JobDetailData,
     ListingCard,
     ListingPageResult,
+    extract_active_pagination_page,
     clean_text,
     extract_main_description,
     format_json_ld_location,
@@ -112,9 +114,9 @@ def _decode_rsc_stream(raw_html: str) -> tuple[str, dict[str, str]]:
     decoded_chunks: list[str] = []
     text_refs: dict[str, str] = {}
 
-    for raw_chunk in _RSC_PUSH_RE.findall(raw_html or ""):
+    for match in _RSC_PUSH_RE.finditer(raw_html or ""):
         try:
-            text = json.loads(f'"{raw_chunk}"')
+            text = json.loads(f'"{match.group(1)}"')
         except json.JSONDecodeError:
             continue
         decoded_chunks.append(text)
@@ -131,7 +133,8 @@ def _decode_rsc_stream(raw_html: str) -> tuple[str, dict[str, str]]:
             ref_key = f"${m_inline.group(1)}"
             if ref_key not in text_refs:
                 body_parts = [m_inline.group(2)]
-                for next_line in lines[idx + 1 :]:
+                for n in range(idx + 1, len(lines)):
+                    next_line = lines[n]
                     if re.match(r"^[0-9a-f]+:[A-Z\[{]", next_line):
                         break
                     body_parts.append(next_line)
@@ -143,12 +146,13 @@ def _extract_json_object_after(full_text: str, marker: str) -> dict[str, Any] | 
     idx = full_text.find(marker)
     if idx == -1:
         return None
-    brace_start = full_text.find("{", idx + len(marker))
-    if brace_start == -1:
+    match = re.compile(r"\s*:\s*(?=\{)").match(full_text, idx + len(marker))
+    if match is None:
         return None
+    brace_start = match.end()
     decoder = json.JSONDecoder()
     try:
-        obj, _ = decoder.raw_decode(full_text[brace_start:])
+        obj, _ = decoder.raw_decode(full_text, brace_start)
     except json.JSONDecodeError:
         return None
     return obj if isinstance(obj, dict) else None
@@ -172,12 +176,12 @@ def _extract_rsc_string_list(full_text: str, key: str) -> list[str]:
     if bracket_start == -1 or bracket_start - idx > 40:
         return []
     try:
-        parsed, _ = json.JSONDecoder().raw_decode(full_text[bracket_start:])
+        parsed, _ = json.JSONDecoder().raw_decode(full_text, bracket_start)
     except json.JSONDecodeError:
         return []
     if not isinstance(parsed, list):
         return []
-    return [clean_text(x) for x in parsed if clean_text(x)]  # type: ignore[misc]
+    return [text for x in parsed if (text := clean_text(x))]
 
 
 class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
@@ -222,6 +226,7 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
     ) -> ListingPageResult:
         full_rsc, text_refs = _decode_rsc_stream(raw_html)
         jobs_data = _extract_json_object_after(full_rsc, '"jobsData"')
+        malformed = jobs_data is None and re.search(r'"jobsData"\s*:', full_rsc)
 
         cards: list[ListingCard] = []
         seen_ids: set[str] = set()
@@ -242,13 +247,17 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
                 else 0
             )
             raw_docs = jobs_data.get("docs")
-            docs: list[Any] = raw_docs if isinstance(raw_docs, list) else []
+            if not isinstance(raw_docs, list):
+                raise ValueError("Morgan McKinley embedded search is missing the job array")
+            docs: list[Any] = raw_docs
+            if start < 0 or (page == 1 and start > 0 and docs):
+                raise ValueError("Morgan McKinley returned a different search offset")
             if page > 1 and start == 0 and docs:
                 return ListingPageResult(
                     cards=[],
                     has_more=False,
                     next_page=None,
-                    total_count=total_count,
+                    total_count=total_count, observed_page=1,
                 )
 
             for doc in docs:
@@ -355,7 +364,17 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
                     has_full_detail=False,
                 )
             )
-        return ListingPageResult(cards=cards, has_more=False, next_page=None)
+        if malformed and not cards:
+            raise ValueError("Morgan McKinley embedded search is malformed")
+        has_more = bool(cards) and any(
+            str(page + 1) in parse_qs(urlsplit(str(a.get("href"))).query).get("page", [])
+            for a in soup.select("a[rel='next'][href], .pagination a[href]")
+            if not a.has_attr("disabled") and a.get("aria-disabled") != "true"
+        )
+        return ListingPageResult(
+            cards=cards, has_more=has_more, next_page=page + 1 if has_more else None,
+            observed_page=extract_active_pagination_page(soup),
+        )
 
     async def fetch_listing_page(
         self,

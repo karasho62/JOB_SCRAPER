@@ -1225,3 +1225,70 @@ def test_robert_half_aem_detail_rejects_mismatched_unique_job_number():
             },
             source_url="https://www.roberthalf.com/hk/en/job/central/a/67030-0011111111-hken",
         )
+
+
+def test_agency_counts_identity_and_card_fields_survive_optimized_parsing():
+    args = {"classification_native_id": "it", "classification_label": "IT", "page": 1}
+    mp = MichaelPageHKConnector().parse_listing_html(
+        MICHAEL_PAGE_LISTING_P1_HTML.replace(">35<", ">Showing 1–30 of 1,024 jobs<"), **args,
+    )
+    assert mp.total_count == 1024 and mp.next_page == 2
+    assert mp.cards[0].company_name == "Michael Page"
+    rs = RandstadHKConnector().parse_listing_html(
+        RANDSTAD_LISTING_P1_HTML.replace("renumeration indication of role", "pay")
+        .replace("HK$", "HKD").replace("</svg>", "<path d='M0 0'/></svg>"), **args,
+    )
+    assert rs.total_count == 45 and rs.next_page == 2
+    card = rs.cards[0]
+    assert card.source_job_id == "47860068"
+    assert card.salary_range and "HKD55,000" in card.salary_range
+    assert card.employment_type and card.employment_type.lower() == "permanent"
+    rh = RobertHalfHKConnector()
+    result = rh.parse_listing_html(ROBERT_HALF_LISTING_P1_HTML, **args)
+    assert result.cards[0].employment_type == "Contract"
+    assert result.cards[0].salary_range == "60000 - 80000 HKD / Monthly"
+    with pytest.raises(ValueError, match="different jobs"):
+        rh.parse_listing_html(ROBERT_HALF_LISTING_P1_HTML.replace(
+            'job-id="67030-0013551453-hken"', 'job-id="67030-0013551499-hken"'
+        ), **args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [True, False])
+async def test_hays_rejects_empty_middle_or_cursor_loop_before_publication(empty):
+    calls = []
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, text=_build_hays_ssr_html())
+        calls.append(json.loads(request.content)["pageToken"])
+        token = "B" if len(calls) == 1 else "NEXT_TOKEN_PAGE_2"
+        jobs = [] if empty else [{"title": f"Engineer {len(calls)}"}]
+        return httpx.Response(200, json={"data": {"result": {"jobs": jobs, "nextPageToken": token}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(ValueError, match="no usable jobs" if empty else "did not advance"):
+            await HaysHKConnector().fetch_listing_page(client, {"native_id": "Technology"}, page=3)
+    assert calls == (["NEXT_TOKEN_PAGE_2"] if empty else ["NEXT_TOKEN_PAGE_2", "B"])
+
+
+@pytest.mark.asyncio
+async def test_robert_walters_reuses_tab_but_rejects_unchanged_click():
+    class Runner:
+        def can_continue_pagination(self, base_url, page):
+            return page == 2
+
+        async def click_pagination_item(self, **kwargs):
+            assert "li.job-card" in kwargs["wait_selector"]
+            assert ".rw-job-card" in kwargs["wait_selector"]
+            return _FakeBrowserFetchResult(
+                html=ROBERT_WALTERS_LISTING_HTML.replace(
+                    '<nav class="pagination">', '<nav class="pagination"><span class="active">1</span>'
+                ), final_url=kwargs["base_url"],
+            )
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(ValueError, match="returned page 1"):
+            await RobertWaltersHKConnector().fetch_listing_page(
+                client, {"native_id": "technology"}, page=2, browser_runner=Runner(),
+            )
