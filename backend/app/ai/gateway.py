@@ -24,9 +24,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import Any, TypeVar, cast, overload
+from typing import Any, NoReturn, TypeVar, cast, overload
 from urllib.parse import urlsplit
 
+from app.ai.attempt_window import current_window, record_usage, server_wait
+from app.utils.run_metrics import increment, timed
 from pydantic import BaseModel, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -332,24 +334,8 @@ def _is_transient_upstream_exception(exc: Exception) -> bool:
 
 
 def _extract_retry_after_seconds(exc: Exception) -> float | None:
-    explicit = getattr(exc, "retry_after_seconds", None)
-    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool):
-        if math.isfinite(float(explicit)) and float(explicit) > 0:
-            return max(0.5, min(30.0, float(explicit)))
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None) if response is not None else None
-    if headers is None:
-        return None
-    raw_value = headers.get("retry-after") or headers.get("Retry-After")
-    if raw_value is None:
-        return None
-    try:
-        parsed = float(str(raw_value).strip())
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(parsed) or parsed <= 0:
-        return None
-    return max(0.5, min(30.0, parsed))
+    delay = server_wait(exc)
+    return max(0.5, min(30.0, delay)) if delay is not None else None
 
 
 def _resolve_positive_timeout(value: Any, default: float) -> float:
@@ -373,7 +359,7 @@ def _resolve_positive_token_budget(value: Any, default: int) -> int:
     return min(value, MAX_OUTPUT_TOKEN_BUDGET)
 
 
-def _raise_upstream_error(provider_name: str, exc: Exception) -> None:
+def _raise_upstream_error(provider_name: str, exc: Exception) -> NoReturn:
     status_code = _extract_status_code(exc)
     retryable = _is_transient_upstream_exception(exc)
     message = f"{provider_name} upstream request failed"
@@ -423,73 +409,73 @@ async def _call_with_retry(
     rate_limit_max_attempts = max(len(retry_delays), len(RATE_LIMIT_RETRY_DELAYS_SECONDS)) + 1
 
     attempt = 0
+    window = current_window()
     while True:
+        if window is not None:
+            await window.wait()
+            if window.blocked:
+                raise LLMUpstreamError(
+                    "Provider dispatch suspended for this run", provider_name=provider_name,
+                    retryable=False, abort_run=True,
+                )
         attempt += 1
+        if attempt > 1:
+            increment("retries")
         try:
             result = operation()
-            if inspect.isawaitable(result):
-                return cast(_T, await result)
-            return result
+            output = cast(_T, await result) if inspect.isawaitable(result) else result
+            if window is not None:
+                window.failures = 0
+            return output
         except LLMCapabilityError:
             raise
-        except LLMUpstreamError as exc:
-            status_code = exc.status_code
-            max_attempts = (
-                rate_limit_max_attempts
-                if status_code == 429
-                else standard_max_attempts
-            )
-            if not exc.retryable or attempt >= max_attempts:
-                raise
-            if status_code == 429:
-                rate_delay = RATE_LIMIT_RETRY_DELAYS_SECONDS[
-                    min(attempt - 1, len(RATE_LIMIT_RETRY_DELAYS_SECONDS) - 1)
-                ]
-                retry_after = _extract_retry_after_seconds(exc)
-                delay = max(rate_delay, retry_after) if retry_after is not None else rate_delay
-            else:
-                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
-            logger.warning(
-                "Retryable %s upstream shape/error on attempt %s/%s "
-                "error_type=%s status=%s; retrying in %.1fs",
-                provider_name,
-                attempt,
-                max_attempts,
-                type(exc).__name__,
-                status_code,
-                delay,
-            )
-            await asyncio.sleep(delay)
         except Exception as exc:  # noqa: BLE001
-            retryable = _is_transient_upstream_exception(exc)
-            status_code = _extract_status_code(exc)
-            max_attempts = (
-                rate_limit_max_attempts
-                if status_code == 429
-                else standard_max_attempts
-            )
-            if not retryable or attempt >= max_attempts:
+            auth_failure = _is_auth_upstream_exception(exc)
+            status = _extract_status_code(exc)
+            typed = isinstance(exc, LLMUpstreamError)
+            retryable = exc.retryable if isinstance(exc, LLMUpstreamError) else _is_transient_upstream_exception(exc)
+            if auth_failure:
+                increment("auth_errors")
+            elif status == 429:
+                increment("throttled")
+            elif isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+                increment("timeouts")
+            maximum = rate_limit_max_attempts if status == 429 else standard_max_attempts
+            requested = server_wait(exc)
+            if window is not None and requested and retryable and not auth_failure:
+                window.defer(requested)
+
+            if auth_failure or not retryable or attempt >= maximum or (
+                window is not None and window.blocked
+            ) or getattr(exc, "abort_run", False):
+                if window is not None:
+                    if auth_failure:
+                        window.failed("authentication")
+                    elif retryable and (status in TRANSIENT_STATUS_CODES or (
+                        status is None and not isinstance(exc, (LLMResponseFormatError, LLMResponseShapeError))
+                    )):
+                        window.failed("provider_unavailable")
+                    if window.blocked:
+                        raise LLMUpstreamError(
+                            f"{provider_name} upstream dispatch paused ({window.blocked}, status={status})",
+                            provider_name=provider_name, status_code=status,
+                            retryable=False, abort_run=True,
+                        ) from exc
+                if typed:
+                    raise
                 _raise_upstream_error(provider_name, exc)
 
-            if status_code == 429:
-                rate_delay = RATE_LIMIT_RETRY_DELAYS_SECONDS[
-                    min(attempt - 1, len(RATE_LIMIT_RETRY_DELAYS_SECONDS) - 1)
-                ]
-                retry_after = _extract_retry_after_seconds(exc)
-                delay = max(rate_delay, retry_after) if retry_after is not None else rate_delay
-            else:
-                delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
+            delays = RATE_LIMIT_RETRY_DELAYS_SECONDS if status == 429 else retry_delays
+            delay = max(delays[min(attempt - 1, len(delays)-1)], _extract_retry_after_seconds(exc) or 0)
             logger.warning(
                 "Transient %s upstream error on attempt %s/%s "
-                "error_type=%s status=%s; retrying in %.1fs",
-                provider_name,
-                attempt,
-                max_attempts,
-                type(exc).__name__,
-                status_code,
-                delay,
+                "error_type=%s status=%s, retrying in %.1fs",
+                provider_name, attempt, maximum, type(exc).__name__, status, delay,
             )
-            await asyncio.sleep(delay)
+            if window is not None and status == 429:
+                window.defer(delay)
+            with timed("retry_wait"):
+                await asyncio.sleep(delay)
 
 
 def _log_custom_response_metadata(
@@ -1646,6 +1632,7 @@ class GatewayLLMClient(LLMClient):
         async def do_request() -> str:
             started_at = time.perf_counter()
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                increment("provider_calls")
                 response = await client.post(
                     f"{self.base_url}/responses",
                     headers=headers,
@@ -1657,6 +1644,11 @@ class GatewayLLMClient(LLMClient):
                 elapsed_ms=int((time.perf_counter() - started_at) * 1000),
             )
             response.raise_for_status()
+            if current_window() is not None:
+                try:
+                    record_usage(json.loads(response.text))
+                except (TypeError, ValueError):
+                    pass
             return str(response.text)
 
         return await _call_with_retry(
@@ -1814,6 +1806,7 @@ class GatewayLLMClient(LLMClient):
 
             async def do_completion() -> str:
                 try:
+                    increment("provider_calls")
                     response = await litellm.acompletion(**call_kwargs)
                 except Exception as exc:
                     err_name = type(exc).__name__
@@ -1824,9 +1817,11 @@ class GatewayLLMClient(LLMClient):
                     ):
                         self._omit_temperature = True
                         call_kwargs.pop("temperature", None)
+                        increment("provider_calls")
                         response = await litellm.acompletion(**call_kwargs)
                     else:
                         raise
+                record_usage(response)
                 return _extract_completion_content(
                     response, provider_name=self._error_provider_name
                 )

@@ -734,3 +734,42 @@ async def test_job_format_error_never_reintroduces_model_response_outside_output
         result = await service.enrich_job(job, db)
     assert result["status"] == "error" and "body_sha256=" in result["error"]
     assert "echoed-private-value" not in caplog.text + result["error"]
+
+
+@pytest.mark.asyncio
+async def test_open_provider_circuit_drains_sibling_publications_without_starting_more(sqlite_factory, monkeypatch):
+    from app.search.meilisearch_service import BatchedMeilisearchSyncBuffer
+
+    second_entered = asyncio.Event()
+    calls = []
+    indexed = []
+
+    class Provider:
+        async def enrich_job_id(self, job_id):
+            calls.append(job_id)
+            if len(calls) == 1:
+                await asyncio.wait_for(second_entered.wait(), 3)
+                fault = RuntimeError("private response")
+                fault.abort_run = True
+                raise fault
+            second_entered.set()
+            await asyncio.sleep(0.06)
+            return {"status": "success"}
+
+    with sqlite_factory() as db:
+        key = _seed_run(db, _seed_jobs(db, 12), status="pending").id
+        service = EnrichmentRunService(db)
+        monkeypatch.setattr(service, "_resolve_run_concurrency", lambda: 2)
+        buffer = BatchedMeilisearchSyncBuffer(
+            batch_size=50, manages_own_session=True, sync_fn=lambda _, batch: indexed.extend(batch),
+        )
+        with pytest.raises(RuntimeError, match="private response"):
+            await service.execute_run(key, Provider(), meilisearch_sync_buffer=buffer)
+    with sqlite_factory() as db:
+        run = db.get(EnrichmentRun, key)
+        assert len(calls) == 2 and indexed == [calls[1]]
+        assert run.completed_items == 1 and run.failed_items == 11 and run.pending_items == 0
+        assert "private" not in run.error_message
+        items = db.query(EnrichmentRunItem).filter_by(run_id=key).all()
+        assert sum(item.attempt_count for item in items) == 2
+        assert [item.job_id for item in items if item.status == "completed"] == [calls[1]]

@@ -145,5 +145,30 @@ LEFT JOIN crawl_jobs c ON m.workload='crawl' AND c.id::text=m.run_id
 CROSS JOIN LATERAL json_each_text(m.counters::json) v(name, amount)
 WHERE m.updated_at >= :'window_start'::timestamptz AND m.updated_at < :'window_end'::timestamptz
 GROUP BY 1,2,3,4 ORDER BY 1,2,3,4;
+-- Match finished worker segments to one logical interactive run. The completion
+-- table is authoritative. Missing counters or incomplete token reports are NULL.
+WITH counts AS (
+  SELECT r.id, r.created_at, r.source_type, r.status,
+         count(DISTINCT i.job_id) FILTER (WHERE i.status='completed') AS done
+  FROM enrichment_runs r LEFT JOIN enrichment_run_items i ON i.run_id=r.id
+  WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
+  GROUP BY r.id
+), usage AS (
+  SELECT c.*, m.counters::jsonb AS stats
+  FROM counts c JOIN run_measurements m ON m.workload='job_ai' AND c.id::text=m.run_id
+  WHERE m.counters::jsonb ? 'active_us'
+)
+SELECT created_at, source_type, status, done,
+  coalesce((stats->>'generated')::int,0) AS generated,
+  coalesce((stats->>'reused')::int,0) AS reused,
+  round((stats->>'inference_us')::numeric/1000000,2) AS inference_sum_s,
+  round(100*(stats->>'provider_calls')::numeric/nullif(done,0),2) AS calls_per_100,
+  round(100*coalesce((stats->>'retries')::numeric,0)
+        /nullif((stats->>'provider_calls')::numeric,0),2) AS retry_pct,
+  CASE WHEN stats->>'input_reports'=stats->>'provider_calls'
+       THEN round(100*(stats->>'input_tokens')::numeric/nullif(done,0),1) END AS input_tokens_per_100,
+  CASE WHEN stats->>'output_reports'=stats->>'provider_calls'
+       THEN round(100*(stats->>'output_tokens')::numeric/nullif(done,0),1) END AS output_tokens_per_100
+FROM usage ORDER BY created_at;
 \endif
 ROLLBACK;

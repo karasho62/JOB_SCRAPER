@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, aliased, defer
 from sqlalchemy.sql import ColumnElement
 
+from app.ai.attempt_window import current_window
 from app.ai.llm_client import safe_llm_error_message
 from app.database import runtime_table_names
 from app.job_intelligence.enrichment_evidence import (
@@ -41,6 +42,8 @@ from app.search.meilisearch_service import (
 from app.search.posted_date_filters import apply_posted_date_filters
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.enrichment_dispatch import request_job_enrichment
+from app.services.enrichment_metrics import measure_execution, record_selection
+from app.utils.run_metrics import capture_totals, increment, timed
 from app.utils.async_work import await_owned, gather_workers, run_sync_step
 from app.utils.db_transactions import after_commit_once, release_implicit_read
 from app.utils.time import utc_now_naive
@@ -136,7 +139,8 @@ async def _run_sync_with_db_retry(
                 await run_sync_step(rollback_fn)
             if attempt + 1 >= max_attempts or not _is_retryable_db_contention(exc):
                 raise
-            await asyncio.sleep(0.05 * (attempt + 1))
+            with timed("retry_wait"):
+                await asyncio.sleep(0.05 * (attempt + 1))
 
 
 class AdaptiveConcurrencyController:
@@ -686,6 +690,7 @@ class EnrichmentRunService:
             excluded_items=tuple(excluded_items),
         )
 
+    @timed("selection")
     def _select_pending_job_summaries(
         self,
         *,
@@ -729,6 +734,7 @@ class EnrichmentRunService:
             query = query.limit(limit)
         return typing_cast(list[Job], query.all())
 
+    @timed("preflight")
     def _preflight_jobs(
         self,
         jobs: Sequence[_PreflightJobT],
@@ -1040,16 +1046,19 @@ class EnrichmentRunService:
     ) -> Optional[EnrichmentRun]:
         """Create a manual run from filtered pending unenriched jobs."""
         self._require_active_slot()
-        selected_jobs = self._select_pending_job_summaries(filters=filters, limit=limit)
-        if not selected_jobs:
-            return None
-        _, excluded_reasons_by_job_id, _ = self._preflight_jobs(selected_jobs)
-        return self._create_run(
-            source_type="manual_pending",
-            job_ids=[str(job.id) for job in selected_jobs],
-            excluded_reasons_by_job_id=excluded_reasons_by_job_id,
-            execution_mode=execution_mode,
-        )
+        with capture_totals() as totals:
+            selected_jobs = self._select_pending_job_summaries(filters=filters, limit=limit)
+            if not selected_jobs:
+                return None
+            _, excluded_reasons_by_job_id, _ = self._preflight_jobs(selected_jobs)
+            run = self._create_run(
+                source_type="manual_pending",
+                job_ids=[str(job.id) for job in selected_jobs],
+                excluded_reasons_by_job_id=excluded_reasons_by_job_id,
+                execution_mode=execution_mode,
+            )
+        record_selection(self.db, "job_ai", str(run.id), totals)
+        return run
 
     def get_crawl_auto_run(self, crawl_job_id: str) -> Optional[EnrichmentRun]:
         crawl_job_uuid = uuid.UUID(str(crawl_job_id))
@@ -1974,8 +1983,10 @@ class EnrichmentRunService:
         return counts
 
     def _resolve_latest_running_job_title(self, run_id: str) -> Optional[str]:
-        latest_running_item = (
-            self.db.query(EnrichmentRunItem)
+        latest = (
+            self.db.query(Job.title)
+            .select_from(EnrichmentRunItem)
+            .outerjoin(Job, Job.id == EnrichmentRunItem.job_id)
             .filter(
                 EnrichmentRunItem.run_id == run_id,
                 EnrichmentRunItem.status == "running",
@@ -1987,22 +1998,7 @@ class EnrichmentRunService:
             )
             .first()
         )
-        if latest_running_item is None or not isinstance(latest_running_item.job_id, uuid.UUID):
-            return None
-        return self._get_job_title(latest_running_item.job_id)
-
-    def _job_id_param(self, job_id: uuid.UUID):
-        dialect = self.db.get_bind().dialect.name
-        if dialect == "sqlite":
-            return job_id.hex
-        return job_id
-
-    def _get_job_title(self, job_id: uuid.UUID) -> Optional[str]:
-        row = self.db.execute(
-            text("SELECT title FROM jobs WHERE id = :job_id"),
-            {"job_id": self._job_id_param(job_id)},
-        ).first()
-        return row[0] if row else None
+        return latest[0] if latest else None
 
     @staticmethod
     def _has_initialized_counters(run: EnrichmentRun) -> bool:
@@ -2035,6 +2031,7 @@ class EnrichmentRunService:
         timestamp = utc_now_naive()
         run = (
             self.db.query(EnrichmentRun)
+            .options(defer(EnrichmentRun.job_ids))
             .filter(EnrichmentRun.id == run_id)
             .populate_existing()
             .with_for_update()
@@ -2081,6 +2078,7 @@ class EnrichmentRunService:
         timestamp = utc_now_naive()
         run = (
             self.db.query(EnrichmentRun)
+            .options(defer(EnrichmentRun.job_ids))
             .filter(EnrichmentRun.id == run_id)
             .populate_existing()
             .with_for_update()
@@ -2156,6 +2154,7 @@ class EnrichmentRunService:
         timestamp = utc_now_naive()
         run = (
             self.db.query(EnrichmentRun)
+            .options(defer(EnrichmentRun.job_ids))
             .filter(EnrichmentRun.id == run_id)
             .populate_existing()
             .with_for_update()
@@ -2234,17 +2233,25 @@ class EnrichmentRunService:
         return run, (items, concurrency)
 
     def _prepare_item_execution(self, run_id: str, item_id: str, job_id: uuid.UUID) -> bool:
-        job = self.db.get(Job, job_id)
+        # Full evidence is hydrated under a row lock immediately before the model
+        # call and compared again under the publication lock. The queue admission
+        # check needs only origin, description presence and the evidence key.
+        job = (
+            self.db.query(
+                Job.id, Job.title, Job.source_site,
+                (func.length(func.trim(func.coalesce(Job.description, ""))) > 0).label("has_description"),
+            ).filter(Job.id == job_id, Job.is_deleted.is_(False)).one_or_none()
+        )
         if job is None:
             self._update_item_excluded(run_id, item_id, "JOB_NOT_FOUND")
             return False
-        inspection = JobEnrichmentEvidence(self.db).inspect(job)
-        if not inspection.supported:
-            self._update_item_excluded(
-                run_id, item_id, inspection.reason or "job_enrichment_not_supported",
-            )
+        supported, reason = JobEnrichmentEvidence(self.db).inspect_support_batch(
+            typing_cast(Iterable[Job], [job])
+        )[job_id]
+        if not supported:
+            self._update_item_excluded(run_id, item_id, reason or "job_enrichment_not_supported")
             return False
-        return self._update_item_started(run_id, item_id, self._get_job_title(job_id)) is not None
+        return self._update_item_started(run_id, item_id, job.title) is not None
 
     def _fail_execution(self, run_id: str, error_message: str) -> None:
         self.db.rollback()
@@ -2283,12 +2290,13 @@ class EnrichmentRunService:
 
         results: dict[str, object] = {"job_id": str(job_id), "status": "success"}
 
+        @timed("prepare")
         def _prepare_phase():
             # Close the prepare session before releasing db_semaphore so no SQLAlchemy
             # session or QueuePool connection stays checked out across LLM I/O.
             item_db = ai_enrichment_mod.SessionLocal()
             try:
-                job = service._load_job(item_db, job_id)
+                job = service._load_locked_job(item_db, job_id)
                 if job is None:
                     item_db.rollback()
                     return None, {
@@ -2296,7 +2304,7 @@ class EnrichmentRunService:
                         "status": "error",
                         "error": "job not found",
                     }
-                prepared = service._prepare_job(job, item_db, results)
+                prepared = service._prepare_job(job, item_db, results, locked=True)
                 if prepared is None:
                     item_db.rollback()
                     return None, results
@@ -2315,10 +2323,11 @@ class EnrichmentRunService:
             finally:
                 item_db.close()
 
+        @timed("publish")
         def _publish_phase(enrichment_input, inputs, insight, llm_status):
             item_db = ai_enrichment_mod.SessionLocal()
             try:
-                job = service._load_job(item_db, job_id)
+                job = service._load_locked_job(item_db, job_id)
                 if job is None:
                     item_db.rollback()
                     results.update(
@@ -2339,6 +2348,7 @@ class EnrichmentRunService:
                     llm_status,
                     defer_meilisearch_sync=True,
                     meilisearch_sync_buffer=sync_buffer,
+                    locked=True,
                 )
             except Exception:
                 item_db.rollback()
@@ -2359,26 +2369,27 @@ class EnrichmentRunService:
                 donor_id, insight, llm_status = reused
                 results["reused_from_job_id"] = str(donor_id)
             else:
-                extract_with_runtime = getattr(
-                    service.insight_extractor, "extract_with_runtime", None
-                )
-                if callable(extract_with_runtime):
-                    if (
-                        cached_llm_client is not None
-                        and isinstance(service.insight_extractor, JobInsightExtractor)
-                        and service.insight_extractor.llm is None
-                    ):
-                        captured = await extract_with_runtime(
-                            **inputs,
-                            client=cached_llm_client,
-                            runtime_status=cached_llm_runtime_status,
-                        )
+                with timed("inference"):
+                    extract_with_runtime = getattr(
+                        service.insight_extractor, "extract_with_runtime", None
+                    )
+                    if callable(extract_with_runtime):
+                        if (
+                            cached_llm_client is not None
+                            and isinstance(service.insight_extractor, JobInsightExtractor)
+                            and service.insight_extractor.llm is None
+                        ):
+                            captured = await extract_with_runtime(
+                                **inputs,
+                                client=cached_llm_client,
+                                runtime_status=cached_llm_runtime_status,
+                            )
+                        else:
+                            captured = await extract_with_runtime(**inputs)
+                        insight, llm_status = captured.insight, captured.runtime_status
                     else:
-                        captured = await extract_with_runtime(**inputs)
-                    insight, llm_status = captured.insight, captured.runtime_status
-                else:
-                    llm_status = dict(await run_sync_step(get_llm_status, "jobs"))
-                    insight = await service.insight_extractor.extract(**inputs)
+                        llm_status = dict(await run_sync_step(get_llm_status, "jobs"))
+                        insight = await service.insight_extractor.extract(**inputs)
 
             async with db_semaphore:
                 await _run_sync_with_db_retry(
@@ -2410,6 +2421,15 @@ class EnrichmentRunService:
         *,
         claim: bool = True,
         meilisearch_sync_buffer: BatchedMeilisearchSyncBuffer | None = None,
+    ) -> EnrichmentRun:
+        async with measure_execution(self.db, "job_ai", run_id):
+            return await self._execute_measured(
+                run_id, enrichment_service, claim=claim, meilisearch_sync_buffer=meilisearch_sync_buffer,
+            )
+
+    async def _execute_measured(
+        self, run_id: str, enrichment_service=None, *, claim: bool,
+        meilisearch_sync_buffer: BatchedMeilisearchSyncBuffer | None,
     ) -> EnrichmentRun:
         """Execute with sequential run SQL and independently owned item providers."""
         from app.ai.job_insight_extractor import JobInsightExtractor
@@ -2492,8 +2512,13 @@ class EnrichmentRunService:
         for item in items:
             item_queue.put_nowait(item)
 
+        # Drain sibling publications after a provider circuit opens. Cancelling
+        # them here could mark an already committed result as a failed retry.
+        provider_abort: Exception | None = None
+
         async def worker() -> None:
-            while True:
+            nonlocal provider_abort
+            while provider_abort is None:
                 try:
                     item_id, job_id = item_queue.get_nowait()
                 except asyncio.QueueEmpty:
@@ -2501,10 +2526,14 @@ class EnrichmentRunService:
                 result: Dict[str, object] | None = None
                 try:
                     async with concurrency_controller.slot():
+                        if provider_abort is not None:
+                            return
                         if not await db_step(
                             self._prepare_item_execution, run_id, item_id, job_id
                         ):
                             continue
+                        if provider_abort is not None:
+                            return
                         transient_failure = False
                         try:
                             if split_builtin_db_phases:
@@ -2528,8 +2557,8 @@ class EnrichmentRunService:
                             else:
                                 result = await service.enrich_job_id(job_id)
                         except Exception as exc:
-                            if getattr(exc, "abort_run", False):
-                                raise
+                            if getattr(exc, "abort_run", False) and provider_abort is None:
+                                provider_abort = exc
                             # The raw message can inform local throttling only.
                             transient_failure = _is_transient_enrichment_error({"error": exc})
                             result = {
@@ -2537,6 +2566,9 @@ class EnrichmentRunService:
                                 "status": "error",
                                 "error": safe_llm_error_message(exc),
                             }
+                            window = current_window()
+                            if window is not None and window.blocked:
+                                result["error_code"] = window.blocked
                         status = result.get("status")
                         if status == "success":
                             concurrency_controller.record_success()
@@ -2544,13 +2576,20 @@ class EnrichmentRunService:
                             concurrency_controller.record_transient_failure()
                         elif status != "excluded":
                             concurrency_controller.record_non_transient_failure()
-                        await db_step(
+                        saved = await db_step(
                             self._update_item_finished,
                             run_id,
                             item_id,
                             result,
                             defer_meilisearch_sync=True,
                         )
+                        if saved is not None:
+                            if status == "success":
+                                increment("reused" if result.get("reused_from_job_id") else "generated")
+                            elif status == "excluded":
+                                increment("unsupported")
+                            else:
+                                increment("failed")
                 finally:
                     item_queue.task_done()
                     # External providers return after publishing. A failed or
@@ -2560,6 +2599,8 @@ class EnrichmentRunService:
 
         try:
             await gather_workers(*(worker() for _ in range(concurrency)))
+            if provider_abort is not None:
+                raise provider_abort
             return typing_cast(
                 EnrichmentRun, await db_step(self._finalize_execution, run_id)
             )
