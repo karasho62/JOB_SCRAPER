@@ -11,7 +11,7 @@ from typing import Any
 
 from app.scraper.ctgoodjobs.html_fetcher import fetch_html_document
 from app.scraper.log_events import build_scrape_log_event
-from app.sources.ctgoodjobs.parsers import parse_detail_page as parse_ctgoodjobs_detail_page
+from app.sources.ctgoodjobs.parsers import CTDetailDocument, parse_detail_page as parse_ctgoodjobs_detail_page
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ async def fetch_detail_page_html(
 
 
 def parse_detail_page(
-    page_html: str,
+    page_html: str | CTDetailDocument,
     *,
     source_classification_id: str,
     source_classification_name: str,

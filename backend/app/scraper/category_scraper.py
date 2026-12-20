@@ -10,7 +10,7 @@ import logging
 import random
 import re
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -338,14 +338,32 @@ class _VerifiedBrowserCDPListingClient:
 
         if not reused_current_tab:
             response = await tab.goto(page_url, wait_until="domcontentloaded", timeout=30_000)
-            try:
-                await tab.wait_for_selector(
-                    'article[data-job-id], [data-testid="job-card"]',
-                    timeout=12_000,
-                )
-                await asyncio.sleep(0.5)
-            except Exception:
-                await asyncio.sleep(1.0)
+            # Do not wait for job cards on a known denial. On a normal
+            # response wait for a stable card set, an explicit empty page
+            # or a visible challenge. Never interact with verification UI.
+            if getattr(response, "status", None) not in {401, 403, 404, 410, 429}:
+                try:
+                    await tab.wait_for_function(
+                        r"""async () => {
+                            const title = (document.title || '').toLowerCase();
+                            if (title.includes('just a moment') || title.includes('attention required')) return true;
+                            const cards = () => Array.from(
+                                document.querySelectorAll('article[data-job-id], [data-testid="job-card"]'),
+                                e => e.getAttribute('data-job-id') || e.textContent.slice(0, 80)
+                            ).join('|');
+                            const signature = cards();
+                            const count = document.querySelector('[data-automation="totalJobsCount"], [data-automation="totalJobsMessage"]');
+                            if (!signature) return !!count && /^0\s+jobs?\b/i.test(count.textContent.trim());
+                            await new Promise(resolve => setTimeout(resolve, 150));
+                            return signature === cards() &&
+                                !document.querySelector('[data-automation="searchResults"][aria-busy="true"]');
+                        }""",
+                        polling=150, timeout=12_000,
+                    )
+                except Exception:
+                    # Extract the final DOM and classify it using the same
+                    # content, status and header checks as a ready page.
+                    pass
 
         status_code = getattr(response, "status", None) if response is not None else None
         normalized_status = (
@@ -478,7 +496,11 @@ class _VerifiedBrowserCDPListingClient:
                     },
                 )
 
+        if is_http_error:
+            raise ValueError(f"Verified listing returned HTTP {normalized_status} on page {page}")
+
         payload = build_seek_browser_listing_payload(
+            require_empty_evidence=True,
             apollo_cache=snapshot_dict.get("apolloCache"),
             dom_cards=dom_cards,
             total_count_hint=parse_seek_total_count_text(snapshot_dict.get("totalCountText")),
@@ -717,6 +739,8 @@ class CategoryListScraper:
         self.browser_channel = browser_channel
         self.browser_profile_path = browser_profile_path
         self._cdp_client_factory = cdp_client_factory
+        self._listing_stack: AsyncExitStack | None = None
+        self._worker_client: Any = None
         self._proxy_runtime = proxy_runtime
 
     def _resolve_proxy_runtime(self) -> SourceProxyRuntime:
@@ -740,6 +764,30 @@ class CategoryListScraper:
         if proxy_runtime.enabled:
             return _ProxiedHttpxListingClient(proxy_runtime=proxy_runtime)
         return httpx.AsyncClient(timeout=30.0, trust_env=False)
+
+    @asynccontextmanager
+    async def listing_session(self):
+        """Borrow one client per isolated worker, including a verified CDP tab."""
+        if self._listing_stack is not None:
+            raise RuntimeError("Listing worker already has an active session")
+        async with AsyncExitStack() as stack:
+            self._listing_stack = stack
+            try:
+                yield
+            finally:
+                self._worker_client = None
+                self._listing_stack = None
+
+    @asynccontextmanager
+    async def _category_client(self):
+        stack = self._listing_stack
+        if stack is None:
+            async with self._open_listing_client() as client:
+                yield client
+            return
+        if self._worker_client is None:
+            self._worker_client = await stack.enter_async_context(self._open_listing_client())
+        yield self._worker_client
 
     async def fetch_page(
         self,
@@ -975,7 +1023,7 @@ class CategoryListScraper:
         before_request = self.before_request
         effective_sleep = self.sleep
         is_browser_page_mode = False
-        async with self._open_listing_client() as client:
+        async with self._category_client() as client:
             is_browser_page_mode = hasattr(client, "fetch_category_page")
             if max_pages and initial_page > max_pages:
                 return {
@@ -1093,7 +1141,7 @@ class CategoryListScraper:
                     result = await self.fetch_page(classification_id, page, client)
                     current_count, jobs = _listing_page_data(result, page=page)
                     has_next = result.get("hasNextPage", True)
-                    if not jobs and has_next and current_count > (page - 1) * effective_page_size:
+                    if not jobs and current_count > (page - 1) * effective_page_size:
                         # An empty interior page cannot close the category.
                         raise JobsDBListingPaginationInconsistentError(
                             total_count=current_count, total_pages=total_pages, pages_scraped=pages_scraped + 1,
@@ -1203,12 +1251,11 @@ class CategoryListScraper:
                         page=page,
                     ),
                     referer=self.base_url,
-                    classification="waf_challenge",
+                    classification="content_anomaly",
                     message=(
                         f"{self.source_site} browser session returned 0 job cards despite "
                         f"advertising {total_count} jobs on category {classification_id} page {page}. "
-                        "Inspect the verification browser, complete any challenge or wait for the "
-                        "category results to load, then resume."
+                        "Inspect the original tab and resume once the category results have loaded."
                     ),
                     resume_context={
                         "classification_id": classification_id,

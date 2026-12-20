@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,6 +39,7 @@ class ListingPageProgress:
     source_site: str
     totals: dict[str, int] = field(default_factory=lambda: dict.fromkeys(_COUNTERS, 0))
     completed: dict[str, set[int]] = field(default_factory=dict)
+    page_fingerprints: dict[str, set[str]] = field(default_factory=dict)
     end_pages: dict[str, int] = field(default_factory=dict)
     seen: set[str] = field(default_factory=set)
     created: dict[str, None] = field(default_factory=dict)
@@ -76,6 +79,9 @@ class ListingPageProgress:
                 if key not in allowed or not 1 <= page <= depth:
                     continue
                 self.completed.setdefault(key, set()).add(page)
+                signature = payload.get("page_fingerprint")
+                if isinstance(signature, str) and signature:
+                    self.page_fingerprints.setdefault(key, set()).add(signature)
                 end = _counter(payload.get("total_pages"))
                 if payload.get("category_finished") is True:
                     self.end_pages[key] = page
@@ -119,6 +125,15 @@ class ListingPageProgress:
             ids = {str(item["source_job_id"]).strip() for item in payloads}
             ids.discard("")
             unique = self.source_site != "ctgoodjobs"
+            # SEEK reverse walks legitimately overlap the probe and tail.
+            # CTgoodjobs walks forward and can return the same page for a
+            # stale cursor. Retain only a digest, scoped to this classification.
+            signature = (
+                hashlib.sha256(json.dumps(sorted(ids)).encode()).hexdigest()
+                if ids and self.source_site == "ctgoodjobs" else None
+            )
+            if signature and signature in self.page_fingerprints.get(key, set()):
+                raise ValueError(f"{self.source_site} repeated an earlier page for category {key} at page {page}")
 
             def page_event(result: ListingBatchPersistResult) -> dict[str, Any]:
                 new_skipped = result.skipped_existing
@@ -138,6 +153,8 @@ class ListingPageProgress:
                     "listings_staged": self.totals["listings_staged"] + result.rows_staged,
                     "jobs_skipped_existing": self.totals["jobs_skipped_existing"] + new_skipped,
                 }
+                if signature:
+                    data["page_fingerprint"] = signature
                 if category_finished:
                     data["category_finished"] = True
                 if unique and result.published_source_job_ids:
@@ -154,6 +171,8 @@ class ListingPageProgress:
             payload = page_event(result)
             self.totals.update({name: payload[name] for name in _COUNTERS})
             self.completed.setdefault(key, set()).add(page)
+            if signature:
+                self.page_fingerprints.setdefault(key, set()).add(signature)
             if category_finished:
                 self.end_pages[key] = page
             if unique:

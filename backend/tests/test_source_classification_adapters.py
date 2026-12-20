@@ -159,7 +159,7 @@ def test_ctgoodjobs_standalone_uses_registry_url_before_headed_fetch(monkeypatch
     monkeypatch.setattr(
         ctgoodjobs_crawl,
         "parse_category_page",
-        lambda *_args, **_kwargs: {"job_ids": [], "job_urls": []},
+        lambda *_args, **_kwargs: {"job_ids": [], "job_urls": [], "total_count": 0},
     )
 
     class Browser:

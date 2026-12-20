@@ -350,20 +350,6 @@ async def fetch_html_document(
                         lease=attempt_proxy_lease,
                         status_code=access_evidence.status_code or response.status_code,
                     )
-                    if active_proxy_runtime.enabled and attempt < max_attempts - 1:
-                        logger.warning(
-                            build_scrape_log_event(
-                                "SCRAPE_FETCH_RETRY",
-                                source="ctgoodjobs",
-                                stage=stage,
-                                classification="access_denied",
-                                status_code=access_evidence.status_code or response.status_code,
-                                attempt=attempt + 1,
-                                max_attempts=max_attempts,
-                            )
-                        )
-                        await backoff.wait(attempt)
-                        continue
                     logger.warning(
                         build_scrape_log_event(
                             "SCRAPE_FETCH_MANUAL_ACTION",
@@ -390,35 +376,22 @@ async def fetch_html_document(
                             stage=stage,
                             lease=attempt_proxy_lease,
                         )
-                    if attempt == max_attempts - 1:
-                        challenge_evidence = (
-                            access_evidence.to_payload()
-                            if access_evidence is not None
-                            else {
-                                "final_url": response_url,
-                                "status_code": response.status_code,
-                                "reason": "interstitial_marker",
-                            }
-                        )
-                        raise _build_access_manual_action(
-                            classification="waf_challenge",
-                            stage=stage,
-                            blocked_url=response_url,
-                            referer=referer,
-                            evidence=challenge_evidence,
-                        )
-                    logger.warning(
-                        build_scrape_log_event(
-                            "SCRAPE_FETCH_RETRY",
-                            source="ctgoodjobs",
-                            stage=stage,
-                            classification="waf_challenge",
-                            attempt=attempt + 1,
-                            max_attempts=max_attempts,
-                        )
+                    challenge_evidence = (
+                        access_evidence.to_payload()
+                        if access_evidence is not None
+                        else {
+                            "final_url": response_url,
+                            "status_code": response.status_code,
+                            "reason": "interstitial_marker",
+                        }
                     )
-                    await backoff.wait(attempt)
-                    continue
+                    raise _build_access_manual_action(
+                        classification="waf_challenge",
+                        stage=stage,
+                        blocked_url=response_url,
+                        referer=referer,
+                        evidence=challenge_evidence,
+                    )
                 response.raise_for_status()
                 if active_proxy_runtime.enabled:
                     await active_proxy_runtime.report_success(

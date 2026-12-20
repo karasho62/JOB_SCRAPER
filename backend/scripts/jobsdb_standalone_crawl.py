@@ -736,7 +736,7 @@ async def run_listing_phase(args, crawl_runtime: CrawlJobRuntime) -> ListingBatc
                 if is_browser_listing
                 else nullcontext()
             )
-            async with listing_budget_cm:
+            async with listing_budget_cm, getattr(scraper, "listing_session", nullcontext)():
                 for category_id, start_page in pending_categories:
                     logger.info(
                         build_scrape_log_event(
@@ -833,7 +833,7 @@ async def run_listing_phase(args, crawl_runtime: CrawlJobRuntime) -> ListingBatc
                     else nullcontext()
                 )
                 try:
-                    async with worker_budget_cm:
+                    async with worker_budget_cm, getattr(worker_scraper, "listing_session", nullcontext)():
                         while not coordinator.should_stop():
                             try:
                                 cat_id, cat_start_page = category_queue.get_nowait()

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from html import unescape
-from typing import Any, cast
+from typing import Any
 
 from app.job_intelligence.foundation import Provenance
 from app.job_intelligence.source_attributes.adapters import SeekSourceEvidenceAdapter
@@ -141,40 +141,13 @@ def extract_seek_redux_data(page_html: str) -> dict[str, Any] | None:
     if brace_start == -1:
         return None
 
-    depth = 0
-    in_string = False
-    escape_next = False
-    end_idx = brace_start
-
-    for i, char in enumerate(page_html[brace_start:], brace_start):
-        if escape_next:
-            escape_next = False
-            continue
-
-        if char == "\\" and in_string:
-            escape_next = True
-            continue
-
-        if char == '"' and not escape_next:
-            in_string = not in_string
-            continue
-
-        if not in_string:
-            if char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    end_idx = i + 1
-                    break
-
-    if depth != 0:
-        return None
-
+    # Decode one JSON value directly from the document. The standard decoder
+    # handles quoted braces and escapes and stops before the following script.
     try:
-        return cast(dict[str, Any], json.loads(page_html[brace_start:end_idx]))
-    except json.JSONDecodeError:
+        payload, _ = json.JSONDecoder().raw_decode(page_html, brace_start)
+    except (ValueError, RecursionError):
         return None
+    return payload if isinstance(payload, dict) else None
 
 
 def parse_seek_detail_redux_data(
@@ -195,6 +168,11 @@ def parse_seek_detail_redux_data(
         job = result.get("job") if isinstance(result, dict) else None
 
         if not job or not isinstance(job, dict):
+            return None
+
+        embedded_id = str(job.get("id") or "").strip()
+        if embedded_id and embedded_id != str(job_id).strip():
+            # A redirect or stale tab must never be published under another ID.
             return None
 
         tracking = job.get("tracking", {})
@@ -588,6 +566,7 @@ def build_seek_browser_listing_payload(
     classification_id: int,
     page: int,
     site_config: SeekSiteConfig | str = JOBSDB_HK_CONFIG,
+    require_empty_evidence: bool = False,
 ) -> dict[str, Any]:
     """Build a v5-compatible SEEK listing page payload from Apollo cache + rendered DOM cards."""
     cache = apollo_cache if isinstance(apollo_cache, dict) else {}
@@ -691,12 +670,14 @@ def build_seek_browser_listing_payload(
         page_size = len(items)
 
     total_count: int | None = None
-    if isinstance(pagination, dict) and isinstance(pagination.get("resultCount"), int):
+    if isinstance(pagination, dict) and type(pagination.get("resultCount")) is int:
         total_count = pagination["resultCount"]
-    elif isinstance(metadata_sol, dict) and isinstance(metadata_sol.get("totalJobCount"), int):
+    elif isinstance(metadata_sol, dict) and type(metadata_sol.get("totalJobCount")) is int:
         total_count = metadata_sol["totalJobCount"]
     elif isinstance(total_count_hint, int) and total_count_hint >= 0:
         total_count = total_count_hint
+    elif require_empty_evidence and not items:
+        raise ValueError("Browser listing has no cards or explicit vacancy count")
     else:
         total_count = len(items)
 

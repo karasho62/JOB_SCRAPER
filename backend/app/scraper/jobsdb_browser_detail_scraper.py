@@ -22,7 +22,7 @@ from app.manual_actions.browser_tabs import has_other_open_tab, sync_source_tab
 from app.manual_actions.live_browser_registry import get_live_browser_registry, is_live_browser_session
 from app.scraper.isolated_worker_pool import run_worker_io
 from app.scraper.access_block import classify_public_access_evidence
-from app.scraper.browser_wait import wait_for_page
+from app.scraper.browser_wait import wait_for_attachment, wait_for_page
 from app.scraper.browser_launch import launch_persistent_context_with_fallback
 from app.scraper.browser_lightweight import (
     install_sync_lightweight_routes,
@@ -249,12 +249,6 @@ class JobsDBBrowserDetailScraper:
                     lease=self._proxy_lease,
                 )
             raise
-        # Strip Cloudflare's passive precursor script URL included on normal HTTP 200 SEEK pages
-        # so it does not trigger a false-positive waf_challenge classification.
-        sanitized_html = (html or "").replace(
-            "/cdn-cgi/challenge-platform/scripts/precursor/",
-            "/cdn-cgi/passive-telemetry/",
-        )
         is_non_error_status = (
             self._last_response_status is None
             or 200 <= self._last_response_status < 300
@@ -293,6 +287,12 @@ class JobsDBBrowserDetailScraper:
             )
             return detail
 
+        # Strip Cloudflare's passive precursor script URL included on normal HTTP 200 SEEK pages
+        # so it does not trigger a false-positive waf_challenge classification.
+        sanitized_html = (html or "").replace(
+            "/cdn-cgi/challenge-platform/scripts/precursor/",
+            "/cdn-cgi/passive-telemetry/",
+        )
         access_evidence = header_or_url_evidence or classify_public_access_evidence(
             status_code=self._last_response_status,
             final_url=self._last_page_url or url,
@@ -564,7 +564,7 @@ class JobsDBBrowserDetailScraper:
 
         context.set_default_navigation_timeout(self.navigation_timeout_ms)
         self._sync_page, self._owns_cdp_tab = sync_source_tab(context, self.base_url)
-        self._wait_for_timeout_with_cancellation(1500)
+        wait_for_attachment(self._sync_page, self.cancellation_token)
         logger.info(
             build_scrape_log_event(
                 "manual_action_attach_success",
@@ -630,7 +630,7 @@ class JobsDBBrowserDetailScraper:
             if isinstance(response_status, int) and not isinstance(response_status, bool)
             else None
         )
-        if self._last_response_status not in {404, 410}:
+        if self._last_response_status not in {401, 403, 404, 410, 429}:
             self._wait_until_detail_ready_or_timeout(timeout_ms=3000, poll_interval_ms=100)
         self._last_page_title = page.title()
         self._last_page_url = str(getattr(page, "url", url) or url)

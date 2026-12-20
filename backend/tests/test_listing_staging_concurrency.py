@@ -2101,3 +2101,26 @@ def test_inserted_sequence_survives_session_close_without_extra_read(listing_fac
     assert not any(
         sql.startswith("SELECT ") and "FROM crawl_job_events" in sql for sql in statements
     )
+
+
+@pytest.mark.asyncio
+async def test_ctgoodjobs_page_repeat_across_restart_distinguishes_category_overlap(listing_factory):
+    from app.services.crawl_runtime.listing_pages import ListingPageProgress
+
+    job_id = _create_job(listing_factory, "ctgoodjobs")
+    runtime = CrawlJobRuntime(db_session_factory=listing_factory)
+    ids = [str(uuid4().int)[:16] for _ in range(3)]
+    first, second = ("ctgoodjobs:001", "ctgoodjobs:021")
+    progress = ListingPageProgress("ctgoodjobs")
+    kwargs = {"crawl_job_id": job_id, "total_pages": 3, "skip_existing": True}
+    await progress.stage(runtime, category_id=first, page=1, payloads=_cards(ids), **kwargs)
+    restarted = ListingPageProgress("ctgoodjobs")
+    restarted.restore(runtime, crawl_job_id=job_id, categories=[first, second], depth=3, budget=None)
+    with pytest.raises(ValueError, match="repeated"):
+        await restarted.stage(runtime, category_id=first, page=2, payloads=_cards(ids[::-1]), **kwargs)
+    assert restarted.pending_start(first, 3) == 2
+    await restarted.stage(runtime, category_id=second, page=1, payloads=_cards(ids), **kwargs)
+    assert restarted.pending_start(second, 3) == 2
+    assert restarted.totals["pages_processed"] == 2
+    with listing_factory() as db:
+        assert db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).count() == 3

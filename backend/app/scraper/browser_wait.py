@@ -31,3 +31,15 @@ def wait_for_page(
         remaining -= delay
         until_check -= delay
     cancellation_token.raise_if_cancelled()
+
+
+def wait_for_attachment(page: Any, cancellation_token: Any) -> None:
+    """An operator tab is usually already interactive when CDP connects."""
+    def ready() -> bool:
+        try:
+            return page.evaluate("() => document.readyState !== 'loading'") is True
+        except Exception:
+            # Navigation can replace the execution context during attachment.
+            return False
+
+    wait_for_page(page, cancellation_token, 1500, ready=ready)
