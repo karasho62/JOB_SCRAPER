@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from app.sources.connectors.agencies.links_international import _format_links_salary
@@ -168,6 +169,31 @@ def test_links_and_jobspy_salary_and_text_reject_bool_zero_and_inverted_bounds()
         )
         == "HKD 35,000 - 50,000 per month"
     )
+
+
+def test_source_calendar_dates_preserve_the_year_without_a_locale_change() -> None:
+    months = (
+        "January February March April May June July August "
+        "September October November December"
+    ).split()
+    for number, month in enumerate(months, 1):
+        expected = datetime(2026, number, 8)
+        assert parse_listing_date(f"08 {month} 2026") == expected
+        assert parse_listing_date(f" 8  {month[:3].upper()}  2026 ") == expected
+    assert parse_listing_date("24 November 2026") == datetime(2026, 11, 24)
+    assert parse_listing_date("8 Dec 2026") == datetime(2026, 12, 8)
+    assert parse_listing_date("29 Feb 2024") == datetime(2024, 2, 29)
+    for invalid in ("29 Feb 2025", "01 NotJuly 2026", "32 May 2026", "7 Jan 26", "01 Jan 2026 closed"):
+        assert parse_listing_date(invalid) is None
+
+
+def test_chinese_card_age_is_relative_only_for_an_explicit_unit_and_suffix() -> None:
+    for value, age in (("3 天前", timedelta(days=3)), ("19 小時前", timedelta(hours=19))):
+        lower = datetime.now(UTC).replace(tzinfo=None) - age
+        parsed = parse_listing_date(value)
+        assert parsed and lower <= parsed <= datetime.now(UTC).replace(tzinfo=None) - age
+    for invalid in ("1 天", "1 天後", "999999999999999999999 天前", "招聘 2 天前"):
+        assert parse_listing_date(invalid) is None
 
 
 def test_parse_listing_date_handles_overflow_invalid_dates_and_iso_edge_formats() -> None:

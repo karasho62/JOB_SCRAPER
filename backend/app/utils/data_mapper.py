@@ -24,6 +24,29 @@ from app.utils.source_identity import (
 
 logger = logging.getLogger(__name__)
 
+_ENGLISH_MONTHS = {
+    alias: index
+    for index, name in enumerate(
+        "january february march april may june july august september october november december".split(),
+        start=1,
+    )
+    for alias in (name, name[:3])
+}
+
+
+def parse_english_listing_day(value: str) -> datetime | None:
+    """Read an explicit calendar day independently of the NAS process locale."""
+    parts = re.fullmatch(r"([0-9]{1,2})\s+([a-zA-Z]{3,9})\s+([0-9]{4})", value.strip())
+    if parts is None:
+        return None
+    month = _ENGLISH_MONTHS.get(parts[2].lower())
+    if month is None:
+        return None
+    try:
+        return datetime(int(parts[3]), month, int(parts[1]))
+    except ValueError:
+        return None
+
 
 def _namespace_source_id(source_site: str, raw_value: Any) -> Any:
     if not isinstance(raw_value, str):
@@ -65,7 +88,7 @@ def parse_listing_date(date_string: Optional[str]) -> Optional[datetime]:
     """
     Parse listing date string to datetime object.
 
-    Handles ISO format dates from JobsDB API and Chinese relative dates from OfferToday.
+    Handles ISO timestamps, English calendar dates and relative listing ages.
 
     OfferToday formats:
     - "\u767c\u5e03\u65bc3\u500b\u6708\u524d" (published 3 months ago)
@@ -109,11 +132,20 @@ def parse_listing_date(date_string: Optional[str]) -> Optional[datetime]:
     except (ValueError, TypeError):
         pass
 
+    calendar_day = parse_english_listing_day(stripped)
+    if calendar_day is not None:
+        return calendar_day
+
     # Parse English relative dates from LinkedIn / SEEK DOM cards
     # e.g. "just now", "today", "yesterday", "24 minutes ago", "3 hours ago",
     # "4 days ago", "2 weeks ago", "1 month ago", "8h ago", "18d ago"
     rel_clean = re.sub(r"[•·].*$", "", stripped).strip().lower()
     now_utc = datetime.now(timezone.utc)
+    chinese_age = re.fullmatch(r"([0-9]{1,5})\s*(天|小時|小时|分鐘|分钟)前", rel_clean)
+    if chinese_age:
+        minutes_per_unit = {"天": 1440, "小時": 60, "小时": 60, "分鐘": 1, "分钟": 1}
+        delta = timedelta(minutes=int(chinese_age[1]) * minutes_per_unit[chinese_age[2]])
+        return (now_utc - delta).replace(tzinfo=None)
     if rel_clean in {"just now", "today", "0 minutes ago", "0 hours ago"}:
         return now_utc.replace(tzinfo=None)
     if rel_clean == "yesterday":
@@ -159,7 +191,7 @@ def parse_listing_date(date_string: Optional[str]) -> Optional[datetime]:
         except ValueError:
             return None
 
-    logger.warning(f"Failed to parse date '{date_string}'")
+    logger.warning("Failed to parse listing date (length=%d)", len(stripped))
     return None
 
 

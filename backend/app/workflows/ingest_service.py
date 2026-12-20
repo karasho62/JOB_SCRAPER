@@ -37,7 +37,7 @@ from app.services.source_classification_registry import (
     SourceClassificationRegistry,
 )
 from app.sources.registry import get_source_spec
-from app.utils.data_mapper import parse_listing_date, parse_salary_range
+from app.utils.data_mapper import parse_english_listing_day, parse_listing_date, parse_salary_range
 from app.utils.salary_currency import (
     resolve_default_country_code,
     resolve_effective_salary_and_monthly,
@@ -220,6 +220,16 @@ class JobIngestService:
             db.flush()
             job_action = "updated"
 
+        if (
+            job_action == "skipped" and effective_skip_existing
+            and source_site in {"ambition_hk", "robert_walters", "jump_mingpao"}
+            and prepared_company is not None and normalized_crawl_job_id
+            and normalized_listing_id and complete_listing_ids
+            and self._fill_missing_calendar_day(job, prepared_company, job_data)
+        ):
+            db.flush()
+            job_action = "updated"
+
         if job_action == "created":
             projected_fields = (
                 "country_code",
@@ -367,12 +377,10 @@ class JobIngestService:
                 session.close()
 
     @staticmethod
-    def _complete_board_description(job: Job, company: Company, incoming: dict[str, Any]) -> None:
-        """Fill a confirmed missing body under the Job lock without refreshing other Job facts."""
+    def _same_source_posting(job: Job, company: Company, incoming: dict[str, Any]) -> bool:
         previous = job.raw_data if isinstance(job.raw_data, dict) else {}
         raw = incoming.get("raw_data")
         raw = raw if isinstance(raw, dict) else {}
-        body = incoming["description"]
         keys = (
             "source_site", "source_job_id", "source_url", "canonical_job_url",
             "title", "source_company_id", "company_name", "posted_date",
@@ -380,21 +388,57 @@ class JobIngestService:
         unknown_employers = {
             "unknown", "confidential employer", "confidential", "undisclosed", "n/a", str(job.source_site),
         }
+        return (
+            all(
+                isinstance(raw.get(k), str) and raw[k].strip() and raw[k] == previous.get(k)
+                for k in keys
+            )
+            and raw["source_url"] == raw["canonical_job_url"]
+            and raw["company_name"].strip().casefold() not in unknown_employers
+            and raw["source_site"] == job.source_site and raw["source_job_id"] == job.source_job_id
+            and raw["source_company_id"] == company.source_company_id and job.company_id == company.id
+            and job.title == incoming.get("title")
+        )
+
+    @staticmethod
+    def _fill_missing_calendar_day(job: Job, company: Company, incoming: dict[str, Any]) -> bool:
+        """Only recover an original, explicit date from an identical second observation."""
+        previous = job.raw_data
+        if (
+            job.posted_date is not None or job.is_deleted
+            or not isinstance(previous, dict)
+            or not JobIngestService._same_source_posting(job, company, incoming)
+        ):
+            return False
+        raw = incoming["raw_data"]
+        day = parse_english_listing_day(raw["posted_date"])
+        if (
+            day is None or day != incoming.get("posted_date")
+            or raw["title"] != job.title or raw["company_name"] != company.name
+            or not str(job.description or "").strip()
+            or not (
+                job.description == incoming.get("description")
+                == raw.get("description") == previous.get("description")
+            )
+        ):
+            return False
+        job.posted_date = day
+        return True
+
+    @staticmethod
+    def _complete_board_description(job: Job, company: Company, incoming: dict[str, Any]) -> None:
+        """Fill a confirmed missing body under the Job lock without refreshing other Job facts."""
+        previous = job.raw_data if isinstance(job.raw_data, dict) else {}
+        raw = incoming.get("raw_data")
+        raw = raw if isinstance(raw, dict) else {}
+        body = incoming["description"]
         if (
             str(job.description or "").strip()
             or any(
                 value is not None and (not isinstance(value, str) or value.strip())
                 for value in (previous.get(k) for k in ("description", "description_html", "description_text"))
             )
-            or not all(
-                isinstance(raw.get(k), str) and raw[k].strip() and raw[k] == previous.get(k)
-                for k in keys
-            )
-            or raw["source_url"] != raw["canonical_job_url"]
-            or raw["company_name"].strip().casefold() in unknown_employers
-            or raw["source_site"] != job.source_site or raw["source_job_id"] != job.source_job_id
-            or raw["source_company_id"] != company.source_company_id or job.company_id != company.id
-            or job.title != incoming.get("title")
+            or not JobIngestService._same_source_posting(job, company, incoming)
             or not isinstance(raw.get("description"), str) or body.strip() != raw["description"].strip()
         ):
             raise InvalidIngestPayloadError(

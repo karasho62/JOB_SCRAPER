@@ -3197,6 +3197,87 @@ async def test_feed_rejects_only_one_oversized_record_and_propagates_other_db_fa
         assert db.query(Job).count() == 1
 
 
+@pytest.mark.parametrize("site", ["ambition_hk", "robert_walters", "jump_mingpao"])
+def test_owned_detail_restores_only_an_unambiguous_missing_day(stage9_session_factory, site):
+    from datetime import datetime
+
+    from app.workflows.generic_source_flows import _ingest_generic_detail
+
+    day = "8 Dec 2026" if site == "jump_mingpao" else "08 December 2026"
+    url = "https://example.test/job/551"
+    body = "Develop and maintain applications for the Hong Kong office."
+
+    def observe(*, posted=day, address=url, description=body):
+        batch, owner, listing = uuid4(), uuid4(), uuid4()
+        with stage9_session_factory.begin() as db:
+            db.add_all([
+                CrawlJob(
+                    id=batch, source_site=site, status="completed", trigger_type="manual",
+                    request_payload={"crawl_phase": "listing"},
+                ),
+                CrawlJob(
+                    id=owner, source_site=site, status="running", trigger_type="manual",
+                    request_payload={"crawl_phase": "detail", "skip_existing": True},
+                ),
+                CrawlJobListing(
+                    id=listing, crawl_job_id=batch, source_site=site, source_job_id="551",
+                    source_url=address, detail_status="running", last_detail_crawl_job_id=owner,
+                    listing_payload={"source_job_id": "551", "title": "Engineer"},
+                ),
+            ])
+        result = _ingest_generic_detail(
+            source_site=site,
+            detail=JobDetailData(
+                source_job_id="551", source_url=address, company_name="Fixture Company",
+                title="Engineer", description=description, posted_date=posted,
+            ),
+            crawl_job_id=str(owner), listing_id=str(listing), listing_ids=[str(listing)],
+            session_factory=stage9_session_factory, sync_buffer=None,
+        )
+        return result["action"]
+
+    assert observe() == "created"
+    with stage9_session_factory.begin() as db:
+        job = db.query(Job).one()
+        assert job.posted_date == datetime(2026, 12, 8)
+        original = job.id
+        job.posted_date = None
+        job.ai_summary = "Reviewed"
+        saved = dict(job.raw_data)
+        from app.workflows.ingest_service import Company, JobIngestService
+
+        company = db.get(Company, job.company_id)
+        assert company is not None
+        service = JobIngestService()
+        incoming = service._build_job_data(dict(saved, raw_data=dict(saved)), company.id)
+        company.name = "Edited company name"
+        assert not service._fill_missing_calendar_day(job, company, incoming)
+        company.name = saved["company_name"]
+        job.raw_data = {**saved, "title": "Other job"}
+        incoming["raw_data"] = dict(job.raw_data)
+        assert not service._fill_missing_calendar_day(job, company, incoming)
+        job.raw_data = saved
+    assert observe(posted="09 December 2026") == "skipped"
+    assert observe(address=url + "/other") == "skipped"
+    assert observe(description=body + " Changed.") == "skipped"
+    with stage9_session_factory.begin() as db:
+        job = db.get(Job, original)
+        assert job.posted_date is None
+        job.raw_data = {**saved, "posted_date": "3 days ago"}
+    assert observe(posted="3 days ago") == "skipped"
+    with stage9_session_factory.begin() as db:
+        job = db.get(Job, original)
+        assert job.posted_date is None
+        job.raw_data = saved
+    assert observe() == "updated"
+    assert observe() == "skipped"
+    assert observe(posted="23 December 2026") == "skipped"
+    with stage9_session_factory() as db:
+        job = db.query(Job).one()
+        assert job.id == original and job.posted_date == datetime(2026, 12, 8)
+        assert job.ai_summary == "Reviewed" and job.raw_data == saved
+
+
 @pytest.mark.parametrize("site", ["glassdoor_hk", "recruit_hk", "jump_mingpao"])
 def test_owned_detail_can_fill_only_a_verified_missing_body(stage9_session_factory, site):
     from sqlalchemy.orm.exc import StaleDataError
