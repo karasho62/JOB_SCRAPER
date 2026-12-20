@@ -10,8 +10,8 @@ import re
 from typing import Any, Callable, Dict, List, Optional, cast
 from uuid import UUID
 
-from sqlalchemy import func, or_
-from sqlalchemy.orm import Session, undefer
+from sqlalchemy import ColumnElement, and_, func, or_
+from sqlalchemy.orm import Session, aliased, load_only, undefer
 
 from app.ai.job_insight_extractor import (
     JobInsightExtractor,
@@ -30,6 +30,7 @@ from app.job_intelligence.enrichment_evidence import (
 )
 from app.models.current_taxonomy import CurrentJobSkillAssignment
 from app.models.job import Job
+from app.models.related_jobs_snapshot import JobRelatedJobsSnapshot
 from app.models.social_hiring import SocialPostJobEvidence
 from app.database import SessionLocal, runtime_table_names
 from app.search.meilisearch_service import (
@@ -147,9 +148,10 @@ class AIEnrichmentService:
     def _prepare_job(
         self, job: Job, db: Session, results: Dict[str, Any],
         *, frozen_related_job_ids: list[str] | None = None,
+        locked: bool = False,
     ) -> tuple[JobEnrichmentInput, dict[str, Any]] | None:
         """Capture complete plain input and release the read transaction."""
-        if not self._refresh_job_for_update(
+        if not locked and not self._refresh_job_for_update(
             job, db, job_id=UUID(results["job_id"])
         ):
             db.rollback()
@@ -245,9 +247,28 @@ class AIEnrichmentService:
                     code_labels[code_part.strip()] = label_part.strip()
 
         try:
+            target = aliased(Job)
+            valid_snapshot: ColumnElement[bool] = Job.source_enrichment_input_hash.is_(None)
+            if JobRelatedJobsSnapshot.__tablename__ in runtime_table_names(db):
+                valid_snapshot = or_(valid_snapshot, db.query(JobRelatedJobsSnapshot.source_job_id).filter(
+                    JobRelatedJobsSnapshot.source_job_id == Job.id,
+                    JobRelatedJobsSnapshot.source_evidence_hash == Job.source_enrichment_input_hash,
+                ).exists())
             donors = (
                 db.query(Job)
+                .options(load_only(
+                    Job.id, Job.description, Job.ai_summary, Job.experience_level,
+                    Job.experience_min_years, Job.experience_max_years,
+                    Job.experience_summary, Job._experience_evidence,
+                ))
+                .join(target, and_(
+                    target.id == job_id, target.company_id == Job.company_id,
+                    target.source_site == Job.source_site,
+                    target.salary_range.is_not_distinct_from(Job.salary_range),
+                    target.location.is_not_distinct_from(Job.location),
+                ))
                 .filter(
+                    valid_snapshot,
                     Job.id != job_id,
                     Job.is_deleted.is_(False),
                     Job.source_site.notin_(("manual", SOCIAL_POST_ORIGIN)),
@@ -273,9 +294,9 @@ class AIEnrichmentService:
                 valid_assignments = [
                     row
                     for row in assignments
-                    if not allowed_skill_codes or row.skill_code in allowed_skill_codes
+                    if row.source == "ai-extraction" and (not allowed_skill_codes or row.skill_code in allowed_skill_codes)
                 ]
-                if not valid_assignments:
+                if not valid_assignments or len(valid_assignments) != len(assignments) or len(valid_assignments) > 20:
                     continue
 
                 skills = [
@@ -397,6 +418,7 @@ class AIEnrichmentService:
         *,
         defer_meilisearch_sync: bool = False,
         meilisearch_sync_buffer: BatchedMeilisearchSyncBuffer | None = None,
+        locked: bool = False,
     ) -> None:
         """Validate, fence and publish the complete response in one transaction."""
         skill_candidates = inputs["skill_taxonomy_candidates"]
@@ -411,7 +433,7 @@ class AIEnrichmentService:
 
         # Writers take the same lock. Keep it through the single publication
         # commit so comparison cannot race with a newer Source/Manual write.
-        present = self._refresh_job_for_update(
+        present = locked or self._refresh_job_for_update(
             job, db, job_id=UUID(results["job_id"])
         )
         current_input = (
@@ -538,8 +560,9 @@ class AIEnrichmentService:
             sync_job_id_best_effort(db, published_id)
 
     @staticmethod
-    def _refresh_job_for_update(job: Job, db: Session, *, job_id: UUID) -> bool:
-        current = (
+    def _load_locked_job(db: Session, job_id: UUID) -> Job | None:
+        """The isolated prepare/publish sessions fetch and lock in one statement."""
+        return (
             db.query(Job)
             .options(undefer(Job.source_site), undefer(Job.source_job_id))
             .filter(Job.id == job_id)
@@ -547,7 +570,11 @@ class AIEnrichmentService:
             .with_for_update(of=Job)
             .one_or_none()
         )
-        if current is None:
+
+    @staticmethod
+    def _refresh_job_for_update(job: Job, db: Session, *, job_id: UUID) -> bool:
+        current = AIEnrichmentService._load_locked_job(db, job_id)
+        if current is None or current is not job:
             return False
         db.expire(
             job,

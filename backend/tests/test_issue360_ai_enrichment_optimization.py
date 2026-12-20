@@ -1494,3 +1494,43 @@ async def test_gateway_drops_unsupported_temperature_and_remembers_for_model(
     # Second call remembers _omit_temperature so it never wastes a failed call again
     assert len(recorded) == 3
     assert "temperature" not in recorded[2]
+
+
+@pytest.mark.parametrize("mismatch", ["salary_range", "location", "source_enrichment_input_hash", "company_id", "author"])
+def test_reuse_rejects_stale_or_different_published_facts(mismatch):
+    engine, factory = _make_sqlite_db(
+        Company.__table__, Job.__table__, CurrentJobSkillAssignment.__table__, JobRelatedJobsSnapshot.__table__,
+    )
+    try:
+        with factory() as db:
+            companies = [
+                Company(company_id=f"c{x}", source_site="jobsdb", source_company_id=str(x), name=f"Company {x}")
+                for x in (1, 2)
+            ]
+            db.add_all(companies)
+            db.flush()
+            desc = "Build distributed Python services with production responsibility. " * 3
+            donor, receiver = [
+                Job(job_id=f"jobsdb:{x}", source_site="jobsdb", source_job_id=str(x), company_id=companies[0].id,
+                    title="Engineer", description=desc, location="HK", salary_range="HKD 40000")
+                for x in (1, 2)
+            ]
+            donor.ai_enriched_at = datetime.now(UTC)
+            donor.ai_summary = "Build Python services"
+            if mismatch != "author":
+                setattr(donor, mismatch, companies[1].id if mismatch == "company_id" else "x" * 64)
+            db.add_all([donor, receiver])
+            db.flush()
+            db.add(CurrentJobSkillAssignment(
+                job_id=cast(Any, donor.id), skill_code="backend.python", taxonomy="skill",
+                source="operator" if mismatch == "author" else "ai-extraction",
+                confidence=cast(Any, 0.95), provenance={}, mention_count=1,
+            ))
+            db.commit()
+            reuse = AIEnrichmentService()._find_reusable_enrichment(
+                db, job_id=receiver.id, enrichment_input=SimpleNamespace(origin="jobsdb"),
+                inputs={"title": "Engineer", "description": desc},
+            )
+            assert reuse is None
+    finally:
+        engine.dispose()
