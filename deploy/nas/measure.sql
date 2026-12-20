@@ -228,14 +228,18 @@ WITH counts AS (
          AND c.excluded_items=coalesce((m.counters->>'unsupported')::int,0) AS items_match
   FROM counts c JOIN run_measurements m ON m.workload='job_ai' AND c.id::text=m.run_id
   WHERE m.counters::jsonb ? 'active_us'
+), attempts AS (
+  SELECT *, CASE WHEN (stats->>'initial_requests')::int + coalesce((stats->>'retries')::int,0)
+                        = (stats->>'provider_calls')::int
+                 THEN coalesce((stats->>'retries')::int,0) END AS model_retries
+  FROM usage
 )
 SELECT created_at, source_type, status, done, items_match,
   coalesce((stats->>'generated')::int,0) AS generated,
   coalesce((stats->>'reused')::int,0) AS reused,
   round((stats->>'inference_us')::numeric/1000000,2) AS inference_sum_s,
   CASE WHEN items_match THEN round(100*(stats->>'provider_calls')::numeric/nullif(done,0),2) END AS calls_per_100,
-  round(100*coalesce((stats->>'retries')::numeric,0)
-        /nullif((stats->>'provider_calls')::numeric,0),2) AS retry_pct,
+  round(100.0*model_retries/nullif((stats->>'provider_calls')::numeric,0),2) AS retry_pct,
   (stats->>'provider_calls')::int AS model_requests,
   (stats->>'input_reports')::int AS input_reports,
   (stats->>'output_reports')::int AS output_reports,
@@ -247,8 +251,12 @@ SELECT created_at, source_type, status, done, items_match,
   CASE WHEN items_match AND stats->>'gateway_cost_reports'=stats->>'provider_calls'
        THEN coalesce((stats->>'gateway_cost_nanos')::numeric,0)/1000000000 END AS gateway_usd,
   CASE WHEN items_match AND stats->>'gateway_cost_reports'=stats->>'provider_calls'
-       THEN round(coalesce((stats->>'gateway_cost_nanos')::numeric,0)/10000000/nullif(done,0),9) END AS gateway_usd_per_100
-FROM usage ORDER BY created_at;
+       THEN round(coalesce((stats->>'gateway_cost_nanos')::numeric,0)/10000000/nullif(done,0),9) END AS gateway_usd_per_100,
+       model_retries,
+       CASE WHEN model_retries IS NOT NULL THEN coalesce((stats->>'validation_retries')::int,0) END AS validation_retries,
+       CASE WHEN model_retries IS NOT NULL THEN coalesce((stats->>'empty_response_retries')::int,0) END AS empty_response_retries,
+       CASE WHEN model_retries IS NOT NULL THEN coalesce((stats->>'parameter_retries')::int,0) END AS parameter_retries
+FROM attempts ORDER BY created_at;
 
 -- Search requests count HTTP attempts, including retries. Search timings sum
 -- across concurrent employers. A follow-up search can skip generation.
@@ -261,6 +269,11 @@ WITH usage AS (
        ON m.workload='company_ai' AND r.id::text=m.run_id
   WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
     AND m.counters::jsonb ? 'active_us'
+), attempts AS (
+  SELECT *, CASE WHEN (stats->>'initial_requests')::int + coalesce((stats->>'retries')::int,0)
+                        = (stats->>'provider_calls')::int
+                 THEN coalesce((stats->>'retries')::int,0) END AS model_retries
+  FROM usage
 )
 SELECT created_at, status, web_search_enabled, completed_items, items_match,
        coalesce((stats->>'search_calls')::int,0) AS searches,
@@ -282,8 +295,13 @@ SELECT created_at, status, web_search_enabled, completed_items, items_match,
        CASE WHEN items_match AND stats->>'gateway_cost_reports'=stats->>'provider_calls'
             THEN coalesce((stats->>'gateway_cost_nanos')::numeric,0)/1000000000 END AS gateway_usd,
        CASE WHEN items_match AND stats->>'gateway_cost_reports'=stats->>'provider_calls'
-            THEN round(coalesce((stats->>'gateway_cost_nanos')::numeric,0)/10000000/nullif(completed_items,0),9) END AS gateway_usd_per_100
-FROM usage ORDER BY created_at;
+            THEN round(coalesce((stats->>'gateway_cost_nanos')::numeric,0)/10000000/nullif(completed_items,0),9) END AS gateway_usd_per_100,
+       round(100.0*model_retries/nullif((stats->>'provider_calls')::numeric,0),2) AS retry_pct,
+       model_retries,
+       CASE WHEN model_retries IS NOT NULL THEN coalesce((stats->>'validation_retries')::int,0) END AS validation_retries,
+       CASE WHEN model_retries IS NOT NULL THEN coalesce((stats->>'empty_response_retries')::int,0) END AS empty_response_retries,
+       CASE WHEN model_retries IS NOT NULL THEN coalesce((stats->>'parameter_retries')::int,0) END AS parameter_retries
+FROM attempts ORDER BY created_at;
 
 -- A reservation belongs to its Hong Kong admission day. Attribute completions
 -- to the day of publication. Deduplicate generated and reused jobs together.
