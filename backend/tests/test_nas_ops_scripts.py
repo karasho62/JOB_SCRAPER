@@ -1675,6 +1675,9 @@ def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_work
                 CREATE TEMP TABLE run_measurements AS
                     SELECT workload, id::text AS run_id, jsonb_strip_nulls(jsonb_build_object(
                         'active_us', 1, 'provider_calls', 2, 'generated', 1, 'reused', (id <> 4)::int,
+                        'initial_requests', CASE WHEN id=1 THEN 1 WHEN id IN (2,5) THEN 2 END,
+                        'retries', CASE WHEN id IN (1,5) THEN 1 END,
+                        'validation_retries', CASE WHEN id=1 THEN 1 END,
                         'published', CASE WHEN id=4 THEN 1 ELSE 2 END,
                         'input_tokens', 30, 'input_reports', CASE WHEN id=3 THEN 1 ELSE 2 END,
                         'output_reports', 2, 'gateway_cost_reports', CASE WHEN id=3 THEN 1 WHEN id<>5 THEN 2 END,
@@ -1688,6 +1691,14 @@ def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_work
                 assert complete["gateway_usd"] == Decimal("0.001234")
                 assert complete["gateway_usd_per_100"] == Decimal("0.0617")
                 assert free["gateway_usd_per_100"] == 0
+                assert complete["model_retries"] == complete["validation_retries"] == 1
+                assert complete["empty_response_retries"] == complete["parameter_retries"] == 0
+                assert complete["retry_pct"] == 50
+                assert free["retry_pct"] == free["model_retries"] == free["validation_retries"] == 0
+                # Old segments and mixed counts cannot establish that no repair was requested.
+                for missing in (partial, lost, absent):
+                    assert missing["retry_pct"] is None and missing["model_retries"] is None
+                    assert missing["validation_retries"] is None
                 assert not lost["items_match"] and partial["items_match"]
                 assert partial["gateway_cost_reports"] == 1 and absent["gateway_cost_reports"] is None
                 for row in (lost, partial, absent):

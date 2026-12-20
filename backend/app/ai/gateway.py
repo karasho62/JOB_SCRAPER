@@ -380,6 +380,33 @@ def _raise_upstream_error(provider_name: str, exc: Exception) -> NoReturn:
 _T = TypeVar("_T")
 
 
+def _request_recorder(retry_kind: object) -> Callable[[], None]:
+    """Count actual adapter calls, after cooldown and circuit-breaker checks.
+
+    Only the first adapter attempt of a repair or empty-response turn is
+    additional. Later attempts in that turn already count as transport retries
+    or parameter fallbacks. Each closure belongs to one call, never a client.
+    """
+    first = True
+
+    def record() -> None:
+        nonlocal first
+        increment("provider_calls")
+        if not first:
+            return
+        first = False
+        if retry_kind == "validation":
+            increment("validation_retries")
+        elif retry_kind == "empty":
+            increment("empty_response_retries")
+        else:
+            increment("initial_requests")
+            return
+        increment("retries")
+
+    return record
+
+
 @overload
 async def _call_with_retry(
     provider_name: str,
@@ -1629,10 +1656,12 @@ class GatewayLLMClient(LLMClient):
             payload["tools"] = [{"type": "web_search"}]
             payload["reasoning"] = {"effort": "low"}
 
+        record_request = _request_recorder(kwargs.get("_retry_kind"))
+
         async def do_request() -> str:
             started_at = time.perf_counter()
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
-                increment("provider_calls")
+                record_request()
                 response = await client.post(
                     f"{self.base_url}/responses",
                     headers=headers,
@@ -1729,6 +1758,8 @@ class GatewayLLMClient(LLMClient):
                     req_kwargs["image_urls"] = collected_image_urls
                 delays = self._retry_delays()
                 for attempt in range(len(delays) + 1):
+                    if attempt:
+                        req_kwargs["_retry_kind"] = "empty"
                     raw_response = await self._request_responses_text(
                         flattened, **req_kwargs
                     )
@@ -1805,9 +1836,11 @@ class GatewayLLMClient(LLMClient):
             if "response_format" in kwargs and kwargs["response_format"] is not None:
                 call_kwargs["response_format"] = kwargs["response_format"]
 
+            record_request = _request_recorder(kwargs.get("_retry_kind"))
+
             async def do_completion() -> str:
                 try:
-                    increment("provider_calls")
+                    record_request()
                     response = await litellm.acompletion(**call_kwargs)
                 except Exception as exc:
                     err_name = type(exc).__name__
@@ -1819,7 +1852,8 @@ class GatewayLLMClient(LLMClient):
                         self._omit_temperature = True
                         call_kwargs.pop("temperature", None)
                         increment("retries")
-                        increment("provider_calls")
+                        increment("parameter_retries")
+                        record_request()
                         response = await litellm.acompletion(**call_kwargs)
                     else:
                         raise
@@ -2339,6 +2373,10 @@ async def run_structured_output[T: BaseModel](
             complete_kwargs: dict[str, Any] = {"web_search": web_search}
             if temperature is not None and accepts_temperature:
                 complete_kwargs["temperature"] = temperature
+            if last_raw_text and isinstance(resolved_client, GatewayLLMClient):
+                # A new turn in this structured extraction repairs an earlier
+                # response. A separate search or generation starts its own run.
+                complete_kwargs["_retry_kind"] = "validation"
             raw_text = await resolved_client.complete_messages(
                 chat_messages,
                 **complete_kwargs,

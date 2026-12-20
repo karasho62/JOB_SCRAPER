@@ -101,7 +101,8 @@ async def test_numeric_usage_and_temperature_fallback_do_not_record_payload(monk
         record_usage(SimpleNamespace(usage=SimpleNamespace(input_tokens=2, output_tokens=0)))
         record_usage({"usage": {"input_tokens": "echoed", "output_tokens": -1}})
         assert totals.snapshot() == {
-            "provider_calls": 2, "retries": 1, "input_tokens": 52, "output_tokens": 7, "cached_tokens": 39,
+            "provider_calls": 2, "initial_requests": 1, "retries": 1, "parameter_retries": 1,
+            "input_tokens": 52, "output_tokens": 7, "cached_tokens": 39,
             "input_reports": 2, "output_reports": 2,
         }
 
@@ -179,6 +180,86 @@ async def test_gateway_records_only_actual_provider_cost_headers_for_chat_and_re
         assert await client.generate("secret") == "ok"
         await client._request_responses_text("secret", web_search=False)
         assert totals.snapshot() == {
-            "gateway_cost_reports": 2, "gateway_cost_nanos": 469000, "provider_calls": 2,
+            "gateway_cost_reports": 2, "gateway_cost_nanos": 469000, "provider_calls": 2, "initial_requests": 2,
             "input_reports": 2, "output_reports": 2, "input_tokens": 34, "output_tokens": 8,
         }
+
+
+@pytest.mark.asyncio
+async def test_structured_repair_and_transport_retry_count_each_adapter_request_once(monkeypatch):
+    from pydantic import BaseModel
+
+    class Result(BaseModel):
+        value: int
+
+    calls = 0
+
+    async def chat(**kwargs):
+        nonlocal calls
+        assert "_retry_kind" not in kwargs
+        calls += 1
+        if calls == 2:
+            raise upstream(503)
+        text = '{"value":"invalid"}' if calls == 1 else '{"value":8}'
+        return {"choices": [{"message": {"content": text}}]}
+
+    monkeypatch.setattr(gateway, "_import_litellm", lambda: SimpleNamespace(acompletion=chat))
+    monkeypatch.setattr(gateway, "CUSTOM_RETRY_DELAYS_SECONDS", (0.0,))
+    client = gateway.GatewayLLMClient(provider="custom", model="demo", api_key="private")
+    with capture_totals() as totals, provider_window():
+        assert (await gateway.run_structured_output(Result, "one", client=client)).value == 8
+        assert (await gateway.run_structured_output(Result, "two", client=client)).value == 8
+    stats = totals.snapshot()
+    assert calls == stats["provider_calls"] == 4
+    assert stats["retries"] == 2
+    assert stats["validation_retries"] == 1
+    assert stats["initial_requests"] == 2
+
+
+@pytest.mark.asyncio
+async def test_empty_responses_and_structured_repair_are_distinct_even_on_the_same_item(monkeypatch):
+    from pydantic import BaseModel
+
+    class Result(BaseModel):
+        value: int
+
+    replies = iter(["", '{"value":"bad"}', "", '{"value":6}'])
+
+    async def post(*args, **kwargs):
+        assert "_retry_kind" not in kwargs["json"]
+        return httpx.Response(
+            200, json={"output": [{"type": "message", "content": [{"type": "output_text", "text": next(replies)}]}]},
+            request=httpx.Request("POST", "https://example.invalid/responses"),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    monkeypatch.setattr(gateway, "CUSTOM_RETRY_DELAYS_SECONDS", (0.0,))
+    client = gateway.GatewayLLMClient(
+        provider="custom", model="demo", api_key="private", api_base="https://example.invalid",
+        api_format="openai_responses",
+    )
+    with capture_totals() as totals, provider_window():
+        assert (await gateway.run_structured_output(Result, "one", client=client)).value == 6
+    assert totals.snapshot() == {
+        "provider_calls": 4, "initial_requests": 1, "retries": 3,
+        "validation_retries": 1, "empty_response_retries": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_suppressed_validation_retry_never_counts_as_an_adapter_call(monkeypatch):
+    from pydantic import BaseModel
+
+    class Result(BaseModel):
+        value: int
+
+    async def chat(**kwargs):
+        window.defer(120)
+        return {"choices": [{"message": {"content": '{"value":"invalid"}'}}]}
+
+    monkeypatch.setattr(gateway, "_import_litellm", lambda: SimpleNamespace(acompletion=chat))
+    client = gateway.GatewayLLMClient(provider="custom", model="demo", api_key="private")
+    with capture_totals() as totals, provider_window() as window:
+        with pytest.raises(gateway.LLMUpstreamError, match="dispatch suspended"):
+            await gateway.run_structured_output(Result, "one", client=client)
+    assert totals.snapshot() == {"initial_requests": 1, "provider_calls": 1}
