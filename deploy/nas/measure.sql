@@ -1,0 +1,121 @@
+-- Run with psql -X -f, specifying window_start and window_end as ISO timestamps
+-- with an explicit offset. No job payloads, session identifiers or endpoints.
+\set ON_ERROR_STOP on
+\pset format unaligned
+\pset footer off
+\pset null 'NA'
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SET LOCAL statement_timeout = '25s';
+SET LOCAL lock_timeout = '1500ms';
+SET LOCAL max_parallel_workers_per_gather = 0;
+SET LOCAL TIME ZONE 'Asia/Hong_Kong';
+SELECT :'window_start'::timestamptz AS since, :'window_end'::timestamptz AS until,
+       now() AS measured_at, version_num FROM alembic_version;
+-- Use event time for attempts, job creation for runs and completion for details.
+-- Attempts missing in a connector's event stream are unknown, not zero.
+-- Staging rows can share a publication. Count published IDs once per source.
+WITH bounds AS (
+    SELECT :'window_start'::timestamptz AS lo, :'window_end'::timestamptz AS hi
+), first_start AS (
+    -- A resume can overwrite crawl_jobs.started_at.
+    SELECT crawl_job_id, min(created_at) AS first_at FROM crawl_job_events
+    WHERE event_type = 'crawl.started' GROUP BY 1
+), cohort AS (
+    SELECT j.*, coalesce(f.first_at,j.started_at) AS first_at
+    FROM crawl_jobs j LEFT JOIN first_start f ON j.id = f.crawl_job_id CROSS JOIN bounds b
+    WHERE j.created_at >= b.lo AND j.created_at < b.hi
+), runs AS (
+    SELECT source_site, count(*) AS runs,
+        count(*) FILTER (WHERE status = 'completed') AS finished,
+        count(*) FILTER (WHERE status = 'failed') AS failed_runs,
+        count(*) FILTER (WHERE status = 'cancelled') AS cancelled,
+        count(*) FILTER (WHERE request_payload->>'crawl_phase' = 'listing') AS listing_runs,
+        sum((metrics->>'pages_processed')::int) AS pages,
+        round(sum(extract(epoch FROM first_at - queued_at))) AS queue_s,
+        round(sum(extract(epoch FROM completed_at - first_at))
+            FILTER (WHERE request_payload->>'crawl_phase' = 'listing')) AS listing_s,
+        round(sum(extract(epoch FROM completed_at - first_at))
+            FILTER (WHERE request_payload->>'crawl_phase' = 'detail')) AS detail_s
+    FROM cohort GROUP BY 1
+), events AS (
+    SELECT j.source_site, e.event_type, e.created_at, e.payload::jsonb AS p, b.hi, j.completed_at,
+        lead(e.created_at) OVER (PARTITION BY e.crawl_job_id ORDER BY e.sequence_no) AS next_at
+    FROM crawl_job_events e JOIN crawl_jobs j ON j.id = e.crawl_job_id CROSS JOIN bounds b
+    WHERE e.event_type IN ('crawl.manual_action_required', 'crawl.resume_requested',
+        'crawl.cancel_requested', 'crawl.failed','crawl.completed','crawl.cancelled')
+      AND e.created_at >= b.lo AND e.created_at < b.hi
+), alerts AS (
+    SELECT source_site,
+        count(*) FILTER (WHERE event_type = 'crawl.resume_requested') AS resume_requests,
+        count(*) FILTER (WHERE event_type = 'crawl.manual_action_required') AS alerts,
+        count(*) FILTER (WHERE event_type = 'crawl.manual_action_required' AND
+            (p#>>'{manual_action,classification}' = 'waf_challenge'
+             OR p#>>'{manual_action,action_type}' = 'human_verification')) AS challenges,
+        round(sum(extract(epoch FROM least(next_at, completed_at, hi) - created_at))
+            FILTER (WHERE event_type = 'crawl.manual_action_required')) AS waiting_s
+    FROM events GROUP BY 1
+), attempts AS (
+    SELECT j.source_site, count(*) AS logged_attempts,
+        count(*) FILTER (WHERE (e.payload->>'attempt')::int > 1) AS logged_retries,
+        count(*) FILTER (WHERE e.payload->>'http_status' = '429') AS logged_429
+    FROM crawl_job_events e JOIN crawl_jobs j ON j.id = e.crawl_job_id CROSS JOIN bounds b
+    WHERE e.event_type IN ('crawl.listing_page_attempt','crawl.detail_attempt')
+      AND e.created_at >= b.lo AND e.created_at < b.hi GROUP BY 1
+), details AS (
+    SELECT c.source_site,
+        sum(c.detail_attempts) AS row_attempts,
+        count(*) FILTER (WHERE c.detail_attempts > 1) AS repeated_rows,
+        count(*) FILTER (WHERE c.detail_status = 'completed') AS done_rows,
+        count(DISTINCT c.published_job_id) FILTER (WHERE c.detail_status = 'completed') AS published,
+        count(DISTINCT j.id) FILTER (WHERE c.detail_status = 'completed'
+            AND nullif(btrim(j.title),'') IS NOT NULL AND j.company_id IS NOT NULL
+            AND nullif(btrim(j.description),'') IS NOT NULL AND NOT j.is_deleted) AS usable,
+        count(*) FILTER (WHERE c.detail_status = 'failed') AS failed_rows,
+        count(*) FILTER (WHERE c.detail_status = 'terminal_unavailable') AS unavailable
+    FROM crawl_job_listings c LEFT JOIN jobs j ON j.id = c.published_job_id CROSS JOIN bounds b
+    WHERE c.detail_completed_at >= b.lo AND c.detail_completed_at < b.hi GROUP BY 1
+)
+SELECT s.source_site, s.listing_concurrency AS lc, s.detail_concurrency AS dc,
+       r.runs, r.finished, r.failed_runs, r.cancelled, r.listing_runs, r.pages,
+       r.queue_s, r.listing_s, r.detail_s, t.logged_attempts, t.logged_retries, t.logged_429,
+       d.done_rows, d.published, d.usable, d.failed_rows, d.unavailable,
+       coalesce(a.alerts,0) AS alerts, coalesce(a.challenges,0) AS challenges,
+       coalesce(a.resume_requests,0) AS resumes, coalesce(a.waiting_s,0) AS waiting_s,
+       round(1000.0 * coalesce(a.resume_requests,0) / nullif(d.usable,0),2) AS resumes_per_1k,
+       d.row_attempts, d.repeated_rows
+FROM scraper_pacing_settings s LEFT JOIN runs r USING (source_site)
+LEFT JOIN details d USING (source_site) LEFT JOIN attempts t USING (source_site)
+LEFT JOIN alerts a USING (source_site) ORDER BY s.source_site;
+
+-- Matching run cohorts. AI timestamps are UTC without time zone. A completed
+-- item may have been reused. Do not infer provider calls from attempt_count.
+SET LOCAL TIME ZONE 'UTC';
+SELECT 'jobs' AS workload, r.created_at AS created_utc, r.source_type, r.status,
+       r.execution_mode, r.total_items, r.completed_items, r.failed_items,
+       count(DISTINCT i.job_id) FILTER (WHERE i.status = 'completed') AS unique_done,
+       round(extract(epoch FROM r.started_at - r.created_at),1) AS queue_s,
+       round(extract(epoch FROM r.completed_at - r.started_at),1) AS run_s,
+       round(3600 * count(DISTINCT i.job_id) FILTER (WHERE i.status = 'completed')
+           / nullif(extract(epoch FROM r.completed_at - r.started_at),0),1) AS done_per_h,
+       round((percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at - j.created_at))
+           FILTER (WHERE i.status = 'completed'))::numeric/3600,1) AS wait_p50_h,
+       round((percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM i.completed_at - j.created_at))
+           FILTER (WHERE i.status = 'completed'))::numeric/3600,1) AS wait_p95_h,
+       count(DISTINCT i.job_id) FILTER (WHERE i.status = 'completed'
+           AND j.created_at < r.created_at - interval '24 hours') AS older_done
+FROM enrichment_runs r LEFT JOIN enrichment_run_items i ON i.run_id = r.id
+LEFT JOIN jobs j ON i.job_id = j.id
+WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
+GROUP BY r.id ORDER BY r.created_at;
+SELECT 'employers' AS workload, r.created_at AS created_utc, r.status,
+       r.web_search_enabled, r.total_items, r.completed_items, r.failed_items,
+       count(DISTINCT i.canonical_employer_id) FILTER (WHERE i.status = 'completed') AS unique_done,
+       round(extract(epoch FROM r.started_at - r.created_at),1) AS queue_s,
+       round(extract(epoch FROM r.completed_at - r.started_at),1) AS run_s
+FROM company_enrichment_runs r LEFT JOIN company_enrichment_run_items i ON i.run_id = r.id
+WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
+GROUP BY r.id ORDER BY r.created_at;
+SELECT count(*) AS raw_unenriched_now, min(created_at) AS oldest_utc,
+       count(*) FILTER (WHERE created_at < now() - interval '24 hours') AS older_now
+FROM jobs WHERE NOT is_deleted AND ai_enriched_at IS NULL;
+ROLLBACK;
