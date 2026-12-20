@@ -328,3 +328,74 @@ def test_worker_records_missing_delivery_receipt_and_rejects_displaced_owner(sto
         service.execution_flow_run_id = "replacement"
         assert service._prepare_execution(key, claim=True)[1] is not None
         assert db.scalar(select(func.count()).select_from(JobReservation)) == 1
+
+
+@pytest.mark.parametrize("end", ["crash", "second_crash", "failed", "cancelled", "orphan"])
+def test_uncertain_provider_calls_never_reenter_automatic_batches(store, end):
+    """A later quota day cannot grant permission to repeat an in-flight paid call."""
+    seed(store, 2 if end == "second_crash" else 1, 0)
+    sender = Dispatcher()
+    assert auto.tick(store, now=NOW, orchestrator=sender) == "dispatched"
+    key = sender.keys[0][0]
+
+    def start_one():
+        with store() as db:
+            service = EnrichmentRunService(db)
+            run, context = service._prepare_execution(key, claim=True)
+            service._update_item_started(key, context[0][0][0], "in flight")
+            return run.started_at.replace(tzinfo=UTC) + timedelta(minutes=5)
+
+    stamp = start_one()
+    sender.state = "CRASHED"
+    if end == "second_crash":
+        assert auto.tick(store, now=stamp, orchestrator=sender) == "dispatched"
+        assert sender.keys[-1] == (key, 1)
+        stamp = start_one()
+    if end in {"failed", "orphan"}:
+        with store.begin() as db:
+            service = EnrichmentRunService(db)
+            if end == "failed":
+                service.mark_run_failed(key, "process exited before recording a response")
+            else:
+                run = db.get(EnrichmentRun, key)
+                run.status = "failed"
+                assert service._reconcile_terminal_run_items(run) == 1
+    else:
+        if end == "cancelled":
+            sender.state = "CANCELLED"
+        assert auto.tick(store, now=stamp, orchestrator=sender) in {
+            "settled", "recovery_exhausted", "stopped"
+        }
+    assert auto.tick(store, now=stamp+timedelta(days=3), orchestrator=sender) == "no_candidates"
+    with store() as db:
+        items = list(db.scalars(select(EnrichmentRunItem).filter_by(run_id=key)))
+        assert len(items) == (2 if end == "second_crash" else 1)
+        assert all(item.error_code == "worker_interrupted" and item.attempt_count == 1 for item in items)
+        assert db.scalar(select(func.count()).select_from(JobReservation)) == 1
+        # The operator still has the normal manual review and retry path.
+        manual = EnrichmentRunService(db).create_manual_pending_run(
+            filters=auto.PendingJobFilters(job_ids=tuple(str(item.job_id) for item in items))
+        )
+        assert manual and set(manual.job_ids) == {str(item.job_id) for item in items}
+
+
+def test_untouched_sibling_is_eligible_after_stop_and_deferral(store):
+    seed(store, 2, 0)
+    sender = Dispatcher()
+    assert auto.tick(store, now=NOW, orchestrator=sender) == "dispatched"
+    key = sender.keys[0][0]
+    with store() as db:
+        service = EnrichmentRunService(db)
+        run, context = service._prepare_execution(key, claim=True)
+        first, untouched = context[0]
+        service._update_item_started(key, first[0], "in flight")
+        stamp = run.started_at.replace(tzinfo=UTC) + timedelta(minutes=5)
+        service.cancel_run(key, "stopped")
+        db.commit()
+    assert auto.tick(store, now=stamp, orchestrator=sender) == "no_candidates"
+    assert auto.tick(store, now=stamp + timedelta(days=3), orchestrator=sender) == "dispatched"
+    with store() as db:
+        next_run = db.get(EnrichmentRun, sender.keys[-1][0])
+        assert next_run.job_ids == [str(untouched[1])]
+        assert db.get(EnrichmentRunItem, untouched[0]).attempt_count == 0
+        assert db.get(EnrichmentRunItem, first[0]).error_code == "worker_interrupted"

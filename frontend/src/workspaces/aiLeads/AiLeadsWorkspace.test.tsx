@@ -2004,6 +2004,15 @@ describe('AiLeadsWorkspace', () => {
                     error_code: 'rate_limited',
                     error_message: 'Upstream 429',
                   },
+                  {
+                    id: 'item-interrupted',
+                    run_id: 'run-failed-old',
+                    job_id: 'job-interrupted',
+                    position: 1,
+                    status: 'failed',
+                    error_code: 'worker_interrupted',
+                    error_message: 'Process exited',
+                  },
                 ]
               : [
                   {
@@ -2037,6 +2046,9 @@ describe('AiLeadsWorkspace', () => {
     await user.click(screen.getByRole('button', { name: /^Failed Items$/i }));
     expect(await screen.findByText('job-fail-uuid-1')).toBeInTheDocument();
     expect(screen.getByText(/\[rate_limited\] Upstream 429/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Check the saved result and provider charges/i),
+    ).toBeInTheDocument();
     expect(itemQueries.some((q) => q.includes('status=failed'))).toBe(true);
   });
 

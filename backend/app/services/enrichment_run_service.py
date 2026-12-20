@@ -1674,6 +1674,8 @@ class EnrichmentRunService:
 
         for offset, item in enumerate(running_items, start=1):
             failure_timestamp = timestamp + timedelta(microseconds=offset)
+            if run.source_type == "automatic_pending" and not item.error_code:
+                item.error_code = "worker_interrupted"
             item.status = "failed"
             item.error_message = error_message
             if item.started_at is None:
@@ -1782,6 +1784,18 @@ class EnrichmentRunService:
         self.db.flush()
         return run
 
+    @staticmethod
+    def _unsettled_error_code(run: EnrichmentRun):
+        # A bulk stop must distinguish an unknown provider result from work
+        # still waiting in the queue. Evaluate status before assigning it.
+        item = EnrichmentRunItem
+        if run.source_type != "automatic_pending":
+            return item.error_code
+        return case(
+            (item.status == "running", func.coalesce(item.error_code, "worker_interrupted")),
+            else_=item.error_code,
+        )
+
     def _finalize_stopping_run(
         self,
         run: EnrichmentRun,
@@ -1799,6 +1813,7 @@ class EnrichmentRunService:
             .update(
                 {
                     EnrichmentRunItem.status: "cancelled",
+                    EnrichmentRunItem.error_code: self._unsettled_error_code(run),
                     EnrichmentRunItem.error_message: error_message,
                     EnrichmentRunItem.started_at: func.coalesce(EnrichmentRunItem.started_at, timestamp),
                     EnrichmentRunItem.completed_at: timestamp,
@@ -2684,6 +2699,7 @@ class EnrichmentRunService:
             .update(
                 {
                     EnrichmentRunItem.status: target_status,
+                    EnrichmentRunItem.error_code: self._unsettled_error_code(run),
                     EnrichmentRunItem.error_message: func.coalesce(
                         EnrichmentRunItem.error_message, default_error
                     ),
