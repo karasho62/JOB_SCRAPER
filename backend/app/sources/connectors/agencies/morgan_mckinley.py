@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 import json
 import re
 from typing import Any
@@ -109,17 +109,21 @@ def _build_job_detail_url(doc: Mapping[str, Any]) -> str:
     return MORGAN_MCKINLEY_HK_JOBS_URL
 
 
-def _decode_rsc_stream(raw_html: str) -> tuple[str, dict[str, str]]:
-    """Decode Next.js App Router self.__next_f.push([1, ...]) chunks and text refs."""
-    decoded_chunks: list[str] = []
-    text_refs: dict[str, str] = {}
-
+def _rsc_chunks(raw_html: str) -> Iterator[str]:
     for match in _RSC_PUSH_RE.finditer(raw_html or ""):
         try:
             text = json.loads(f'"{match.group(1)}"')
         except json.JSONDecodeError:
             continue
-        decoded_chunks.append(text)
+        if isinstance(text, str):
+            yield text
+
+
+def _decode_rsc_stream(raw_html: str) -> tuple[str, dict[str, str]]:
+    """Decode Next.js App Router self.__next_f.push([1, ...]) chunks and text refs."""
+    decoded_chunks = list(_rsc_chunks(raw_html))
+    text_refs: dict[str, str] = {}
+    for text in decoded_chunks:
         m_ref = _RSC_TEXT_CHUNK_RE.match(text)
         if m_ref:
             text_refs[f"${m_ref.group(1)}"] = m_ref.group(2)
@@ -158,30 +162,71 @@ def _extract_json_object_after(full_text: str, marker: str) -> dict[str, Any] | 
     return obj if isinstance(obj, dict) else None
 
 
-def _extract_rsc_scalar(full_text: str, key: str) -> str | None:
-    m = re.search(rf'"{re.escape(key)}"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"', full_text)
-    if not m:
-        return None
-    try:
-        return clean_text(json.loads(f'"{m.group(1)}"'))
-    except json.JSONDecodeError:
-        return clean_text(m.group(1))
+def _rsc_text(value: Any) -> str | None:
+    return clean_text(value) if isinstance(value, str) else None
 
 
-def _extract_rsc_string_list(full_text: str, key: str) -> list[str]:
-    idx = full_text.find(f'"{key}":')
-    if idx == -1:
+def _category_labels(value: Any) -> list[str]:
+    if not isinstance(value, list):
         return []
-    bracket_start = full_text.find("[", idx)
-    if bracket_start == -1 or bracket_start - idx > 40:
-        return []
-    try:
-        parsed, _ = json.JSONDecoder().raw_decode(full_text, bracket_start)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return [text for x in parsed if (text := clean_text(x))]
+    return [
+        label for entry in value
+        if (label := _rsc_text(entry)) and not re.fullmatch(r"\$[a-f0-9]+", label)
+    ]
+
+
+def _rsc_job_blocks(raw_html: str) -> Iterator[dict[str, Any]]:
+    """Visit React children and their job props, never facets or recommended jobs."""
+    # A transport chunk may split a JSON string. Only the stream has record boundaries.
+    for line in "".join(_rsc_chunks(raw_html)).split("\n"):
+        payload = re.sub(r"^[a-f0-9]+:", "", line).strip()
+        if not payload.startswith(("[", "{")):
+            continue
+        try:
+            stack = [json.loads(payload)]
+        except (ValueError, RecursionError):
+            continue
+        while stack:
+            item = stack.pop()
+            if isinstance(item, list):
+                stack.extend(item)
+            elif isinstance(item, dict):
+                if isinstance(item.get("job"), dict):
+                    yield item["job"]
+                elif any(key in item for key in ("its_nid", "ss_title", "ss_field_jobref")):
+                    yield item
+                if "children" in item:
+                    stack.append(item["children"])
+
+
+def _detail_job(raw_html: str, card: Mapping[str, Any]) -> dict[str, Any]:
+    """Choose one native record. Older unwrapped pages only supply a reference or title."""
+    expected = str(card.get("source_job_id") or "").strip()
+    title = _rsc_text(card.get("title"))
+    reference = _rsc_text(card.get("job_ref"))
+    native_seen = False
+    matches = []
+    legacy = []
+    for job in _rsc_job_blocks(raw_html):
+        if "its_nid" in job:
+            native_seen = True
+            if expected and str(job["its_nid"]) == expected:
+                matches.append(job)
+            continue
+        ref = _rsc_text(job.get("ss_field_jobref"))
+        if ref and reference:
+            if ref == reference:
+                legacy.append(job)
+        elif title and title == _rsc_text(job.get("ss_title")):
+            legacy.append(job)
+    if native_seen and not matches:
+        raise ValueError("Morgan McKinley detail belongs to a different job")
+    choices = matches or legacy
+    if not choices:
+        return {}
+    if any(other != choices[0] for other in choices[1:]):
+        raise ValueError("Conflicting Morgan McKinley job records")
+    return choices[0]
 
 
 class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
@@ -285,12 +330,8 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
                 )
                 description = html_to_text(resolved_desc_html)
 
-                cat_parents = doc.get("sm_job_category_parent")
-                doc_cat_label = (
-                    clean_text(cat_parents[0])
-                    if isinstance(cat_parents, list) and cat_parents
-                    else None
-                )
+                cat_parents = _category_labels(doc.get("sm_job_category_parent"))
+                doc_cat_label = cat_parents[0] if cat_parents else None
                 cls_label = doc_cat_label or (
                     target_label if target_native_id != "all" else None
                 )
@@ -421,12 +462,12 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             soup, card=card, source_url=resolved_url, url_pattern=_JOB_URL_ID_RE,
         )
         ld = posting or {}
-        full_rsc, _ = _decode_rsc_stream(raw_html)
+        record = _detail_job(raw_html, card)
 
         h1_node = soup.select_one("h1")
         title = (
             clean_text(ld.get("title"))
-            or _extract_rsc_scalar(full_rsc, "ss_title")
+            or _rsc_text(record.get("ss_title"))
             or clean_text(h1_node.get_text(" ") if h1_node is not None else None)
             or fallback_title
         )
@@ -446,7 +487,7 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         )
 
         job_ref = (
-            _extract_rsc_scalar(full_rsc, "ss_field_jobref")
+            _rsc_text(record.get("ss_field_jobref"))
             or clean_text(
                 ld.get("identifier", {}).get("value")
                 if isinstance(ld.get("identifier"), Mapping)
@@ -454,16 +495,16 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
             )
             or clean_text(card.get("job_ref"))
         )
-        consultant_name = _extract_rsc_scalar(
-            full_rsc, "ss_consultant_full_name"
+        consultant_name = _rsc_text(
+            record.get("ss_consultant_full_name")
         ) or clean_text(card.get("consultant_name"))
-        consultant_email = _extract_rsc_scalar(
-            full_rsc, "ss_consultant_email"
+        consultant_email = _rsc_text(
+            record.get("ss_consultant_email")
         ) or clean_text(card.get("consultant_email"))
-        consultant_title = _extract_rsc_scalar(full_rsc, "ss_consultant_job_title")
+        consultant_title = _rsc_text(record.get("ss_consultant_job_title"))
 
-        cat_parents = _extract_rsc_string_list(full_rsc, "sm_job_category_parent")
-        cat_list = _extract_rsc_string_list(full_rsc, "sm_job_category_list")
+        cat_parents = _category_labels(record.get("sm_job_category_parent"))
+        cat_list = _category_labels(record.get("sm_job_category_list"))
         primary_cat = cat_parents[0] if cat_parents else (cat_list[0] if cat_list else None)
         if primary_cat and ">" in primary_cat:
             primary_cat = clean_text(primary_cat.split(">", 1)[0])
@@ -484,18 +525,18 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         )
 
         salary_range = (
-            _extract_rsc_scalar(full_rsc, "ss_job_salary")
+            _rsc_text(record.get("ss_job_salary"))
             or (format_json_ld_salary(ld.get("baseSalary")) if ld else None)
             or clean_text(card.get("salary_range"))
         )
         location = (
-            _extract_rsc_scalar(full_rsc, "ss_job_city")
+            _rsc_text(record.get("ss_job_city"))
             or (format_json_ld_location(ld.get("jobLocation")) if ld else None)
             or clean_text(card.get("location"))
         )
         emp_type = ld.get("employmentType")
         ld_emp = format_employment_type_value(emp_type)
-        rsc_emp = _extract_rsc_scalar(full_rsc, "ss_job_type")
+        rsc_emp = _rsc_text(record.get("ss_job_type"))
         employment_type = (
             rsc_emp
             or ld_emp
@@ -508,7 +549,7 @@ class MorganMcKinleyHKConnector(RecruitmentAgencyConnector):
         )
         posted_date = (
             clean_text(ld.get("datePosted"))
-            or _extract_rsc_scalar(full_rsc, "ds_created")
+            or _rsc_text(record.get("ds_created"))
             or clean_text(card.get("posted_date"))
         )
         extra_raw: dict[str, Any] = {

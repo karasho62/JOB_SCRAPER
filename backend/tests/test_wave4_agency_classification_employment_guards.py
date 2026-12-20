@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, cast
 
 import pytest
@@ -214,6 +215,91 @@ def test_morgan_mckinley_preserves_multi_category_paths_and_employment_labels() 
     assert "Cloud Infrastructure" in cls_labels
     assert "Banking & Financial Services" in cls_labels
     assert emp_labels == ["Contract", "CONTRACTOR", "FULL_TIME"]
+
+
+def _morgan_detail(*records: dict[str, Any], split: bool = False):
+    url = "https://www.morganmckinley.com/hk/jobs/central/platform-engineer/812"
+    card = {"source_job_id": "812", "title": "Platform Engineer", "source_url": url}
+    ld = {
+        "@type": "JobPosting", **card, "url": url,
+        "description": "<p>Build a platform to serve retail banking teams in Hong Kong.</p>",
+    }
+    data = "".join(
+        f"{n:x}:" + json.dumps(["$", "div", None, record], separators=(",", ":")) + "\n"
+        for n, record in enumerate(records, 1)
+    )
+    chunks = [data]
+    if split:
+        pos = data.index("Infrastructure") + 6
+        chunks = [data[:pos], data[pos:]]
+    html = f'<script type="application/ld+json">{json.dumps(ld)}</script>' + "".join(
+        f"<script>self.__next_f.push([1,{json.dumps(chunk)}])</script>" for chunk in chunks
+    )
+    return MorganMcKinleyHKConnector().parse_detail_html(html, card=card)
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_morgan_detail_only_reads_the_jobs_own_labels_and_terms(split):
+    facets = {"sm_job_category_list": {"buckets": [{"val": "Accounting", "count": 68}]}}
+    other = {
+        "its_nid": 721, "ss_title": "Platform Engineer", "ss_job_type": "Temp",
+        "ss_job_salary": "USD 1", "ss_consultant_full_name": "Unrelated",
+        "sm_job_category_parent": ["Healthcare"],
+    }
+    selected = {
+        "its_nid": 812, "ss_title": "Platform Engineer", "ss_job_type": "Permanent",
+        "ss_job_salary": "$45000", "ss_consultant_full_name": "Selected",
+        "sm_job_category_parent": ["Technology"],
+        "sm_job_category_list": ["Technology", "Technology > Infrastructure"],
+    }
+    detail = _morgan_detail(
+        {"facets": facets, "relatedJobs": [other]}, {"children": ["$", {"facets": facets}]},
+        {"job": selected}, split=split,
+    )
+    categories, types = _extract_labels("morgan_mckinley", detail.to_parsed_job())
+    assert categories == ["Technology", "Infrastructure"]
+    assert types == ["Permanent"]
+    assert detail.salary_range == "$45000"
+    assert detail.raw_data["consultant_name"] == "Selected"
+    assert detail.raw_data["category_hierarchy"] == selected["sm_job_category_list"]
+
+
+def test_morgan_detail_does_not_scan_forward_to_adjacent_arrays_or_coerce_facets():
+    detail = _morgan_detail({"job": {
+        "its_nid": "812", "sm_job_category_parent": None, "more": ["Wrong"],
+        "sm_job_category_list": [{"val": "Other", "count": 47}, True, "$a", 10, "Technology"],
+        "ss_job_type": {"buckets": []},
+    }})
+    assert detail.raw_data["category_hierarchy"] == ["Technology"]
+    assert _extract_labels("morgan_mckinley", detail.to_parsed_job()) == (["Technology"], [])
+
+
+def test_morgan_detail_rejects_conflicting_job_blocks_and_ignores_unmatched_legacy_terms():
+    with pytest.raises(ValueError, match="job"):
+        _morgan_detail({"job": {"its_nid": 722, "ss_title": "Platform Engineer"}})
+    with pytest.raises(ValueError, match="job"):
+        _morgan_detail(
+            {"job": {"its_nid": 812, "ss_job_type": "Contract"}},
+            {"job": {"its_nid": 812, "ss_job_type": "Permanent"}},
+        )
+    detail = _morgan_detail({"ss_title": "Another job", "ss_job_type": "Temp"})
+    assert detail.employment_type is None
+
+
+def test_morgan_repeated_nested_job_wins_over_other_ids_and_search_filters():
+    job = {
+        "its_nid": "812", "ss_title": "Platform Engineer", "ss_job_type": "Contract",
+        "sm_job_category_list": ["Security", "Technology > Cloud", "Technology > Operations"],
+        "sm_job_category_parent": ["Technology"],
+    }
+    detail = _morgan_detail(
+        {"job": {**job, "its_nid": "811", "ss_job_type": "Permanent"}},
+        {"children": [["$", "section", None, {"job": job}]]}, {"job": job},
+        {"facets": {"sm_job_category_list": {"buckets": [{"val": "Other", "count": 47}]}}},
+    )
+    assert _extract_labels("morgan_mckinley", detail.to_parsed_job()) == (
+        ["Technology", "Security", "Cloud", "Operations"], ["Contract"],
+    )
 
 
 def test_morgan_philips_preserves_occupational_category_and_employment_labels() -> None:
