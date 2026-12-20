@@ -2125,3 +2125,183 @@ async def test_ctgoodjobs_page_repeat_across_restart_distinguishes_category_over
     assert restarted.totals["pages_processed"] == 2
     with listing_factory() as db:
         assert db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).count() == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["hkstp", "linkedin"])
+async def test_repeated_process_loss_during_manual_resume_keeps_committed_pages(
+    listing_factory, source, monkeypatch,
+):
+    import asyncio
+    from uuid import UUID
+
+    from app.crawl_control.dispatch_plan_contracts import ExecutionResumeContextV1
+    from app.models.crawl_job import CrawlJobEvent
+    from app.repositories.crawl_job_repository import CrawlJobRepository
+    from app.services.source_verification import current_hold, retain_interrupted_resume, start_recovery
+    from app.sources.connectors.base import ListingCard, ListingPageResult
+    from app.utils.time import utc_now
+    from app.workflows import linkedin_flows
+    from app.workflows.generic_source_flows import generic_source_crawl_flow
+    from app.workflows.listing_checkpoint import ListingCheckpoint
+    from tests.test_stage9_registry_and_generic_runtime import _FakeFeedHydratedConnector
+
+    job_id = _create_job(listing_factory, source)
+    with listing_factory() as db:
+        db.get(CrawlJob, job_id).request_payload = {"crawl_phase": "listing"}
+        CrawlJobRepository().record_runtime_event(
+            db, crawl_job_id=job_id, status="manual_action_required",
+            event_type="crawl.manual_action_required", payload={
+                "source_site": source, "crawl_phase": "listing",
+                "manual_action": {
+                    "source_site": source, "stage": "listing", "classification": "waf_challenge",
+                    "action_type": "human_verification",
+                    "resume_context": {"listing_checkpoint": ListingCheckpoint().snapshot()},
+                },
+            },
+        )
+    calls, published = [], []
+    interrupted = asyncio.Event()
+    stop_page = 2
+
+    async def enter(page):
+        calls.append(page)
+        if page == stop_page:
+            interrupted.set()
+            await asyncio.Event().wait()
+
+    class Connector(_FakeFeedHydratedConnector):
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            await enter(page)
+            return ListingPageResult(
+                cards=[ListingCard(source_job_id=str(page), source_url=f"https://example.org/{page}",
+                                   title="Retained position")],
+                has_more=True,
+            )
+
+    async def search(*, start, **kwargs):
+        page = start // 25 + 1
+        await enter(page)
+        return {"cards": [{"source_job_id": str(page)}]}
+
+    async def detail(key, **kwargs):
+        return {"detail": {"source_job_id": key}}
+
+    def ingest(payload, *, listing_id, **kwargs):
+        with listing_factory.begin() as db:
+            db.get(CrawlJobListing, UUID(listing_id)).detail_status = "completed"
+        published.append(payload["source_job_id"])
+        return {"job_id": str(uuid4()), "action": "created"}
+
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_search_page_task", search)
+    monkeypatch.setattr(linkedin_flows, "fetch_linkedin_job_detail_task", detail)
+    monkeypatch.setattr(linkedin_flows, "_ingest_and_queue_search", ingest)
+
+    async def resume():
+        with listing_factory.begin() as db:
+            job = db.get(CrawlJob, job_id)
+            hold = current_hold(db, source)
+            assert hold.phase == "paused"
+            seq = hold.event_sequence
+            start_recovery(db, job, seq)
+            job.resume_context = {"manual_action_event_sequence": seq}
+            job.status = "running"
+        options = dict(
+            session_factory=listing_factory, max_pages=3, run_page_cap=3,
+            crawl_job_id=str(job_id), sync_meilisearch=False,
+            resume_context=ExecutionResumeContextV1(
+                manual_action_event_sequence=seq, requested_at=utc_now(), resume_strategy="fresh_profile",
+            ),
+        )
+        if source == "linkedin":
+            return await linkedin_flows.linkedin_jobs_crawl_flow.fn(
+                query_targets=[{"function_code": "it", "keyword": "engineer"}],
+                listing_concurrency=1, enforce_pacing=False, fetch_details=True, skip_existing=False, **options,
+            )
+        return await generic_source_crawl_flow.fn(
+            source_site=source, query_targets=[{"native_id": "all"}],
+            connector=Connector(), concurrency=1, enable_pacing=False, **options,
+        )
+
+    for stop_page in (2, 3):
+        interrupted.clear()
+        pending = asyncio.create_task(resume())
+        try:
+            await asyncio.wait_for(interrupted.wait(), 5)
+            assert calls[-1] == stop_page
+        finally:
+            if not pending.done():
+                pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        with listing_factory() as db:
+            assert retain_interrupted_resume(db, db.get(CrawlJob, job_id))
+            assert current_hold(db, source).phase == "paused"
+    stop_page = -1
+    result = await resume()
+    assert calls == [1, 2, 2, 3, 3]
+    assert result["pages_fetched"] == result["page_requests"] == result["cards_seen"] == 3
+    assert published == (["1", "2", "3"] if source == "linkedin" else [])
+    with listing_factory() as db:
+        assert db.query(CrawlJobListing).filter_by(crawl_job_id=job_id).count() == 3
+        assert db.query(CrawlJobEvent).filter_by(
+            crawl_job_id=job_id, event_type="crawl.resumed_listing_page",
+        ).count() == 3
+
+
+def test_committed_journal_bounds_parallel_targets_and_refuses_gaps(listing_factory):
+    from app.workflows.listing_checkpoint import ListingCheckpoint, SettledPage
+
+    key = _create_job(listing_factory, "hkstp")
+    # An older session and a later session both have evidence outside the
+    # authorized interval. Neither is part of this resume.
+    for target, page, skipped in [(0, 2, False), (1, 1, False), (2, 1, True), (0, 3, False)]:
+        SettledPage(source="hkstp", target=target, page=page, unavailable=skipped).save(
+            listing_factory, key,
+        )
+
+    def replay(end, *, cap=4, source="hkstp"):
+        checkpoint = ListingCheckpoint()
+
+        def settle(delta, at):
+            assert at.tzinfo
+            if delta.unavailable:
+                checkpoint.skip_target(delta.target)
+            else:
+                checkpoint.complete_page(delta.target, delta.page, len(delta.ids), finished=True)
+
+        checkpoint.replay(
+            listing_factory, key, {"_listing_recovery_origin": 1, "manual_action_event_sequence": end},
+            source=source, targets=3, depth=3, cap=cap, settle=settle,
+        )
+        return checkpoint
+
+    cursor = replay(4)
+    assert cursor.active == {0: 1} and list(cursor.remaining(3)) == [0]
+    assert cursor.pages_completed == cursor.pages_skipped == 1
+    with pytest.raises(ValueError, match="out of sequence"):
+        replay(5)
+    with pytest.raises(ValueError, match="outside the frozen plan"):
+        replay(4, cap=1)
+    with pytest.raises(ValueError, match="outside the frozen plan"):
+        replay(4, source="linkedin")
+
+
+def test_generic_resumed_page_and_position_roll_back_together(listing_factory, monkeypatch):
+    from app.workflows.listing_checkpoint import SettledPage, stage_listing_page
+
+    key = _create_job(listing_factory, "hkstp")
+
+    def fail(*_args):
+        raise RuntimeError("interrupted before cursor commit")
+
+    monkeypatch.setattr(SettledPage, "append", fail)
+    with pytest.raises(RuntimeError, match="before cursor commit"):
+        stage_listing_page(
+            listing_factory, crawl_job_uuid=key, source_site="hkstp",
+            rows=_cards(["fixture1"]), known_ids=set(), pages_processed=1, cards_seen=1,
+            settled=SettledPage(source="hkstp", target=0, page=1, ids=["fixture1"]),
+        )
+    with listing_factory() as db:
+        assert db.query(CrawlJobListing).filter_by(crawl_job_id=key).count() == 0
+        assert not (db.get(CrawlJob, key).metrics or {}).get("pages_processed")

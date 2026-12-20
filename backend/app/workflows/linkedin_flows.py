@@ -106,6 +106,7 @@ from app.workflows.ingest_service import InvalidIngestPayloadError, JobIngestSer
 from app.workflows.linkedin_listing_progress import LinkedInListingProgress
 from app.workflows.listing_checkpoint import (
     ListingCheckpoint,
+    SettledPage,
     load_resume_state,
     stage_listing_page,
 )
@@ -1244,6 +1245,7 @@ async def linkedin_jobs_crawl_flow(
         legacy_page=offsets.index(resume_start_offset) + 1 if resume_start_offset in offsets else 1,
     )
     progress = LinkedInListingProgress(targets)
+    journal = bool(crawl_job_uuid and resume_state.get("manual_action_event_sequence"))
     if resume_state:
         await run_worker_io(
             progress.restore, resolved_factory, crawl_job_uuid, checkpoint,
@@ -1251,6 +1253,42 @@ async def linkedin_jobs_crawl_flow(
             max_consecutive_stalled_pages=max_consecutive_stalled_pages,
             duplicate_ratio_threshold=duplicate_ratio_threshold,
         )
+    if crawl_job_uuid and "_listing_recovery_origin" in resume_state:
+        def replay_page(delta: SettledPage, at) -> None:
+            index = delta.target
+            if delta.unavailable:
+                checkpoint.skip_target(index)
+            elif not delta.ids:
+                checkpoint.complete_page(index, delta.page, 0, finished=True)
+            else:
+                progress.tracker(
+                    index, max_consecutive_stalled_pages=max_consecutive_stalled_pages,
+                    duplicate_ratio_threshold=duplicate_ratio_threshold,
+                )
+                decision = progress.settle(index, delta.ids)
+                checkpoint.complete_page(
+                    index, delta.page, len(delta.ids),
+                    finished=decision.is_stalled or delta.page == len(offsets),
+                )
+            if index not in checkpoint.active:
+                progress.close(index, completed=not delta.unavailable, finished_at=at)
+
+        await run_worker_io(
+            checkpoint.replay, resolved_factory, crawl_job_uuid, resume_state,
+            source="linkedin", targets=len(targets), depth=len(offsets), cap=page_budget,
+            settle=replay_page,
+        )
+        for active_target in checkpoint.active:
+            progress.tracker(
+                active_target, max_consecutive_stalled_pages=max_consecutive_stalled_pages,
+                duplicate_ratio_threshold=duplicate_ratio_threshold,
+            )
+
+    async def record_page(index: int, page: int, ids: list[str], *, unavailable: bool = False) -> None:
+        if journal and crawl_job_uuid:
+            delta = SettledPage(source="linkedin", target=index, page=page, ids=ids, unavailable=unavailable)
+            await run_worker_io(delta.save, resolved_factory, crawl_job_uuid)
+
     ingested_job_ids: list[str] = []
     flow_sync_buffer, sync_summary = _build_linkedin_meilisearch_sync_buffer(
         sync_meilisearch=sync_meilisearch,
@@ -1455,6 +1493,7 @@ async def linkedin_jobs_crawl_flow(
                     break
                 raise
             except httpx.HTTPStatusError as exc:
+                await record_page(target_idx, page_index, [], unavailable=True)
                 checkpoint.skip_target(target_idx)
                 blocked_targets.append(
                     {
@@ -1479,6 +1518,7 @@ async def linkedin_jobs_crawl_flow(
             cards: list[dict[str, Any]] = list(search_outcome.get("cards") or ())
             if not cards:
                 await commit_page([], classification_id, page_index, 0)
+                await record_page(target_idx, page_index, [])
                 checkpoint.complete_page(target_idx, page_index, 0, finished=True)
                 break
             # A manual pause inside a detail request must replay this page.
@@ -1687,6 +1727,9 @@ async def linkedin_jobs_crawl_flow(
             if coordinator.should_stop() or target_aborted:
                 break
 
+            # LinkedIn may publish inline details. A staged page alone is
+            # insufficient evidence that all its selected cards settled.
+            await record_page(target_idx, page_index, page_ids)
             decision = progress.settle(target_idx, page_ids)
             checkpoint.complete_page(
                 target_idx, page_index, len(cards),

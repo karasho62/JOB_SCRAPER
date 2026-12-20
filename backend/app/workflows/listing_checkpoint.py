@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from itertools import chain
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -39,6 +40,8 @@ def load_resume_state(
                 "browser_profile_path")
         state = {key: getattr(context, key) for key in keys if hasattr(context, key)}
 
+    # Journal bounds are internal and can never come from a resume request.
+    state.pop("_listing_recovery_origin", None)
     seq = state.get("manual_action_event_sequence")
     if not seq or not crawl_job_uuid:
         return state
@@ -52,6 +55,11 @@ def load_resume_state(
         return state
     if payload.get("crawl_phase", phase) != phase:
         return state
+    if phase == "listing" and "listing_recovery_origin" in payload:
+        origin = _checkpoint_int(payload["listing_recovery_origin"])
+        if origin < 1 or origin >= int(seq):
+            raise ValueError("Invalid listing recovery interval")
+        state["_listing_recovery_origin"] = origin
     action = payload.get("manual_action") or payload
     cursor = action.get("resume_context") if isinstance(action, dict) else None
     # Never import browser profiles, strategy, pacing or scope from old events.
@@ -88,7 +96,7 @@ def persisted_listing_positions(
 def stage_listing_page(
     session_factory: Any, *, crawl_job_uuid: UUID, source_site: str,
     rows: list[dict[str, Any]], known_ids: Collection[str],
-    pages_processed: int, cards_seen: int,
+    pages_processed: int, cards_seen: int, settled: SettledPage | None = None,
 ) -> dict[str, UUID]:
     """Commit the page with its progress before the worker advances its cursor.
 
@@ -112,6 +120,8 @@ def stage_listing_page(
                 "listings_staged": count,
             },
         )
+        if settled is not None:
+            settled.append(db, crawl_job_uuid)
         return staged.listing_ids
 
 
@@ -141,6 +151,30 @@ def _active_pages(raw: Any) -> dict[int, int]:
 TargetKey = Annotated[str, Field(pattern=r"^(0|[1-9][0-9]{0,18})$")]
 CheckpointCount = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 _ProgressKind = Literal["generic", "linkedin"]
+_SETTLED_EVENT = "crawl.resumed_listing_page"
+
+
+class SettledPage(BaseModel):
+    """One delta, rather than copying all previous IDs on every recovered page."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    source: str
+    target: CheckpointCount
+    page: int = Field(ge=1)
+    ids: list[str] = Field(default_factory=list)
+    has_more: bool = False
+    unavailable: bool = False
+
+    def append(self, db, job_id: UUID) -> None:
+        CrawlJobRepository().append_event(
+            db, crawl_job_id=job_id, event_type=_SETTLED_EVENT,
+            emitted_by="listing-recovery", payload=self.model_dump(),
+            worker_update=True, auto_commit=False,
+        )
+
+    def save(self, session_factory, job_id: UUID) -> None:
+        with session_factory() as db, db.begin():
+            self.append(db, job_id)
 
 
 class SavedTargetHistory(BaseModel):
@@ -245,6 +279,41 @@ class ListingCheckpoint:
         """Charge a terminal HTTP failure once, leaving interrupted pages retryable."""
         self.active.pop(index)
         self.pages_skipped += 1
+
+    def replay(
+        self, session_factory, job_id: UUID, state: Mapping, *, source: str, targets: int,
+        depth: int, cap: int | None, settle: Callable[[SettledPage, datetime], None],
+    ) -> None:
+        """Advance only through durable, sequential pages inside a retained pause."""
+        origin = state["_listing_recovery_origin"]
+        end = state["manual_action_event_sequence"]
+        query = (
+            select(CrawlJobEvent.payload, CrawlJobEvent.created_at)
+            .where(
+                CrawlJobEvent.crawl_job_id == job_id,
+                CrawlJobEvent.sequence_no > origin, CrawlJobEvent.sequence_no < end,
+                CrawlJobEvent.event_type == _SETTLED_EVENT,
+                CrawlJobEvent.emitted_by == "listing-recovery",
+            )
+            .order_by(CrawlJobEvent.sequence_no)
+            .execution_options(yield_per=128)
+        )
+        with session_factory() as db:
+            for payload, at in db.execute(query):
+                delta = SettledPage.model_validate(payload)
+                idx = delta.target
+                if (delta.source != source or idx >= targets or delta.page > depth
+                        or idx - self.next_target >= MAX_ISOLATED_WORKERS
+                        or (delta.unavailable and (delta.ids or delta.has_more))
+                        or (cap is not None and self.requests_settled >= cap)):
+                    raise ValueError("Recovered listing page outside the frozen plan")
+                # A later worker can commit before an earlier one. Keep all
+                # intervening claims open until their own evidence arrives.
+                while self.next_target <= idx:
+                    self.claim(self.next_target)
+                if len(self.active) > MAX_ISOLATED_WORKERS or self.active.get(idx) != delta.page:
+                    raise ValueError("Recovered listing page is out of sequence")
+                settle(delta, at if at.tzinfo else at.replace(tzinfo=UTC))
 
     def snapshot(self) -> dict[str, Any]:
         return {

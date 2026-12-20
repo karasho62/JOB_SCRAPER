@@ -205,6 +205,10 @@ def retain_interrupted_resume(db: Session, job: CrawlJob) -> bool:
         "Previous recovery worker stopped. Check the original browser and resume the retained run."
     )
     payload = dict(event.payload or {})
+    # Keep the original pause as the lower bound across consecutive crashes.
+    # Only completed pages after that exact event belong to this recovery.
+    if (job.request_payload or {}).get("crawl_phase") == "listing":
+        payload.setdefault("listing_recovery_origin", event.sequence_no)
     action = dict(payload.get("manual_action") or {})
     action.update(message=message, resume_supported=True)
     payload["manual_action"] = action
