@@ -152,6 +152,53 @@ SELECT count(*) AS raw_unenriched_now, min(created_at) AS oldest_utc,
        count(*) FILTER (WHERE created_at < now() - interval '24 hours') AS older_now
 FROM jobs WHERE NOT is_deleted AND ai_enriched_at IS NULL;
 
+-- The current snapshot can attribute a historical completion only if both
+-- writes fall in the same, unambiguous item interval. This is a publication
+-- count. It cannot recover inference latency, requests, token usage or cost.
+SELECT to_regclass('job_related_jobs_snapshots') IS NOT NULL AS has_job_snapshots \gset
+\if :has_job_snapshots
+WITH retained_jobs AS (
+  SELECT r.id AS run_id, r.created_at, r.source_type, i.job_id,
+         j.created_at < r.created_at - interval '24 hours' AS older,
+         extract(epoch FROM i.completed_at - i.started_at) AS item_s,
+         count(*) OVER (PARTITION BY r.id, i.job_id) AS copies,
+         j.ai_enriched_at BETWEEN i.started_at AND i.completed_at
+         AND s.completed_at AT TIME ZONE 'UTC' BETWEEN i.started_at AND i.completed_at
+         AND s.updated_at AT TIME ZONE 'UTC' BETWEEN i.started_at AND i.completed_at
+         AND NOT EXISTS (
+           SELECT 1 FROM enrichment_run_items other
+           WHERE other.job_id=i.job_id AND other.id<>i.id AND other.status='completed'
+             AND s.completed_at AT TIME ZONE 'UTC' BETWEEN other.started_at AND other.completed_at
+         ) AS attributable,
+         s.model_provenance->>'provider' AS provider,
+         CASE WHEN jsonb_typeof(s.model_provenance::jsonb->'name')='string'
+              THEN trim(s.model_provenance->>'name') END AS model
+  FROM enrichment_runs r JOIN enrichment_run_items i ON i.run_id=r.id
+  LEFT JOIN jobs j ON j.id=i.job_id
+  LEFT JOIN job_related_jobs_snapshots s ON s.source_job_id=i.job_id
+  WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
+    AND r.execution_mode='interactive' AND i.status='completed'
+), labelled AS (
+  SELECT run_id, created_at, source_type, job_id, older, item_s,
+         CASE WHEN copies=1 AND attributable AND provider='reuse' AND model='exact-content-reuse'
+              THEN 'exact_reuse'
+              WHEN copies=1 AND attributable AND model NOT IN ('','exact-content-reuse')
+                AND provider IN ('custom','openai','anthropic','claude','gemini','zhipu')
+              THEN 'provider_marked'
+              ELSE 'unknown' END AS publication
+  FROM retained_jobs
+)
+SELECT 'retained_job_ai' AS workload, created_at AS created_utc, source_type, publication,
+       count(DISTINCT job_id) AS unique_done,
+       count(DISTINCT job_id) FILTER (WHERE older) AS older_done,
+       round((percentile_cont(0.5) WITHIN GROUP (ORDER BY item_s)
+              FILTER (WHERE publication<>'unknown'))::numeric,3) AS item_p50_s,
+       round((percentile_cont(0.95) WITHIN GROUP (ORDER BY item_s)
+              FILTER (WHERE publication<>'unknown'))::numeric,3) AS item_p95_s
+FROM labelled GROUP BY run_id, created_at, source_type, publication
+ORDER BY created_at, source_type, publication;
+\endif
+
 -- One counter row per logical run, merged across finished worker sessions.
 -- Parallel/nested stage times overlap. Missing instrumentation stays absent.
 SELECT to_regclass('run_measurements') IS NOT NULL AS has_measurements \gset

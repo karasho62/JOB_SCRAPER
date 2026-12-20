@@ -1698,3 +1698,66 @@ def test_measured_usage_distinguishes_zero_partial_receipts_and_interrupted_work
                 assert complete["output_tokens" + suffix] == 0
     finally:
         engine.dispose()
+
+
+@pytest.mark.integration
+def test_retained_job_results_require_one_matching_publication_interval():
+    from sqlalchemy import create_engine
+    from sqlalchemy.engine import make_url
+
+    url = os.getenv("JOB_INTELLIGENCE_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("requires isolated PostgreSQL")
+    assert (make_url(url).database or "").endswith("_test")
+    report = (NAS_DIR / "measure.sql").read_text()
+    assert "WITH retained_jobs AS (" in report
+    stmt = "WITH retained_jobs AS (" + report.split("WITH retained_jobs AS (", 1)[1].split(";", 1)[0]
+    stmt = stmt.replace(":'window_start'", "'2026-01-01T00:00:00Z'").replace(
+        ":'window_end'", "'2026-01-02T00:00:00Z'"
+    )
+    engine = create_engine(url)
+    try:
+        with engine.begin() as db:
+            db.exec_driver_sql("""
+                SET LOCAL TIME ZONE 'UTC';
+                CREATE TEMP TABLE enrichment_runs AS
+                SELECT n AS id, 'manual_pending'::text AS source_type, 'interactive'::text AS execution_mode,
+                       ('2026-01-01'::timestamp - (n-1)*interval '1 day') AS created_at
+                FROM generate_series(1,2) n;
+                CREATE TEMP TABLE enrichment_run_items AS
+                SELECT n AS id, 1 AS run_id, n AS job_id,
+                       CASE WHEN n=11 THEN 'failed' ELSE 'completed' END AS status,
+                       '2026-01-01 03:00'::timestamp AS started_at,
+                       '2026-01-01 03:00:10'::timestamp AS completed_at
+                FROM generate_series(1,12) n;
+                INSERT INTO enrichment_run_items
+                    SELECT 13, 2, 9, status, started_at, completed_at FROM enrichment_run_items WHERE id=9
+                    UNION ALL
+                    SELECT 14, 1, 10, status, started_at, completed_at FROM enrichment_run_items WHERE id=10;
+                CREATE TEMP TABLE jobs AS
+                SELECT n AS id, '2025-12-01'::timestamp AS created_at,
+                    CASE WHEN n=3 THEN '2026-01-03' ELSE '2026-01-01 03:00:03' END::timestamp AS ai_enriched_at
+                FROM generate_series(1,12) n;
+                CREATE TEMP TABLE job_related_jobs_snapshots AS
+                SELECT n AS source_job_id,
+                    CASE WHEN n=4 THEN '2026-01-01 02:59:59Z' ELSE '2026-01-01 03:00:04Z' END::timestamptz AS completed_at,
+                    CASE WHEN n=5 THEN '2026-01-02 10:00Z' ELSE '2026-01-01 03:00:04Z' END::timestamptz AS updated_at,
+                    CASE WHEN n=2 THEN '{"provider":"reuse","name":"exact-content-reuse"}'
+                         WHEN n=6 THEN '{"provider":"custom"}'
+                         WHEN n=7 THEN '{"provider":"custom","name":"exact-content-reuse"}'
+                         WHEN n=8 THEN '{"provider":"mock","name":"fixture"}'
+                         ELSE '{"provider":"custom","name":"private-model"}' END::json AS model_provenance
+                FROM generate_series(1,11) n;
+            """)
+            data = db.exec_driver_sql(stmt).mappings().all()
+            assert len(data) == 3
+            results = {row["publication"]: row for row in data}
+            assert {key: row["unique_done"] for key, row in results.items()} == {
+                "provider_marked": 1, "exact_reuse": 1, "unknown": 9,
+            }
+            assert results["provider_marked"]["item_p50_s"] == 10
+            assert results["exact_reuse"]["older_done"] == 1
+            assert results["unknown"]["item_p50_s"] is None
+            assert "private-model" not in str(data)
+    finally:
+        engine.dispose()
