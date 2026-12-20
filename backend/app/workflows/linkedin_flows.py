@@ -86,10 +86,11 @@ from app.sources.linkedin.request import (
     fetch_linkedin_job_detail,
     fetch_linkedin_search_page,
     iter_linkedin_start_offsets,
+    linkedin_guest_session,
     resolve_linkedin_browser_profile_path,
     resolve_linkedin_geo_id,
 )
-from app.sources.linkedin.retry import linkedin_retry_window
+from app.sources.linkedin.retry import linkedin_retry_window, request_retry_window
 from app.utils.source_identity import strip_source_prefix
 from app.utils.time import utc_now
 from app.workflows.crawl_flows import sync_meilisearch_task
@@ -312,9 +313,9 @@ def _build_linkedin_manual_action(
     message: str | None = None,
     evidence: dict[str, Any] | None = None,
 ) -> ManualActionRequiredError:
-    normalized_classification = str(classification or "waf_challenge").strip().lower()
+    normalized_classification = str(classification or "content_anomaly").strip().lower()
     if normalized_classification not in RESUMABLE_SESSION_CLASSIFICATIONS:
-        normalized_classification = "waf_challenge"
+        normalized_classification = "content_anomaly"
     raw_profile_path = (
         resume_context.get("browser_profile_path")
         or resolve_linkedin_browser_profile_path()
@@ -326,6 +327,9 @@ def _build_linkedin_manual_action(
         "browser_profile_path": profile_path,
         "reuse_open_browser_supported": True,
     }
+    if deadline := request_retry_window().resume_deadline():
+        enriched_context["retry_after_utc"] = deadline
+        evidence = {**(evidence or {}), "retry_after_utc": deadline}
     return build_session_recovery_manual_action(
         source_site="linkedin",
         stage=stage,
@@ -1042,16 +1046,18 @@ async def _run_linkedin_detail_phase(
             config=pacing_config or pacer.config, enabled=pacing_enabled,
             sleep_fn=sleep_fn, stop_event=coordinator.stop_event,
         )
-        while not coordinator.should_stop():
-            candidate = await candidates.take()
-            if candidate is None or coordinator.should_stop() or not await _process_one_candidate(
-                candidate, worker_pacer=worker_pacer, worker_profile_path=profiles[index - 1],
-                coordinator=coordinator,
-            ):
-                return
+        async with linkedin_guest_session():
+            while not coordinator.should_stop():
+                candidate = await candidates.take()
+                if candidate is None or coordinator.should_stop() or not await _process_one_candidate(
+                    candidate, worker_pacer=worker_pacer, worker_profile_path=profiles[index - 1],
+                    coordinator=coordinator,
+                ):
+                    return
 
     try:
         with linkedin_retry_window(), crawl_http_clients():
+            request_retry_window().restore_deadline(resume_state.get("retry_after_utc"))
             await coordinator.run_workers(worker, len(profiles), cancel_check=cancel_check)
     finally:
         if sync_buffer is not None:
@@ -1228,15 +1234,10 @@ async def linkedin_jobs_crawl_flow(
         else None
     )
 
-    resume_target_index = max(0, int(resume_state.get("target_index") or 0))
     raw_resume_offset = resume_state.get("start_offset")
     resume_start_offset = (
         int(raw_resume_offset) if raw_resume_offset is not None else None
     )
-    resume_source_job_id = (
-        str(resume_state.get("source_job_id") or "").strip() or None
-    )
-
     checkpoint = ListingCheckpoint.restore(
         resume_state, targets=len(targets), depth=len(offsets),
         concurrency=resolved_listing_concurrency,
@@ -1493,32 +1494,14 @@ async def linkedin_jobs_crawl_flow(
                         _load_existing_linkedin_source_job_ids, resolved_factory, list(unchecked),
                     )
                     staged_sources.update(published)
-            page_resume_skip_until_id: str | None = None
-            if (
-                resume_source_job_id is not None
-                and not persisted_sources
-                and target_idx == resume_target_index
-                and resume_start_offset is not None
-                and offset == resume_start_offset
-                and any(
-                    str(card.get("source_job_id") or "").strip()
-                    == resume_source_job_id
-                    for card in cards
-                )
-            ):
-                page_resume_skip_until_id = resume_source_job_id
-            reached_resume_card = page_resume_skip_until_id is None
+            # A legacy blocked ID only identifies the interrupted card. Page
+            # order can change between attempts. Skip only settled identities
+            # proven by the listing journal or the explicit skip-existing rule.
             selected_cards: list[dict[str, Any]] = []
             for card, source_job_id in zip(cards, page_ids, strict=True):
                 if coordinator.should_stop():
                     target_aborted = True
                     break
-                if not reached_resume_card:
-                    if source_job_id == page_resume_skip_until_id:
-                        reached_resume_card = True
-                    else:
-                        jobs_skipped += 1
-                        continue
                 if source_job_id not in new_id_set:
                     continue
                 # Reserve before yielding. Different Query Targets can surface
@@ -1749,17 +1732,19 @@ async def linkedin_jobs_crawl_flow(
                 sleep_fn=sleep_fn, stop_event=coordinator.stop_event,
             )
         )
-        for idx in remaining:
-            if coordinator.should_stop() or page_cap_reached:
-                break
-            await _run_one_listing_target(
-                idx, targets[idx], worker_listing_pacer=worker_listing,
-                worker_detail_pacer=worker_detail, worker_profile_path=profiles[index - 1],
-                coordinator=coordinator,
-            )
+        async with linkedin_guest_session():
+            for idx in remaining:
+                if coordinator.should_stop() or page_cap_reached:
+                    break
+                await _run_one_listing_target(
+                    idx, targets[idx], worker_listing_pacer=worker_listing,
+                    worker_detail_pacer=worker_detail, worker_profile_path=profiles[index - 1],
+                    coordinator=coordinator,
+                )
 
     try:
         with linkedin_retry_window(), crawl_http_clients():
+            request_retry_window().restore_deadline(resume_state.get("retry_after_utc"))
             await coordinator.run_workers(worker, len(profiles), cancel_check=cancel_check)
         if coordinator.cancelled and coordinator.first_manual_action is None and crawl_job_uuid:
             from app.services.source_verification import sibling_stop

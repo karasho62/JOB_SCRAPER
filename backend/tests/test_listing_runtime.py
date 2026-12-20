@@ -32,7 +32,7 @@ from app.services.crawl_job_runtime import (
 )
 from app.services.source_sites import build_source_sites
 from app.source_classifications.adapters.ctgoodjobs import CTgoodjobsSourceClassificationAdapter
-from app.source_classifications.adapters.jobsdb import JobsDBSourceClassificationAdapter
+from app.source_classifications.adapters.jobsdb import JobsDBSourceClassificationAdapter, JobStreetSGSourceClassificationAdapter
 from app.source_classifications.adapters.offertoday import OfferTodaySourceClassificationAdapter
 from app.sources.offertoday.listing_runner import (
     ListingConditionOutcome,
@@ -79,6 +79,9 @@ def _runtime_plan(
     adapter: Any
     if source_site == "jobsdb":
         adapter = JobsDBSourceClassificationAdapter()
+        crawl_mode = "headless"
+    elif source_site == "jobstreet_sg":
+        adapter = JobStreetSGSourceClassificationAdapter()
         crawl_mode = "headless"
     elif source_site == "ctgoodjobs":
         adapter = CTgoodjobsSourceClassificationAdapter(

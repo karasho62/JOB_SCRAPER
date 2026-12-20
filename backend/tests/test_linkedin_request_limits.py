@@ -304,3 +304,66 @@ def test_prefect_retries_only_recoverable_ingest_errors():
                   CrawlCancellationRequested("Cancelled")):
         assert not task.retry_condition_fn(task, None, Failed(data=error))
     assert task.retry_condition_fn(task, None, Failed(data=ConnectionError("connection lost")))
+
+
+@pytest.mark.asyncio
+async def test_guest_connection_reuse_scoped_to_one_worker_and_no_cookie_leak(monkeypatch):
+    opened, sent, received = [], [], []
+
+    def reply(req):
+        sent.append(req.url.path)
+        received.append(req.headers.get("cookie"))
+        return httpx.Response(200, text='<div class="base-search-card">ok</div>',
+                              headers={"Set-Cookie": "session=prior; Path=/"})
+
+    async def create(**options):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(reply), **options)
+        opened.append(client)
+        return client
+
+    monkeypatch.setattr(request, "request_clients", lambda: SimpleNamespace(create=create))
+    runtime = SourceProxyRuntime(source_site="linkedin", enabled=False)
+    with retry.linkedin_retry_window():
+        with pytest.raises(asyncio.CancelledError):
+            async with request.linkedin_guest_session():
+                for key in ("a", "b", "c"):
+                    await request.fetch_linkedin_guest_html(
+                        f"https://example.test/{key}", proxy_runtime=runtime,
+                    )
+                assert len(opened) == 1 and len(opened[0].event_hooks["request"]) == 1
+                assert not opened[0].is_closed
+                raise asyncio.CancelledError
+        assert opened[0].is_closed
+        async with request.linkedin_guest_session():
+            await request.fetch_linkedin_guest_html("https://example.test/d", proxy_runtime=runtime)
+    assert len(opened) == 2 and opened[-1].is_closed
+    assert sent == ["/a", "/b", "/c", "/d"]
+    assert received == [None] * 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "text", "headers", "reason"), [
+    (429, "", {"cf-mitigated":"challenge", "Retry-After": "1"}, "waf_challenge"),
+    (403, "Verify you are human", {}, "waf_challenge"),
+    (200, "Unknown HTML", {}, "content_anomaly"),
+    (403, "Access denied", {}, "access_denied"),
+    (429, "", {}, "ip_blocked"),
+])
+async def test_no_implicit_retry_or_false_challenge(status, text, headers, reason):
+    calls = []
+
+    def response(req):
+        calls.append(req.url)
+        return httpx.Response(status, text=text, headers=headers)
+
+    with retry.linkedin_retry_window():
+        with pytest.raises(request.LinkedInAccessBlockedError) as blocked:
+            await request.fetch_linkedin_guest_html("https://example.test/jobs", **_transport(response))
+        assert len(calls) == 1
+        assert blocked.value.evidence.classification == reason
+        if "Retry-After" in headers:
+            action = linkedin_flows._build_linkedin_manual_action(
+                stage="linkedin_listing", blocked_url="https://example.test/jobs",
+                classification=reason, resume_context={},
+            )
+            assert action.evidence["retry_after_utc"] == action.resume_context["retry_after_utc"]

@@ -453,3 +453,51 @@ def test_72_hours_keeps_frozen_detail_rows_and_excludes_local_failure(store):
         assert row.detail_status == "running" and row.last_detail_crawl_job_id == original.id
         start_recovery(db, original, 1)
         db.commit()
+
+
+def test_offertoday_record_audit_and_preflight_have_different_effects(store):
+    from scripts.offertoday_standalone_crawl import _build_result_manual_action_payload
+
+    with store() as db:
+        audit = _job(db, "offertoday")
+        verification = _job(db, "offertoday")
+        action = _build_result_manual_action_payload(
+            crawl_phase="detail", classification="identity_conflict", evidence={}, request_payload={},
+        )
+        assert action["action_type"] == "identity_audit"
+        _event(db, audit.id, action)
+        require_open_source(db, "offertoday")
+        assert current_hold(db, "offertoday") is None
+
+        legacy = {
+            "stage": "browser_session", "classification": "waf_challenge",
+            "action_type": "session_recovery", "evidence": {"reason": "session_preflight"},
+        }
+        _event(db, verification.id, legacy)
+        assert current_hold(db, "offertoday").owner_job_id == verification.id
+        require_open_source(db, "jobsdb")
+
+
+def test_jobstreet_and_jobsdb_keep_profiles_holds_and_schedule_debt_separate(store):
+    from app.scraper.manual_action import derive_source_browser_profile_path
+
+    profiles = {source: derive_source_browser_profile_path(source, "/profiles/jobsdb")
+                for source in ("jobstreet_sg", "jobsdb")}
+    assert len(set(profiles.values())) == 2
+    with store() as db:
+        hk = _job(db)
+        sg = _job(db, "jobstreet_sg")
+        sg_rule = _rule(db, "listing")
+        sg_rule.source_site = "jobstreet_sg"
+        db.commit()
+        _event(db, hk.id)
+        require_open_source(db, "jobstreet_sg")
+        assert current_hold(db, "jobstreet_sg") is None
+        _event(db, sg.id)
+        for days in (3, 2, 1):
+            with pytest.raises(TickSkipped, match="source_verification_pending"):
+                admit_tick(db, sg_rule, triggered_at=utc_now()-timedelta(days=days), catch_up=False)
+        assert db.scalar(select(func.count()).select_from(DeferredSchedule)) == 1
+        assert db.scalar(select(DeferredSchedule)).source_site == "jobstreet_sg"
+        assert current_hold(db, "jobstreet_sg").owner_job_id == sg.id
+        assert current_hold(db, "jobsdb").owner_job_id == hk.id
