@@ -1,3 +1,4 @@
+import { disabledJobAutomation } from './jobAutomationFixture';
 import { expect, test } from './runtimeGuards';
 
 async function installJobsOverviewMobileMockApi(page) {
@@ -189,6 +190,10 @@ async function installJobsOverviewMobileMockApi(page) {
           ineligible_jobs: 0,
           pending_enrichment: 240,
         });
+      }
+
+      if (pathname === '/api/ai/automation' && method === 'GET') {
+        return fulfillJson(disabledJobAutomation());
       }
 
       if (pathname === '/api/ai/overview' && method === 'GET') {

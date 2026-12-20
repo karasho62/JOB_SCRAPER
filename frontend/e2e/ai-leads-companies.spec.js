@@ -1,3 +1,4 @@
+import { disabledJobAutomation } from './jobAutomationFixture';
 import { expect, test } from './runtimeGuards';
 
 async function installAiLeadsAndCompaniesMockApi(page) {
@@ -241,7 +242,9 @@ async function installAiLeadsAndCompaniesMockApi(page) {
     },
   ];
 
+  const schedule = disabledJobAutomation();
   const recorded = {
+    scheduleWrites: [],
     aiPreviewPayloads: [],
     aiRunLaunchPayloads: [],
     captureConfigPuts: [],
@@ -300,6 +303,20 @@ async function installAiLeadsAndCompaniesMockApi(page) {
             status: 'healthy',
           },
         });
+      }
+
+      if (pathname === '/api/ai/automation' && method === 'GET') {
+        return fulfillJson(schedule);
+      }
+      if (pathname === '/api/ai/automation' && method === 'PUT') {
+        recorded.scheduleWrites.push(body);
+        Object.assign(schedule, body, { remaining: body.daily_limit - schedule.reserved });
+        return fulfillJson(schedule);
+      }
+      if (['/api/ai/automation/pause', '/api/ai/automation/resume'].includes(pathname) && method === 'POST') {
+        recorded.scheduleWrites.push(pathname.split('/').at(-1));
+        schedule.paused = pathname.endsWith('/pause');
+        return fulfillJson(schedule);
       }
 
       if (pathname === '/api/ai/overview' && method === 'GET') {
@@ -816,4 +833,35 @@ test.describe('AI & Leads and Companies Workspaces E2E', () => {
       ),
     ).toBeVisible();
   });
+});
+
+test('Automatic jobs use an explicit cap and scope, keep the cap after pause and never launch a manual job', async ({ page }) => {
+  const { recorded } = await installAiLeadsAndCompaniesMockApi(page);
+  await page.goto('/#/ai-leads');
+  const panel = page.getByRole('region', { name: 'Automatic job enrichment' });
+  await expect(panel.getByText('Off', { exact: true })).toBeVisible();
+  await panel.getByRole('button', { name: 'Schedule settings' }).click();
+  await panel.getByLabel('Enable automatic job enrichment').check();
+  await panel.getByLabel('Daily job limit').fill('112');
+  await panel.getByLabel('Jobs per batch').fill('100');
+  await panel.getByLabel('Concurrent jobs').fill('2');
+  await panel.getByLabel('All collection sources').uncheck();
+  const enable = panel.getByRole('button', { name: 'Enable and save' });
+  await expect(enable).toBeDisabled();
+  await panel.getByRole('checkbox', { name: 'JobsDB' }).check();
+  await enable.click();
+  await expect(panel.getByText(/0 of 112 reserved/)).toBeVisible();
+  await panel.getByRole('button', { name: 'Pause schedule' }).click();
+  await expect(panel.getByText('Paused', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(panel.getByText(/0 of 112 reserved/)).toBeVisible();
+  await panel.getByRole('button', { name: 'Resume schedule' }).click();
+  await expect(panel.getByText('On', { exact: true })).toBeVisible();
+  expect(recorded.scheduleWrites).toEqual([
+    { enabled: true, daily_limit: 112, batch_size: 100, concurrency: 2, source_sites: ['jobsdb'] },
+    'pause',
+    'resume',
+  ]);
+  expect(recorded.aiRunLaunchPayloads).toEqual([]);
+  expect(recorded.enrichDescriptionCalls).toEqual([]);
 });
