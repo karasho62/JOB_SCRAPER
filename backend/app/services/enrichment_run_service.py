@@ -570,12 +570,20 @@ class EnrichmentRunService:
         )
 
     def _query_pending_candidates(
-        self, *entities, filters: PendingJobFilters | None = None
+        self, *entities, filters: PendingJobFilters | None = None,
+        require_description: bool = False,
     ):
         normalized = filters or PendingJobFilters()
+        pending = self._pending_evidence_predicate()
+        if require_description:
+            # A standalone WHERE on description can decompress every historical
+            # Job before the snapshot join. Gate that read on evidence freshness.
+            pending = case(
+                (pending, func.length(func.trim(func.coalesce(Job.description, ""))) > 0),
+                else_=False,
+            )
         query = self._query_ai_actionable_jobs(*entities).filter(
-            self._pending_evidence_predicate(),
-            ~self._reserved_job_exists(),
+            pending, ~self._reserved_job_exists(),
         )
         if normalized.job_ids:
             normalized_job_uuids = [
