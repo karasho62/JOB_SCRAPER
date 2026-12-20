@@ -164,7 +164,9 @@ def _select(
     """Oldest first within each band. Keep both scans bounded including backfill."""
     cutoff = now.replace(tzinfo=None) - timedelta(days=1)
     # Do not retry poison items on each tick. Three attempted failures require
-    # manual review. Unstarted items from an aborted run get a short deferral.
+    # manual review. An interrupted call may have been charged even without
+    # a receipt. Its review requirement must survive quota rollover, while
+    # unstarted items from the same run get only a short deferral.
     deferred = (
         select(EnrichmentRunItem.job_id)
         .join(JobReservation, JobReservation.run_id == EnrichmentRunItem.run_id)
@@ -176,6 +178,7 @@ def _select(
         .having(or_(
             func.max(EnrichmentRunItem.created_at) >= cutoff,
             func.sum(EnrichmentRunItem.attempt_count) >= 3,
+            func.count().filter(EnrichmentRunItem.error_code == "worker_interrupted") > 0,
         ))
     )
     query = service._query_pending_candidates(

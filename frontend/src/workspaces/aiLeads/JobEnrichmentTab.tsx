@@ -187,7 +187,15 @@ function RunItemsPanel({
                         {statusMeta.label}
                       </Badge>
                     </td>
-                    <td className="px-3 py-2 text-ink-muted">{details}</td>
+                    <td className="px-3 py-2 text-ink-muted">
+                      {details}
+                      {item.error_code === 'worker_interrupted' && (
+                        <p className="mt-1 text-ink-primary">
+                          Automatic retries are on hold. Check the saved result and
+                          provider charges before retrying this job manually.
+                        </p>
+                      )}
+                    </td>
                   </tr>
                 );
               })}

@@ -132,4 +132,6 @@ The Hong Kong day of admission owns the whole reservation. Stopping a batch, cha
 
 **Pause schedule** stops admission and allows a running batch to drain. **Resume schedule** respects outstanding reservations and cooldowns. After an authentication error, test the Jobs profile successfully and resume. After changing credentials or the model, confirm the profile by saving schedule settings. If the provider is unreachable, keep the schedule paused. Never use a provider timeout as evidence that a running call was free.
 
+If an automatic worker disappears after claiming a job, `worker_interrupted` indicates that a model charge is possible. That job stays out of automatic selection even after midnight. Check the provider receipt and the stored job output before choosing a manual retry. The next confirmed worker may still process items that had never started within the existing reservation.
+
 For a rollback to a release without automatic job support, disable the schedule, allow active work to finish and run the normal rollback preview. A pause alone keeps the policy enabled. Preserve the database and reservation ledger. The SQL report separates completed jobs by Hong Kong day, recent wait time, older completions, model usage and assigned quota.
