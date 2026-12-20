@@ -22,6 +22,7 @@ from app.api.retrieval import router as retrieval_router
 from app.api.stats import router as stats_router
 from app.api.source_classifications import router as source_classification_router
 from app.config import settings
+from app.services.dispatch_gate import DispatchGateMiddleware
 from app.database import SessionLocal
 from app.logging_config import configure_logging, redact_url
 from app.request_monitoring import CORS_EXPOSED_HEADERS, install_request_monitoring
@@ -183,6 +184,8 @@ app = FastAPI(
     redoc_url="/redoc",
     lifespan=lifespan,
 )
+
+app.add_middleware(DispatchGateMiddleware)
 
 # Configure CORS
 cors_origins = [

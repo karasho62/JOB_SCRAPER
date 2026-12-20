@@ -1647,6 +1647,15 @@ def scheduled_automation_dispatch_flow(
     session_factory: Any = None,
 ) -> dict[str, Any]:
     """Compile and freeze one authoritative DispatchPlan for a ScrapeSchedule and run it."""
+    from app.services.dispatch_gate import dispatch_permit
+
+    with dispatch_permit() as permitted:
+        if not permitted:
+            return {"status": "skipped", "reason": "maintenance", "automation_id": automation_id}
+        return _dispatch_scheduled_automation(automation_id, session_factory)
+
+
+def _dispatch_scheduled_automation(automation_id: str, session_factory: Any) -> dict[str, Any]:
     from app.models.schedule import ScrapeSchedule
     from app.services.crawl_job_dispatch_service import CrawlJobDispatchService
 

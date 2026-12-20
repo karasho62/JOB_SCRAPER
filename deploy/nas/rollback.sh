@@ -253,9 +253,11 @@ rollback_cleanup() {
     docker exec "$PG_CONTAINER" dropdb -U "$PG_USER" --if-exists "$stage" ||
       echo "WARNING: Unable to remove staging database $stage." >&2
   fi
+  nas_cleanup_maintenance
   nas_release_lock
 }
 trap rollback_cleanup EXIT
+nas_begin_maintenance "$REPO_DIR"
 if [[ -n "$RESTORE_DB" ]]; then
   # Use a dedicated 'pre-rollback' bucket so safety backup can NEVER prune a dump inside 'pre-deploy' or 'daily'
   if [[ "$SKIP_SAFETY_BACKUP" -eq 0 ]]; then
@@ -284,6 +286,7 @@ fi
 nas_confirm_checkout "$OLD_COMMIT" "$OLD_BRANCH"
 nas_require_idle "$FORCE"
 echo "[rollback] Checking out commit ${RESOLVED_COMMIT:0:8} (detached HEAD)..."
+NAS_GATE_SWITCHED=1
 git checkout --detach "$RESOLVED_COMMIT"
 if [[ -n "$RESTORE_DB" ]]; then
   stopped=1
@@ -336,6 +339,7 @@ fi
 echo "[rollback] Running post-rollback smoke verification..."
 "${SCRIPT_DIR}/smoke.sh" --repo-dir "$REPO_DIR"
 
+nas_finish_maintenance
 # A failed attempt is never a valid rollback destination.
 prior_good="$(nas_read_state_var "$STATE_FILE" LAST_GOOD_COMMIT)"
 previous="$(nas_read_state_var "$STATE_FILE" PREV_COMMIT)"

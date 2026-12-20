@@ -51,6 +51,7 @@ services:
     ports: !override
       - "127.0.0.1:8000:8000"
     environment:
+      NAS_DISPATCH_DIR: /app/runtime
       APP_SECRET_KEY: ${APP_SECRET_KEY:?Set a stable encryption key}
       DEBUG: "false"
       UVICORN_RELOAD: "false"
@@ -61,8 +62,11 @@ services:
     cpu_shares: 1024
 
   prefect-worker-default:
+    init: true
     <<: *nas-python
     profiles: !reset []
+    environment:
+      NAS_DISPATCH_DIR: /app/runtime
     command:
       - sh
       - -c
@@ -72,9 +76,11 @@ services:
     cpu_shares: 512
 
   prefect-worker-crawler:
+    init: true
     <<: *nas-python
     profiles: !reset []
     environment:
+      NAS_DISPATCH_DIR: /app/runtime
       JOBSDB_HEADED_BROWSER_USER_DATA_DIR: ${JOBSDB_HEADED_BROWSER_USER_DATA_DIR:-/app/runtime/manual_actions/jobsdb-browser-profile}
     command:
       - sh
