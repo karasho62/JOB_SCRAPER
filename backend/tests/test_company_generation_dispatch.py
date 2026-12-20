@@ -177,7 +177,7 @@ async def test_cancel_drains_complete_sql_phase_before_session_close(database, m
         "start": (CompanyEnrichmentRunService, "_update_item_started"),
         "finish": (CompanyEnrichmentRunService, "_update_item_finished"),
         "final": (CompanyEnrichmentRunService, "_finalize_execution"),
-        "prompt": (CompanyEnrichmentService, "_prepare_company_prompt"),
+        "prompt": (CompanyEnrichmentService, "_prepare_company_profile_input"),
         "publish": (CompanyEnrichmentService, "_publish_description"),
     }[phase]
     original = getattr(cls, method)

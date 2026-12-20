@@ -20,7 +20,11 @@ def server_wait(exc: Exception) -> float | None:
     if isinstance(explicit, (float, int)) and not isinstance(explicit, bool):
         if math.isfinite(explicit) and explicit > 0:
             return float(explicit)
-    headers = getattr(getattr(exc, "response", None), "headers", None)
+    return retry_after_seconds(getattr(getattr(exc, "response", None), "headers", None))
+
+
+def retry_after_seconds(headers: Mapping[str, str] | None) -> float | None:
+    """Parse either form of Retry-After without keeping the response or its body."""
     if not headers:
         return None
     value = headers.get("retry-after") or headers.get("Retry-After")

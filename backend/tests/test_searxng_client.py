@@ -584,3 +584,60 @@ async def test_searxng_empty_retry_delays_retries_safely(tmp_path):
     result = await client.search("empty delays")
     assert calls == 2
     assert result.snippets[0].title == "OK"
+
+
+@pytest.mark.asyncio
+async def test_employer_batch_reuses_http_and_coalesces_cache_misses(tmp_path):
+    calls: list[str] = []
+
+    class CountingTransport(httpx.AsyncBaseTransport):
+        closes = 0
+
+        async def handle_async_request(self, request):
+            assert "cookie" not in request.headers
+            calls.append(request.url.params["q"])
+            await asyncio.sleep(0.01)
+            return httpx.Response(
+                200, headers={"Set-Cookie": "session=unshared"},
+                json={"results": [{"title": "Example", "content": "Facts"}]},
+            )
+
+        async def aclose(self):
+            self.closes += 1
+
+    transport = CountingTransport()
+    client = sx.SearXNGClient(
+        base_url="http://search.test", transport=transport,
+        rate_limit_per_second=1000, cache_db_path=str(tmp_path / "batch.sqlite3"),
+    )
+    async with client.batch():
+        responses = await asyncio.gather(*(client.search("Example Co") for _ in range(8)))
+        assert calls == ["Example Co"]
+        assert sum(result.cached for result in responses) == 7
+        await client.search("Another Co")
+        assert transport.closes == 0
+    assert transport.closes == 1
+    async with client.batch():
+        assert (await client.search("another co")).cached
+    assert transport.closes == 1
+    assert calls == ["Example Co", "Another Co"]
+
+
+@pytest.mark.asyncio
+async def test_employer_search_shares_long_server_wait_without_sleeping_or_retrying(tmp_path):
+    hits = 0
+
+    def reject(request):
+        nonlocal hits
+        hits += 1
+        return httpx.Response(429, headers={"Retry-After": "3600"})
+
+    client = sx.SearXNGClient(
+        base_url="http://search.test", transport=httpx.MockTransport(reject),
+        cache_db_path=str(tmp_path / "wait.sqlite3"),
+    )
+    async with client.batch():
+        for text in ["One", "Two"]:
+            with pytest.raises(sx.SearXNGSearchError, match="429|cooldown"):
+                await asyncio.wait_for(client.search(text), timeout=2)
+    assert hits == 1

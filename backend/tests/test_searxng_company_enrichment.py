@@ -618,3 +618,34 @@ async def test_run_service_shares_searxng_client_and_fails_single_item_without_a
         assert clients_seen[1] is created_clients[0]
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_tracking_only_followup_skips_duplicate_generation_and_counts_cached_evidence(monkeypatch):
+    from app.utils.run_metrics import capture_totals
+
+    monkeypatch.setattr(settings, "searxng_base_url", "http://search.test")
+    snippets = [
+        SearXNGSnippet(title="Products", url="https://company.test/a", snippet="Provides payment services."),
+        SearXNGSnippet(title="PRODUCTS", url="https://company.test/a?utm_content=featured", snippet="Provides  payment services."),
+    ]
+    search = _FakeSearXNG([
+        SearXNGSearchResult(query="first", snippets=(snippets[0],), cached=True),
+        SearXNGSearchResult(query="second", snippets=(snippets[1],)),
+    ])
+    llm = _RecordingJSONLLM([{
+        "ai_description": "The company develops payment applications.",
+        "employer_kind": "direct", "primary_industry_code": "fintech_payments", "confidence": 0.2,
+    }])
+    service = CompanyEnrichmentService(llm=llm, searxng_client=search)
+    prepared = service._prepare_company_profile_input(
+        _company(name="Example Ltd.", website="https://company.test"), cast(Any, _FakeJobsDB()),
+        web_search_enabled=True,
+    )
+    with capture_totals() as totals:
+        result = await service._generate_with_optional_searxng(prepared, web_search_enabled=True)
+    assert result.profile.primary_industry_code == "fintech_payments"
+    assert len(llm.calls) == 1
+    counts = totals.snapshot()
+    assert counts["cache_hits"] == counts["second_search"] == counts["unchanged_evidence"] == 1
+    assert counts["search_calls"] == 2 and counts["inference_calls"] == 1

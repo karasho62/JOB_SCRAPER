@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -15,10 +16,14 @@ import threading
 import time
 from typing import Any, Literal, Optional
 from urllib.parse import urlsplit, urlunsplit
+from weakref import WeakValueDictionary
 
 import httpx
 
 from app.config import normalize_searxng_base_url, settings
+from app.ai.attempt_window import retry_after_seconds
+from app.utils.async_work import await_owned
+from app.utils.run_metrics import increment, timed
 
 logger = logging.getLogger(__name__)
 DEFAULT_EMPTY_CACHE_TTL_SECONDS = 24 * 60 * 60
@@ -368,6 +373,43 @@ class SearXNGClient:
         self._transport = transport
         self._max_retries = max(0, int(max_retries))
         self._retry_delays = retry_delays
+        self._client: httpx.AsyncClient | None = None
+        self._locks: WeakValueDictionary[str, asyncio.Lock] | None = None
+        self._retry_at = 0.0
+
+    @asynccontextmanager
+    async def batch(self) -> AsyncIterator[None]:
+        """One bounded connection pool per employer run. Cache hits open no sockets."""
+        if self._locks is not None:
+            raise RuntimeError("A search client cannot span two active batches")
+        self._locks = WeakValueDictionary()
+        try:
+            yield
+        finally:
+            self._locks = None
+            client, self._client = self._client, None
+            if client is not None:
+                await await_owned(asyncio.create_task(client.aclose()))
+
+    @staticmethod
+    async def _omit_cookies(request: httpx.Request) -> None:
+        # Reuse the connection only. One employer's response should never
+        # affect searches for a different employer via Set-Cookie.
+        request.headers.pop("cookie", None)
+
+    @asynccontextmanager
+    async def _connection(self) -> AsyncIterator[httpx.AsyncClient]:
+        if self._locks is None:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds, transport=self._transport) as client:
+                yield client
+            return
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout_seconds, transport=self._transport,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=4),
+                event_hooks={"request": [self._omit_cookies]},
+            )
+        yield self._client
 
     def _require_base_url(self) -> str:
         if not self.base_url:
@@ -425,13 +467,20 @@ class SearXNGClient:
         params = {"q": query, "format": "json", "language": "auto"}
         last_error: Optional[SearXNGSearchError] = None
 
-        async with httpx.AsyncClient(
-            timeout=self.timeout_seconds,
-            transport=self._transport,
-        ) as client:
+        async with self._connection() as client:
             for attempt in range(self._max_retries + 1):
-                await self._acquire_rate_limit()
+                while True:
+                    wait = self._retry_at - time.monotonic()
+                    if wait > 30:
+                        raise SearXNGSearchError("SearXNG requested a cooldown", status_code=429)
+                    if wait > 0:
+                        with timed("retry_wait"):
+                            await asyncio.sleep(wait)
+                    await self._acquire_rate_limit()
+                    if time.monotonic() >= self._retry_at:
+                        break
                 try:
+                    increment("http_attempts")
                     response = await client.get(url, params=params)
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     last_error = SearXNGSearchError(
@@ -468,6 +517,11 @@ class SearXNGClient:
                     f"SearXNG search failed: HTTP {status_code}",
                     status_code=status_code,
                 )
+                requested = retry_after_seconds(response.headers)
+                if requested and status_code in _RETRYABLE_STATUS_CODES:
+                    self._retry_at = max(self._retry_at, time.monotonic() + requested)
+                    if requested > 30:
+                        raise last_error
                 if status_code in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
                     delay = (
                         self._retry_delays[min(attempt, len(self._retry_delays) - 1)]
@@ -487,6 +541,14 @@ class SearXNGClient:
             return SearXNGSearchResult(query="", snippets=(), cached=False, status="empty")
 
         cache_key = self._cache_key(cleaned_query)
+        if use_cache and self._locks is not None:
+            # Recheck the persistent cache after a concurrent identical query
+            # finishes. Cancellations release the lock without detached tasks.
+            async with self._locks.setdefault(cache_key, asyncio.Lock()):
+                return await self._search(cleaned_query, cache_key, True)
+        return await self._search(cleaned_query, cache_key, use_cache)
+
+    async def _search(self, cleaned_query: str, cache_key: str, use_cache: bool) -> SearXNGSearchResult:
         if use_cache:
             cached_rows = await asyncio.to_thread(self._store.get_cached, cache_key)
             if cached_rows is not None:
