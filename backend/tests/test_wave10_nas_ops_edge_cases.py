@@ -354,3 +354,89 @@ def test_deploy_and_rollback_cli_guards_and_dry_run_force_mode(tmp_path: Path) -
     )
     assert smoke_bad_arg.returncode == 2
     assert "Unknown option" in smoke_bad_arg.stderr
+
+
+def test_release_waits_for_gated_control_and_requires_fresh_idle_state(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    common = _copy_nas_scripts(repo) / "_common.sh"
+    (repo / "backend" / "runtime").mkdir(parents=True)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _write_executable(
+        fake_bin / "curl",
+        """#!/usr/bin/env bash
+if [[ "$*" == *flow_runs/filter* ]]; then
+  echo flow >> checks
+  if [[ -e waited ]]; then
+    [[ "$NEXT" == down ]] && exit 7
+    if [[ "$NEXT" == lost ]]; then echo "[]"; else echo "$NEXT"; fi
+  else
+    echo "$FIRST"
+  fi
+else
+  echo "$DEPS"
+fi
+""",
+    )
+    _write_executable(
+        fake_bin / "docker",
+        """#!/usr/bin/env bash
+echo db >> checks
+if [[ -e waited ]]; then echo "$AFTER"; else echo "$BEFORE"; fi
+""",
+    )
+    _write_executable(
+        fake_bin / "sleep",
+        """#!/usr/bin/env bash
+[[ "$1" == 2 ]] || exit 1
+echo sleep >> checks
+touch waited
+if [[ "$NEXT" == lost ]]; then echo operator > backend/runtime/.release-maintenance; fi
+""",
+    )
+    idle = "0|10|0|0|0|0"
+    ctl = '[{"deployment_id":"ctl","state_type":"PENDING"}]'
+    dep = '[{"id":"ctl","name":"nas-control"}]'
+    busy = '[{"deployment_id":"business","state_type":"RUNNING"}]'
+
+    def verify(
+        *,
+        first: str = ctl,
+        after: str = idle,
+        before: str = idle,
+        nxt: str = "[]",
+        deps: str = dep,
+        gated: bool = True,
+        waits: int = 0,
+        ok: bool = False,
+    ) -> None:
+        for scratch in ("waited", "checks", "backend/runtime/.release-maintenance"):
+            (repo / scratch).unlink(missing_ok=True)
+        gate = 'nas_begin_maintenance "$PWD";' if gated else ""
+        res = subprocess.run(
+            ["bash", "-euc", f'source "{common}"; {gate} nas_require_idle 0'],
+            cwd=repo,
+            env={**_clean_env(fake_bin), "FIRST": first, "BEFORE": before, "AFTER": after, "NEXT": nxt, "DEPS": deps},
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == (0 if ok else 2), res.stderr
+        tail = ["flow"] if nxt == "down" else ["flow", "db"]
+        assert (repo / "checks").read_text().splitlines() == ["flow", "db", "sleep"] * waits + tail
+
+    verify(waits=1, ok=True)
+    verify(first=ctl.replace("PENDING", "RUNNING"), waits=1, ok=True)
+    verify(nxt=ctl, waits=6)
+    verify(gated=False)
+    verify(first=ctl.replace("PENDING", "CANCELLING"))
+    verify(first=ctl[:-1] + "," + busy[1:])
+    verify(before="1|10|0|0|0|0")
+    verify(nxt=busy, waits=1)
+    verify(after="0|10|0|0|0|1", waits=1)
+    verify(after="0|10|0|1|0|0", waits=1)
+    verify(after="invalid", waits=1)
+    verify(nxt="down", waits=1)
+    verify(nxt="lost", waits=1)
+    verify(deps=dep[:-1] + ',{"id":"ctl","name":"poll-batch-enrichment-runs"}]')
+    verify(deps='[{"id":[],"name":"nas-control"}]')
+    verify(first=ctl.replace('PENDING"', 'PENDING","state":{"type":"CANCELLING"}'))
