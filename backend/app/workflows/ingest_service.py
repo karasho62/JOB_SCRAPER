@@ -12,6 +12,7 @@ from typing import Any, overload
 
 from sqlalchemy.orm import Session, object_session
 
+from app.utils.run_metrics import timed
 from app.database import SessionLocal
 from app.job_intelligence.source_attributes import (
     SourceJobAttributeEvidence,
@@ -136,6 +137,7 @@ class JobIngestService:
         self.job_repository = job_repository or JobRepository()
         self.session_factory = session_factory or SessionLocal
 
+    @timed("publish")
     def ingest_canonical_job(
         self,
         db: Session,

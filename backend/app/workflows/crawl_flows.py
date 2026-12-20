@@ -18,6 +18,7 @@ from prefect import flow, pause_flow_run, task
 from prefect.cache_policies import NO_CACHE
 from prefect.context import FlowRunContext
 
+from app.utils.run_metrics import measure_run
 from app.services.source_verification import PAUSED, pause_sibling, worker_status
 from app.config import settings
 from app.crawl_cancellation import (
@@ -1364,7 +1365,7 @@ def crawl_dispatch_flow(
     finally:
         db.close()
 
-    with crawl_flow_owner(job_uuid, owner):
+    with crawl_flow_owner(job_uuid, owner), measure_run("crawl", str(job_uuid), resolved_factory):
         try:
             if normalize_source_site(source_site) == "linkedin":
                 result = _run_linkedin_dispatch_flow(

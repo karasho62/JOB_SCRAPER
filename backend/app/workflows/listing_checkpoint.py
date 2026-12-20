@@ -11,6 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from sqlalchemy import select
 
+from app.utils.run_metrics import timed
 from app.crawl_cancellation import require_active_worker
 from app.models.crawl_job import CrawlJobEvent
 from app.models.crawl_job_listing import CrawlJobListing
@@ -83,6 +84,7 @@ def persisted_listing_positions(
     return ids, last_rank
 
 
+@timed("stage")
 def stage_listing_page(
     session_factory: Any, *, crawl_job_uuid: UUID, source_site: str,
     rows: list[dict[str, Any]], known_ids: Collection[str],

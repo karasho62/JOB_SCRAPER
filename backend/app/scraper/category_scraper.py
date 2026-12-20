@@ -25,6 +25,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+from app.utils.run_metrics import timed, timed_async
 from app.config import settings
 from app.manual_actions.browser_tabs import has_other_open_tab, page_is_closed
 from app.manual_actions.live_browser_registry import (
@@ -157,6 +158,7 @@ class _VerifiedBrowserCDPListingClient:
             },
         )
 
+    @timed_async("browser_start")
     async def __aenter__(self) -> "_VerifiedBrowserCDPListingClient":
         registry = self._registry or get_live_browser_registry()
         profile_path = str(self.browser_profile_path or "").strip()
@@ -337,29 +339,31 @@ class _VerifiedBrowserCDPListingClient:
                 reused_current_tab = False
 
         if not reused_current_tab:
-            response = await tab.goto(page_url, wait_until="domcontentloaded", timeout=30_000)
+            with timed("navigate"):
+                response = await tab.goto(page_url, wait_until="domcontentloaded", timeout=30_000)
             # Do not wait for job cards on a known denial. On a normal
             # response wait for a stable card set, an explicit empty page
             # or a visible challenge. Never interact with verification UI.
             if getattr(response, "status", None) not in {401, 403, 404, 410, 429}:
                 try:
-                    await tab.wait_for_function(
-                        r"""async () => {
-                            const title = (document.title || '').toLowerCase();
-                            if (title.includes('just a moment') || title.includes('attention required')) return true;
-                            const cards = () => Array.from(
-                                document.querySelectorAll('article[data-job-id], [data-testid="job-card"]'),
-                                e => e.getAttribute('data-job-id') || e.textContent.slice(0, 80)
-                            ).join('|');
-                            const signature = cards();
-                            const count = document.querySelector('[data-automation="totalJobsCount"], [data-automation="totalJobsMessage"]');
-                            if (!signature) return !!count && /^0\s+jobs?\b/i.test(count.textContent.trim());
-                            await new Promise(resolve => setTimeout(resolve, 150));
-                            return signature === cards() &&
-                                !document.querySelector('[data-automation="searchResults"][aria-busy="true"]');
-                        }""",
-                        polling=150, timeout=12_000,
-                    )
+                    with timed("ready"):
+                        await tab.wait_for_function(
+                            r"""async () => {
+                                const title = (document.title || '').toLowerCase();
+                                if (title.includes('just a moment') || title.includes('attention required')) return true;
+                                const cards = () => Array.from(
+                                    document.querySelectorAll('article[data-job-id], [data-testid="job-card"]'),
+                                    e => e.getAttribute('data-job-id') || e.textContent.slice(0, 80)
+                                ).join('|');
+                                const signature = cards();
+                                const count = document.querySelector('[data-automation="totalJobsCount"], [data-automation="totalJobsMessage"]');
+                                if (!signature) return !!count && /^0\s+jobs?\b/i.test(count.textContent.trim());
+                                await new Promise(resolve => setTimeout(resolve, 150));
+                                return signature === cards() &&
+                                    !document.querySelector('[data-automation="searchResults"][aria-busy="true"]');
+                            }""",
+                            polling=150, timeout=12_000,
+                        )
                 except Exception:
                     # Extract the final DOM and classify it using the same
                     # content, status and header checks as a ready page.
@@ -789,6 +793,7 @@ class CategoryListScraper:
             self._worker_client = await stack.enter_async_context(self._open_listing_client())
         yield self._worker_client
 
+    @timed_async("listing")
     async def fetch_page(
         self,
         classification_id: int,
@@ -835,11 +840,12 @@ class CategoryListScraper:
             max_retries = max(int(settings.scraper_max_retries), 0)
             for attempt in range(1, max_retries + 2):
                 try:
-                    response = await client.get(
-                        self.search_api_url,
-                        params=params,
-                        headers=self.headers,
-                    )
+                    with timed("http"):
+                        response = await client.get(
+                            self.search_api_url,
+                            params=params,
+                            headers=self.headers,
+                        )
                     break
                 except JOBSDB_RETRYABLE_TRANSPORT_ERRORS as exc:
                     if proxy_runtime.enabled:
@@ -862,7 +868,8 @@ class CategoryListScraper:
                             error_type=type(exc).__name__,
                         )
                     )
-                    await self.sleep(delay)
+                    with timed("retry_wait"):
+                        await self.sleep(delay)
             active_lease = getattr(client, "last_lease", None)
             content_type = str(response.headers.get("content-type") or "").lower()
             access_text = (
@@ -913,7 +920,8 @@ class CategoryListScraper:
                     )
                 raise
             try:
-                payload = response.json()
+                with timed("parse"):
+                    payload = response.json()
             except ValueError as exc:
                 if self._looks_like_interstitial_response(response):
                     if proxy_runtime.enabled:
@@ -1124,10 +1132,12 @@ class CategoryListScraper:
                             pages_scraped,
                             self.burst_pause_seconds,
                         )
-                        await effective_sleep(float(self.burst_pause_seconds))
+                        with timed("pace"):
+                            await effective_sleep(float(self.burst_pause_seconds))
                     else:
                         delay = random.uniform(self.min_delay, self.max_delay)
-                        await effective_sleep(delay)
+                        with timed("pace"):
+                            await effective_sleep(delay)
 
                     if on_page_start is not None:
                         await on_page_start(
@@ -1200,7 +1210,8 @@ class CategoryListScraper:
                         continue
                     cached = page == first_fetch_page and self.reuse_first_page
                     if pages_scraped and not cached:
-                        await effective_sleep(random.uniform(self.min_delay, self.max_delay))
+                        with timed("pace"):
+                            await effective_sleep(random.uniform(self.min_delay, self.max_delay))
                     if on_page_start is not None:
                         await on_page_start(
                             category_id=classification_id, category_name=category_name,

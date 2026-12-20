@@ -153,14 +153,19 @@ def test_serve_prefect_flows_url_translation_pool_idempotency_and_dry_run(
         == "http://127.0.0.1:4200/api"
     )
 
+    client_type = httpx.Client
     recorded_clients: list[dict[str, Any]] = []
     status_iter = iter((409, 201))
+    read_status = iter((404, 200, 404))
 
     @contextmanager
     def _fake_httpx_client(**kwargs: Any) -> Generator[Any, None, None]:
         recorded_clients.append(kwargs)
 
         class _Client:
+            def get(self, url: str) -> httpx.Response:
+                return httpx.Response(next(read_status), request=httpx.Request("GET", url), json={"type": "process"})
+
             def post(self, url: str, json: dict[str, Any]) -> httpx.Response:
                 code = next(status_iter)
                 return httpx.Response(code, request=httpx.Request("POST", url), json=json)
@@ -180,6 +185,8 @@ def test_serve_prefect_flows_url_translation_pool_idempotency_and_dry_run(
     with pytest.raises(httpx.HTTPStatusError):
         serve_prefect_flows.ensure_work_pools("http://127.0.0.1:4200/api", pool_names=("default",))
 
+    # Prefect subclasses the actual client at import time.
+    monkeypatch.setattr(httpx, "Client", client_type)
     from app.config import settings
 
     monkeypatch.setattr(settings, "prefect_api_url", settings.prefect_api_url)
@@ -205,6 +212,9 @@ def _fake_client_from_iter(
     _kwargs: dict[str, Any],
 ) -> Generator[Any, None, None]:
     class _Client:
+        def get(self, url: str) -> httpx.Response:
+            return httpx.Response(next(codes), request=httpx.Request("GET", url))
+
         def post(self, url: str, json: dict[str, Any]) -> httpx.Response:
             return httpx.Response(next(codes), request=httpx.Request("POST", url), json=json)
 
@@ -367,3 +377,21 @@ def test_repair_employment_type_registry_idempotency_and_missing_table() -> None
         assert second.unknown_codes == ("custom_contract",)
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("kind", ["process", "docker"])
+def test_prefect_redeploy_does_not_recreate_existing_pools(monkeypatch, kind):
+    calls = []
+    client = httpx.Client
+
+    def lookup(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json={"type": kind})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(lookup), **kw))
+    if kind == "docker":
+        with pytest.raises(RuntimeError, match="process work pool"):
+            serve_prefect_flows.ensure_work_pools("http://test/api", pool_names=["crawler"])
+    else:
+        serve_prefect_flows.ensure_work_pools("http://test/api", pool_names=["crawler"])
+    assert calls == [("GET", "/api/work_pools/crawler")]

@@ -240,7 +240,7 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
     healthcheck: *worker-health
-    command: ["sh", "-c", "prefect work-pool create default --type process || true && exec prefect worker start --with-healthcheck --pool default --limit ${PREFECT_DEFAULT_CONCURRENCY_LIMIT:-4}"]
+    command: ["sh", "-c", "exec prefect worker start --with-healthcheck --pool default --limit ${PREFECT_DEFAULT_CONCURRENCY_LIMIT:-4}"]
     volumes:
       - ./backend:/app
       - hf_cache:/cache/huggingface
@@ -274,7 +274,7 @@ services:
     shm_size: "2gb"
     mem_limit: 8g
     healthcheck: *worker-health
-    command: ["sh", "-c", "prefect work-pool create crawler --type process || true && exec prefect worker start --with-healthcheck --pool crawler --limit ${PREFECT_CRAWLER_CONCURRENCY_LIMIT:-8}"]
+    command: ["sh", "-c", "exec prefect worker start --with-healthcheck --pool crawler --limit ${PREFECT_CRAWLER_CONCURRENCY_LIMIT:-8}"]
     volumes:
       - ./backend:/app
       - hf_cache:/cache/huggingface
