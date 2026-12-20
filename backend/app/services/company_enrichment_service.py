@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 from sqlalchemy import case, func, or_
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session, joinedload, load_only
 from sqlalchemy.orm.exc import NoResultFound
 
 from app.ai.gateway import GatewayLLMClient, MockClient, run_structured_output
@@ -315,12 +315,15 @@ class CompanyEnrichmentService:
             )
         return company
 
-    def _prepare_profiles(self, companies, db, force, web_search_enabled):
+    def _prepare_profiles(self, companies, db, force, web_search_enabled, *, private_session=False):
         employer_ids = {
             c.canonical_employer_id for c in companies if getattr(c, "canonical_employer_id", None)
         }
         employers = {}
-        if employer_ids and _table_exists(db, CanonicalEmployer.__tablename__):
+        if private_session and employer_ids and _table_exists(db, CanonicalEmployer.__tablename__):
+            # _load_company has joined these two facts in the same snapshot.
+            employers = {c.canonical_employer_id: c.canonical_employer for c in companies}
+        elif employer_ids and _table_exists(db, CanonicalEmployer.__tablename__):
             employers = {
                 employer.id: employer for employer in db.query(CanonicalEmployer)
                 .filter(CanonicalEmployer.id.in_(employer_ids))
@@ -359,7 +362,8 @@ class CompanyEnrichmentService:
                 employer_description, employer.ai_description_updated_at if employer else None, prompt,
                 **prepared_meta,
             ))
-        release_implicit_read(db)
+        if not private_session:
+            release_implicit_read(db)
         return inputs
 
     def _ensure_seeded_industry(self, db: Session, code: str) -> str | None:
@@ -495,11 +499,11 @@ class CompanyEnrichmentService:
         return linked_company_ids
 
     def _publish_description(
-        self, company, db, prepared, generated, *, meilisearch_sync_buffer=None, locked=None,
+        self, company, db, prepared, generated, *, meilisearch_sync_buffer=None, locked=None, stage_completion=None,
     ):
         return self._publish_batch(
             [company], db, [prepared], {prepared.company_id: generated},
-            meilisearch_sync_buffer=meilisearch_sync_buffer, locked=locked,
+            meilisearch_sync_buffer=meilisearch_sync_buffer, locked=locked, stage_completion=stage_completion,
         )["companies"][0]
 
     def _enqueue_linked_company_jobs_to_buffer(
@@ -548,9 +552,13 @@ class CompanyEnrichmentService:
                 )
 
     def _load_company(self, db, company_id):
+        query = db.query(Company)
+        if _table_exists(db, CanonicalEmployer.__tablename__):
+            query = query.options(joinedload(Company.canonical_employer).load_only(
+                CanonicalEmployer.ai_description, CanonicalEmployer.ai_description_updated_at,
+            ))
         company = (
-            db.query(Company)
-            .filter(
+            query.filter(
                 Company.id == company_id,
                 Company.is_deleted.is_(False),
             )
@@ -571,6 +579,7 @@ class CompanyEnrichmentService:
         db_semaphore: asyncio.Semaphore | None = None,
         llm_client: Any = None,
         searxng_client: Any = None,
+        stage_completion: Callable[[Session], None] | None = None,
     ) -> dict:
         """Generate employer enrichment with split short-lived DB sessions."""
         from app.services.enrichment_run_service import _run_sync_with_db_retry
@@ -581,17 +590,18 @@ class CompanyEnrichmentService:
             try:
                 company = self._load_company(db, company_id)
                 if (
-                    canonical_employer_id is not None
+                    (stage_completion is not None or canonical_employer_id is not None)
                     and company.canonical_employer_id != canonical_employer_id
                 ):
                     raise NoResultFound(
                         "Source Company no longer belongs to the scheduled employer"
                     )
                 (prepared,) = self._prepare_profiles(
-                    [company], db, force, web_search_enabled
+                    [company], db, force, web_search_enabled, private_session=True,
                 )
                 return prepared
             finally:
+                # No caller transaction to preserve or inspect in this session.
                 db.close()
 
         @timed("publish")
@@ -603,7 +613,7 @@ class CompanyEnrichmentService:
                 locked = self._lock_profile_targets(db, [prepared])
                 company = locked.companies[prepared.company_id]
                 return self._publish_description(
-                    company, db, prepared, generated, locked=locked,
+                    company, db, prepared, generated, locked=locked, stage_completion=stage_completion,
                     meilisearch_sync_buffer=meilisearch_sync_buffer,
                 )
             finally:
@@ -707,7 +717,7 @@ class CompanyEnrichmentService:
         return _LockedProfiles(current, employers)
 
     def _publish_batch(
-        self, companies, db, prepared, generated, *, meilisearch_sync_buffer=None, locked=None,
+        self, companies, db, prepared, generated, *, meilisearch_sync_buffer=None, locked=None, stage_completion=None,
     ):
         changed = {item.employer_id or item.company_id for item in prepared if item.prompt is not None}
         targets = [
@@ -729,6 +739,13 @@ class CompanyEnrichmentService:
                     company.ai_description = item.employer_description
                     company.ai_description_updated_at = item.employer_description_at or utc_now()
                     linked[item.company_id] = None
+            if stage_completion is not None:
+                # Stage unrelated employers in parallel. Keep the shared run
+                # lock only for final settlement, always before its item lock.
+                # Failure of either guard rolls all profile and mirror changes
+                # back. No index callbacks run before this commit.
+                db.flush()
+                stage_completion(db)
             # Capture plain results before commit expires ORM attributes.
             for company, item in zip(companies, prepared, strict=True):
                 if item.company_id in linked:
