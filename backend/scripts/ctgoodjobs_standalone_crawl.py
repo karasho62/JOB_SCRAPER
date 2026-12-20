@@ -22,6 +22,7 @@ BACKEND = str(Path(__file__).resolve().parents[1])
 if BACKEND not in sys.path:
     sys.path.insert(0, BACKEND)
 
+from app.utils.run_metrics import measure_crawl_subprocess, timed  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.crawl_control.contracts import (  # noqa: E402
     CTgoodjobsQueryTargetParametersV1,
@@ -520,6 +521,7 @@ async def _persist_ctgoodjobs_job(
     )
 
 
+@timed("publish")
 def _persist_ctgoodjobs_job_sync(
     *,
     canonical_job: dict[str, Any],
@@ -2075,4 +2077,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    with measure_crawl_subprocess(sys.argv[1:]):
+        exit_code = asyncio.run(main())
+    raise SystemExit(exit_code)

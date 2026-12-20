@@ -19,7 +19,7 @@ from typing import Any, Literal, ParamSpec, TypeVar, get_args
 logger = logging.getLogger(__name__)
 Workload = Literal["crawl", "job_ai", "company_ai"]
 Stage = Literal[
-    "active", "browser_start", "browser_stop", "navigate", "ready", "parse",
+    "active", "subprocess", "browser_start", "browser_stop", "navigate", "ready", "parse",
     "http", "pace", "retry_wait", "listing", "detail", "stage", "publish", "index",
     "selection", "preflight", "prepare", "inference", "search", "followup",
 ]
@@ -149,3 +149,44 @@ def measure_run(
     finally:
         _current.reset(token)
         save_totals(workload, run_id, session_factory, active)
+
+
+@contextmanager
+def capture_totals() -> Iterator[Totals]:
+    """Collect work in memory for a caller-owned transaction or asynchronous flush."""
+    totals = Totals()
+    token = _current.set(totals)
+    try:
+        yield totals
+    finally:
+        _current.reset(token)
+
+
+@contextmanager
+def measure_crawl_subprocess(argv: list[str]) -> Iterator[None]:
+    """Join the parent run only for its exact, owned standalone command.
+
+    Context variables do not cross exec. Parent active time already contains
+    this segment, so store a distinct nested duration instead of two actives.
+    """
+    from uuid import UUID
+
+    from app.crawl_cancellation import expected_flow_owner
+
+    key = argv[1] if len(argv) == 2 and argv[0] == "--crawl-job-id" else None
+    if not key or not expected_flow_owner(key):
+        yield
+        return
+    try:
+        canonical = str(UUID(key))
+    except ValueError:
+        yield
+        return
+    from app.database import SessionLocal
+
+    with capture_totals() as totals:
+        try:
+            with timed("subprocess"):
+                yield
+        finally:
+            save_totals("crawl", canonical, SessionLocal, totals)

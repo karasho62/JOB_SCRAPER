@@ -13,13 +13,15 @@ indexes jobs:
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from app.scraper.offertoday.category_registry import (
     OFFERTODAY_CATEGORIES_L1,
     get_offertoday_category,
 )
-from app.sources.offertoday.listing_runner import OfferTodayListingCondition
+
+if TYPE_CHECKING:
+    from app.sources.offertoday.listing_runner import OfferTodayListingCondition
 
 OFFERTODAY_CLASSIFICATION_SWEEP_KEYWORDS: tuple[str, ...] = tuple(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -296,6 +298,8 @@ def build_offertoday_listing_conditions(
     expand_category_roots: bool = True,
 ) -> list[OfferTodayListingCondition]:
     """Build the ordered, page-independent OfferToday listing conditions."""
+    from app.sources.offertoday.listing_runner import OfferTodayListingCondition
+
     normalized_category_ids = _normalize_category_ids(category_ids)
     explicit_keywords = normalize_offertoday_keywords(keywords)
     resolved_category_endpoint = category_endpoint or "browse"
@@ -365,6 +369,8 @@ def build_offertoday_census_conditions(
     rcd_type: int | None,
 ) -> list[OfferTodayListingCondition]:
     """Build one census condition for each canonical top-level category."""
+    from app.sources.offertoday.listing_runner import OfferTodayListingCondition
+
     return [
         OfferTodayListingCondition(
             search_family="census_category",
