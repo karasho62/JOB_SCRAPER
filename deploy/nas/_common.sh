@@ -164,6 +164,8 @@ except ValueError as exc:
 if not isinstance(runs, list):
     print(f"[nas-ops] Invalid Prefect /api/flow_runs/filter payload: expected list, got {type(runs).__name__}", file=sys.stderr)
     sys.exit(1)
+if len(runs) >= 20:
+    sys.exit("Prefect active flow result may be truncated. Cannot confirm idle.")
 print(len(runs))
 PY
 )"; then
@@ -174,13 +176,13 @@ PY
   # A single statement gives a consistent snapshot of all application queues.
   if ! counts="$(docker exec -e PGOPTIONS=-cstatement_timeout=8000 "$pg_container" \
     psql -X -v ON_ERROR_STOP=1 -U "$pg_user" -d "$pg_db" -tAc "
-      SELECT count(*) FILTER (WHERE status IN ('queued','dispatching','running','cancelling')),
+      SELECT count(*) FILTER (WHERE status IS NULL OR status NOT IN ('completed','failed','cancelled','manual_action_required')),
              count(*) FILTER (WHERE status = 'manual_action_required'),
-             (SELECT count(*) FROM enrichment_runs WHERE status IN ('waiting','pending','running','stopping')),
-             (SELECT count(*) FROM company_enrichment_runs WHERE status IN ('pending','running')),
-             (SELECT count(*) FROM social_capture_runs WHERE status IN ('queued','running')),
+             (SELECT count(*) FROM enrichment_runs WHERE status IS NULL OR status NOT IN ('completed','completed_with_failures','completed_with_exclusions','failed','cancelled','stopped')),
+             (SELECT count(*) FROM company_enrichment_runs WHERE status IS NULL OR status NOT IN ('completed','completed_with_failures','failed','cancelled','stopped')),
+             (SELECT count(*) FROM social_capture_runs WHERE status IS NULL OR status NOT IN ('completed','skipped_browser_unavailable','paused_auth_required','rate_limited','failed')),
              (SELECT count(*) FROM browser_worker_slot_leases
-                WHERE status IN ('active','queued') AND expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))
+                WHERE status IS NULL OR status NOT IN ('active','queued') OR expires_at IS NULL OR expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC'))
       FROM crawl_jobs;")" || [[ ! "$counts" =~ ^[0-9]+(\|[0-9]+){5}$ ]]; then
     echo "ERROR: Unable to verify PostgreSQL task state." >&2
     return 2
@@ -271,6 +273,9 @@ PY
       return 2
     elif [[ "$prefect_rc" == 1 ]]; then
       has_active=1
+    elif [[ "$prefect_rc" != 0 ]]; then
+      echo "ERROR: Cannot validate active Prefect deployments." >&2
+      return 2
     fi
   fi
 
@@ -459,4 +464,56 @@ PY
     fi
     sleep 2
   done
+}
+
+# Serialize admission against API writes and scheduled dispatch in Linux
+# containers. Lock the shared bind directory, not a replaceable marker inode.
+# A failed switch stays gated until a verified retry or compatible rollback.
+nas_begin_maintenance() {
+  NAS_GATE_DIR="$1/backend/runtime"
+  NAS_GATE_SWITCHED=0
+  NAS_GATE_NEW=0
+  local marker_state
+  marker_state="$(python3 - "$NAS_GATE_DIR" <<'PY'
+import fcntl, os, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("ERROR: An API write or dispatch is in progress. Retry when idle.")
+marker = root / ".release-maintenance"
+try:
+    with marker.open("x") as handle:
+        handle.write("nas-release-v1\n")
+    print("new")
+except FileExistsError:
+    if marker.is_symlink() or marker.read_text() != "nas-release-v1\n":
+        sys.exit("ERROR: Unrecognized maintenance marker. Preserving operator hold.")
+    print("retry")
+PY
+)" || return 1
+  if [[ "$marker_state" == "new" ]]; then NAS_GATE_NEW=1; fi
+  echo "[nas-ops] Dispatch gated ($marker_state). Stored operator flags and quotas remain unchanged."
+}
+
+nas_finish_maintenance() {
+  if [[ -n "${NAS_GATE_DIR:-}" ]]; then
+    local marker="$NAS_GATE_DIR/.release-maintenance"
+    if [[ ! -f "$marker" || -L "$marker" || "$(cat "$marker")" != nas-release-v1 ]]; then
+      echo "ERROR: Maintenance marker changed. Check dispatch state." >&2
+      return 1
+    fi
+    rm -- "$marker" || return 1
+    NAS_GATE_DIR=""
+    echo "[nas-ops] Dispatch barrier released."
+  fi
+}
+
+nas_cleanup_maintenance() {
+  if [[ -n "${NAS_GATE_DIR:-}" && "${NAS_GATE_NEW:-0}" == 1 && "${NAS_GATE_SWITCHED:-0}" == 0 ]]; then
+    nas_finish_maintenance || echo "ERROR: Could not clear pre-switch maintenance gate." >&2
+  elif [[ -n "${NAS_GATE_DIR:-}" && "${NAS_GATE_SWITCHED:-0}" == 1 ]]; then
+    echo "ERROR: Dispatch remains gated. Retry the release or roll back to a compatible revision." >&2
+  fi
 }

@@ -1209,6 +1209,10 @@ def test_postgres_task_guard_counts_queues_and_only_live_browser_leases(tmp_path
                 "('queued', 'infinity'), ('active', 'infinity'), ('active', '-infinity')"
             )
             assert tuple(db.exec_driver_sql(guard).one()) == (4, 1, 4, 2, 2, 2)
+            db.exec_driver_sql("INSERT INTO crawl_jobs VALUES ('unknown')")
+            db.exec_driver_sql("INSERT INTO enrichment_runs VALUES ('stopped'), ('unknown')")
+            db.exec_driver_sql("INSERT INTO browser_worker_slot_leases VALUES ('active', NULL)")
+            assert tuple(db.exec_driver_sql(guard).one()) == (5, 1, 5, 2, 2, 3)
     finally:
         engine.dispose()
 

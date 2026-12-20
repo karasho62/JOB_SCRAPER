@@ -95,3 +95,19 @@ The `.github/workflows/deploy-nas.yml` workflow (`workflow_dispatch` only; suppo
    - `NAS_SSH_USER`: NAS SSH username
    - `NAS_SSH_HOST_KEY` *(optional, recommended)*: Output of `ssh-keyscan -t ed25519 <NAS_SSH_HOST>` for pinned host-key verification
 5. **Optional Repository Variable**: `NAS_APP_DIR` (defaults to `~/apps/JOB_SCRAPER`).
+
+### Dispatch during maintenance
+
+The NAS API and both process pools share the runtime directory. A release takes an exclusive lock there before creating a maintenance marker. A dispatch already in its admission transaction blocks that step. The marker prevents new API mutations (503) and scheduled dispatch during build, backup, migration and smoke. Normal reads remain available. The release does not edit enabled schedules, automatic AI settings, pauses or reservations. A second idle check still protects against active work, including running control ticks and live browser leases. Only the existing provider status poll may be ignored when both enrichment queues are idle.
+
+A failed pre-switch check clears only the gate created by that attempt. A failed switch leaves dispatch gated across restarts. Re-run the normal deploy or roll back to compatible code and pass smoke before resuming. Preserve any unrecognized marker and investigate it. Revision 0017 adds empty tables with no automatic enrollment. A rollback target must recognize the database revision. Never downgrade a populated ledger or overwrite live data to get around the revision check.
+
+The read-only measurement query accepts explicit start and end timestamps. For example, run the following from the NAS checkout with the database role used by the deployment.
+
+```sh
+docker exec -i postgres-db psql -X -U admin -d jobsdb \
+  -v window_start=2026-12-19T00:00:00+08 -v window_end=2026-12-20T00:00:00+08 \
+  < deploy/nas/measure.sql
+```
+
+Runs are grouped by creation, alerts by event time, and details by last recorded completion. Listing and detail seconds include operator waits and overlapping work. Do not add these numbers to derive a throughput rate. Use matched windows and distinct usable publications. Row attempts may include reprocessing and feed reuse. Missing HTTP events mean unknown request counts. Resume requests are a proxy for interventions. A successful item may reuse earlier output and cannot establish model usage or cost by itself.

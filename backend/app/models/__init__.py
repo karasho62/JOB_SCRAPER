@@ -27,6 +27,14 @@ from app.models.company_enrichment_run import (
     CompanyEnrichmentRunItem,
 )
 from app.models.app_runtime_settings import AppRuntimeSettings
+from app.models.unattended import (
+    SourceVerification,
+    VerificationMember,
+    DeferredSchedule,
+    JobAutomation,
+    JobReservation,
+    RunMeasurement,
+)
 from app.models.browser_worker_slot_lease import BrowserWorkerSlotLease
 from app.models.scraper_pacing_settings import ScraperPacingSettings
 from app.models.source_classification import SourceClassification
@@ -69,6 +77,13 @@ from app.models.source_job_attributes import (
 )
 
 __all__ = [
+    "SourceVerification",
+    "VerificationMember",
+    "DeferredSchedule",
+    "JobAutomation",
+    "JobReservation",
+    "RunMeasurement",
+
     "CanonicalEmployer",
     "Company",
     "CompanyIndustry",

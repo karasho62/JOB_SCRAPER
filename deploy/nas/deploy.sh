@@ -114,7 +114,7 @@ BACKUP_ROOT="$(nas_canonical_path "$BACKUP_ROOT")"
 mkdir -p "$BACKUP_ROOT"
 chmod 700 "$BACKUP_ROOT"
 
-trap nas_release_lock EXIT
+trap 'nas_cleanup_maintenance; nas_release_lock' EXIT
 nas_setup_signal_traps
 nas_acquire_lock "${BACKUP_ROOT}/.deploy"
 
@@ -186,7 +186,7 @@ PENDING_FILE="${BACKUP_ROOT}/.deploy-pending"
 BUILD_MARKER="${BACKUP_ROOT}/.deploy-image-build"
 LAST_GOOD="$(nas_read_state_var "$STATE_FILE" LAST_GOOD_COMMIT)"
 if [[ "$PREV_COMMIT" == "$TARGET_COMMIT" && "$CURRENT_BRANCH" == "$TARGET_BRANCH" &&
-      ! -f "$PENDING_FILE" && ! -f "$BUILD_MARKER" && "$REDEPLOY" == 0 && "$LAST_GOOD" == "$TARGET_COMMIT" ]]; then
+      ! -f "$REPO_DIR/backend/runtime/.release-maintenance" && ! -f "$PENDING_FILE" && ! -f "$BUILD_MARKER" && "$REDEPLOY" == 0 && "$LAST_GOOD" == "$TARGET_COMMIT" ]]; then
   echo "[deploy] Already verified at target commit. Skipping backup and restart."
   exit 0
 fi
@@ -212,6 +212,7 @@ elif [[ -n "$LAST_GOOD" ]]; then
   PREV_COMMIT="$LAST_GOOD"
   PREV_BRANCH="$(nas_read_state_var "$STATE_FILE" TARGET_BRANCH)"
 fi
+nas_begin_maintenance "$REPO_DIR"
 if [[ "$NO_BUILD" == 1 ]]; then
   nas_check_no_build "$PREV_COMMIT" "$TARGET_COMMIT" "$BUILD_MARKER"
 else
@@ -238,6 +239,7 @@ TARGET_BRANCH=$TARGET_BRANCH
 PRE_DEPLOY_DUMP=$PRE_DEPLOY_DUMP
 EOF
 
+NAS_GATE_SWITCHED=1
 # 7. Fast-forward directly to the previewed TARGET_COMMIT (no second fetch)
 if [[ "$CURRENT_BRANCH" != "$TARGET_BRANCH" ]]; then
   if git show-ref --verify --quiet "refs/heads/${TARGET_BRANCH}"; then
@@ -306,6 +308,7 @@ PRE_DEPLOY_DUMP=$PRE_DEPLOY_DUMP
 DEPLOYED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 fi
+nas_finish_maintenance
 rm -f "$PENDING_FILE" "$BUILD_MARKER"
 ELAPSED=$(( $(date +%s) - START_TS ))
 echo ""

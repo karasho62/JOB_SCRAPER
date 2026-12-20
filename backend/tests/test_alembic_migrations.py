@@ -37,7 +37,7 @@ from scripts.migrate_db import (
 )
 from tests.db_test_helpers import bootstrap_database, ensure_schema_indexes
 
-HEAD_REVISION = "0016_ai_pending_perf_indexes"
+HEAD_REVISION = "0017_unattended_state"
 assert len(HEAD_REVISION) <= 32  # alembic_version.version_num is VARCHAR(32) on PostgreSQL
 
 RETIRED_UPGRADE_INDEX_NAMES = (
@@ -89,7 +89,7 @@ def test_alembic_config_and_initial_revision_are_valid() -> None:
     assert initial is not None
     assert initial.revision == INITIAL_REVISION
     assert initial.down_revision is None
-    assert len(Base.metadata.tables) == 53
+    assert len(Base.metadata.tables) == 59
     assert "browser_worker_slot_leases" in Base.metadata.tables
     assert "job_embeddings" not in Base.metadata.tables
     assert "event_outbox" not in Base.metadata.tables
@@ -177,7 +177,7 @@ def test_all_revisions_form_linear_chain_within_postgres_version_limit() -> None
     assert scripts.get_bases() == [INITIAL_REVISION]
 
     revisions = list(reversed(list(scripts.walk_revisions("base", "heads"))))
-    assert len(revisions) >= 16
+    assert len(revisions) >= 17
     seen_ids: set[str] = set()
     expected_prev: str | None = None
     for rev in revisions:
