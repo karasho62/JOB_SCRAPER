@@ -2986,5 +2986,102 @@ async def test_browser_cdp_target_closed_remains_manual_action_and_proxy_neutral
             sync_meilisearch=False,
             enable_pacing=False,
         )
-    assert paused.value.classification == "waf_challenge"
+    assert paused.value.stage == "reuse_open_browser_unavailable"
+    assert paused.value.classification == "content_anomaly"
     assert runtime.metrics_snapshot()["proxy_requests_total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_staged_jobspy_challenge_retains_checkpoint_without_opening_a_client(
+    stage9_session_factory,
+):
+    from app.sources.connectors.boards.glassdoor_hk import GlassdoorHKConnector
+
+    job_id, listing_id = uuid4(), uuid4()
+    site = "glassdoor_hk"
+    card = {
+        "source_job_id": "101",
+        "source_url": "https://www.glassdoor.com.hk/job-listing/j?jl=101",
+        "title": "Developer", "company": "Example", "has_full_detail": True,
+        "description": "Verify you are human",
+    }
+    with stage9_session_factory.begin() as db:
+        db.add(CrawlJob(
+            id=job_id, source_site=site, status="running", trigger_type="manual",
+            request_payload={"crawl_phase": "detail"},
+        ))
+        db.add(CrawlJobListing(
+            id=listing_id, crawl_job_id=job_id, source_site=site,
+            source_job_id="101", source_url=card["source_url"], listing_page=2,
+            listing_rank=1, detail_status="pending", listing_payload=card,
+        ))
+    with pytest.raises(ManualActionRequiredError) as paused:
+        await generic_source_crawl_flow.fn(
+            source_site=site, crawl_phase="detail", crawl_job_id=str(job_id),
+            session_factory=stage9_session_factory, connector=GlassdoorHKConnector(),
+            client_factory=lambda *a, **kw: pytest.fail("must not open a client"),
+            enable_pacing=False, sync_meilisearch=False,
+        )
+    assert paused.value.classification == "waf_challenge"
+    assert str(paused.value.resume_context["listing_id"]) == str(listing_id)
+    with stage9_session_factory() as db:
+        assert db.get(CrawlJobListing, listing_id).detail_status == "pending"
+        assert db.query(Job).count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "site",
+    (
+        "indeed_hk", "glassdoor_hk", "efinancialcareers", "cpjobs", "jobmarket_hk",
+        "recruit_hk", "moovup", "wantedly", "jump_mingpao", "wellfound",
+        "hkstp", "hkstp_careers", "jobs_gov_hk", "gov_csb", "cyberport",
+        "michael_page", "hays", "randstad", "robert_half", "robert_walters", "adecco_hk",
+        "ambition_hk", "morgan_mckinley", "morgan_philips", "links_international",
+    ),
+)
+async def test_each_generic_profile_resumes_only_the_missing_page(
+    site, stage9_session_factory, recorded_browsers,
+):
+    """Test each profile's runtime contract. No assumptions about a live page count."""
+    job_id = uuid4()
+    with stage9_session_factory.begin() as db:
+        db.add(CrawlJob(
+            id=job_id, source_site=site, request_payload={"crawl_phase": "listing"},
+            status="running", trigger_type="manual",
+        ))
+    calls = []
+
+    class Fixture(_FakeFeedHydratedConnector):
+        source_site = site
+
+        async def fetch_listing_page(self, client, target, page, **kwargs):
+            calls.append(page)
+            if page == 2 and calls.count(2) == 1:
+                raise SourceBlockedError(
+                    "manual check", source_site=site, classification="waf_challenge"
+                )
+            return ListingPageResult(
+                cards=[ListingCard(
+                    source_job_id=str(page), source_url=f"https://example.org/{page}", title="QA"
+                )],
+                has_more=page == 1, observed_page=page,
+            )
+
+    kwargs = dict(
+        source_site=site, max_pages=2, concurrency=1, query_targets=[{"native_id": "all"}],
+        session_factory=stage9_session_factory, enable_pacing=False, sync_meilisearch=False,
+        crawl_job_id=str(job_id),
+    )
+    with pytest.raises(ManualActionRequiredError) as paused:
+        await generic_source_crawl_flow.fn(connector=Fixture(), **kwargs)
+    state = paused.value.resume_context
+    assert state["listing_checkpoint"]["active"] == {"0": 2}
+    assert [event for event, _ in recorded_browsers] in ([], ["open", "close"])
+    result = await generic_source_crawl_flow.fn(connector=Fixture(), resume_context=state, **kwargs)
+    assert result["listings_staged"] == 2 and calls == [1, 2, 2]
+    with stage9_session_factory() as db:
+        assert sorted(
+            (r.source_site, r.source_job_id, r.listing_page)
+            for r in db.query(CrawlJobListing).filter_by(crawl_job_id=job_id)
+        ) == [(site, "1", 1), (site, "2", 2)]

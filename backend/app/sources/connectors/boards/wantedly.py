@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-import json
 import re
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
@@ -22,6 +21,7 @@ from app.sources.connectors.base import (
     extract_main_description,
     extract_next_data,
     html_to_text,
+    iter_json_ld_job_postings,
     normalize_url,
     parse_json_ld_to_detail,
     stable_slug_id,
@@ -281,40 +281,9 @@ def parse_wantedly_listing_html(
 
 def _extract_wantedly_json_ld(raw_html: str) -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]]]:
     """Extract JobPosting and @id->node index from Wantedly JSON-LD @graph."""
-    if not raw_html or "ld+json" not in raw_html.lower():
-        return None, {}
-    soup = BeautifulSoup(raw_html, "html.parser")
     by_id: dict[str, dict[str, Any]] = {}
-    job_posting: dict[str, Any] | None = None
-
-    for script in soup.find_all("script", attrs={"type": re.compile(r"ld\+json", re.I)}):
-        raw_text = (script.string or script.get_text() or "").strip()
-        if not raw_text:
-            continue
-        try:
-            parsed = json.loads(raw_text)
-        except json.JSONDecodeError:
-            continue
-        nodes: list[Any] = []
-        if isinstance(parsed, dict) and isinstance(parsed.get("@graph"), list):
-            nodes.extend(parsed["@graph"])
-        elif isinstance(parsed, list):
-            nodes.extend(parsed)
-        else:
-            nodes.append(parsed)
-
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            node_id = node.get("@id")
-            if isinstance(node_id, str) and node_id:
-                by_id[node_id] = node
-            node_type = node.get("@type")
-            types = node_type if isinstance(node_type, list) else [node_type]
-            if any(str(t or "").strip().lower() == "jobposting" for t in types):
-                job_posting = node
-
-    return job_posting, by_id
+    postings = list(iter_json_ld_job_postings(raw_html, graph_by_id=by_id))
+    return (postings[-1][0] if postings else None), by_id
 
 
 def parse_wantedly_detail_html(
@@ -333,8 +302,9 @@ def parse_wantedly_detail_html(
     fallback_title = clean_text(card.get("title")) or ""
 
     # Verify detail URL / JSON-LD identity before accepting Apollo or HTML fields.
+    graph_by_id: dict[str, dict[str, Any]] = {}
     posting = select_detail_posting(
-        raw_html,
+        raw_html, graph_by_id=graph_by_id,
         card=card,
         source_url=source_url,
         url_pattern=_PROJECT_HREF_RE,
@@ -357,8 +327,13 @@ def parse_wantedly_detail_html(
             ]
             matched_post = next(
                 (val for val in job_posts if clean_text(val.get("id")) == fallback_id),
-                job_posts[0] if len(job_posts) == 1 else None,
+                None,
             )
+            if matched_post is None and len(job_posts) == 1:
+                if not clean_text(job_posts[0].get("id")):
+                    matched_post = job_posts[0]
+                elif posting is None:
+                    raise ValueError("Wantedly embedded data returned a different project ID")
             if matched_post is not None:
                 apollo_title = clean_text(matched_post.get("title"))
                 comp = _resolve_apollo_ref(matched_post.get("company"), gql)
@@ -371,7 +346,6 @@ def parse_wantedly_detail_html(
                 apollo_occupation = clean_text(matched_post.get("occupationName"))
                 apollo_work_arrangement = _extract_wantedly_work_arrangement(matched_post)
 
-    _, graph_by_id = _extract_wantedly_json_ld(raw_html)
     if posting is not None:
         # Resolve @id reference in hiringOrganization (common on Wantedly @graph).
         resolved_posting = dict(posting)

@@ -55,6 +55,7 @@ def select_detail_posting(
     source_url: str,
     url_pattern: re.Pattern[str] | None = None,
     strict: bool = True,
+    graph_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Prefer the requested job over related posts, including across redirects.
 
@@ -83,7 +84,7 @@ def select_detail_posting(
     best_rank = None
     ambiguous = False
     found = False
-    for posting, in_list in iter_json_ld_job_postings(document, strict=strict):
+    for posting, in_list in iter_json_ld_job_postings(document, strict=strict, graph_by_id=graph_by_id):
         found = True
         href = _posting_url(posting)
         url = normalize_url(href, source_url) if href else ""

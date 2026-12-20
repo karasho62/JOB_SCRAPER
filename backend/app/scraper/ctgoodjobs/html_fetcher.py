@@ -143,11 +143,11 @@ def _build_access_manual_action(
             classification="source_blocked",
             message=(
                 "CTGoodJobs explicitly blocked access to this page. "
-                "Inspect the source block details or rotate network/proxy before retrying."
+                "Wait until access is permitted before retrying."
             ),
             instructions=[
                 "Inspect the CTGoodJobs block notice and verify whether the route is restricted.",
-                "Rotate to a clean residential IP or verify access in a browser, then resume.",
+                "Wait for the restriction to be lifted before resuming.",
             ],
             evidence=evidence,
         )
@@ -160,12 +160,12 @@ def _build_access_manual_action(
             classification="access_denied",
             action_type="session_recovery",
             message=(
-                "CTGoodJobs denied access (HTTP 403) across available attempts. "
-                "Rotate the proxy/network or verify access in a browser, then resume."
+                "CTGoodJobs denied access (HTTP 403). "
+                "Resume once CTGoodJobs permits access again."
             ),
             instructions=[
-                "Verify CTGoodJobs is reachable or switch to a healthy residential exit IP.",
-                "Resume this crawl once access is restored; completed progress is preserved.",
+                "Check the access notice and any stated waiting period.",
+                "Resume this crawl once access is restored. Completed progress is preserved.",
             ],
             evidence=evidence,
         )

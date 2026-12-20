@@ -179,12 +179,14 @@ def _format_jobmarket_workplace(value: Any) -> str | None:
     return _WORKPLACE_LABELS.get(raw.lower(), raw)
 
 
-def _extract_jobmarket_description(item: Mapping[str, Any]) -> str | None:
+def _jobmarket_sections(item: Mapping[str, Any]) -> tuple[str | None, bool]:
     parts: list[str] = []
+    sections = 0
     for key in ("jobIntro", "jobDesc1", "jobDesc2"):
         val = html_to_text(str(item.get(key) or ""))
         if val and val not in parts:
             parts.append(val)
+            sections += int(key != "jobIntro")
     if not parts:
         for key in ("jobDesc1Tc", "jobDesc2Tc"):
             val = html_to_text(str(item.get(key) or ""))
@@ -194,7 +196,7 @@ def _extract_jobmarket_description(item: Mapping[str, Any]) -> str | None:
         comp_desc = html_to_text(str(item.get("companyDescription") or ""))
         if comp_desc:
             parts.append(comp_desc)
-    return "\n\n".join(parts) or None
+    return "\n\n".join(parts) or None, sections == 2
 
 
 def _extract_jobmarket_location(item: Mapping[str, Any]) -> str:
@@ -240,6 +242,7 @@ def parse_jobmarket_hk_search_payload(
             continue
         seen_ids.add(source_job_id)
 
+        validate_safe_path_segment(source_job_id, label="jobmarket_hk source_job_id")
         source_url = f"{JOBMARKET_WEB_DETAIL_BASE}/{source_job_id}"
         industry_code = clean_text(item.get("jobIndustry"))
         industry_label = (
@@ -248,6 +251,16 @@ def parse_jobmarket_hk_search_payload(
         raw_company = item.get("company")
         company_obj: Mapping[str, Any] = (
             raw_company if isinstance(raw_company, Mapping) else {}
+        )
+        description, complete_sections = _jobmarket_sections(item)
+        company_name = _extract_jobmarket_company_name(item)
+        # Restrict reuse to complete two-section search documents. An intro,
+        # company blurb or truncated search result still needs its own detail.
+        complete = bool(
+            company_name and clean_text(company_obj.get("_id"))
+            and clean_text(item.get("_id")) and clean_text(item.get("postStartDate"))
+            and description and not any(mark in description for mark in ("...", "…"))
+            and complete_sections
         )
         raw_card_data = attach_source_evidence(
             {
@@ -274,18 +287,18 @@ def parse_jobmarket_hk_search_payload(
                 source_job_id=source_job_id,
                 source_url=source_url,
                 title=title,
-                company_name=_extract_jobmarket_company_name(item),
+                company_name=company_name,
                 location=_extract_jobmarket_location(item),
                 salary_range=_format_jobmarket_salary(item),
                 employment_type=_format_jobmarket_employment(item.get("employmentTypeList")),
                 posted_date=clean_text(item.get("postStartDate") or item.get("createdAt")),
-                description=_extract_jobmarket_description(item),
+                description=description,
                 source_classification_id=classification_id,
                 source_classification_name=classification_name,
                 work_arrangement=_format_jobmarket_workplace(item.get("workplace")),
                 source_industry_label=industry_label,
                 raw_data=raw_card_data,
-                has_full_detail=False,
+                has_full_detail=complete,
             )
         )
 
@@ -371,7 +384,7 @@ def parse_jobmarket_hk_detail_payload(
         source_url=resolved_url,
         title=title,
         description=(
-            _extract_jobmarket_description(item)
+            _jobmarket_sections(item)[0]
             or html_to_text(card.get("description"))
         ),
         company_name=(
@@ -473,6 +486,14 @@ class JobMarketHKConnector(BaseSourceConnector):
             classification_id=classification_id,
             classification_name=classification_name,
         )
+
+    def hydrate_detail_from_listing(self, card: Mapping[str, Any]) -> JobDetailData | None:
+        if not card.get("has_full_detail") or not clean_text(card.get("description")):
+            return None
+        key = validate_safe_path_segment(str(card.get("source_job_id") or ""), label="jobmarket_hk source_job_id")
+        if card.get("source_url") != f"{JOBMARKET_WEB_DETAIL_BASE}/{key}":
+            raise ValueError("JobMarket listing URL has a different job ID")
+        return super().hydrate_detail_from_listing(card)
 
     async def fetch_job_detail(
         self,

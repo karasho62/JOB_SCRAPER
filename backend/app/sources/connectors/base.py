@@ -506,6 +506,7 @@ class _JsonScripts(HTMLParser):
 
 def iter_json_ld_job_postings(
     raw_html: str | BeautifulSoup, *, strict: bool = True,
+    graph_by_id: dict[str, dict[str, Any]] | None = None,
 ) -> Iterator[tuple[dict[str, Any], bool]]:
     """Reuse a connector's DOM, or only collect scripts until fallback HTML is needed."""
     if isinstance(raw_html, BeautifulSoup):
@@ -520,6 +521,12 @@ def iter_json_ld_job_postings(
             parsed = json.loads(raw_text.strip(), strict=strict)
         except (ValueError, RecursionError):
             continue
+        if graph_by_id is not None:
+            nodes = parsed.get("@graph", [parsed]) if isinstance(parsed, dict) else parsed
+            if isinstance(nodes, list):
+                for node in nodes:
+                    if isinstance(node, dict) and isinstance(node.get("@id"), str) and node["@id"]:
+                        graph_by_id[node["@id"]] = node
         yield from _job_postings(parsed)
 
 

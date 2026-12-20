@@ -14,6 +14,7 @@ from app.sources.connectors.base import (
 )
 from app.sources.connectors.boards._detail_guards import contains_block_challenge_markers
 from app.sources.connectors.jobspy_base import JobSpySourceConnector
+from app.sources.jobspy import jobspy_text
 
 
 class HKJobSpyConnector(JobSpySourceConnector):
@@ -28,6 +29,19 @@ class HKJobSpyConnector(JobSpySourceConnector):
         classification_id: str | None = None,
         classification_name: str | None = None,
     ) -> list[ListingCard]:
+        # Check before filtering and deduplication. A challenge can arrive
+        # without an identity or inside a duplicate row.
+        for row in rows:
+            marker = contains_block_challenge_markers(jobspy_text(row.get("description"))) or (
+                contains_block_challenge_markers(jobspy_text(row.get("title")))
+            )
+            if marker is not None:
+                raise SourceBlockedError(
+                    f"{self.source_site} JobSpy row contained a challenge page ({marker})",
+                    source_site=self.source_site,
+                    classification="access_denied" if "denied" in marker else "waf_challenge",
+                    evidence={"marker": marker},
+                )
         raw_cards = super().parse_jobspy_rows(
             rows,
             classification_id=classification_id,
@@ -35,28 +49,10 @@ class HKJobSpyConnector(JobSpySourceConnector):
         )
         hardened: list[ListingCard] = []
         for card in raw_cards:
-            marker = contains_block_challenge_markers(card.description) or contains_block_challenge_markers(
-                card.title
-            )
-            if marker is not None:
-                raise SourceBlockedError(
-                    f"{self.source_site} JobSpy row contained a challenge page ({marker})",
-                    source_site=self.source_site,
-                    classification="waf_challenge",
-                    blocked_url=card.source_url or None,
-                    evidence={"marker": marker},
-                )
             resolved_url = card.source_url
             if not resolved_url and self.default_job_url_prefix and card.source_job_id:
                 resolved_url = f"{self.default_job_url_prefix}{card.source_job_id}"
-            has_desc = bool(clean_text(card.description))
-            hardened.append(
-                replace(
-                    card,
-                    source_url=resolved_url,
-                    has_full_detail=has_desc,
-                )
-            )
+            hardened.append(card if resolved_url == card.source_url else replace(card, source_url=resolved_url))
         return hardened
 
     def hydrate_detail_from_listing(
@@ -72,7 +68,7 @@ class HKJobSpyConnector(JobSpySourceConnector):
             raise SourceBlockedError(
                 f"{self.source_site} listing payload contained a challenge page ({marker})",
                 source_site=self.source_site,
-                classification="waf_challenge",
+                classification="access_denied" if "denied" in marker else "waf_challenge",
                 blocked_url=str(card.get("source_url") or card.get("canonical_job_url") or "") or None,
                 evidence={"marker": marker},
             )

@@ -36,6 +36,10 @@ def action_kind(action: Mapping[str, Any]) -> str:
     classification = str(action.get("classification") or "").lower()
     action_type = str(action.get("action_type") or "").lower()
     evidence = action.get("evidence")
+    if isinstance(evidence, Mapping) and evidence.get("reason") in {
+        "cdp_session_unavailable", "cdp_browser_closed", "browser_target_closed",
+    }:
+        return "attachment"
     if (stage == "browser_session" and isinstance(evidence, Mapping)
             and evidence.get("reason") == "session_preflight"):
         # Legacy OfferToday session checks reused the CDP failure stage.

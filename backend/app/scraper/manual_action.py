@@ -110,8 +110,8 @@ def default_session_recovery_message(
     normalized_classification = str(classification or "").strip().lower()
     if normalized_classification == "ip_blocked":
         return (
-            f"{source_name} blocked the current public IP or network. Change the "
-            f"public IP/network, confirm {source_name} is reachable, then resume "
+            f"{source_name} restricted the current public IP or network. Wait until "
+            f"{source_name} permits access again, then resume "
             "this same crawl. Completed progress is preserved."
         )
     if normalized_classification == "auth_expired":
@@ -127,8 +127,7 @@ def default_session_recovery_message(
     if normalized_classification == "source_blocked":
         return (
             f"{source_name} explicitly blocked access to this page. Open "
-            f"{source_name} in the verification browser or switch to an allowed "
-            f"network, confirm {source_name} loads normally, then resume this "
+            f"{source_name} in the verification browser. Once access is permitted, resume this "
             "same crawl. Completed progress is preserved."
         )
     if normalized_classification == "access_denied":
@@ -154,7 +153,7 @@ def default_session_recovery_instructions(
     normalized_classification = str(classification or "").strip().lower()
     if normalized_classification == "ip_blocked":
         return [
-            "Change the public IP or switch to another allowed network.",
+            "Respect the source restriction and any stated waiting period.",
             (
                 f"Confirm {source_name} is reachable, then resume this same crawl; "
                 "completed progress is preserved."
@@ -173,8 +172,7 @@ def default_session_recovery_instructions(
     if normalized_classification == "source_blocked":
         return [
             (
-                f"Open {source_name} in the verification browser or switch to an "
-                "allowed network to confirm the source block has cleared."
+                f"Check whether {source_name} has lifted the restriction before resuming."
             ),
             (
                 f"Confirm {source_name} loads normally, then resume this same "
