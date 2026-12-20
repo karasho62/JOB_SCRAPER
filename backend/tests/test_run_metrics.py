@@ -101,3 +101,41 @@ def test_postgres_first_write_race_preserves_both_segments():
         with engine.begin() as conn:
             conn.exec_driver_sql(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         engine.dispose()
+
+
+def test_standalone_counters_require_matching_owner_and_do_not_double_active(db, monkeypatch):
+    from app import database
+    from app.crawl_cancellation import PREFECT_CRAWL_OWNER_ENV
+    from app.utils.run_metrics import measure_crawl_subprocess
+
+    key = str(uuid4())
+    monkeypatch.setattr(database, "SessionLocal", db)
+    monkeypatch.setenv(PREFECT_CRAWL_OWNER_ENV, f"{key}:{uuid4()}")
+    for args in ([], ["--help"], ["--crawl-job-id", str(uuid4())]):
+        with measure_crawl_subprocess(args):
+            increment("retries")
+    with db() as session:
+        assert session.query(RunMeasurement).count() == 0
+    with measure_crawl_subprocess(["--crawl-job-id", key]):
+        with timed("navigate"):
+            pass
+    with measure_run("crawl", key, db):
+        pass
+    with db() as session:
+        row = session.get(RunMeasurement, ("crawl", key))
+        assert row
+        assert row.counters["navigate_calls"] == row.counters["subprocess_calls"] == row.counters["active_calls"] == 1
+        assert "retries" not in row.counters
+
+
+@pytest.mark.parametrize("source", ["jobsdb", "ctgoodjobs"])
+def test_priority_cli_does_not_start_unrelated_prefect_tasks(source):
+    import subprocess
+    import sys
+
+    check = (
+        f"import sys; import scripts.{source}_standalone_crawl; "
+        "assert 'app.sources.offertoday.listing.condition_executor' not in sys.modules; "
+        "assert 'prefect' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", check], check=True, timeout=60)

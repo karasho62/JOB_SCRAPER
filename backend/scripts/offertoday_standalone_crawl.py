@@ -28,6 +28,7 @@ BACKEND = str(Path(__file__).resolve().parents[1])
 if BACKEND not in sys.path:
     sys.path.insert(0, BACKEND)
 
+from app.utils.run_metrics import measure_crawl_subprocess  # noqa: E402
 from app.sources.offertoday.constants import (  # noqa: E402
     build_offertoday_listing_payload,
 )
@@ -3771,4 +3772,6 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    with measure_crawl_subprocess(sys.argv[1:]):
+        exit_code = asyncio.run(main())
+    raise SystemExit(exit_code)
