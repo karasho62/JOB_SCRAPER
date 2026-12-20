@@ -108,6 +108,7 @@ async function installCollectionAndMobileMockApi(page) {
     multiSourcePreviews: [],
     multiSourceDispatches: [],
     helperCalls: [],
+    resumeRequests: [],
     budgetUpdates: [],
     balancedPresetAllCalls: 0,
     politePresetAllCalls: 0,
@@ -445,6 +446,11 @@ async function installCollectionAndMobileMockApi(page) {
         });
       }
 
+      if (pathname === '/api/crawl-jobs/run-manual-1/resume' && method === 'POST') {
+        recorded.resumeRequests.push(body);
+        return fulfillJson({ ...manualTaskSummary, status: 'queued', persisted_status: 'queued' });
+      }
+
       if (pathname === '/api/crawl-jobs/tasks/run-manual-1' && method === 'GET') {
         return fulfillJson({
           persisted_status: 'manual_action_required',
@@ -455,6 +461,10 @@ async function installCollectionAndMobileMockApi(page) {
           lightweight_page_mode: false,
           manual_action_guidance: {
             source_site: 'jobsdb',
+            source_hold_owner: 'run-manual-1',
+            event_sequence: 13,
+            deferred_schedules: 2,
+            pause_kind: 'verification',
             message: 'Complete Cloudflare verification in browser window.',
             instructions: [
               'Open the active browser window and clear verification.',
@@ -861,4 +871,25 @@ test.describe('Collection Launch/Helper/Pacing & Mobile 375x812 A11y E2E', () =>
     await expect.poll(() => recorded.classificationPatches.length).toBe(1);
     await expect(detailDialog.getByText('Classification saved')).toBeVisible();
   });
+});
+
+test('A double click resumes the original source hold once with its event and verified browser', async ({ page }) => {
+  const { recorded } = await installCollectionAndMobileMockApi(page);
+  await page.goto('/#/collection');
+  await page.getByRole('tab', { name: 'Crawl Runs' }).click();
+  await page.getByRole('button', { name: /JobsDB.*Manual Action/i }).click();
+  await expect(page.getByText(/Checkpoints do not expire.*once each: 2/)).toBeVisible();
+  await page.getByRole('button', { name: 'Open Verification Browser' }).click();
+  await expect(page.getByLabel('Resume Strategy')).toHaveValue('reuse_open_browser');
+  await page.getByRole('button', { name: 'Verify Browser Ready' }).click();
+  await expect(page.getByText(/session is live and ready to reuse/)).toBeVisible();
+  const resume = page.getByRole('button', { name: 'Resume with Strategy' });
+  await expect(resume).toBeEnabled();
+  await resume.evaluate((button) => {
+    button.click();
+    button.click();
+  });
+  await expect(page.getByText('Run resume requested.')).toBeVisible();
+  expect(recorded.resumeRequests).toEqual([{ strategy: 'reuse_open_browser', expected_event_sequence: 13 }]);
+  expect(recorded.helperCalls.filter((call) => call.action === 'open-browser')).toHaveLength(1);
 });

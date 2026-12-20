@@ -1,3 +1,4 @@
+import { disabledJobAutomation } from './jobAutomationFixture';
 import { expect } from '@playwright/test';
 
 const CATALOG_FINGERPRINT = 'a'.repeat(64);
@@ -1811,6 +1812,10 @@ export async function installMockApi(page, options = {}) {
       }
 
       // AI & Leads workspace
+      if (pathname === '/api/ai/automation' && method === 'GET') {
+        return fulfillJson(disabledJobAutomation());
+      }
+
       if (pathname === '/api/ai/overview') {
         const activeCount = state.aiRuns.filter((r) => ['pending', 'running', 'stopping'].includes(r.status)).length;
         return fulfillJson({
