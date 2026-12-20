@@ -2616,10 +2616,11 @@ class EnrichmentRunService:
         # Drain sibling publications after a provider circuit opens. Cancelling
         # them here could mark an already committed result as a failed retry.
         provider_abort: Exception | None = None
+        generated = False
         external_calls: set[asyncio.Timeout] = set()
 
         async def worker() -> None:
-            nonlocal provider_abort
+            nonlocal provider_abort, generated
             while provider_abort is None:
                 entry = await item_queue.take()
                 if entry is None:
@@ -2712,6 +2713,8 @@ class EnrichmentRunService:
                         if committed:
                             if status == "success":
                                 published = True
+                                if not result.get("reused_from_job_id"):
+                                    generated = True
                                 increment("reused" if result.get("reused_from_job_id") else "generated")
                             elif status == "excluded":
                                 increment("unsupported")
@@ -2729,7 +2732,10 @@ class EnrichmentRunService:
             if provider_abort is not None:
                 raise provider_abort
             return typing_cast(
-                EnrichmentRun, await db_step(self._finalize_execution, run_id)
+                EnrichmentRun, await db_step(
+                    self._finalize_execution, run_id, generated=generated,
+                    exhausted=bool(window and window.failures),
+                )
             )
         except asyncio.CancelledError:
             await await_owned(
@@ -2801,7 +2807,9 @@ class EnrichmentRunService:
         self.db.flush()
         return int(updated)
 
-    def _finalize_execution(self, run_id: str) -> EnrichmentRun:
+    def _finalize_execution(
+        self, run_id: str, *, generated: bool = False, exhausted: bool = False,
+    ) -> EnrichmentRun:
         self.db.expire_all()
         run = (
             self.db.query(EnrichmentRun)
@@ -2853,6 +2861,16 @@ class EnrichmentRunService:
         completed_items = counts["completed"]
         failed_items = counts["failed"]
         excluded_items = counts["excluded"]
+        if run.source_type == "automatic_pending":
+            from app.services.job_automation import confirm_recovery, persist_failure
+
+            if generated and completed_items:
+                confirm_recovery(self.db, run)
+            elif exhausted and failed_items:
+                # Small or mostly reused batches may not hit the three-error
+                # threshold. No call succeeded. Do not immediately buy another
+                # full batch of attempts against the same offline service.
+                persist_failure(self.db, run, "provider_unavailable")
         if failed_items > 0:
             run.status = "completed_with_failures"
         elif excluded_items > 0:

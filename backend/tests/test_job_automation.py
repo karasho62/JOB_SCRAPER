@@ -362,6 +362,108 @@ def test_retry_deferral_and_long_provider_wait_survive_new_sessions(store, monke
     assert len(sender.keys) == 1
 
 
+def test_outage_recovery_limits_reservations_until_real_generation(store, monkeypatch):
+    # A provider which is still offline should not consume another 100
+    # admissions just because the cooldown expired while the NAS was down.
+    seed(store, 140, 70)
+    sender = Dispatcher()
+    stamp = NOW + timedelta(minutes=20)
+    monkeypatch.setattr(auto, "utc_now", lambda: stamp)
+    with store.begin() as db:
+        policy = db.get(JobAutomation, 1)
+        policy.next_check_at = stamp
+        policy.last_outcome = "provider_unavailable"
+    assert auto.tick(store, now=NOW, orchestrator=sender) == "cooldown"
+    assert auto.tick(store, now=stamp, orchestrator=sender) == "dispatched"
+    key = sender.keys[-1][0]
+    with store() as db:
+        run = db.get(EnrichmentRun, key)
+        reservation = db.get(JobReservation, key)
+        assert run.total_items == reservation.reserved == 3
+        assert reservation.recent == 2
+        assert reservation.quota_date == stamp.astimezone(auto.HK).date()
+        assert auto.allowed_concurrency(db, run) == 3
+    # Even if all three completed through exact reuse, there is no evidence
+    # that the provider can generate anything yet.
+    with store() as db:
+        service = EnrichmentRunService(db)
+        _, context = service._prepare_execution(key, claim=True)
+        for item_id, job_id in context[0]:
+            service._update_item_started(key, item_id, "reused")
+            service._update_item_finished(
+                key, item_id, {"status": "success", "reused_from_job_id": str(uuid4())},
+                defer_meilisearch_sync=True, expected_job_id=job_id,
+            )
+        service._finalize_execution(key)
+        assert auto.status(db, now=stamp).next_check_at == stamp
+    finish(store, key, stamp=stamp)
+    stamp += timedelta(minutes=2)
+    assert auto.tick(store, now=stamp, orchestrator=sender) == "dispatched"
+    key = sender.keys[-1][0]
+    with store() as db:
+        service = EnrichmentRunService(db)
+        run, context = service._prepare_execution(key, claim=True)
+        assert run.total_items == 3
+        for item_id, _job_id in context[0]:
+            service._update_item_started(key, item_id, "generated")
+            service._update_item_finished(
+                key, item_id, {"status": "success"}, defer_meilisearch_sync=True,
+            )
+        service._finalize_execution(key, generated=True)
+    with store.begin() as db:
+        # Align the synthetic time used by the scheduler and the worker.
+        db.get(EnrichmentRun, key).completed_at = stamp.replace(tzinfo=None)
+        assert auto.status(db, now=stamp).next_check_at is None
+    stamp += timedelta(minutes=2)
+    assert auto.tick(store, now=stamp, orchestrator=sender) == "dispatched"
+    with store() as db:
+        assert db.get(JobReservation, sender.keys[-1][0]).reserved == 100
+        assert auto.status(db, now=stamp).reserved == 106
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_only_exhausted_provider_errors_cool_down_a_one_item_batch(store, monkeypatch, exhausted):
+    seed(store, 1, 0)
+    sender = Dispatcher()
+    monkeypatch.setattr(auto, "utc_now", lambda: NOW)
+    assert auto.tick(store, now=NOW, orchestrator=sender) == "dispatched"
+    with store() as db:
+        key = sender.keys[0][0]
+        service = EnrichmentRunService(db)
+        _, context = service._prepare_execution(key, claim=True)
+        item_id = context[0][0][0]
+        service._update_item_started(key, item_id, "failed")
+        service._update_item_finished(key, item_id, {"status": "error"})
+        service._finalize_execution(key, exhausted=exhausted)
+    with store() as db:
+        retry = auto.status(db, now=NOW).next_check_at
+        assert retry == (NOW + timedelta(minutes=15) if exhausted else None)
+        assert auto.status(db, now=NOW).reserved == 1
+
+
+@pytest.mark.parametrize("change", ["deadline", "profile", "auth"])
+def test_publishing_under_previous_policy_cannot_clear_newer_hold(store, monkeypatch, change):
+    seed(store, 2, 0)
+    sender = Dispatcher()
+    monkeypatch.setattr(auto, "utc_now", lambda: NOW)
+    with store.begin() as db:
+        db.get(JobAutomation, 1).next_check_at = NOW - timedelta(hours=3)
+    assert auto.tick(store, now=NOW, orchestrator=sender) == "dispatched"
+    with store.begin() as db:
+        policy = db.get(JobAutomation, 1)
+        if change == "deadline":
+            # Even a newer wait which has just elapsed is distinct.
+            policy.next_check_at = NOW - timedelta(minutes=1)
+        elif change == "profile":
+            policy.profile_fingerprint = "different"
+        else:
+            policy.blocked_reason = "authentication"
+    with store.begin() as db:
+        auto.confirm_recovery(db, db.get(EnrichmentRun, sender.keys[0][0]))
+    with store() as db:
+        assert auto.status(db, now=NOW).next_check_at is not None
+
+
 def test_worker_records_missing_delivery_receipt_and_rejects_displaced_owner(store):
     seed(store, 1, 1)
     sender = Dispatcher()

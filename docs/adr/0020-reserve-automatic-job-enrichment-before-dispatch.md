@@ -14,6 +14,8 @@ Share the PostgreSQL advisory slot with manual Job Enrichment. Commit the job li
 
 Use a stable Prefect key for missing acknowledgements and a row lock for each claim. Only an explicitly terminal flow may be replaced. Leave uncertain work untouched. One recovery can deliver unstarted items within the original reservation. Preserve completed results and record interrupted calls separately. No automatic retry of a stopped flow. A manual pause survives process and calendar changes and allows already running work to drain.
 
+After a temporary provider outage, retain the retry deadline until a normally charged recovery batch publishes a newly generated result. Once the deadline passes, admit at most three jobs per batch, subject to the usual scope, daily limit, batch size and manual controls. A batch of exact reuses does not prove model availability. Avoid additional health calls. A small batch with exhausted transient retries and no published generation also starts the cooldown. A newer wait or authentication block takes precedence.
+
 ## Consequences
 
 A fully used quota can leave unused model capacity after failures. Manual work receives a window between automatic batches. Dedicated crawler workers remain available for scheduled dispatch. A failed authentication closes the automatic queue until a later successful profile test and explicit operator action. An incompatible rollback requires disabling the policy while preserving the ledger.

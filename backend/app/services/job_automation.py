@@ -29,6 +29,8 @@ from app.utils.time import as_utc, utc_now
 HK = ZoneInfo("Asia/Hong_Kong")
 AUTOMATIC = "automatic_pending"
 MANUAL_WINDOW = timedelta(seconds=60)
+# Enough items for the existing three-failure circuit, even on a large queue.
+RECOVERY_BATCH = 3
 ALLOWED_SOURCES = tuple(SOURCE_SPEC_BY_KEY)
 
 
@@ -233,7 +235,6 @@ def _admit(db: Session, service: EnrichmentRunService, now: datetime) -> tuple[s
     if row.next_check_at and as_utc(row.next_check_at) > now:
         return "cooldown", None
     row.last_tick_at = now
-    row.next_check_at = None
     active = service.get_active_run(include_job_ids=False)
     if active:
         if active.source_type == AUTOMATIC and active.status == "pending" and not active.prefect_flow_run_id:
@@ -252,6 +253,12 @@ def _admit(db: Session, service: EnrichmentRunService, now: datetime) -> tuple[s
     capacity = min(row.batch_size, row.daily_limit - used)
     if capacity <= 0:
         return "daily_limit", None
+    # An elapsed deadline permits a small, normally charged batch. Keep the
+    # marker through idle ticks, missing acknowledgments and reuse-only runs.
+    recovery = {}
+    if row.next_check_at:
+        capacity = min(capacity, RECOVERY_BATCH)
+        recovery["recovery_after"] = as_utc(row.next_check_at).isoformat()
     runtime = AIRuntimeSettingsService(db)
     meta = runtime.get_profile_runtime_metadata("jobs")
     if not meta.is_ready or not meta.config_fingerprint or meta.config_fingerprint != row.profile_fingerprint:
@@ -267,6 +274,7 @@ def _admit(db: Session, service: EnrichmentRunService, now: datetime) -> tuple[s
                 "concurrency": min(row.concurrency, runtime.get_effective_concurrency("jobs")),
                 "profile_fingerprint": row.profile_fingerprint,
                 "source_sites": row.source_sites, "delivery": 0,
+                **recovery,
             },
         )
     key = str(run.id)
@@ -299,6 +307,21 @@ def allowed_concurrency(db: Session, run: EnrichmentRun) -> int:
     if not meta.is_ready or not meta.config_fingerprint or meta.config_fingerprint != policy.profile_fingerprint:
         return 0
     return min(int(snapshot.get("concurrency") or 0), policy.concurrency)
+
+
+def confirm_recovery(db: Session, run: EnrichmentRun) -> None:
+    """Only a published generation may lift the matching expired cooldown."""
+    snapshot = run.run_snapshot or {}
+    if run.source_type != AUTOMATIC or not snapshot.get("recovery_after"):
+        return
+    policy = _policy(db)
+    if (
+        policy and not policy.blocked_reason and policy.next_check_at
+        and snapshot.get("profile_fingerprint") == policy.profile_fingerprint
+        and snapshot["recovery_after"] == as_utc(policy.next_check_at).isoformat()
+        and as_utc(policy.next_check_at) <= utc_now()
+    ):
+        policy.next_check_at = None
 
 
 def persist_failure(
