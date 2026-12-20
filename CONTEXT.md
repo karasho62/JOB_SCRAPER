@@ -282,7 +282,7 @@ _Avoid_: Auto-bypass, CAPTCHA solver, permanent active lock
 The single active operator alert for a Source. Its original listing and detail runs retain their Dispatch Plans, checkpoints and detail claims after worker exit. A second independently challenged profile requires its own confirmation before work on that profile continues.
 
 **Deferred Schedule**:
-The most recent missed scheduled trigger for one automation, Source and crawl phase. After original work drains, an eligible automation can run once with its current configuration. A disabled, deleted or repurposed rule relinquishes its pending trigger.
+The most recent missed scheduled trigger for one automation, Source and crawl phase. After original work drains, an eligible automation can run once with its current configuration. A detail trigger with an empty Backlog Snapshot waits for any pending listing catch-up on the same Source. If the backlog is still empty, the trigger is acknowledged without creating a run. A disabled, deleted or repurposed rule relinquishes its pending trigger.
 
 **Automatic Job Reservation**:
 The immutable number of jobs admitted for one automatic enrichment run on a Hong Kong calendar day. The reservation includes items later completed by reuse or left unfinished. Manual Job Enrichment and Company Enrichment remain independent of this item limit.

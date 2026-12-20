@@ -16,7 +16,12 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.unattended import DeferredSchedule, VerificationMember
-from app.services.deferred_schedules import acknowledge_tick, admit_tick
+from app.services.deferred_schedules import (
+    TickSkipped,
+    acknowledge_tick,
+    admit_tick,
+    finish_empty_detail_tick,
+)
 from app.services.source_verification import (
     installed,
     pause_sibling,
@@ -68,7 +73,7 @@ from app.crawl_control.contracts import (
     SourceSite,
     StopAfterDetailLimitV1,
 )
-from app.crawl_control.dispatch_plan_service import DispatchPlanService
+from app.crawl_control.dispatch_plan_service import DispatchPlanService, EmptyScheduledDetail
 from app.crawl_control.errors import (
     CrawlControlError,
     DetailRunConflictError,
@@ -380,7 +385,16 @@ class CrawlJobDispatchService:
                 trigger_kind="scheduled_automation",
                 auto_commit=False,
                 automation=schedule,
+                skip_empty_schedule=installed(db),
             )
+        except EmptyScheduledDetail:
+            try:
+                reason = finish_empty_detail_tick(db, schedule)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+            raise TickSkipped(reason) from None
         except Exception:
             db.rollback()
             raise
