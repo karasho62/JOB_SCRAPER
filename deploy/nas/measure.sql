@@ -145,13 +145,15 @@ SELECT count(*) AS raw_unenriched_now, min(created_at) AS oldest_utc,
        count(*) FILTER (WHERE created_at < now() - interval '24 hours') AS older_now
 FROM jobs WHERE NOT is_deleted AND ai_enriched_at IS NULL;
 
--- One counter row per logical run, summed across finished worker sessions.
+-- One counter row per logical run, merged across finished worker sessions.
 -- Parallel/nested stage times overlap. Missing instrumentation stays absent.
 SELECT to_regclass('run_measurements') IS NOT NULL AS has_measurements \gset
 \if :has_measurements
 SELECT m.workload, coalesce(c.source_site, 'all') AS source,
        coalesce(c.request_payload->>'crawl_phase', 'all') AS phase,
-       v.name, count(*) AS measured_runs, sum(v.amount::bigint) AS total
+       v.name, count(*) AS measured_runs,
+       CASE WHEN v.name IN ('worker_peak_rss_kib','subprocess_peak_rss_kib')
+            THEN max(v.amount::bigint) ELSE sum(v.amount::bigint) END AS total
 FROM run_measurements m
 LEFT JOIN crawl_jobs c ON m.workload='crawl' AND c.id::text=m.run_id
 CROSS JOIN LATERAL json_each_text(m.counters::json) v(name, amount)
