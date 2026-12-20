@@ -11,7 +11,8 @@ from sqlalchemy import func, or_, select, text, true
 from sqlalchemy.orm import Session
 
 from app.config import AI_ENRICHMENT_RUN_CONCURRENCY_MAX
-from app.models.enrichment_run import EnrichmentRun, EnrichmentRunItem
+from app.database import runtime_table_names
+from app.models.enrichment_run import MANUAL_REUSE, RECOVERABLE_JOB_RUNS, EnrichmentRun, EnrichmentRunItem
 from app.models.job import Job
 from app.models.unattended import JobAutomation, JobReservation
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
@@ -327,12 +328,14 @@ def persist_failure(
 def _repair_delivery(
     service: EnrichmentRunService, now: datetime,
 ) -> str | None:
-    """Only a confirmed terminal owner can be replaced. Never reissue in-flight items."""
+    """Replace a confirmed terminal owner once. Never reissue a possible model call."""
     db = service.db
     active = service.get_active_run(include_job_ids=False)
-    if not active or active.source_type != AUTOMATIC:
+    if not active or active.source_type not in RECOVERABLE_JOB_RUNS:
         return None
     if not active.prefect_flow_run_id:
+        if active.source_type == MANUAL_REUSE and active.status == "pending":
+            return "exact_pending"
         return None
     run_id, owner = str(active.id), str(active.prefect_flow_run_id)
     updated_at = as_utc(active.started_at or active.created_at or now)
@@ -343,7 +346,10 @@ def _repair_delivery(
     if state not in {"CRASHED", "FAILED", "CANCELLED", "COMPLETED"}:
         return "busy"
     run = service._lock_run(run_id)
-    if not run or run.prefect_flow_run_id != owner or run.status not in {"running", "pending", "stopping"}:
+    if (
+        not run or run.source_type not in RECOVERABLE_JOB_RUNS or run.prefect_flow_run_id != owner
+        or run.status not in {"running", "pending", "stopping"}
+    ):
         return "owner_changed"
     if state == "CANCELLED" or run.status == "stopping":
         service.cancel_run(run_id, "Automation stopped")
@@ -354,11 +360,18 @@ def _repair_delivery(
         return "recovery_exhausted"
     interrupted = db.query(EnrichmentRunItem).filter(
         EnrichmentRunItem.run_id == run_id, EnrichmentRunItem.status == "running",
-    ).update({
-        "status": "failed", "completed_at": now.replace(tzinfo=None),
-        "error_code": "worker_interrupted", "error_message": "Interrupted after claim, review before retry",
-    }, synchronize_session=False)
-    run.failed_items = int(run.failed_items or 0) + int(interrupted)
+    )
+    if run.source_type == MANUAL_REUSE:
+        # Exact reuse cannot generate. Its publication and item settlement
+        # commit together, so unfinished items can safely repeat the checks.
+        reset = interrupted.update({"status": "pending", "started_at": None}, synchronize_session=False)
+        run.pending_items = int(run.pending_items or 0) + reset
+    else:
+        failed = interrupted.update({
+            "status": "failed", "completed_at": now.replace(tzinfo=None),
+            "error_code": "worker_interrupted", "error_message": "Interrupted after claim, review before retry",
+        }, synchronize_session=False)
+        run.failed_items = int(run.failed_items or 0) + failed
     if not run.pending_items:
         db.flush()
         service._finalize_execution(run_id)
@@ -368,7 +381,7 @@ def _repair_delivery(
     run.current_job_title = None
     run.status = "pending"
     db.flush()
-    return "recovered"
+    return "exact_pending" if run.source_type == MANUAL_REUSE else "recovered"
 
 
 def tick(
@@ -377,14 +390,30 @@ def tick(
     """One control tick, with no transaction or quota lock across Prefect HTTP."""
     now = as_utc(now or utc_now())
     with factory() as db:
-        if db.get(JobAutomation, 1) is None:
+        if EnrichmentRun.__tablename__ not in runtime_table_names(db):
             return "disabled"
         service = EnrichmentRunService(db, prefect_orchestrator=orchestrator)
         repaired = _repair_delivery(service, now)
+        if repaired == "exact_pending":
+            # Only redeliver a previously authorised manual run. Never admit
+            # new items here, even if the automatic schedule is disabled.
+            key = db.scalar(select(EnrichmentRun.id).where(
+                EnrichmentRun.source_type == MANUAL_REUSE, EnrichmentRun.status == "pending",
+                EnrichmentRun.execution_mode == "interactive", EnrichmentRun.prefect_flow_run_id.is_(None),
+            ))
+            db.commit()
+            if key is None:
+                return "owner_changed"
+            try:
+                return "dispatched" if service.request_run_execution(key) else "delivery_pending"
+            except Exception:
+                return "delivery_pending"
         if repaired:
             db.commit()
             if repaired != "recovered":
                 return repaired
+        if db.get(JobAutomation, 1) is None:
+            return "disabled"
         outcome, run_id = _admit(db, service, now)
         policy = db.get(JobAutomation, 1)
         if policy and outcome not in {"busy", "disabled", "paused", "cooldown"}:

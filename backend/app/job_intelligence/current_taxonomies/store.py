@@ -98,11 +98,17 @@ class CurrentTaxonomyStore:
         self._require_assignable_codes("skill", codes)
         if any(row.mention_count < 1 for row in command.skills):
             raise ValueError("Job Skill mention_count must be positive")
-        self.db.execute(
-            delete(CurrentJobSkillAssignment).where(
+        if command.require_empty:
+            if self.db.scalar(select(CurrentJobSkillAssignment.job_id).where(
                 CurrentJobSkillAssignment.job_id == command.job_id
+            ).limit(1)) is not None:
+                raise ValueError("Job already has skill assignments")
+        else:
+            self.db.execute(
+                delete(CurrentJobSkillAssignment).where(
+                    CurrentJobSkillAssignment.job_id == command.job_id
+                )
             )
-        )
         self.db.add_all(
             CurrentJobSkillAssignment(
                 job_id=cast(Any, command.job_id),

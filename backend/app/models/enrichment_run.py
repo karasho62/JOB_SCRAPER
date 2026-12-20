@@ -18,6 +18,10 @@ from sqlalchemy.orm import Mapped, deferred, relationship
 from app.database import Base
 from app.utils.time import utc_now_naive
 
+MANUAL_REUSE = "manual_exact_reuse"
+# Only these runs have a persisted delivery generation and fenced owner.
+RECOVERABLE_JOB_RUNS = ("automatic_pending", MANUAL_REUSE)
+
 
 class EnrichmentRun(Base):
     """Tracks a persisted enrichment orchestration run."""

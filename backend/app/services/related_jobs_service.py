@@ -49,6 +49,7 @@ class RelatedJobsService:
         source_evidence_hash: str,
         model_provenance: dict[str, object],
         selections: Sequence[dict[str, object]],
+        require_empty: bool = False,
     ) -> None:
         if len(selections) > self.MAX_RESULTS:
             raise ValueError(
@@ -69,6 +70,8 @@ class RelatedJobsService:
             normalized_selections.append((target_job_id, reason))
 
         snapshot = self.db.get(JobRelatedJobsSnapshot, source_job_id)
+        if require_empty and snapshot is not None:
+            raise ValueError("Job already has a related jobs snapshot")
         now = utc_now()
         if snapshot is None:
             snapshot = JobRelatedJobsSnapshot(

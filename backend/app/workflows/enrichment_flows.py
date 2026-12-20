@@ -26,6 +26,7 @@ from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.company_enrichment_run_service import CompanyEnrichmentRunService
 from app.services.company_enrichment_service import CompanyEnrichmentService
 from app.services.enrichment_run_service import EnrichmentRunService
+from app.services.job_reuse import exact_plan
 from app.utils.async_work import await_owned, run_sync_step
 from app.utils.time import utc_now_naive
 from app.workflows.crawl_flows import sync_meilisearch_task
@@ -238,6 +239,8 @@ def _prepare_submission(
                 return _settle_stopped_submission(db, run, company) or _submission_status(run_id, run)
             return _submission_status(run_id, run)
         try:
+            if not company and exact_plan(run) is not None:
+                raise ValueError("Manual exact reuse cannot submit a provider batch")
             adapter = _resolve_batch_adapter(db, scope="companies" if company else "jobs", batch_adapter=supplied)
             fingerprints: dict[str, Any] = {}
             related_ids: dict[str, Any] = {}

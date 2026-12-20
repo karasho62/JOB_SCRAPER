@@ -22,7 +22,7 @@ from app.job_intelligence.enrichment_evidence import (
     source_enrichment_input_fingerprint_expression,
 )
 from app.models.crawl_job import CrawlJob, CrawlJobEvent
-from app.models.enrichment_run import EnrichmentRun, EnrichmentRunItem
+from app.models.enrichment_run import RECOVERABLE_JOB_RUNS, EnrichmentRun, EnrichmentRunItem
 from app.models.job import Job
 from app.models.manual_job import ManualJobEvidence
 from app.models.related_jobs_snapshot import JobRelatedJobsSnapshot
@@ -41,6 +41,7 @@ from app.search.posted_date_filters import apply_posted_date_filters
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.enrichment_dispatch import request_job_enrichment
 from app.services.enrichment_metrics import measure_execution, record_selection
+from app.services.job_reuse import exact_plan, publish_match
 from app.utils.run_metrics import capture_totals, increment, timed
 from app.utils.async_work import await_owned, gather_workers, run_sync_step
 from app.utils.db_transactions import after_commit_once, release_implicit_read
@@ -1473,7 +1474,7 @@ class EnrichmentRunService:
         run = self._lock_run(run_id)
         if run is None or run.status != "pending":
             return None
-        if run.source_type == "automatic_pending" and self.execution_flow_run_id:
+        if run.source_type in RECOVERABLE_JOB_RUNS and self.execution_flow_run_id:
             # A worker can start while the dispatcher is still waiting for
             # Prefect's receipt. Establish ownership in the claim transaction.
             if (
@@ -1490,11 +1491,11 @@ class EnrichmentRunService:
         return run
 
     def _displaced(self, run: EnrichmentRun) -> bool:
-        # Only automatic runs can replace the Prefect flow after a crash.
+        # Only runs with a delivery generation can replace a failed Prefect flow.
         # Control-plane repairs have no execution ID and lock the run directly.
         return (
             self.execution_flow_run_id is not None
-            and run.source_type == "automatic_pending"
+            and run.source_type in RECOVERABLE_JOB_RUNS
             and run.prefect_flow_run_id != self.execution_flow_run_id
         )
 
@@ -2278,7 +2279,10 @@ class EnrichmentRunService:
         )
         concurrency = min(self._resolve_run_concurrency(), len(items) or 1)
         fingerprint = None
-        if run.source_type == "automatic_pending":
+        reuse_plan = exact_plan(run)
+        if reuse_plan is not None:
+            concurrency = min(2, concurrency)
+        elif run.source_type == "automatic_pending":
             from app.services.job_automation import allowed_concurrency
 
             concurrency = min(concurrency, allowed_concurrency(self.db, run))
@@ -2289,7 +2293,7 @@ class EnrichmentRunService:
             fingerprint = str((run.run_snapshot or {})["profile_fingerprint"])
         self._sync_linked_crawl_job_ai_metrics(run)
         self.db.commit()
-        return run, (items, concurrency, fingerprint)
+        return run, (items, concurrency, fingerprint, reuse_plan)
 
     def _prepare_item_execution(self, run_id: str, item_id: str, job_id: uuid.UUID) -> bool:
         # Evidence is fingerprinted under a row lock immediately before the model
@@ -2352,6 +2356,7 @@ class EnrichmentRunService:
         cached_llm_runtime_status: dict[str, Any] | None,
         db_semaphore: asyncio.Semaphore,
         publication: _JobPublication | None = None,
+        reuse_plan: dict[str, Any] | None = None,
     ) -> dict[str, object]:
         from app.ai.job_insight_extractor import JobInsightExtractor
         from app.ai.llm_client import get_llm_status, safe_llm_error_message
@@ -2429,6 +2434,12 @@ class EnrichmentRunService:
 
         generated = False
         try:
+            if reuse_plan is not None:
+                async with db_semaphore:
+                    reused_result = await _run_sync_with_db_retry(
+                        publish_match, service, job_id, reuse_plan, sync_buffer, publication
+                    )
+                    return typing_cast(dict[str, object], reused_result)
             async with db_semaphore:
                 prep_state, early_result = await _run_sync_with_db_retry(
                     _prepare_phase,
@@ -2536,13 +2547,13 @@ class EnrichmentRunService:
             raise
         if context is None:
             return typing_cast(EnrichmentRun, existing)
-        items, concurrency, expected_fingerprint = context
+        items, concurrency, expected_fingerprint, reuse_plan = context
         window = current_window()
         if window is not None and expected_fingerprint:
             window.strict_auth = True
-        service = enrichment_service or get_ai_enrichment_service()
+        service = AIEnrichmentService() if reuse_plan is not None else enrichment_service or get_ai_enrichment_service()
         is_builtin_service = isinstance(service, AIEnrichmentService)
-        split_builtin_db_phases = (
+        split_builtin_db_phases = reuse_plan is not None or (
             is_builtin_service
             and type(service).enrich_job_id is AIEnrichmentService.enrich_job_id
             and type(service).enrich_job is AIEnrichmentService.enrich_job
@@ -2553,7 +2564,8 @@ class EnrichmentRunService:
         cached_llm_client = None
         cached_llm_runtime_status = None
         if (
-            is_builtin_service
+            reuse_plan is None
+            and is_builtin_service
             and isinstance(service.insight_extractor, JobInsightExtractor)
             and service.insight_extractor.llm is None
         ):
@@ -2640,6 +2652,7 @@ class EnrichmentRunService:
                                     cached_llm_runtime_status=cached_llm_runtime_status,
                                     db_semaphore=db_session_semaphore,
                                     publication=publication,
+                                    reuse_plan=reuse_plan,
                                 )
                             elif is_builtin_service:
                                 async with db_session_semaphore:
@@ -2889,6 +2902,8 @@ class EnrichmentRunService:
             return None
 
         original = failed_item_rows[0][0]
+        if exact_plan(original) is not None:
+            raise ValueError("Preview manual exact reuse again to retry without generation")
         failed_items = [item for _, item in failed_item_rows if item is not None]
         if not failed_items:
             raise ValueError(f"Run {run_id} has no failed items to retry")
