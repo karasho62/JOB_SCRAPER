@@ -381,7 +381,21 @@ def test_worker_records_missing_delivery_receipt_and_rejects_displaced_owner(sto
         service.execution_flow_run_id = "original-flow"
         assert service._prepare_execution(key, claim=True)[1] is None
         service.execution_flow_run_id = "replacement"
-        assert service._prepare_execution(key, claim=True)[1] is not None
+        _, replacement = service._prepare_execution(key, claim=True)
+        assert replacement is not None
+        (first, _), (second, _) = replacement[0]
+        assert service._update_item_started(key, first, "replacement")
+        # A late response, a sibling claim and the old flow's exit handlers
+        # must not modify the replacement's work or count a second reservation.
+        with store() as other:
+            stale = EnrichmentRunService(other)
+            stale.execution_flow_run_id = "original-flow"
+            assert stale._update_item_finished(key, first, {"status": "error"}) is None
+            assert stale._update_item_started(key, second, "late worker") is None
+            stale._fail_execution(key, "late failure")
+            assert stale._finalize_execution(key).status == "running"
+        db.expire_all()
+        assert [item.status for item in service.list_run_items(key)] == ["running", "pending"]
         assert db.scalar(select(func.count()).select_from(JobReservation)) == 1
 
 

@@ -9,7 +9,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, Optional, TypedDict, TypeVar, cast as typing_cast
 
-from sqlalchemy import String, and_, case, cast, exists, func, insert, or_, text, true, update
+from sqlalchemy import String, and_, case, cast, exists, func, insert, or_, select, text, true, update
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session, aliased, defer
 from sqlalchemy.sql import ColumnElement
@@ -290,6 +290,27 @@ class ActiveEnrichmentRunError(RuntimeError):
     def __init__(self, run_id: str):
         self.run_id = run_id
         super().__init__(f"Enrichment run {run_id} already owns the active slot")
+
+
+@dataclass
+class _JobPublication:
+    """Commit the prepared Job and its run progress using the same session."""
+
+    run_id: str
+    item_id: str
+    job_id: uuid.UUID
+    flow_id: str | None
+    orchestrator: PrefectOrchestrator
+    committed: bool | None = None
+
+    def __call__(self, db: Session) -> bool:
+        writer = EnrichmentRunService(db, prefect_orchestrator=self.orchestrator)
+        writer.execution_flow_run_id = self.flow_id
+        self.committed = writer._update_item_finished(
+            self.run_id, self.item_id, {"status": "success"},
+            defer_meilisearch_sync=True, expected_job_id=self.job_id,
+        ) is not None
+        return self.committed
 
 
 class EnrichmentRunService:
@@ -1470,6 +1491,15 @@ class EnrichmentRunService:
         run.current_job_title = None
         return run
 
+    def _displaced(self, run: EnrichmentRun) -> bool:
+        # Only automatic runs can replace the Prefect flow after a crash.
+        # Control-plane repairs have no execution ID and lock the run directly.
+        return (
+            self.execution_flow_run_id is not None
+            and run.source_type == "automatic_pending"
+            and run.prefect_flow_run_id != self.execution_flow_run_id
+        )
+
     def claim_run(self, run_id: str) -> Optional[EnrichmentRun]:
         run = self._claim_pending(run_id)
         if run is None:
@@ -1643,8 +1673,8 @@ class EnrichmentRunService:
     ) -> Optional[EnrichmentRun]:
         """Persist a terminal failure state for a run when orchestration aborts."""
         run = self._lock_run(run_id)
-        if run is None:
-            return None
+        if run is None or self._displaced(run):
+            return run
         if run.status == "stopping":
             return self._finalize_stopping_run(run, error_message=error_message)
         if run.status in TERMINAL_RUN_STATUSES:
@@ -2017,12 +2047,13 @@ class EnrichmentRunService:
             counts[str(status)] = int(count)
         return counts
 
-    def _resolve_latest_running_job_title(self, run_id: str) -> Optional[str]:
+    @staticmethod
+    def _running_title_query(run_id: str, *, exclude: str | None = None):
+        # Find a single indexed ID first. SQLite omits table qualifiers
+        # inside RETURNING, so each subquery uses only one table.
         latest = (
-            self.db.query(Job.title)
-            .select_from(EnrichmentRunItem)
-            .outerjoin(Job, Job.id == EnrichmentRunItem.job_id)
-            .filter(
+            select(EnrichmentRunItem.job_id)
+            .where(
                 EnrichmentRunItem.run_id == run_id,
                 EnrichmentRunItem.status == "running",
             )
@@ -2031,9 +2062,15 @@ class EnrichmentRunService:
                 EnrichmentRunItem.position.desc(),
                 EnrichmentRunItem.id.desc(),
             )
-            .first()
+            .limit(1)
+            .correlate(None)
         )
-        return latest[0] if latest else None
+        if exclude is not None:
+            latest = latest.where(EnrichmentRunItem.id != exclude)
+        return select(Job.title).where(Job.id == latest.scalar_subquery()).correlate(None)
+
+    def _resolve_latest_running_job_title(self, run_id: str) -> Optional[str]:
+        return typing_cast(str | None, self.db.scalar(self._running_title_query(run_id)))
 
     @staticmethod
     def _has_initialized_counters(run: EnrichmentRun) -> bool:
@@ -2058,7 +2095,8 @@ class EnrichmentRunService:
         }
 
     def _transition_item(
-        self, run_id: str, item_id: str, *, expected: str, **values: Any,
+        self, run_id: str, item_id: str, *, expected: str,
+        expected_job_id: uuid.UUID | None = None, **values: Any,
     ) -> tuple[EnrichmentRun, uuid.UUID] | None:
         """Serialize on the parent, then settle one owned item exactly once."""
         run = (
@@ -2069,28 +2107,32 @@ class EnrichmentRunService:
             .with_for_update()
             .one()
         )
-        starting = values["status"] == "running"
-        if run.status != "running" and (starting or run.status != "stopping"):
-            self.db.commit()
+        if self._displaced(run) or run.status not in ("running", "stopping"):
+            self.db.rollback()
             return None
-        job_id = self.db.scalar(
-            update(EnrichmentRunItem)
-            .where(
-                EnrichmentRunItem.run_id == run_id,
-                EnrichmentRunItem.id == item_id,
-                EnrichmentRunItem.status == expected,
-            )
-            .values(**values)
-            .returning(EnrichmentRunItem.job_id)
-            .execution_options(synchronize_session="fetch")
+        item = EnrichmentRunItem
+        statement = update(item).where(
+            item.run_id == run_id, item.id == item_id, item.status == expected,
         )
-        if job_id is None:
-            self.db.commit()
+        if expected_job_id is not None:
+            statement = statement.where(item.job_id == expected_job_id)
+        # The second statement sees all sibling changes committed before the
+        # parent lock. Exclude this item from the RETURNING snapshot explicitly.
+        title = self._running_title_query(run_id, exclude=item_id).scalar_subquery()
+        changed = self.db.execute(
+            statement.values(**values).returning(item.job_id, title)
+            .execution_options(synchronize_session="fetch")
+        ).first()
+        if changed is None:
+            # This session may already hold staged Job, taxonomy and evidence
+            # writes. Never commit those without the corresponding item.
+            self.db.rollback()
             return None
-        return run, typing_cast(uuid.UUID, job_id)
+        run.current_job_title = changed[1]
+        return run, changed[0]
 
     def _commit_item_progress(
-        self, run: EnrichmentRun, *, previous: str, current: str, title: str | None = None,
+        self, run: EnrichmentRun, *, previous: str, current: str,
     ) -> Dict[str, object]:
         assert isinstance(run.id, str)
         if self._has_initialized_counters(run):
@@ -2109,32 +2151,43 @@ class EnrichmentRunService:
             run.failed_items = counts["failed"]
             run.cancelled_items = counts["cancelled"]
             run.excluded_items = counts["excluded"]
-        if current == "running":
-            run.current_job_title = title
-            run.error_message = None
-        else:
-            run.current_job_title = (
-                self._resolve_latest_running_job_title(run.id)
-                if self._compute_in_progress_items(run) else None
-            )
-            self._sync_linked_crawl_job_ai_metrics(run)
+        self._sync_linked_crawl_job_ai_metrics(run)
         progress = self._progress_snapshot_from_run(run)
         self.db.commit()
         return progress
 
     def _update_item_started(
         self, run_id: str, item_id: str, job_title: Optional[str],
+        *, expected_job_id: uuid.UUID | None = None,
     ) -> Optional[Dict[str, object]]:
-        changed = self._transition_item(
-            run_id, item_id, expected="pending", status="running",
-            started_at=func.coalesce(EnrichmentRunItem.started_at, utc_now_naive()),
-            attempt_count=EnrichmentRunItem.attempt_count + 1,
+        # Claim under the run lock taken by the counter update itself. Returning
+        # the lightweight parent avoids an extra query and the full job ID list.
+        parent = EnrichmentRun
+        item = EnrichmentRunItem
+        run = self.db.scalar(
+            update(parent)
+            .where(parent.id == run_id, parent.status == "running", parent.pending_items > 0)
+            .values(pending_items=parent.pending_items - 1, current_job_title=job_title, error_message=None)
+            .returning(parent)
+            .options(defer(parent.job_ids))
+            .execution_options(populate_existing=True, synchronize_session="fetch")
         )
-        if changed is None:
+        statement = update(item).where(
+            item.run_id == run_id, item.id == item_id, item.status == "pending",
+        )
+        if expected_job_id is not None:
+            statement = statement.where(item.job_id == expected_job_id)
+        if run is None or self._displaced(run) or self.db.scalar(
+            statement.values(
+                status="running", started_at=func.coalesce(item.started_at, utc_now_naive()),
+                attempt_count=item.attempt_count + 1,
+            ).returning(item.id)
+        ) is None:
+            self.db.rollback()
             return None
-        return self._commit_item_progress(
-            changed[0], previous="pending", current="running", title=job_title,
-        )
+        progress = self._progress_snapshot_from_run(run)
+        self.db.commit()
+        return progress
 
     def _update_item_finished(
         self,
@@ -2143,6 +2196,7 @@ class EnrichmentRunService:
         result: Dict[str, object],
         *,
         defer_meilisearch_sync: bool = False,
+        expected_job_id: uuid.UUID | None = None,
     ) -> Optional[Dict[str, object]]:
         code = str(result["error_code"]) if result.get("error_code") is not None else None
         if result.get("status") == "success":
@@ -2157,6 +2211,7 @@ class EnrichmentRunService:
             code = code or "enrichment_failed"
         changed = self._transition_item(
             run_id, item_id, expected="running", status=status,
+            expected_job_id=expected_job_id,
             error_message=message, error_code=code, completed_at=utc_now_naive(),
         )
         if changed is None:
@@ -2176,9 +2231,11 @@ class EnrichmentRunService:
 
     def _update_item_excluded(
         self, run_id: str, item_id: str, reason: str,
+        *, expected_job_id: uuid.UUID | None = None,
     ) -> Optional[Dict[str, object]]:
         changed = self._transition_item(
             run_id, item_id, expected="pending", status="excluded",
+            expected_job_id=expected_job_id,
             error_message=reason, completed_at=utc_now_naive(),
         )
         if changed is None:
@@ -2204,7 +2261,7 @@ class EnrichmentRunService:
         # The claim, frozen item order and runtime settings must agree before
         # committing. A failed preparation cannot leave a run marked running.
         run = self._claim_pending(run_id) if claim else self._lock_run(run_id)
-        if run is None or run.status != "running":
+        if run is None or run.status != "running" or self._displaced(run):
             existing = run or self.get_run(run_id)
             self.db.commit()
             if existing is None:
@@ -2250,7 +2307,7 @@ class EnrichmentRunService:
             ).filter(Job.id == job_id, Job.is_deleted.is_(False)).one_or_none()
         )
         if job is None:
-            self._update_item_excluded(run_id, item_id, "JOB_NOT_FOUND")
+            self._update_item_excluded(run_id, item_id, "JOB_NOT_FOUND", expected_job_id=job_id)
             return False
         origin = str(job.source_site or "").strip().lower()
         if origin in (MANUAL_ORIGIN, SOCIAL_POST_ORIGIN):
@@ -2258,12 +2315,14 @@ class EnrichmentRunService:
                 typing_cast(Iterable[Job], [job])
             )[job_id]
             if not supported:
-                self._update_item_excluded(run_id, item_id, reason or "job_enrichment_not_supported")
+                self._update_item_excluded(
+                    run_id, item_id, reason or "job_enrichment_not_supported", expected_job_id=job_id,
+                )
                 return False
         elif not job.projected:
-            self._update_item_excluded(run_id, item_id, "source_attributes_missing")
+            self._update_item_excluded(run_id, item_id, "source_attributes_missing", expected_job_id=job_id)
             return False
-        return self._update_item_started(run_id, item_id, job.title) is not None
+        return self._update_item_started(run_id, item_id, job.title, expected_job_id=job_id) is not None
 
     def _fail_execution(self, run_id: str, error_message: str) -> None:
         self.db.rollback()
@@ -2279,7 +2338,7 @@ class EnrichmentRunService:
             .with_for_update()
             .one_or_none()
         )
-        if run is None or run.status != "stopping":
+        if run is None or run.status != "stopping" or self._displaced(run):
             self.db.rollback()
             return
         self._finalize_stopping_run(run, error_message="Stopped by operator")
@@ -2294,6 +2353,7 @@ class EnrichmentRunService:
         cached_llm_client: Any,
         cached_llm_runtime_status: dict[str, Any] | None,
         db_semaphore: asyncio.Semaphore,
+        publication: _JobPublication | None = None,
     ) -> dict[str, object]:
         from app.ai.job_insight_extractor import JobInsightExtractor
         from app.ai.llm_client import get_llm_status
@@ -2361,6 +2421,7 @@ class EnrichmentRunService:
                     defer_meilisearch_sync=True,
                     meilisearch_sync_buffer=sync_buffer,
                     locked=True,
+                    commit_publication=publication,
                 )
             except Exception:
                 item_db.rollback()
@@ -2368,6 +2429,7 @@ class EnrichmentRunService:
             finally:
                 item_db.close()
 
+        generated = False
         try:
             async with db_semaphore:
                 prep_state, early_result = await _run_sync_with_db_retry(
@@ -2402,6 +2464,7 @@ class EnrichmentRunService:
                     else:
                         llm_status = dict(await run_sync_step(get_llm_status, "jobs"))
                         insight = await service.insight_extractor.extract(**inputs)
+                generated = True
 
             async with db_semaphore:
                 await _run_sync_with_db_retry(
@@ -2424,6 +2487,10 @@ class EnrichmentRunService:
             logger.error("Enrichment failed for job %s: %s", results["job_id"], message)
             results["status"] = "error"
             results["error"] = message
+            if generated and isinstance(exc, DBAPIError):
+                # SQL retries exhausted after a potentially billable response.
+                # Keep automatic selection from buying that response again.
+                results["error_code"] = "worker_interrupted"
         return results
 
     async def execute_run(
@@ -2559,8 +2626,13 @@ class EnrichmentRunService:
                         if provider_abort is not None:
                             return
                         transient_failure = False
+                        publication = None
                         try:
                             if split_builtin_db_phases:
+                                publication = _JobPublication(
+                                    run_id, item_id, job_id, self.execution_flow_run_id,
+                                    self.prefect_orchestrator,
+                                )
                                 result = await self._execute_builtin_job_item(
                                     service,
                                     job_id,
@@ -2568,6 +2640,7 @@ class EnrichmentRunService:
                                     cached_llm_client=cached_llm_client,
                                     cached_llm_runtime_status=cached_llm_runtime_status,
                                     db_semaphore=db_session_semaphore,
+                                    publication=publication,
                                 )
                             elif is_builtin_service:
                                 async with db_session_semaphore:
@@ -2604,6 +2677,8 @@ class EnrichmentRunService:
                             if window is not None and window.blocked:
                                 result["error_code"] = window.blocked
                                 result["retry_after"] = window.retry_after
+                        if publication is not None and publication.committed is False:
+                            continue
                         status = result.get("status")
                         if status == "success":
                             concurrency_controller.record_success()
@@ -2611,14 +2686,17 @@ class EnrichmentRunService:
                             concurrency_controller.record_transient_failure()
                         elif status != "excluded":
                             concurrency_controller.record_non_transient_failure()
-                        saved = await db_step(
-                            self._update_item_finished,
-                            run_id,
-                            item_id,
-                            result,
-                            defer_meilisearch_sync=True,
-                        )
-                        if saved is not None:
+                        committed = publication is not None and publication.committed
+                        if not committed:
+                            committed = await db_step(
+                                self._update_item_finished,
+                                run_id,
+                                item_id,
+                                result,
+                                defer_meilisearch_sync=True,
+                                expected_job_id=job_id,
+                            ) is not None
+                        if committed:
                             if status == "success":
                                 increment("reused" if result.get("reused_from_job_id") else "generated")
                             elif status == "excluded":
@@ -2717,6 +2795,9 @@ class EnrichmentRunService:
             .with_for_update()
             .one()
         )
+        if self._displaced(run):
+            self.db.commit()
+            return run
         if run.status == "stopping":
             run = self._finalize_stopping_run(run)
             self.db.commit()

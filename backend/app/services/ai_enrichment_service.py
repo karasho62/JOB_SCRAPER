@@ -419,6 +419,7 @@ class AIEnrichmentService:
         defer_meilisearch_sync: bool = False,
         meilisearch_sync_buffer: BatchedMeilisearchSyncBuffer | None = None,
         locked: bool = False,
+        commit_publication: Callable[[Session], bool] | None = None,
     ) -> None:
         """Validate, fence and publish the complete response in one transaction."""
         skill_candidates = inputs["skill_taxonomy_candidates"]
@@ -544,7 +545,14 @@ class AIEnrichmentService:
         # arrive during commit, before the coroutine would resume. Reading an
         # expired Job after commit would also pin a connection during a flush.
         published_id = job.id
-        db.commit()
+        if commit_publication is None:
+            db.commit()
+        else:
+            # Stage all independent writes before serializing on the run.
+            # A displaced worker rolls them back in the same transaction.
+            db.flush()
+            if not commit_publication(db):
+                return
         if meilisearch_sync_buffer is not None:
             meilisearch_sync_buffer.add(published_id)
         elif not defer_meilisearch_sync:

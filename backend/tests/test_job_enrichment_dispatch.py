@@ -22,6 +22,7 @@ from app.models.related_jobs_snapshot import JobRelatedJobsSnapshot
 from app.search.meilisearch_service import BatchedMeilisearchSyncBuffer
 from app.services import ai_enrichment_service as service_module
 from app.services.ai_enrichment_service import AIEnrichmentService
+from app.services.enrichment_run_service import EnrichmentRunService
 
 pytestmark = pytest.mark.integration
 
@@ -122,6 +123,120 @@ def assert_published(factory, identity):
         assert db.get(CurrentJobSkillAssignment, (identity, "backend.python")) is not None
         saved = db.query(JobRelatedJobsSnapshot).filter_by(source_job_id=identity).one()
         assert saved.model_provenance == {"provider": "owned", "name": "dispatch"}
+
+
+def test_guarded_claim_and_finish_avoid_loading_large_job_list(database):
+    engine, factory, identities = database
+    with factory() as db:
+        owner = EnrichmentRunService(db)
+        key = owner.create_post_scrape_run([str(i) for i in identities.values()]).id
+        db.commit()
+        _, context = owner._prepare_execution(key, claim=True)
+        (first, a), (second, b) = context[0][:2]
+        assert owner._update_item_started(key, first, "bad claim", expected_job_id=b) is None
+        claimed = owner._update_item_started(key, first, "first", expected_job_id=a)
+        assert claimed["pending_items"] == 3
+        sql = []
+
+        def record(_conn, _cursor, statement, _params, _ctx, _many):
+            sql.append(statement.lower())
+
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            claimed = owner._update_item_started(key, second, "second", expected_job_id=b)
+            assert claimed["pending_items"] == 2 and claimed["in_progress_items"] == 2
+            assert len(sql) == 2 and all("job_ids" not in query for query in sql)
+            sql.clear()
+            finished = owner._update_item_finished(
+                key, second, {"status": "success"}, expected_job_id=b, defer_meilisearch_sync=True,
+            )
+            assert finished["current_job_title"] == "Backend Engineer"
+            assert finished["completed_items"] == 1 and finished["in_progress_items"] == 1
+            assert len(sql) == 3 and all("job_ids" not in query for query in sql)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        assert owner._update_item_started(key, second, "duplicate") is None
+        assert owner.get_run(key).pending_items == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault", ["worker_lost", "item_closed", "job_changed", "write_error", "serialization", "stop"],
+)
+async def test_run_publication_and_progress_are_indivisible(database, monkeypatch, fault):
+    engine, factory, identities = database
+    identity = identities["manual"]
+    service = make_service()
+    indexed = []
+
+    def sync(_db, ids):
+        with factory() as reader:
+            item = EnrichmentRunService(reader).list_run_items(key)[0]
+            indexed.append((list(ids), item.status, reader.get(Job, identity).ai_summary))
+
+    buffer = BatchedMeilisearchSyncBuffer(batch_size=1, manages_own_session=True, sync_fn=sync)
+    monkeypatch.setattr(EnrichmentRunService, "_resolve_run_concurrency", lambda self: 1)
+    with factory() as db:
+        owner = EnrichmentRunService(db)
+        key = owner.create_manual_job_run(str(identity)).id
+        db.commit()
+
+        def close_during_inference():
+            with factory() as session:
+                control = EnrichmentRunService(session)
+                item = control.list_run_items(key)[0]
+                assert item.status == "running"
+                if fault == "worker_lost":
+                    control.mark_run_failed(key, "worker lost")
+                elif fault == "job_changed":
+                    item.job_id = identities["jobsdb"]
+                elif fault == "stop":
+                    control.request_stop(key)
+                else:
+                    control._update_item_finished(key, item.id, {"status": "error"})
+                session.commit()
+
+        extract = service.insight_extractor.extract_with_runtime
+
+        async def delayed(**inputs):
+            response = await extract(**inputs)
+            if fault in {"worker_lost", "item_closed", "job_changed", "stop"}:
+                await asyncio.to_thread(close_during_inference)
+            return response
+
+        service.insight_extractor.extract_with_runtime = delayed
+        hits = []
+
+        def inject(conn, _cursor, statement, _params, _ctx, _many):
+            if (fault in {"write_error", "serialization"} and not hits
+                    and statement.lower().startswith("update enrichment_run_items")
+                    and "completed_at" in statement.lower()):
+                hits.append(statement)
+                code = "40001" if fault == "serialization" else "23514"
+                conn.exec_driver_sql(f"DO $$ BEGIN RAISE EXCEPTION 'interrupt' USING ERRCODE = '{code}'; END $$")
+
+        event.listen(engine, "before_cursor_execute", inject)
+        try:
+            result = await owner.execute_run(key, service, meilisearch_sync_buffer=buffer)
+        finally:
+            event.remove(engine, "before_cursor_execute", inject)
+        assert len(service.insight_extractor.calls) == 1
+        assert len(hits) == int(fault in {"write_error", "serialization"})
+        item = owner.list_run_items(key)[0]
+        if fault in {"serialization", "stop"}:
+            assert_published(factory, identity)
+            assert item.status == "completed" and result.completed_items == 1
+            assert indexed == [([identity], "completed", "Published Python summary 中文")]
+        else:
+            assert item.status == "failed" and result.completed_items == 0
+            if fault == "write_error":
+                assert item.error_code == "worker_interrupted"
+            assert db.get(Job, identity).ai_summary == "Prior intelligence"
+            assert db.get(Job, identity).ai_enriched_at is None
+            assert db.get(ManualJobEvidence, identity).enriched_evidence_hash is None
+            assert db.get(CurrentJobSkillAssignment, (identity, "backend.python")) is None
+            assert db.query(JobRelatedJobsSnapshot).filter_by(source_job_id=identity).count() == 0
+            assert indexed == []
 
 
 @pytest.mark.asyncio
