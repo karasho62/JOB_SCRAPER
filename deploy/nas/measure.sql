@@ -171,6 +171,32 @@ SELECT created_at, source_type, status, done,
        THEN round(100*(stats->>'output_tokens')::numeric/nullif(done,0),1) END AS output_tokens_per_100
 FROM usage ORDER BY created_at;
 
+-- Search requests count HTTP attempts, including retries. Search timings sum
+-- across concurrent employers. A follow-up search can skip generation.
+WITH usage AS (
+  SELECT r.created_at, r.status, r.web_search_enabled, r.completed_items,
+         m.counters::jsonb AS stats
+  FROM company_enrichment_runs r JOIN run_measurements m
+       ON m.workload='company_ai' AND r.id::text=m.run_id
+  WHERE r.created_at >= :'window_start'::timestamptz AND r.created_at < :'window_end'::timestamptz
+    AND m.counters::jsonb ? 'active_us'
+)
+SELECT created_at, status, web_search_enabled, completed_items,
+       coalesce((stats->>'search_calls')::int,0) AS searches,
+       coalesce((stats->>'http_attempts')::int,0) AS search_requests,
+       coalesce((stats->>'cache_hits')::int,0) AS cache_hits,
+       coalesce((stats->>'second_search')::int,0) AS second_searches,
+       coalesce((stats->>'unchanged_evidence')::int,0) AS unchanged_evidence,
+       coalesce((stats->>'followup_calls')::int,0) AS second_generations,
+       round((stats->>'search_us')::numeric/1000000,2) AS search_sum_s,
+       round((stats->>'inference_us')::numeric/1000000,2) AS inference_sum_s,
+       (stats->>'provider_calls')::int AS model_requests,
+       CASE WHEN stats->>'input_reports'=stats->>'provider_calls'
+            THEN (stats->>'input_tokens')::bigint END AS input_tokens,
+       CASE WHEN stats->>'output_reports'=stats->>'provider_calls'
+            THEN (stats->>'output_tokens')::bigint END AS output_tokens
+FROM usage ORDER BY created_at;
+
 -- A reservation belongs to its Hong Kong admission day. Attribute completions
 -- to the day of publication. Deduplicate generated and reused jobs together.
 WITH completed AS (

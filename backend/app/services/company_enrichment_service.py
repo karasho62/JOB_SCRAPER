@@ -48,6 +48,7 @@ from app.utils.async_work import run_sync_step
 from app.utils.company_descriptions import has_company_description
 from app.utils.db_transactions import release_implicit_read
 from app.utils.time import utc_now
+from app.utils.run_metrics import increment, timed, timed_async
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,14 @@ logger = logging.getLogger(__name__)
 def normalize_company_description(text: str) -> str:
     """Reject process narration and normalize final company description text."""
     return normalize_company_description_text(text)
+
+
+@dataclass(frozen=True)
+class _LockedProfiles:
+    """Keep validated rows attached through publication in the same transaction."""
+
+    companies: dict[UUID, Company]
+    employers: dict[UUID, CanonicalEmployer]
 
 
 @dataclass(frozen=True)
@@ -400,6 +409,8 @@ class CompanyEnrichmentService:
         company,
         payload: str | CanonicalEmployerProfileOutput | _GeneratedEmployerProfile,
         db: Session | None = None,
+        *,
+        locked: _LockedProfiles | None = None,
     ) -> list[UUID]:
         if isinstance(payload, _GeneratedEmployerProfile):
             profile = payload.profile
@@ -415,7 +426,11 @@ class CompanyEnrichmentService:
         # Recheck the representative after the external LLM wait. Never apply
         # results to a different employer if a Source Company was relinked.
         employer_id = getattr(company, "canonical_employer_id", None)
-        if employer_id is not None and isinstance(db, Session):
+        already_checked = (
+            locked is not None and locked.companies.get(company.id) is company
+            and employer_id in locked.employers
+        )
+        if employer_id is not None and isinstance(db, Session) and not already_checked:
             current = (
                 db.query(Company.id)
                 .filter(
@@ -480,11 +495,11 @@ class CompanyEnrichmentService:
         return linked_company_ids
 
     def _publish_description(
-        self, company, db, prepared, generated, *, meilisearch_sync_buffer=None,
+        self, company, db, prepared, generated, *, meilisearch_sync_buffer=None, locked=None,
     ):
         return self._publish_batch(
             [company], db, [prepared], {prepared.company_id: generated},
-            meilisearch_sync_buffer=meilisearch_sync_buffer,
+            meilisearch_sync_buffer=meilisearch_sync_buffer, locked=locked,
         )["companies"][0]
 
     def _enqueue_linked_company_jobs_to_buffer(
@@ -560,6 +575,7 @@ class CompanyEnrichmentService:
         """Generate employer enrichment with split short-lived DB sessions."""
         from app.services.enrichment_run_service import _run_sync_with_db_retry
 
+        @timed("prepare")
         def _prepare_phase():
             db = SessionLocal()
             try:
@@ -578,26 +594,18 @@ class CompanyEnrichmentService:
             finally:
                 db.close()
 
+        @timed("publish")
         def _publish_phase(prepared, generated):
             db = SessionLocal()
             try:
-                company = self._load_company(db, company_id)
-                if (
-                    canonical_employer_id is not None
-                    and company.canonical_employer_id != canonical_employer_id
-                ):
-                    raise NoResultFound(
-                        "Source Company no longer belongs to the scheduled employer"
-                    )
-                if meilisearch_sync_buffer is not None:
-                    return self._publish_description(
-                        company,
-                        db,
-                        prepared,
-                        generated,
-                        meilisearch_sync_buffer=meilisearch_sync_buffer,
-                    )
-                return self._publish_description(company, db, prepared, generated)
+                # One stable lock order covers the representative, all siblings
+                # and the canonical record, including on a transaction retry.
+                locked = self._lock_profile_targets(db, [prepared])
+                company = locked.companies[prepared.company_id]
+                return self._publish_description(
+                    company, db, prepared, generated, locked=locked,
+                    meilisearch_sync_buffer=meilisearch_sync_buffer,
+                )
             finally:
                 db.close()
 
@@ -696,9 +704,10 @@ class CompanyEnrichmentService:
                 or (employer.ai_description_updated_at if employer else None) != item.employer_description_at
             ):
                 raise ValueError("Company description changed during generation. Retry with the current profile.")
+        return _LockedProfiles(current, employers)
 
     def _publish_batch(
-        self, companies, db, prepared, generated, *, meilisearch_sync_buffer=None,
+        self, companies, db, prepared, generated, *, meilisearch_sync_buffer=None, locked=None,
     ):
         changed = {item.employer_id or item.company_id for item in prepared if item.prompt is not None}
         targets = [
@@ -710,11 +719,11 @@ class CompanyEnrichmentService:
         linked = {}
         output = []
         try:
-            if isinstance(db, Session):
-                self._lock_profile_targets(db, targets)
+            if isinstance(db, Session) and locked is None:
+                locked = self._lock_profile_targets(db, targets)
             for company, item in zip(companies, prepared, strict=True):
                 if item.prompt is not None:
-                    ids = self._stage_description(company, generated[item.company_id], db=db)
+                    ids = self._stage_description(company, generated[item.company_id], db=db, locked=locked)
                     linked.update(dict.fromkeys(ids))
                 elif item.needs_mirror and item.employer_id not in changed:
                     company.ai_description = item.employer_description
@@ -818,7 +827,10 @@ class CompanyEnrichmentService:
         )
         base_body = profile_input.base_prompt or profile_input.prompt or ""
         pass1_query = _build_pass1_query(profile_input)
-        pass1_result = await active_searxng.search(pass1_query)
+        with timed("search"):
+            pass1_result = await active_searxng.search(pass1_query)
+        if getattr(pass1_result, "cached", False):
+            increment("cache_hits")
         pass1_snippets: tuple[SearXNGSnippet, ...] = tuple(pass1_result.snippets)
 
         if pass1_snippets:
@@ -847,11 +859,21 @@ class CompanyEnrichmentService:
         if not pass2_query:
             return first
 
-        pass2_result = await active_searxng.search(pass2_query)
+        increment("second_search")
+        with timed("search"):
+            pass2_result = await active_searxng.search(pass2_query)
+        if getattr(pass2_result, "cached", False):
+            increment("cache_hits")
         seen_urls = {normalize_result_url(s.url) for s in pass1_snippets if s.url}
-        seen_urlless = {
-            (s.title.lower(), s.snippet.lower()) for s in pass1_snippets if not s.url
-        }
+        def content_key(hit: SearXNGSnippet) -> tuple[str, str, str]:
+            # Tracking links can change across searches. A different authority
+            # can corroborate evidence even if two snippets read alike.
+            return (
+                urlparse(hit.url).netloc.casefold() if hit.url else "",
+                normalize_query(hit.title), normalize_query(hit.snippet),
+            )
+
+        seen_text = {content_key(hit) for hit in pass1_snippets if hit.snippet or not hit.url}
         new_snippets: list[SearXNGSnippet] = []
         for s in pass2_result.snippets:
             if s.url:
@@ -859,13 +881,14 @@ class CompanyEnrichmentService:
                 if norm_url in seen_urls:
                     continue
                 seen_urls.add(norm_url)
-            else:
-                key = (s.title.lower(), s.snippet.lower())
-                if key in seen_urlless:
+            if s.snippet or not s.url:
+                key = content_key(s)
+                if key in seen_text:
                     continue
-                seen_urlless.add(key)
+                seen_text.add(key)
             new_snippets.append(s)
         if not new_snippets:
+            increment("unchanged_evidence")
             return first
 
         # Place newly discovered Pass-2 snippets first so bounded evidence truncation never drops them.
@@ -876,9 +899,14 @@ class CompanyEnrichmentService:
             search_mode="searxng_evidence_provided",
             evidence_block=pass2_evidence,
         )
-        second = await self._generate_from_prompt(pass2_prompt, False, client=client)
+        if pass2_prompt == pass1_prompt:
+            increment("unchanged_evidence")
+            return first
+        with timed("followup"):
+            second = await self._generate_from_prompt(pass2_prompt, False, client=client)
         return _select_better_profile(first, second)
 
+    @timed_async("inference")
     async def _generate_from_prompt(
         self,
         prompt: str,
@@ -963,9 +991,11 @@ class CompanyEnrichmentService:
         if not company_ids:
             company_ids = [company.id]
 
+        job_query = db.query(Job)
+        if isinstance(db, Session):
+            job_query = job_query.options(load_only(Job.title, Job.description, Job.source_classification_name))
         jobs = (
-            db.query(Job)
-            .filter(
+            job_query.filter(
                 Job.company_id.in_(company_ids),
                 Job.is_deleted.is_(False),
             )

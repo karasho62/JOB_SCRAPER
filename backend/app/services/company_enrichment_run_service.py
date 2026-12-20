@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 import logging
 import uuid
 from types import SimpleNamespace
@@ -18,6 +19,8 @@ from app.models.company_enrichment_run import (
 )
 from app.services.ai_runtime_settings_service import AIRuntimeSettingsService
 from app.services.enrichment_dispatch import dispatch_committed_enrichment
+from app.services.enrichment_metrics import measure_execution, record_selection
+from app.utils.run_metrics import capture_totals, increment, timed
 from app.utils.async_work import gather_workers, run_sync_step
 from app.utils.time import utc_now_naive
 from app.services.company_queries import ranked_employers
@@ -434,6 +437,7 @@ class CompanyEnrichmentRunService:
             else None
         )
         self.db.commit()
+        increment("failed" if error_message is not None else "published")
 
     def create_pending_run(
         self,
@@ -451,10 +455,11 @@ class CompanyEnrichmentRunService:
         )
         if normalized_execution_mode not in {"interactive", "batch"}:
             raise ValueError(f"Unsupported execution_mode: {execution_mode}")
-        if company_ids is None:
-            targets = self._eligible_company_query(mode).limit(requested_limit).all()
-        else:
-            targets = self._explicit_targets(company_ids, requested_limit)
+        with capture_totals() as totals, timed("selection"):
+            if company_ids is None:
+                targets = self._eligible_company_query(mode).limit(requested_limit).all()
+            else:
+                targets = self._explicit_targets(company_ids, requested_limit)
         if not targets:
             return None
 
@@ -485,6 +490,7 @@ class CompanyEnrichmentRunService:
             )
 
         self.db.flush()
+        record_selection(self.db, "company_ai", str(run.id), totals)
         return run
 
     def dispatch_run_to_prefect(self, run_id: str) -> str | None:
@@ -594,6 +600,12 @@ class CompanyEnrichmentRunService:
         return run, context
 
     async def execute_run(self, run_id: str, enrichment_service=None) -> CompanyEnrichmentRun:
+        async with measure_execution(self.db, "company_ai", run_id), AsyncExitStack() as resources:
+            return await self._execute_measured(run_id, resources, enrichment_service)
+
+    async def _execute_measured(
+        self, run_id: str, resources: AsyncExitStack, enrichment_service=None,
+    ) -> CompanyEnrichmentRun:
         import inspect
         from app.ai.llm_client import get_llm_client
         from app.search.meilisearch_service import BatchedMeilisearchSyncBuffer
@@ -650,6 +662,9 @@ class CompanyEnrichmentRunService:
                 and getattr(service, "searxng_client", None) is None
             ):
                 shared_searxng_client = SearXNGClient()
+                batch = getattr(shared_searxng_client, "batch", None)
+                if callable(batch):
+                    await resources.enter_async_context(batch())
             cached_llm_client = None
             if getattr(service, "llm", None) is None:
                 try:
@@ -677,8 +692,11 @@ class CompanyEnrichmentRunService:
                 except (TypeError, ValueError):
                     supports_buffer_on_id = False
 
+            abort: Exception | None = None
+
             async def worker() -> None:
-                while True:
+                nonlocal abort
+                while abort is None:
                     try:
                         item = item_queue.get_nowait()
                     except asyncio.QueueEmpty:
@@ -690,6 +708,8 @@ class CompanyEnrichmentRunService:
                             context.names.get(item.company_id),
                         ):
                             continue
+                        if abort is not None:
+                            return
                         error_message = None
                         company = context.companies.get(item.company_id)
                         try:
@@ -733,8 +753,10 @@ class CompanyEnrichmentRunService:
                                         web_search_enabled=context.web_search_enabled,
                                     )
                         except Exception as exc:
-                            if getattr(exc, "abort_run", False):
-                                raise
+                            if getattr(exc, "abort_run", False) and abort is None:
+                                # Stop admission and drain responses already being
+                                # published before reconciling outstanding items.
+                                abort = exc
                             error_message = safe_llm_error_message(exc)
                         await db_step(
                             self._update_item_finished,
@@ -747,6 +769,8 @@ class CompanyEnrichmentRunService:
                         item_queue.task_done()
 
             await gather_workers(*(worker() for _ in range(context.concurrency)))
+            if abort is not None:
+                raise abort
             return cast(
                 CompanyEnrichmentRun, await db_step(self._finalize_execution, run_id)
             )
