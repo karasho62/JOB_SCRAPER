@@ -1,3 +1,4 @@
+import { JobAutomationPanel } from './JobAutomationPanel';
 import { getSafeHttpUrl } from '@/lib/externalUrl';
 import * as React from 'react';
 import {
@@ -404,6 +405,8 @@ export function JobEnrichmentTab({
           )}
         </div>
       </div>
+
+      <JobAutomationPanel />
 
       {/* Launch Run Panel */}
       <section

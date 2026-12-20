@@ -104,3 +104,23 @@ async def test_numeric_usage_and_temperature_fallback_do_not_record_payload(monk
             "provider_calls": 2, "input_tokens": 52, "output_tokens": 7, "cached_tokens": 39,
             "input_reports": 2, "output_reports": 2,
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_unattended_provider_stops_before_the_next_auth_request(status):
+    calls = 0
+
+    async def reject():
+        nonlocal calls
+        calls += 1
+        raise upstream(status)
+
+    with provider_window() as window:
+        window.strict_auth = True
+        for _ in range(3):
+            with pytest.raises(gateway.LLMUpstreamError) as error:
+                await gateway._call_with_retry("custom", reject)
+            assert error.value.abort_run
+        assert window.blocked == "authentication"
+    assert calls == 1

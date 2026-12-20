@@ -21,6 +21,7 @@ from app.models.source_job_attributes import (
     JobSourceClassificationPathNode,
 )
 from app.schemas.job_intelligence import PendingSelectionScopeSchema
+from app.services import job_automation
 from app.services.enrichment_run_service import (
     ActiveEnrichmentRunError,
     EnrichmentRunService,
@@ -1213,3 +1214,34 @@ def get_ai_stats(db: Session = Depends(get_db)):
         if ai_eligible_jobs > 0
         else 0,
     }
+
+
+@router.get("/automation", response_model=job_automation.AutomationStatus)
+def get_job_automation(db: Session = Depends(get_db)) -> job_automation.AutomationStatus:
+    return job_automation.status(db)
+
+
+def _change_job_automation(
+    db: Session, change: job_automation.AutomationSettings | Literal["pause", "resume"],
+) -> job_automation.AutomationStatus:
+    try:
+        result = job_automation.configure(db, change)
+        db.commit()
+        return result
+    except job_automation.AutomationConflict as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.put("/automation", response_model=job_automation.AutomationStatus)
+def configure_job_automation(
+    settings: job_automation.AutomationSettings, db: Session = Depends(get_db),
+) -> job_automation.AutomationStatus:
+    return _change_job_automation(db, settings)
+
+
+@router.post("/automation/{action}", response_model=job_automation.AutomationStatus)
+def pause_or_resume_job_automation(
+    action: Literal["pause", "resume"], db: Session = Depends(get_db),
+) -> job_automation.AutomationStatus:
+    return _change_job_automation(db, action)

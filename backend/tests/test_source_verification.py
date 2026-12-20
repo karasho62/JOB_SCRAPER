@@ -19,6 +19,7 @@ from app.models import (
     CrawlJob,
     CrawlJobEvent,
     DeferredSchedule,
+    JobAutomation,
     ScrapeSchedule,
     SourceVerification,
     VerificationMember,
@@ -54,6 +55,7 @@ def store():
     Base.metadata.create_all(
         engine,
         tables=[
+            JobAutomation.__table__,
             SourceVerification.__table__,
             VerificationMember.__table__,
             DeferredSchedule.__table__,
@@ -375,6 +377,7 @@ def test_control_tick_maintenance_and_isolation(store, monkeypatch, tmp_path):
         "delivery": "idle",
         "recovery": "error",
         "catch_up": "idle",
+        "jobs": "disabled",
     }
 
 
