@@ -194,6 +194,12 @@ def test_migrate_database_baseline_reconciliation_and_guardrails(
         "browser_worker_slot_leases",
         "social_capture_configs",
         "social_capture_runs",
+        "source_verifications",
+        "verification_members",
+        "deferred_schedules",
+        "job_automation",
+        "job_reservations",
+        "run_measurements",
     }
     expected_head_tables = (
         set(INITIAL_BASELINE_TABLES) - _RETIRED_TABLES
