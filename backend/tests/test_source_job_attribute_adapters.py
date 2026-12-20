@@ -897,3 +897,32 @@ def test_rebuild_inspector_skips_non_source_origins_recovers_subclass_and_chunks
             ]
     finally:
         engine.dispose()
+
+
+def test_efc_sector_path_registry_tokens_preserve_distinct_native_evidence():
+    from app.job_intelligence.source_attributes.adapters import GenericSourceEvidenceAdapter
+    from app.source_classifications.domain import is_source_qualified_classification_id
+
+    site = "efinancialcareers"
+    adapter = GenericSourceEvidenceAdapter(site)
+    provenance = Provenance(
+        method="fixture", source_site=site, evidence_refs=(),
+        captured_at=datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc),
+    )
+    codes = ("BANKING", "BANKING/OTHER", "BANKING_OTHER", "RISK/OTHER")
+    payload = {"source_classifications": [
+        {"classification_id": f"{site}:{code}", "native_id": code, "label": f"Label {n}"}
+        for n, code in enumerate((*codes, "BANKING/OTHER"))
+    ]}
+    result = adapter.extract(payload, provenance=provenance)
+    nodes = [path.nodes[0] for path in result.classification_paths]
+    assert tuple(node.native_id for node in nodes) == codes
+    assert [node.label for node in nodes] == ["Label 0", "Label 1", "Label 2", "Label 3"]
+    ids = [node.source_classification_id for node in nodes]
+    assert len(set(ids)) == len(codes)
+    assert ids[0] == f"{site}:BANKING" and ids[2] == f"{site}:BANKING_OTHER"
+    assert all(is_source_qualified_classification_id(key, site) and len(key) <= 255 for key in ids)
+    fallback = adapter.extract(
+        {"source_classification_id": f"{site}:BANKING/OTHER"}, provenance=provenance,
+    )
+    assert fallback.classification_paths[0].nodes[0].source_classification_id == ids[1]
